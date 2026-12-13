@@ -37,3 +37,28 @@ export type SetupRequest = z.infer<typeof setupRequestSchema>;
 export type LoginRequest = z.infer<typeof loginRequestSchema>;
 export type ChangePasswordRequest = z.infer<typeof changePasswordRequestSchema>;
 export type MeResponse = z.infer<typeof meResponseSchema>;
+
+// API token schemas (Task 1.3). The plaintext `token` is returned exactly
+// once, by the create endpoint; list responses carry metadata only.
+
+export const createApiTokenRequestSchema = z.object({
+  name: z.string().trim().min(1, 'Name is required'),
+});
+
+export const createApiTokenResponseSchema = z.object({
+  id: z.number(),
+  name: z.string(),
+  token: z.string(),
+});
+
+export const apiTokenMetadataSchema = z.object({
+  id: z.number(),
+  name: z.string(),
+  createdAt: z.string(),
+  lastUsedAt: z.string().nullable(),
+  revokedAt: z.string().nullable(),
+});
+
+export type CreateApiTokenRequest = z.infer<typeof createApiTokenRequestSchema>;
+export type CreateApiTokenResponse = z.infer<typeof createApiTokenResponseSchema>;
+export type ApiTokenMetadata = z.infer<typeof apiTokenMetadataSchema>;

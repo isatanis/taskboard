@@ -2,7 +2,7 @@ import { eq } from 'drizzle-orm';
 import type { Context, MiddlewareHandler } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import type { Db } from '../db/client.js';
-import { sessions, users } from '../db/schema.js';
+import { apiTokens, sessions, users } from '../db/schema.js';
 import { hashToken, newSessionToken } from './tokens.js';
 
 export const SESSION_COOKIE = 'tb_session';
@@ -15,10 +15,13 @@ export interface SessionUser {
   passwordHash: string;
 }
 
+export type McpToken = typeof apiTokens.$inferSelect;
+
 export interface AuthVariables {
   db: Db;
   user: SessionUser;
   sessionId: number;
+  mcpToken: McpToken;
 }
 
 export type AuthEnv = { Variables: AuthVariables };
@@ -124,6 +127,34 @@ export function clearSessionCookies(c: AuthContext): void {
   deleteCookie(c, SESSION_COOKIE, { path: '/', secure: true });
   deleteCookie(c, CSRF_COOKIE, { path: '/', secure: true });
 }
+
+/**
+ * Bearer-token guard for the MCP endpoint: reads `Authorization: Bearer …`,
+ * looks the token up in `api_tokens` by hash, and rejects with 401 when the
+ * header is missing/malformed or the token is unknown/revoked. On success it
+ * sets `c.set('mcpToken', row)` and touches `last_used_at`. Deliberately
+ * independent of session cookies/CSRF — MCP clients carry only the token.
+ */
+export const requireMcpToken: MiddlewareHandler<AuthEnv> = async (c, next) => {
+  const db = c.get('db');
+  if (!db) return c.json({ error: 'Unauthorized' }, 401);
+
+  const match = /^Bearer\s+(.+)$/i.exec((c.req.header('authorization') ?? '').trim());
+  const token = match?.[1]?.trim();
+  if (!token) return c.json({ error: 'Unauthorized' }, 401);
+
+  const [row] = await db
+    .select()
+    .from(apiTokens)
+    .where(eq(apiTokens.tokenHash, hashToken(token)))
+    .limit(1);
+  if (!row || row.revokedAt) return c.json({ error: 'Unauthorized' }, 401);
+
+  const now = new Date();
+  await db.update(apiTokens).set({ lastUsedAt: now }).where(eq(apiTokens.id, row.id));
+  c.set('mcpToken', { ...row, lastUsedAt: now });
+  await next();
+};
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
