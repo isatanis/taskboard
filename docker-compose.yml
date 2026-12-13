@@ -12,6 +12,10 @@ services:
       GITHUB_APP_ID: ${GITHUB_APP_ID:-}
       GITHUB_APP_PRIVATE_KEY: ${GITHUB_APP_PRIVATE_KEY:-}
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+    # Local `docker compose` publishes the app port for `curl localhost:8787`.
+    # Coolify alternative: for Coolify container-port/domain routing you may
+    # remove this `ports:` publish and rely on `expose:`/domain routing to
+    # the container port instead (keep `ports:` for local compose curl).
     ports:
       - "${PORT:-8787}:${PORT:-8787}"
 

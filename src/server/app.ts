@@ -34,6 +34,7 @@ export interface AppDeps {
 function isNonPagePath(path: string): boolean {
   return (
     path === '/healthz' ||
+    path.startsWith('/healthz/') ||
     path === '/mcp' ||
     path.startsWith('/mcp/') ||
     path === '/api' ||
@@ -41,6 +42,11 @@ function isNonPagePath(path: string): boolean {
     path === '/webhooks' ||
     path.startsWith('/webhooks/')
   );
+}
+
+function hasFileExtension(path: string): boolean {
+  const lastSegment = path.split('/').pop() ?? '';
+  return lastSegment.includes('.');
 }
 
 function hasTraversalSegment(path: string): boolean {
@@ -111,6 +117,7 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
       if (isNonPagePath(c.req.path) || hasTraversalSegment(c.req.path)) return next();
       const file = await staticMiddleware(c, async () => undefined);
       if (file) return file;
+      if (hasFileExtension(c.req.path)) return next();
       const index = await indexMiddleware(c, async () => undefined);
       if (index) return index;
       return next();

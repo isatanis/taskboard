@@ -67,6 +67,20 @@ describe('SPA static serving', () => {
     expect(await res.json()).toEqual({ status: 'ok' });
   });
 
+  it('GET /healthz subpath returns JSON 404, not index.html', async () => {
+    const res = await appWithWebRoot().request('/healthz/extra');
+    expect(res.status).toBe(404);
+    expect(res.headers.get('content-type')).toContain('application/json');
+    expect(await res.json()).toEqual({ error: 'Not found' });
+  });
+
+  it('GET missing asset returns JSON 404, not index.html', async () => {
+    const res = await appWithWebRoot().request('/assets/missing.js');
+    expect(res.status).toBe(404);
+    expect(res.headers.get('content-type')).toContain('application/json');
+    expect(await res.json()).toEqual({ error: 'Not found' });
+  });
+
   it('GET /mcp without a token is not answered with index.html', async () => {
     const res = await appWithWebRoot().request('/mcp');
     expect(res.status).not.toBe(200);

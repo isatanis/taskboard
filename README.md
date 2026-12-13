@@ -79,7 +79,12 @@ dist/server/index.js`); the Dockerfile sets `WORKDIR /app` and copies
 Set these variables (see `.env.example` for the full list):
 
 - `SESSION_SECRET` — required; the server refuses to start without it.
-- `POSTGRES_PASSWORD` — required by Postgres; use a strong, unique value.
+- `POSTGRES_PASSWORD` — required by Postgres; use a strong, unique value
+  made only of URL-safe characters: `A-Za-z0-9` and `- . _ ~`. Avoid
+  `# ? % @ : /` in this password: Compose interpolates it raw into
+  `DATABASE_URL` (`postgres://user:<password>@db:5432/db`), so those
+  characters truncate or misparse the URL while Postgres itself uses the
+  raw value, causing opaque first-deploy authentication failures.
 - `POSTGRES_USER` / `POSTGRES_DB` — default to `taskboard`.
 - `PORT` — defaults to `8787`.
 - `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET` —
@@ -89,6 +94,14 @@ Set these variables (see `.env.example` for the full list):
 In Coolify, set these as environment variables on the application — do not
 commit a `.env` file. In Compose, `DATABASE_URL` is built automatically from
 the `POSTGRES_*` values and points at the `db` service.
+
+> **Coolify port routing:** the `app` service publishes
+> `${PORT:-8787}:${PORT:-8787}` so local `docker compose` works with
+> `curl localhost:8787/...`. For Coolify's container-port/domain routing
+> you may remove that `ports:` publish and rely on `expose:`/domain
+> routing to the container port instead — do not keep both if the host
+> port collides. (This changes only the local Compose file; the app
+> itself still listens on `PORT` inside the container.)
 
 ### Run locally
 
