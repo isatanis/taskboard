@@ -325,3 +325,131 @@ export type PullRequestResponse = z.infer<typeof pullRequestResponseSchema>;
 export type TimelineItem = z.infer<typeof timelineItemSchema>;
 export type IssueListItemResponse = z.infer<typeof issueListItemResponseSchema>;
 export type IssueDetailResponse = z.infer<typeof issueDetailResponseSchema>;
+
+// MCP tool schemas (Task 3.2). Tool inputs are the snake_case agent-facing
+// layer from the plan's Service Contracts table; handlers in
+// `src/server/mcp/tools.ts` translate them to the camelCase service inputs
+// (`project_key` resolves to a project id by `keyPrefix` there). Outputs
+// reuse the REST response schemas above, so MCP structured content and REST
+// bodies share one shape; `structuredContent` is always an object root
+// (lists wrap their rows: `{ projects }`, `{ repositories }`, `{ issues }`).
+
+export const mcpListProjectsInputSchema = z.object({});
+
+export const mcpCreateProjectInputSchema = z.object({
+  name: z.string().trim().min(1, 'Name is required'),
+  slug: z.string().trim().min(1, 'Slug is required'),
+  key_prefix: keyPrefixSchema,
+  description_md: z.string().optional(),
+  on_pr_merged: onPrMergedSchema.optional(),
+  default_repository_ids: repositoryIdsSchema,
+});
+
+export const mcpListRepositoriesInputSchema = z.object({});
+
+export const mcpRegisterRepositoryInputSchema = z.object({
+  name: z.string().trim().min(1, 'Name is required'),
+  slug: z.string().trim().min(1, 'Slug is required'),
+  git_url: nullableNonEmptyString('Git URL must not be empty'),
+  folder_hint: nullableNonEmptyString('Folder hint must not be empty'),
+  default_branch: z.string().trim().min(1, 'Default branch is required').optional(),
+  description_md: z.string().optional(),
+});
+
+export const mcpUpdateRepositoryInputSchema = z.object({
+  id: positiveIntSchema('Repository id'),
+  name: z.string().trim().min(1, 'Name is required').optional(),
+  slug: z.string().trim().min(1, 'Slug is required').optional(),
+  git_url: nullableNonEmptyString('Git URL must not be empty'),
+  folder_hint: nullableNonEmptyString('Folder hint must not be empty'),
+  default_branch: z.string().trim().min(1, 'Default branch is required').optional(),
+  description_md: z.string().optional(),
+});
+
+export const mcpCreateIssueInputSchema = z.object({
+  project_key: z.string().trim().min(1, 'Project key is required'),
+  title: z.string().trim().min(1, 'Title is required'),
+  description_md: z.string().optional(),
+  acceptance_criteria_md: z.string().nullable().optional(),
+  priority: prioritySchema.optional(),
+  labels: z.array(z.string()).optional(),
+  repository_ids: repositoryIdsSchema,
+});
+
+export const mcpListIssuesInputSchema = z.object({
+  project_key: z.string().trim().min(1, 'Project key is required').optional(),
+  status: issueStatusSchema.optional(),
+  repository_id: positiveIntSchema('Repository id').optional(),
+  assignee_kind: assigneeKindSchema.optional(),
+  search: z.string().optional(),
+});
+
+export const mcpGetIssueInputSchema = z.object({
+  issue_key: z.string().trim().min(1, 'Issue key is required'),
+});
+
+export const mcpUpdateIssueInputSchema = z.object({
+  issue_key: z.string().trim().min(1, 'Issue key is required'),
+  title: z.string().trim().min(1, 'Title is required').optional(),
+  description_md: z.string().optional(),
+  acceptance_criteria_md: z.string().nullable().optional(),
+  status: issueStatusSchema.optional(),
+  priority: prioritySchema.optional(),
+  labels: z.array(z.string()).optional(),
+  assignee_kind: assigneeKindSchema.optional(),
+});
+
+export const mcpAddCommentInputSchema = z.object({
+  issue_key: z.string().trim().min(1, 'Issue key is required'),
+  body_md: z.string().trim().min(1, 'Comment body is required'),
+});
+
+export const mcpClaimIssueInputSchema = z.object({
+  issue_key: z.string().trim().min(1, 'Issue key is required'),
+});
+
+export const mcpCompleteIssueInputSchema = z.object({
+  issue_key: z.string().trim().min(1, 'Issue key is required'),
+  summary: z.string().trim().min(1, 'Summary is required'),
+  pull_request_urls: z.array(z.string().trim().min(1)).optional(),
+});
+
+export const mcpLinkPullRequestInputSchema = z.object({
+  issue_key: z.string().trim().min(1, 'Issue key is required'),
+  url: z.string().trim().min(1, 'URL is required'),
+  repository_id: positiveIntSchema('Repository id').optional(),
+});
+
+export const mcpGetIssueContextInputSchema = z.object({
+  issue_key: z.string().trim().min(1, 'Issue key is required'),
+});
+
+export const issueContextResponseSchema = z.object({
+  issue: z.object({
+    key: z.string(),
+    title: z.string(),
+    descriptionMd: z.string(),
+    acceptanceCriteriaMd: z.string().nullable(),
+    status: issueStatusSchema,
+    priority: prioritySchema,
+  }),
+  repositories: z.array(
+    z.object({
+      name: z.string(),
+      githubFullName: z.string().nullable(),
+      folderHint: z.string().nullable(),
+      defaultBranch: z.string(),
+    }),
+  ),
+  pullRequests: z.array(
+    z.object({
+      state: prStateSchema,
+      url: z.string(),
+      branch: z.string().nullable(),
+    }),
+  ),
+  recentComments: z.array(commentResponseSchema),
+  instruction: z.string(),
+});
+
+export type IssueContextResponse = z.infer<typeof issueContextResponseSchema>;

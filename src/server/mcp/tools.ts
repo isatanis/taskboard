@@ -1,31 +1,270 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { ApiError } from '../lib/errors.js';
-import type { ProjectsService } from '../services/projects.js';
+import type { ProjectsService, Project } from '../services/projects.js';
+import type { RepositoriesService, Repository } from '../services/repositories.js';
+import type {
+  IssuesService,
+  IssueDetail,
+  IssueListItem,
+  Comment,
+  Activity,
+  IssueContext,
+} from '../services/issues.js';
+import type { PullRequestsService, PullRequest } from '../services/pullRequests.js';
+import {
+  commentResponseSchema,
+  issueDetailResponseSchema,
+  issueListItemResponseSchema,
+  issueContextResponseSchema,
+  mcpAddCommentInputSchema,
+  mcpClaimIssueInputSchema,
+  mcpCompleteIssueInputSchema,
+  mcpCreateIssueInputSchema,
+  mcpCreateProjectInputSchema,
+  mcpGetIssueContextInputSchema,
+  mcpGetIssueInputSchema,
+  mcpLinkPullRequestInputSchema,
+  mcpListIssuesInputSchema,
+  mcpListProjectsInputSchema,
+  mcpListRepositoriesInputSchema,
+  mcpRegisterRepositoryInputSchema,
+  mcpUpdateIssueInputSchema,
+  mcpUpdateRepositoryInputSchema,
+  projectResponseSchema,
+  pullRequestResponseSchema,
+  repositoryResponseSchema,
+  type CommentResponse,
+  type IssueContextResponse,
+  type IssueDetailResponse,
+  type IssueListItemResponse,
+  type ProjectResponse,
+  type PullRequestResponse,
+  type RepositoryResponse,
+} from '../../shared/contracts.js';
 
 export interface McpServices {
   projects: ProjectsService;
+  repositories: RepositoriesService;
+  issues: IssuesService;
+  pullRequests: PullRequestsService;
 }
 
-const projectOutputSchema = z.object({
-  id: z.number(),
-  name: z.string(),
-  slug: z.string(),
-  descriptionMd: z.string(),
-  keyPrefix: z.string(),
-  issueCounter: z.number(),
-  onPrMerged: z.enum(['none', 'review', 'done']),
-  defaultRepositoryIds: z.array(z.number()),
-  createdAt: z.string(),
-  updatedAt: z.string(),
-});
+/**
+ * Successful tool result: the structured output as JSON text plus the same
+ * object as `structuredContent` (object root always — lists wrap their rows
+ * under `projects` / `repositories` / `issues`).
+ */
+function toolSuccess<T extends object>(output: T) {
+  return {
+    content: [{ type: 'text' as const, text: JSON.stringify(output) }],
+    structuredContent: output,
+  };
+}
 
 /**
- * Registers MCP tools on a fresh server instance. Task 3.1 wires only the
- * `list_projects` probe; the full tool set lands in Task 3.2. Handlers
- * follow the plan shape: text content mirroring the structured output as
- * JSON, `structuredContent` carrying the same output object, and service
- * `ApiError`s surfaced as tool errors with the message intact.
+ * A service `ApiError` becomes an `isError` tool result with its message
+ * intact (agent-correctable, never an HTTP 500); anything else is rethrown
+ * and the SDK surfaces it as an `isError` result the same way.
+ */
+function toolFailure(err: unknown): never {
+  if (err instanceof ApiError) {
+    return {
+      content: [{ type: 'text' as const, text: err.message }],
+      isError: true,
+    } as never;
+  }
+  throw err;
+}
+
+// Explicit field mappings: service rows carry `Date`s and the exact output
+// schemas above pin every field, so nothing is spread through unchecked.
+
+function toProjectOutput(p: Project): ProjectResponse {
+  return {
+    id: p.id,
+    name: p.name,
+    slug: p.slug,
+    descriptionMd: p.descriptionMd,
+    keyPrefix: p.keyPrefix,
+    issueCounter: p.issueCounter,
+    onPrMerged: p.onPrMerged,
+    defaultRepositoryIds: p.defaultRepositoryIds,
+    createdAt: p.createdAt.toISOString(),
+    updatedAt: p.updatedAt.toISOString(),
+  };
+}
+
+function toRepositoryOutput(r: Repository): RepositoryResponse {
+  return {
+    id: r.id,
+    name: r.name,
+    slug: r.slug,
+    gitUrl: r.gitUrl,
+    folderHint: r.folderHint,
+    defaultBranch: r.defaultBranch,
+    descriptionMd: r.descriptionMd,
+    githubRepoId: r.githubRepoId,
+    githubFullName: r.githubFullName,
+    githubInstallationId: r.githubInstallationId,
+    createdAt: r.createdAt.toISOString(),
+    updatedAt: r.updatedAt.toISOString(),
+  };
+}
+
+function toPullRequestOutput(pr: PullRequest): PullRequestResponse {
+  return {
+    id: pr.id,
+    repositoryId: pr.repositoryId,
+    number: pr.number,
+    title: pr.title,
+    url: pr.url,
+    state: pr.state,
+    branch: pr.branch,
+    authorLogin: pr.authorLogin,
+    createdAt: pr.createdAt.toISOString(),
+    updatedAt: pr.updatedAt.toISOString(),
+  };
+}
+
+function toCommentOutput(c: Comment): CommentResponse {
+  return {
+    id: c.id,
+    issueId: c.issueId,
+    authorKind: c.authorKind,
+    bodyMd: c.bodyMd,
+    createdAt: c.createdAt.toISOString(),
+    updatedAt: c.updatedAt.toISOString(),
+  };
+}
+
+function toActivityOutput(a: Activity): IssueDetailResponse['timeline'][number] {
+  return {
+    kind: 'activity',
+    activity: {
+      id: a.id,
+      issueId: a.issueId,
+      kind: a.kind,
+      payload: a.payload as Record<string, unknown>,
+      createdAt: a.createdAt.toISOString(),
+      updatedAt: a.updatedAt.toISOString(),
+    },
+  };
+}
+
+function toIssueListItemOutput(item: IssueListItem): IssueListItemResponse {
+  return {
+    id: item.id,
+    projectId: item.projectId,
+    key: item.key,
+    title: item.title,
+    descriptionMd: item.descriptionMd,
+    acceptanceCriteriaMd: item.acceptanceCriteriaMd,
+    status: item.status,
+    priority: item.priority,
+    labels: item.labels,
+    assigneeKind: item.assigneeKind,
+    createdAt: item.createdAt.toISOString(),
+    updatedAt: item.updatedAt.toISOString(),
+    repositories: item.repositories.map(toRepositoryOutput),
+    pullRequests: item.pullRequests.map(toPullRequestOutput),
+  };
+}
+
+function toIssueDetailOutput(detail: IssueDetail): IssueDetailResponse {
+  return {
+    ...toIssueListItemOutput(detail),
+    timeline: detail.timeline.map((t) =>
+      t.kind === 'comment'
+        ? { kind: 'comment' as const, comment: toCommentOutput(t.comment) }
+        : toActivityOutput(t.activity),
+    ),
+  };
+}
+
+function toIssueContextOutput(ctx: IssueContext): IssueContextResponse {
+  return {
+    issue: {
+      key: ctx.issue.key,
+      title: ctx.issue.title,
+      descriptionMd: ctx.issue.descriptionMd,
+      acceptanceCriteriaMd: ctx.issue.acceptanceCriteriaMd,
+      status: ctx.issue.status,
+      priority: ctx.issue.priority,
+    },
+    repositories: ctx.repositories.map((r) => ({
+      name: r.name,
+      githubFullName: r.githubFullName,
+      folderHint: r.folderHint,
+      defaultBranch: r.defaultBranch,
+    })),
+    pullRequests: ctx.pullRequests.map((pr) => ({
+      state: pr.state as IssueContextResponse['pullRequests'][number]['state'],
+      url: pr.url,
+      branch: pr.branch,
+    })),
+    recentComments: ctx.recentComments.map(toCommentOutput),
+    instruction: ctx.instruction,
+  };
+}
+
+/** Resolves a snake_case `project_key` (the project's `key_prefix`) to its id. */
+async function projectIdForKey(services: McpServices, projectKey: string): Promise<number> {
+  const normalized = projectKey.trim().toUpperCase();
+  const projects = await services.projects.listProjects();
+  const found = projects.find((p) => p.keyPrefix === normalized);
+  if (!found) {
+    throw new ApiError(404, `Project ${normalized} not found`);
+  }
+  return found.id;
+}
+
+function renderIssueContextPrompt(ctx: IssueContext): string {
+  const lines: string[] = [
+    `Issue ${ctx.issue.key}: ${ctx.issue.title}`,
+    `Status: ${ctx.issue.status} | Priority: ${ctx.issue.priority}`,
+    '',
+    'Description:',
+    ctx.issue.descriptionMd || '(none)',
+    '',
+    'Acceptance criteria:',
+    ctx.issue.acceptanceCriteriaMd ?? '(none)',
+    '',
+    'Repositories:',
+  ];
+  if (ctx.repositories.length === 0) {
+    lines.push('- (none linked)');
+  }
+  for (const r of ctx.repositories) {
+    const fullName = r.githubFullName ? ` (${r.githubFullName})` : '';
+    lines.push(
+      `- ${r.name}${fullName} folder_hint: ${r.folderHint ?? 'not set'} default_branch: ${r.defaultBranch}`,
+    );
+  }
+  lines.push('', 'Pull requests:');
+  if (ctx.pullRequests.length === 0) {
+    lines.push('- (none linked yet)');
+  }
+  for (const pr of ctx.pullRequests) {
+    lines.push(`- [${pr.state}] ${pr.url}${pr.branch ? ` branch: ${pr.branch}` : ''}`);
+  }
+  lines.push('', 'Recent comments:');
+  if (ctx.recentComments.length === 0) {
+    lines.push('- (none)');
+  }
+  for (const c of ctx.recentComments) {
+    lines.push(`- [${c.authorKind}] ${c.bodyMd}`);
+  }
+  lines.push('', ctx.instruction);
+  return lines.join('\n');
+}
+
+/**
+ * Registers all 14 MCP tools plus the `work_on_issue` prompt on a fresh
+ * server instance. Every handler parses through its snake_case zod schema
+ * (the SDK validates tool inputs and surfaces failures as `isError`
+ * results), translates to the camelCase service inputs, and returns the
+ * mapped output as JSON text + `structuredContent`.
  */
 export function registerTools(server: McpServer, services: McpServices): void {
   server.registerTool(
@@ -33,31 +272,339 @@ export function registerTools(server: McpServer, services: McpServices): void {
     {
       title: 'List projects',
       description: 'List all projects in this taskboard.',
-      outputSchema: z.object({ projects: z.array(projectOutputSchema) }),
+      inputSchema: mcpListProjectsInputSchema,
+      outputSchema: z.object({ projects: z.array(projectResponseSchema) }),
     },
     async () => {
       try {
         const projects = await services.projects.listProjects();
-        const output = {
-          projects: projects.map((p) => ({
-            ...p,
-            createdAt: p.createdAt.toISOString(),
-            updatedAt: p.updatedAt.toISOString(),
-          })),
-        };
-        return {
-          content: [{ type: 'text', text: JSON.stringify(output) }],
-          structuredContent: output,
-        };
+        return toolSuccess({ projects: projects.map(toProjectOutput) });
       } catch (err) {
-        if (err instanceof ApiError) {
-          return {
-            content: [{ type: 'text', text: err.message }],
-            isError: true,
-          };
-        }
-        throw err;
+        return toolFailure(err);
       }
+    },
+  );
+
+  server.registerTool(
+    'create_project',
+    {
+      title: 'Create project',
+      description: 'Create a project. `key_prefix` is 2-5 uppercase letters and immutable afterwards.',
+      inputSchema: mcpCreateProjectInputSchema,
+      outputSchema: projectResponseSchema,
+    },
+    async (args) => {
+      try {
+        const project = await services.projects.createProject({
+          name: args.name,
+          slug: args.slug,
+          keyPrefix: args.key_prefix,
+          descriptionMd: args.description_md,
+          onPrMerged: args.on_pr_merged,
+          defaultRepositoryIds: args.default_repository_ids,
+        });
+        return toolSuccess(toProjectOutput(project));
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'list_repositories',
+    {
+      title: 'List repositories',
+      description: 'List all registered repositories.',
+      inputSchema: mcpListRepositoriesInputSchema,
+      outputSchema: z.object({ repositories: z.array(repositoryResponseSchema) }),
+    },
+    async () => {
+      try {
+        const repositories = await services.repositories.listRepositories();
+        return toolSuccess({ repositories: repositories.map(toRepositoryOutput) });
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'register_repository',
+    {
+      title: 'Register repository',
+      description: 'Register a repository manually (GitHub-imported rows also appear here).',
+      inputSchema: mcpRegisterRepositoryInputSchema,
+      outputSchema: repositoryResponseSchema,
+    },
+    async (args) => {
+      try {
+        const repository = await services.repositories.createRepository({
+          name: args.name,
+          slug: args.slug,
+          gitUrl: args.git_url,
+          folderHint: args.folder_hint,
+          defaultBranch: args.default_branch,
+          descriptionMd: args.description_md,
+        });
+        return toolSuccess(toRepositoryOutput(repository));
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'update_repository',
+    {
+      title: 'Update repository',
+      description: 'Patch a repository by id; only supplied fields change.',
+      inputSchema: mcpUpdateRepositoryInputSchema,
+      outputSchema: repositoryResponseSchema,
+    },
+    async (args) => {
+      try {
+        const repository = await services.repositories.updateRepository(args.id, {
+          name: args.name,
+          slug: args.slug,
+          gitUrl: args.git_url,
+          folderHint: args.folder_hint,
+          defaultBranch: args.default_branch,
+          descriptionMd: args.description_md,
+        });
+        return toolSuccess(toRepositoryOutput(repository));
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'create_issue',
+    {
+      title: 'Create issue',
+      description: 'Create an issue in the project named by `project_key` (its key prefix).',
+      inputSchema: mcpCreateIssueInputSchema,
+      outputSchema: issueDetailResponseSchema,
+    },
+    async (args) => {
+      try {
+        const projectId = await projectIdForKey(services, args.project_key);
+        const issue = await services.issues.createIssue({
+          projectId,
+          title: args.title,
+          descriptionMd: args.description_md,
+          acceptanceCriteriaMd: args.acceptance_criteria_md,
+          priority: args.priority,
+          labels: args.labels,
+          repositoryIds: args.repository_ids,
+        });
+        return toolSuccess(toIssueDetailOutput(issue));
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'list_issues',
+    {
+      title: 'List issues',
+      description: 'List issues, optionally filtered by project key, status, repository, assignee, or search text.',
+      inputSchema: mcpListIssuesInputSchema,
+      outputSchema: z.object({ issues: z.array(issueListItemResponseSchema) }),
+    },
+    async (args) => {
+      try {
+        const projectId =
+          args.project_key === undefined
+            ? undefined
+            : await projectIdForKey(services, args.project_key);
+        const issues = await services.issues.listIssues({
+          projectId,
+          status: args.status,
+          repositoryId: args.repository_id,
+          assigneeKind: args.assignee_kind,
+          search: args.search,
+        });
+        return toolSuccess({ issues: issues.map(toIssueListItemOutput) });
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'get_issue',
+    {
+      title: 'Get issue',
+      description: 'Get one issue by key (e.g. `IS-1`), including repositories, pull requests, and timeline.',
+      inputSchema: mcpGetIssueInputSchema,
+      outputSchema: issueDetailResponseSchema,
+    },
+    async (args) => {
+      try {
+        const issue = await services.issues.getIssueByKey(args.issue_key);
+        return toolSuccess(toIssueDetailOutput(issue));
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'update_issue',
+    {
+      title: 'Update issue',
+      description: 'Patch an issue by key; only supplied fields change.',
+      inputSchema: mcpUpdateIssueInputSchema,
+      outputSchema: issueDetailResponseSchema,
+    },
+    async (args) => {
+      try {
+        const existing = await services.issues.getIssueByKey(args.issue_key);
+        const issue = await services.issues.updateIssue(existing.id, {
+          title: args.title,
+          descriptionMd: args.description_md,
+          acceptanceCriteriaMd: args.acceptance_criteria_md,
+          status: args.status,
+          priority: args.priority,
+          labels: args.labels,
+          assigneeKind: args.assignee_kind,
+        });
+        return toolSuccess(toIssueDetailOutput(issue));
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'add_comment',
+    {
+      title: 'Add comment',
+      description: 'Add a comment to an issue by key. Comments from MCP are attributed to the agent.',
+      inputSchema: mcpAddCommentInputSchema,
+      outputSchema: commentResponseSchema,
+    },
+    async (args) => {
+      try {
+        const existing = await services.issues.getIssueByKey(args.issue_key);
+        const comment = await services.issues.addComment(existing.id, {
+          authorKind: 'agent',
+          bodyMd: args.body_md,
+        });
+        return toolSuccess(toCommentOutput(comment));
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'claim_issue',
+    {
+      title: 'Claim issue',
+      description: 'Claim an issue by key: status becomes `in_progress` and the assignee becomes the agent.',
+      inputSchema: mcpClaimIssueInputSchema,
+      outputSchema: issueDetailResponseSchema,
+    },
+    async (args) => {
+      try {
+        const issue = await services.issues.claimIssue(args.issue_key);
+        return toolSuccess(toIssueDetailOutput(issue));
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'complete_issue',
+    {
+      title: 'Complete issue',
+      description: 'Report an issue done: posts `summary` as an agent comment and links any `pull_request_urls`. Status is unchanged (the merge webhook owns review/done).',
+      inputSchema: mcpCompleteIssueInputSchema,
+      outputSchema: issueDetailResponseSchema,
+    },
+    async (args) => {
+      try {
+        const issue = await services.issues.completeIssue(args.issue_key, {
+          summary: args.summary,
+          pullRequestUrls: args.pull_request_urls,
+        });
+        return toolSuccess(toIssueDetailOutput(issue));
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'link_pull_request',
+    {
+      title: 'Link pull request',
+      description: 'Link a pull request URL to an issue by key. GitHub URLs resolve their repository by `owner/name` unless `repository_id` is given.',
+      inputSchema: mcpLinkPullRequestInputSchema,
+      outputSchema: pullRequestResponseSchema,
+    },
+    async (args) => {
+      try {
+        const pr = await services.pullRequests.linkPullRequestByUrl(args.issue_key, {
+          url: args.url,
+          repositoryId: args.repository_id,
+        });
+        return toolSuccess(toPullRequestOutput(pr));
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'get_issue_context',
+    {
+      title: 'Get issue context',
+      description: 'Everything needed to work on an issue by key: issue, repositories (with folder hints), pull requests, recent comments, and the instruction block.',
+      inputSchema: mcpGetIssueContextInputSchema,
+      outputSchema: issueContextResponseSchema,
+    },
+    async (args) => {
+      try {
+        const ctx = await services.issues.getIssueContext(args.issue_key);
+        return toolSuccess(toIssueContextOutput(ctx));
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+}
+
+/**
+ * Registers the `work_on_issue` prompt: `getIssueContext(issue_key)` rendered
+ * as one user text message containing the issue, repositories, pull
+ * requests, recent comments, and the exact instruction block — the same
+ * content the `get_issue_context` tool returns.
+ */
+export function registerWorkOnIssuePrompt(server: McpServer, services: McpServices): void {
+  server.registerPrompt(
+    'work_on_issue',
+    {
+      title: 'Work on issue',
+      description: 'Load an issue by key with its repositories and instructions, ready to start working on it.',
+      argsSchema: z.object({
+        issue_key: z.string().trim().min(1, 'Issue key is required'),
+      }),
+    },
+    async ({ issue_key }) => {
+      const ctx = await services.issues.getIssueContext(issue_key);
+      return {
+        messages: [
+          {
+            role: 'user' as const,
+            content: { type: 'text' as const, text: renderIssueContextPrompt(ctx) },
+          },
+        ],
+      };
     },
   );
 }
