@@ -42,14 +42,23 @@ function isUniqueViolation(err: unknown): boolean {
 }
 
 /**
- * Pre-session entry points: `POST /setup`, `POST /login`.
+ * Pre-session entry points: `GET /setup-state`, `POST /setup`, `POST /login`.
  * These MUST be mounted before `csrfProtection` in `createApp` — they are
  * CSRF-exempt by mounting order (there is no session/CSRF cookie yet).
+ * `GET /setup-state` is public (no session required): the SPA probes it
+ * before anything else to route an unconfigured app to `/setup`.
  */
 export function createAuthEntryRoutes(
   rateLimiter: LoginRateLimiter = loginRateLimiter,
 ): Hono<AuthEnv> {
   const routes = new Hono<AuthEnv>();
+
+  routes.get('/setup-state', async (c) => {
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    const existing = await db.select({ id: users.id }).from(users).limit(1);
+    return c.json({ needsSetup: existing.length === 0 });
+  });
 
   routes.post('/setup', async (c) => {
     const parsed = setupRequestSchema.safeParse(await parseJsonBody(c));

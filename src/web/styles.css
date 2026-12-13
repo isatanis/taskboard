@@ -1,9 +1,23 @@
 :root {
-  --bg: #ffffff;
-  --surface: #f6f6f6;
-  --text: #111111;
-  --muted: #666666;
-  --accent: #2563eb;
+  --bg: #faf8f4;
+  --surface: #ffffff;
+  --surface-2: #f1ede4;
+  --border: #ddd6c7;
+  --text: #1c1917;
+  --muted: #6b6455;
+  --accent: #c2410c;
+  --accent-ink: #9a3412;
+  --accent-soft: #fdeadd;
+  --status-backlog: #78716c;
+  --status-todo: #2563eb;
+  --status-in-progress: #d97706;
+  --status-review: #7c3aed;
+  --status-done: #15803d;
+  --status-cancelled: #b91c1c;
+  --focus-ring: #c2410c;
+  --radius: 10px;
+  --topbar-height: 56px;
+  --bottombar-height: 56px;
 }
 
 * {
@@ -15,4 +29,211 @@ body {
   background: var(--bg);
   color: var(--text);
   font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+  font-size: 16px;
+  line-height: 1.5;
+}
+
+a {
+  color: var(--accent-ink);
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.shell {
+  min-height: 100dvh;
+}
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: var(--topbar-height);
+  padding: 0 16px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.wordmark {
+  color: var(--text);
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.topnav {
+  display: none;
+}
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.user-email {
+  display: none;
+  color: var(--muted);
+  font-size: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 180px;
+}
+
+.quick-create,
+.logout {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 15px;
+  cursor: pointer;
+}
+
+.quick-create {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.logout:hover,
+.quick-create:hover {
+  filter: brightness(0.96);
+}
+
+.bottombar {
+  position: fixed;
+  inset-inline: 0;
+  bottom: 0;
+  z-index: 10;
+  display: flex;
+  align-items: stretch;
+  min-height: var(--bottombar-height);
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}
+
+.bottombar .nav-link {
+  flex: 1;
+}
+
+.bottombar .quick-create {
+  margin-inline-start: auto;
+}
+
+.nav-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 0 12px;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.nav-link:hover {
+  color: var(--text);
+}
+
+.nav-link.active {
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+}
+
+.page {
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: 24px 16px calc(var(--bottombar-height) + 24px);
+}
+
+.page h1 {
+  margin: 0 0 16px;
+  font-size: 28px;
+  letter-spacing: -0.02em;
+}
+
+.auth-loading {
+  padding: 24px 16px;
+  color: var(--muted);
+}
+
+.markdown {
+  overflow-wrap: break-word;
+}
+
+.markdown table {
+  border-collapse: collapse;
+  display: block;
+  overflow-x: auto;
+}
+
+.markdown th,
+.markdown td {
+  border: 1px solid var(--border);
+  padding: 6px 10px;
+}
+
+.markdown code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.9em;
+  background: var(--surface-2);
+  padding: 0.1em 0.3em;
+  border-radius: 4px;
+}
+
+.markdown pre code {
+  display: block;
+  padding: 12px;
+  overflow-x: auto;
+}
+
+@media (min-width: 768px) {
+  .topnav {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .user-email {
+    display: block;
+  }
+
+  .bottombar {
+    display: none;
+  }
+
+  .page {
+    padding: 32px 24px 48px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
 }

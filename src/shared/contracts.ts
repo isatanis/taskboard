@@ -33,10 +33,15 @@ export const meResponseSchema = z.object({
   email: z.string(),
 });
 
+export const setupStateResponseSchema = z.object({
+  needsSetup: z.boolean(),
+});
+
 export type SetupRequest = z.infer<typeof setupRequestSchema>;
 export type LoginRequest = z.infer<typeof loginRequestSchema>;
 export type ChangePasswordRequest = z.infer<typeof changePasswordRequestSchema>;
 export type MeResponse = z.infer<typeof meResponseSchema>;
+export type SetupStateResponse = z.infer<typeof setupStateResponseSchema>;
 
 // API token schemas (Task 1.3). The plaintext `token` is returned exactly
 // once, by the create endpoint; list responses carry metadata only.

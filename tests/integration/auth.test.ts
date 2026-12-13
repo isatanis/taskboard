@@ -88,6 +88,18 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('auth routes', () => {
     expect(sessionRows[0].expiresAt.getTime()).toBeGreaterThan(Date.now() + 29 * 24 * 3600 * 1000);
   });
 
+  it('setup-state is public: needsSetup true with no users, false after setup', async () => {
+    const before = await app.request('/api/v1/auth/setup-state');
+    expect(before.status).toBe(200);
+    expect(await before.json()).toEqual({ needsSetup: true });
+
+    await setupUser();
+
+    const after = await app.request('/api/v1/auth/setup-state');
+    expect(after.status).toBe(200);
+    expect(await after.json()).toEqual({ needsSetup: false });
+  });
+
   it('second setup returns 404 once a user exists', async () => {
     const first = await setupUser();
     expect(first.res.status).toBe(201);
