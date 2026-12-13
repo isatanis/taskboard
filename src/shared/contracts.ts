@@ -62,3 +62,53 @@ export const apiTokenMetadataSchema = z.object({
 export type CreateApiTokenRequest = z.infer<typeof createApiTokenRequestSchema>;
 export type CreateApiTokenResponse = z.infer<typeof createApiTokenResponseSchema>;
 export type ApiTokenMetadata = z.infer<typeof apiTokenMetadataSchema>;
+
+// Project schemas (Task 2.1). NOTE: `keyPrefix` is intentionally absent from
+// the update schema — it is immutable after creation (already-issued issue
+// keys embed it), and unknown keys are stripped by zod, so a PATCH carrying
+// `keyPrefix` applies its other fields and leaves the prefix unchanged.
+
+export const onPrMergedSchema = z.enum(['none', 'review', 'done']);
+
+export const keyPrefixSchema = z
+  .string()
+  .regex(/^[A-Z]{2,5}$/, 'Key prefix must be 2-5 uppercase letters');
+
+export const repositoryIdsSchema = z
+  .array(z.number().int('Repository id must be an integer').positive('Repository id must be positive'))
+  .optional();
+
+export const createProjectRequestSchema = z.object({
+  name: z.string().trim().min(1, 'Name is required'),
+  slug: z.string().trim().min(1, 'Slug is required'),
+  descriptionMd: z.string().optional(),
+  keyPrefix: keyPrefixSchema,
+  onPrMerged: onPrMergedSchema.optional(),
+  defaultRepositoryIds: repositoryIdsSchema,
+});
+
+export const updateProjectRequestSchema = z.object({
+  name: z.string().trim().min(1, 'Name is required').optional(),
+  slug: z.string().trim().min(1, 'Slug is required').optional(),
+  descriptionMd: z.string().optional(),
+  onPrMerged: onPrMergedSchema.optional(),
+  defaultRepositoryIds: repositoryIdsSchema,
+});
+
+export const projectResponseSchema = z.object({
+  id: z.number(),
+  name: z.string(),
+  slug: z.string(),
+  descriptionMd: z.string(),
+  keyPrefix: z.string(),
+  issueCounter: z.number(),
+  onPrMerged: onPrMergedSchema,
+  defaultRepositoryIds: z.array(z.number()),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export type OnPrMerged = z.infer<typeof onPrMergedSchema>;
+export type CreateProjectRequest = z.infer<typeof createProjectRequestSchema>;
+export type UpdateProjectRequest = z.infer<typeof updateProjectRequestSchema>;
+export type ProjectResponse = z.infer<typeof projectResponseSchema>;
