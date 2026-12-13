@@ -190,42 +190,51 @@ export interface LoginRateLimiter {
 }
 
 export function createLoginRateLimiter(
-  opts: {
-    maxFailures?: number;
-    windowMs?: number;
-    now?: () => number;
-  } = {},
+  opts:
+    | (() => number)
+    | {
+        maxFailures?: number;
+        windowMs?: number;
+        now?: () => number;
+      } = {},
 ): LoginRateLimiter {
-  const maxFailures = opts.maxFailures ?? 5;
-  const windowMs = opts.windowMs ?? 15 * 60 * 1000;
-  const now = opts.now ?? Date.now;
-  const entries = new Map<string, { failures: number; blockedUntil: number }>();
+  const options = typeof opts === 'function' ? { now: opts } : opts;
+  const maxFailures = options.maxFailures ?? 5;
+  const windowMs = options.windowMs ?? 15 * 60 * 1000;
+  const now = options.now ?? Date.now;
+  // Sliding window: per-key failure timestamps, pruned to the last
+  // `windowMs` on every read/write for that key, so sub-threshold failures
+  // decay instead of accumulating forever.
+  const failuresByKey = new Map<string, number[]>();
 
-  function liveEntry(key: string): { failures: number; blockedUntil: number } | undefined {
-    const entry = entries.get(key);
-    if (!entry) return undefined;
-    if (entry.blockedUntil > 0 && now() >= entry.blockedUntil) {
-      entries.delete(key);
-      return undefined;
-    }
-    return entry;
+  function prune(key: string, at: number): number[] {
+    const stamps = failuresByKey.get(key);
+    if (!stamps) return [];
+    const cutoff = at - windowMs;
+    const live = stamps.filter((ts) => ts > cutoff);
+    if (live.length === 0) failuresByKey.delete(key);
+    else if (live.length !== stamps.length) failuresByKey.set(key, live);
+    return live;
+  }
+
+  function sweepExpired(at: number): void {
+    for (const key of [...failuresByKey.keys()]) prune(key, at);
   }
 
   return {
     isBlocked(key) {
-      const entry = liveEntry(key);
-      return entry !== undefined && entry.failures >= maxFailures;
+      return prune(key, now()).length >= maxFailures;
     },
     recordFailure(key) {
-      const entry = liveEntry(key) ?? { failures: 0, blockedUntil: 0 };
-      entry.failures += 1;
-      if (entry.failures >= maxFailures) {
-        entry.blockedUntil = now() + windowMs;
-      }
-      entries.set(key, entry);
+      const at = now();
+      const live = prune(key, at);
+      live.push(at);
+      failuresByKey.set(key, live);
+      // Opportunistic sweep so abandoned keys cannot grow the map unbounded.
+      if (failuresByKey.size > 1000) sweepExpired(at);
     },
     recordSuccess(key) {
-      entries.delete(key);
+      failuresByKey.delete(key);
     },
   };
 }
@@ -233,9 +242,14 @@ export function createLoginRateLimiter(
 export const loginRateLimiter: LoginRateLimiter = createLoginRateLimiter();
 
 export function loginRateLimitKey(c: Context, email: string): string {
-  const ip =
-    c.req.header('x-real-ip') ??
-    c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ??
-    'unknown';
+  // Trusted-proxy assumption: `x-real-ip` / `x-forwarded-for` are only
+  // meaningful when the app sits behind a proxy that sets/strips them
+  // (Coolify); client-supplied values in front of no trusted proxy would
+  // let an attacker spoof their key. Prefer `x-real-ip`, else the LAST
+  // (rightmost) `x-forwarded-for` hop — the entry appended by the nearest
+  // trusted proxy — never the client-controlled first entry.
+  const realIp = c.req.header('x-real-ip')?.trim();
+  const forwarded = c.req.header('x-forwarded-for')?.split(',').map((s) => s.trim()).filter(Boolean);
+  const ip = realIp || forwarded?.[forwarded.length - 1] || 'unknown';
   return `${ip}:${email.toLowerCase()}`;
 }
