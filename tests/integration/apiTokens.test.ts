@@ -222,13 +222,14 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('api tokens (settings + /mcp gua
     expect(emptyBearer.status).toBe(401);
   });
 
-  it('valid token passes the /mcp guard (501 placeholder) and touches last_used_at', async () => {
+  it('valid token passes the /mcp guard (reaches the MCP transport) and touches last_used_at', async () => {
     const session = await setupSession();
     const created = await createToken(session);
 
     const res = await probeMcp(created.token);
-    expect(res.status).toBe(501);
-    expect(await res.json()).toEqual({ error: 'not implemented' });
+    // Guard passed: the transport answers (406 for a bare probe without an
+    // MCP Accept header/body) instead of the guard's 401.
+    expect(res.status).not.toBe(401);
 
     const [row] = await testDb
       .select()
@@ -244,7 +245,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('api tokens (settings + /mcp gua
     const created = await createToken(session);
 
     const before = await probeMcp(created.token);
-    expect(before.status).toBe(501);
+    expect(before.status).not.toBe(401);
 
     const del = await deleteToken(session, created.id);
     expect(del.status).toBe(204);
@@ -282,6 +283,6 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('api tokens (settings + /mcp gua
       method: 'GET',
       headers: { authorization: `Bearer ${created.token}` },
     });
-    expect(res.status).toBe(501);
+    expect(res.status).not.toBe(401);
   });
 });

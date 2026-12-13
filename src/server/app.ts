@@ -1,3 +1,4 @@
+import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/server';
 import { Hono } from 'hono';
 import { secureHeaders } from 'hono/secure-headers';
 import {
@@ -12,6 +13,7 @@ import { createIssuesRoutes } from './routes/issues.js';
 import { createProjectsRoutes } from './routes/projects.js';
 import { createRepositoriesRoutes } from './routes/repositories.js';
 import { createSettingsRoutes } from './routes/settings.js';
+import { createMcpServer } from './mcp/server.js';
 
 export interface AppDeps {
   db: Db;
@@ -46,10 +48,18 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
   app.route('/api/v1/repositories', createRepositoriesRoutes());
   app.route('/api/v1/issues', createIssuesRoutes());
 
-  // Bearer-token guard for the MCP endpoint (Task 3.1 replaces the
-  // placeholder handler). Registered outside `/api/v1/*` on purpose: it
-  // requires neither a session cookie nor CSRF — only the bearer token.
-  app.all('/mcp', requireMcpToken, (c) => c.json({ error: 'not implemented' }, 501));
+  // Bearer-token guard for the MCP endpoint. Registered outside
+  // `/api/v1/*` on purpose: it requires neither a session cookie nor
+  // CSRF — only the bearer token. Stateless Streamable HTTP: a fresh
+  // server + transport per request, no session ids.
+  app.all('/mcp', requireMcpToken, async (c) => {
+    const server = createMcpServer(deps, c.get('mcpToken'));
+    const transport = new WebStandardStreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+    });
+    await server.connect(transport);
+    return transport.handleRequest(c.req.raw);
+  });
 
   return app;
 }

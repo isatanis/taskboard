@@ -15,7 +15,15 @@ export interface SessionUser {
   passwordHash: string;
 }
 
-export type McpToken = typeof apiTokens.$inferSelect;
+/**
+ * Narrowed bearer-token identity handed to MCP handlers. Deliberately
+ * excludes `tokenHash` (and timestamps): handlers must never see or log
+ * the full `api_tokens` row.
+ */
+export interface McpToken {
+  id: number;
+  name: string;
+}
 
 export interface AuthVariables {
   db: Db;
@@ -132,8 +140,9 @@ export function clearSessionCookies(c: AuthContext): void {
  * Bearer-token guard for the MCP endpoint: reads `Authorization: Bearer …`,
  * looks the token up in `api_tokens` by hash, and rejects with 401 when the
  * header is missing/malformed or the token is unknown/revoked. On success it
- * sets `c.set('mcpToken', row)` and touches `last_used_at`. Deliberately
- * independent of session cookies/CSRF — MCP clients carry only the token.
+ * sets `c.set('mcpToken', { id, name })` (narrowed — never the `tokenHash`)
+ * and touches `last_used_at`. Deliberately independent of session
+ * cookies/CSRF — MCP clients carry only the token.
  */
 export const requireMcpToken: MiddlewareHandler<AuthEnv> = async (c, next) => {
   const db = c.get('db');
@@ -144,7 +153,7 @@ export const requireMcpToken: MiddlewareHandler<AuthEnv> = async (c, next) => {
   if (!token) return c.json({ error: 'Unauthorized' }, 401);
 
   const [row] = await db
-    .select()
+    .select({ id: apiTokens.id, name: apiTokens.name, revokedAt: apiTokens.revokedAt })
     .from(apiTokens)
     .where(eq(apiTokens.tokenHash, hashToken(token)))
     .limit(1);
@@ -152,7 +161,7 @@ export const requireMcpToken: MiddlewareHandler<AuthEnv> = async (c, next) => {
 
   const now = new Date();
   await db.update(apiTokens).set({ lastUsedAt: now }).where(eq(apiTokens.id, row.id));
-  c.set('mcpToken', { ...row, lastUsedAt: now });
+  c.set('mcpToken', { id: row.id, name: row.name });
   await next();
 };
 
