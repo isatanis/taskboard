@@ -6,9 +6,10 @@ import {
   Route,
   Routes,
   useNavigate,
-  useParams,
 } from 'react-router-dom';
 import { api } from './api/client.js';
+import IssueDetailPage from './pages/IssueDetailPage.js';
+import IssuesPage from './pages/IssuesPage.js';
 import LoginPage from './pages/LoginPage.js';
 import SetupPage from './pages/SetupPage.js';
 import type { MeResponse, SetupStateResponse } from '../shared/contracts.js';
@@ -37,11 +38,6 @@ function PlaceholderPage({ title }: { title: string }) {
       <h1>{title}</h1>
     </main>
   );
-}
-
-function IssueDetailPlaceholder() {
-  const { key } = useParams();
-  return <PlaceholderPage title={`Issue ${key ?? ''}`} />;
 }
 
 /** `/login` probes setup-state once so an unconfigured app lands on `/setup`. */
@@ -215,8 +211,8 @@ export default function App() {
       <Route path="/setup" element={<SetupPage />} />
       <Route element={<AuthGuard />}>
         <Route index element={<Navigate to="/issues" replace />} />
-        <Route path="/issues" element={<PlaceholderPage title="Issues" />} />
-        <Route path="/issues/:key" element={<IssueDetailPlaceholder />} />
+        <Route path="/issues" element={<IssuesPage />} />
+        <Route path="/issues/:key" element={<IssueDetailPage />} />
         <Route path="/board" element={<PlaceholderPage title="Board" />} />
         <Route path="/projects" element={<PlaceholderPage title="Projects" />} />
         <Route path="/repositories" element={<PlaceholderPage title="Repositories" />} />
