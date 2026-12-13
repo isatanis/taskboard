@@ -239,6 +239,14 @@ export const completeIssueRequestSchema = z.object({
   pullRequestUrls: z.array(z.string().trim().min(1)).optional(),
 });
 
+// Pull-request link schemas (Task 2.5). Manual URL linking is the only
+// REST entry point; `repositoryId` is optional because a GitHub PR URL
+// resolves its repository by `github_full_name` when registered.
+export const linkPullRequestByUrlRequestSchema = z.object({
+  url: z.string().trim().min(1, 'URL is required'),
+  repositoryId: positiveIntSchema('Repository id').optional(),
+});
+
 export const issueResponseSchema = z.object({
   id: z.number(),
   projectId: z.number(),
@@ -308,6 +316,7 @@ export type CreateIssueRequest = z.infer<typeof createIssueRequestSchema>;
 export type UpdateIssueRequest = z.infer<typeof updateIssueRequestSchema>;
 export type SetIssueRepositoriesRequest = z.infer<typeof setIssueRepositoriesRequestSchema>;
 export type AddCommentRequest = z.infer<typeof addCommentRequestSchema>;
+export type LinkPullRequestByUrlRequest = z.infer<typeof linkPullRequestByUrlRequestSchema>;
 export type CompleteIssueRequest = z.infer<typeof completeIssueRequestSchema>;
 export type IssueResponse = z.infer<typeof issueResponseSchema>;
 export type CommentResponse = z.infer<typeof commentResponseSchema>;

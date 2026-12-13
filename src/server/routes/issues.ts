@@ -1,13 +1,17 @@
+import { eq } from 'drizzle-orm';
 import { Hono } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { requireSession, type AuthContext, type AuthEnv } from '../auth/middleware.js';
+import { issues as issuesTable } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
 import { createIssuesService, type ListIssuesFilters } from '../services/issues.js';
+import { createPullRequestsService } from '../services/pullRequests.js';
 import {
   addCommentRequestSchema,
   assigneeKindSchema,
   createIssueRequestSchema,
   issueStatusSchema,
+  linkPullRequestByUrlRequestSchema,
   setIssueRepositoriesRequestSchema,
   updateIssueRequestSchema,
 } from '../../shared/contracts.js';
@@ -192,6 +196,36 @@ export function createIssuesRoutes(): Hono<AuthEnv> {
         bodyMd: parsed.data.bodyMd,
       });
       return c.json(comment, 201);
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.post('/:id/pull-requests', requireSession, async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) return error(c, 404, 'Not found');
+
+    const parsed = linkPullRequestByUrlRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+
+    try {
+      const [issue] = await db
+        .select({ key: issuesTable.key })
+        .from(issuesTable)
+        .where(eq(issuesTable.id, id))
+        .limit(1);
+      if (!issue) return error(c, 404, `Issue ${id} not found`);
+
+      const pr = await createPullRequestsService(db).linkPullRequestByUrl(issue.key, {
+        url: parsed.data.url,
+        repositoryId: parsed.data.repositoryId,
+      });
+      return c.json(pr, 201);
     } catch (err) {
       const response = apiErrorResponse(c, err);
       if (response) return response;

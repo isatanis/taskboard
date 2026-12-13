@@ -461,41 +461,31 @@ export function createIssuesService(db: Db): IssuesService {
     const normalized = normalizeKey(key);
     const existing = await findIssueByKey(db, normalized);
 
-    await addComment(existing.id, { authorKind: 'agent', bodyMd: parsed.data.summary });
-
+    // URLs link first: linking is idempotent (upsert + PK-ignore link +
+    // activity only on a new link), so a failed link persists no summary
+    // comment and a retry cannot duplicate it.
     const urls = parsed.data.pullRequestUrls ?? [];
     if (urls.length > 0) {
-      // Loaded lazily so this module and the PR service (Task 2.5, which
-      // needs issue lookups from here) never form an ESM import cycle.
-      // Until that module lands, the import throws visibly rather than
-      // silently dropping the URLs.
+      // Loaded lazily so this module and the PR service never form an
+      // ESM import cycle.
       const specifier: string = './pullRequests.js';
       const mod = (await import(specifier)) as {
-        createPullRequestsService?: (
+        createPullRequestsService: (
           serviceDb: Db,
         ) => {
-          linkPullRequestByUrl?: (
+          linkPullRequestByUrl: (
             issueKey: string,
             linkInput: { url: string; repositoryId?: number },
           ) => Promise<unknown>;
         };
-        linkPullRequestByUrl?: (...args: unknown[]) => Promise<unknown>;
       };
-      const fromFactory = mod.createPullRequestsService?.(db).linkPullRequestByUrl;
-      const linkByUrl = fromFactory ?? mod.linkPullRequestByUrl;
-      if (typeof linkByUrl !== 'function') {
-        throw new Error(
-          'linkPullRequestByUrl is not available from ./pullRequests.js (Task 2.5 pending)',
-        );
-      }
+      const prService = mod.createPullRequestsService(db);
       for (const url of urls) {
-        if (linkByUrl.length >= 3) {
-          await (linkByUrl as (...args: unknown[]) => Promise<unknown>)(db, normalized, { url });
-        } else {
-          await (linkByUrl as (...args: unknown[]) => Promise<unknown>)(normalized, { url });
-        }
+        await prService.linkPullRequestByUrl(normalized, { url });
       }
     }
+
+    await addComment(existing.id, { authorKind: 'agent', bodyMd: parsed.data.summary });
 
     return getIssueByKey(normalized);
   }
