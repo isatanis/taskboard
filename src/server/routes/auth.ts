@@ -1,0 +1,149 @@
+import { eq } from 'drizzle-orm';
+import { Hono } from 'hono';
+import type { ContentfulStatusCode } from 'hono/utils/http-status';
+import { hashPassword, verifyPassword } from '../auth/password.js';
+import {
+  clearSessionCookies,
+  issueSessionCookie,
+  loginRateLimitKey,
+  loginRateLimiter,
+  requireSession,
+  type AuthContext,
+  type AuthEnv,
+  type LoginRateLimiter,
+} from '../auth/middleware.js';
+import { sessions, users } from '../db/schema.js';
+import {
+  changePasswordRequestSchema,
+  loginRequestSchema,
+  setupRequestSchema,
+} from '../../shared/contracts.js';
+
+function error(c: AuthContext, status: ContentfulStatusCode, message: string) {
+  return c.json({ error: message }, status);
+}
+
+async function parseJsonBody(c: AuthContext): Promise<unknown> {
+  return c.req.json().catch(() => null);
+}
+
+function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
+  return errorObj.issues[0]?.message ?? 'Invalid request';
+}
+
+// Verified against when the email is unknown so login timing does not reveal
+// whether an account exists. The plaintext is not a credential for any user.
+const DUMMY_PASSWORD_HASH =
+  '$argon2id$v=19$m=65536,t=3,p=4$VcMSqgxxsztUaqNEHnWeCA$J3JHpV0iiDY3xXDvunp85IxnWXtDKCRsT4mLxwPjcI8';
+
+function isUniqueViolation(err: unknown): boolean {
+  const code = (err as { code?: unknown })?.code ?? (err as { cause?: { code?: unknown } })?.cause?.code;
+  return code === '23505';
+}
+
+/**
+ * Pre-session entry points: `POST /setup`, `POST /login`.
+ * These MUST be mounted before `csrfProtection` in `createApp` — they are
+ * CSRF-exempt by mounting order (there is no session/CSRF cookie yet).
+ */
+export function createAuthEntryRoutes(
+  rateLimiter: LoginRateLimiter = loginRateLimiter,
+): Hono<AuthEnv> {
+  const routes = new Hono<AuthEnv>();
+
+  routes.post('/setup', async (c) => {
+    const parsed = setupRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const { email, password } = parsed.data;
+
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+
+    const existing = await db.select({ id: users.id }).from(users).limit(1);
+    if (existing.length > 0) return error(c, 404, 'Not found');
+
+    const passwordHash = await hashPassword(password);
+    let user: { id: number; email: string };
+    try {
+      [user] = await db
+        .insert(users)
+        .values({ email, passwordHash })
+        .returning({ id: users.id, email: users.email });
+    } catch (err) {
+      // Lost a setup race against the existence check above.
+      if (isUniqueViolation(err)) return error(c, 404, 'Not found');
+      throw err;
+    }
+
+    await issueSessionCookie(c, user.id);
+    return c.json({ id: user.id, email: user.email }, 201);
+  });
+
+  routes.post('/login', async (c) => {
+    const parsed = loginRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const { email, password } = parsed.data;
+
+    const key = loginRateLimitKey(c, email);
+    if (rateLimiter.isBlocked(key)) {
+      return error(c, 429, 'Too many failed login attempts. Try again later.');
+    }
+
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+
+    const [user] = await db.select().from(users).where(eq(users.email, email)).limit(1);
+    const ok = await verifyPassword(password, user?.passwordHash ?? DUMMY_PASSWORD_HASH);
+    if (!user || !ok) {
+      rateLimiter.recordFailure(key);
+      return error(c, 401, 'Invalid email or password');
+    }
+
+    rateLimiter.recordSuccess(key);
+    await issueSessionCookie(c, user.id);
+    return c.json({ id: user.id, email: user.email });
+  });
+
+  return routes;
+}
+
+/**
+ * Session-protected endpoints: `POST /logout`, `GET /me`,
+ * `POST /change-password`. Mounted AFTER `csrfProtection` in `createApp`,
+ * so mutations additionally require the `x-csrf-token` header.
+ */
+export function createSessionAuthRoutes(): Hono<AuthEnv> {
+  const routes = new Hono<AuthEnv>();
+
+  routes.post('/logout', requireSession, async (c) => {
+    const db = c.get('db');
+    if (db) {
+      await db.delete(sessions).where(eq(sessions.id, c.get('sessionId')));
+    }
+    clearSessionCookies(c);
+    return c.json({ ok: true });
+  });
+
+  routes.get('/me', requireSession, async (c) => {
+    const user = c.get('user');
+    return c.json({ id: user.id, email: user.email });
+  });
+
+  routes.post('/change-password', requireSession, async (c) => {
+    const parsed = changePasswordRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const { currentPassword, newPassword } = parsed.data;
+
+    const user = c.get('user');
+    const ok = await verifyPassword(currentPassword, user.passwordHash);
+    if (!ok) return error(c, 401, 'Current password is incorrect');
+
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    const passwordHash = await hashPassword(newPassword);
+    await db.update(users).set({ passwordHash }).where(eq(users.id, user.id));
+    return c.json({ ok: true });
+  });
+
+  return routes;
+}

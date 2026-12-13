@@ -22,6 +22,14 @@ describe('hashPassword / verifyPassword', () => {
     expect(await verifyPassword('wrong', hash)).toBe(false);
   });
 
+  it('returns false (does not throw) for a malformed stored hash', async () => {
+    await expect(verifyPassword('whatever', 'not-a-hash')).resolves.toBe(false);
+    await expect(verifyPassword('whatever', '')).resolves.toBe(false);
+    await expect(
+      verifyPassword('whatever', '$argon2id$v=19$m=65536,t=3,p=4$garbage'),
+    ).resolves.toBe(false);
+  });
+
   it('uses a fresh salt per hash (same password, different hashes, both verify)', async () => {
     const pw = 's3cret!';
     const h1 = await hashPassword(pw);

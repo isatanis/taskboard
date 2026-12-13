@@ -6,9 +6,9 @@
     "moduleResolution": "NodeNext",
     "types": ["node"],
     "noEmit": false,
-    "outDir": "dist/server",
-    "rootDir": "src/server",
+    "outDir": "dist",
+    "rootDir": "src",
     "sourceMap": true
   },
-  "include": ["src/server"]
+  "include": ["src/server", "src/shared"]
 }
