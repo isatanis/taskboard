@@ -112,3 +112,62 @@ export type OnPrMerged = z.infer<typeof onPrMergedSchema>;
 export type CreateProjectRequest = z.infer<typeof createProjectRequestSchema>;
 export type UpdateProjectRequest = z.infer<typeof updateProjectRequestSchema>;
 export type ProjectResponse = z.infer<typeof projectResponseSchema>;
+
+// Repository schemas (Task 2.2). Manual records are first-class: every
+// GitHub field is nullable/optional so a hand-registered repository needs
+// only name and slug. The GitHub import (Task 4.2) reuses createRepository
+// with the GitHub fields populated.
+
+const nullableNonEmptyString = (message: string) =>
+  z.string().trim().min(1, message).nullable().optional();
+
+const nullablePositiveInt = (label: string) =>
+  z
+    .number()
+    .int(`${label} must be an integer`)
+    .positive(`${label} must be positive`)
+    .nullable()
+    .optional();
+
+export const createRepositoryRequestSchema = z.object({
+  name: z.string().trim().min(1, 'Name is required'),
+  slug: z.string().trim().min(1, 'Slug is required'),
+  gitUrl: nullableNonEmptyString('Git URL must not be empty'),
+  folderHint: nullableNonEmptyString('Folder hint must not be empty'),
+  defaultBranch: z.string().trim().min(1, 'Default branch is required').optional(),
+  descriptionMd: z.string().optional(),
+  githubRepoId: nullablePositiveInt('GitHub repository id'),
+  githubFullName: nullableNonEmptyString('GitHub full name must not be empty'),
+  githubInstallationId: nullablePositiveInt('GitHub installation id'),
+});
+
+export const updateRepositoryRequestSchema = z.object({
+  name: z.string().trim().min(1, 'Name is required').optional(),
+  slug: z.string().trim().min(1, 'Slug is required').optional(),
+  gitUrl: nullableNonEmptyString('Git URL must not be empty'),
+  folderHint: nullableNonEmptyString('Folder hint must not be empty'),
+  defaultBranch: z.string().trim().min(1, 'Default branch is required').optional(),
+  descriptionMd: z.string().optional(),
+  githubRepoId: nullablePositiveInt('GitHub repository id'),
+  githubFullName: nullableNonEmptyString('GitHub full name must not be empty'),
+  githubInstallationId: nullablePositiveInt('GitHub installation id'),
+});
+
+export const repositoryResponseSchema = z.object({
+  id: z.number(),
+  name: z.string(),
+  slug: z.string(),
+  gitUrl: z.string().nullable(),
+  folderHint: z.string().nullable(),
+  defaultBranch: z.string(),
+  descriptionMd: z.string(),
+  githubRepoId: z.number().nullable(),
+  githubFullName: z.string().nullable(),
+  githubInstallationId: z.number().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export type CreateRepositoryRequest = z.infer<typeof createRepositoryRequestSchema>;
+export type UpdateRepositoryRequest = z.infer<typeof updateRepositoryRequestSchema>;
+export type RepositoryResponse = z.infer<typeof repositoryResponseSchema>;

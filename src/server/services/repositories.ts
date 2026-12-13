@@ -1,0 +1,214 @@
+import { asc, eq } from 'drizzle-orm';
+import type { Db } from '../db/client.js';
+import { repositories } from '../db/schema.js';
+import { ApiError } from '../lib/errors.js';
+import {
+  createRepositoryRequestSchema,
+  updateRepositoryRequestSchema,
+} from '../../shared/contracts.js';
+
+export interface CreateRepositoryInput {
+  name: string;
+  slug: string;
+  gitUrl?: string | null;
+  folderHint?: string | null;
+  defaultBranch?: string;
+  descriptionMd?: string;
+  githubRepoId?: number | null;
+  githubFullName?: string | null;
+  githubInstallationId?: number | null;
+}
+
+export interface UpdateRepositoryPatch {
+  name?: string;
+  slug?: string;
+  gitUrl?: string | null;
+  folderHint?: string | null;
+  defaultBranch?: string;
+  descriptionMd?: string;
+  githubRepoId?: number | null;
+  githubFullName?: string | null;
+  githubInstallationId?: number | null;
+}
+
+export type Repository = typeof repositories.$inferSelect;
+
+export interface RepositoriesService {
+  createRepository(input: CreateRepositoryInput): Promise<Repository>;
+  listRepositories(): Promise<Repository[]>;
+  updateRepository(id: number, patch: UpdateRepositoryPatch): Promise<Repository>;
+}
+
+type RepositoryRow = typeof repositories.$inferSelect;
+
+function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
+  return errorObj.issues[0]?.message ?? 'Invalid request';
+}
+
+/**
+ * Maps a raced PostgreSQL unique violation (`23505`) to a 409 whose message
+ * names the conflicting value. Covers both `slug` and `github_repo_id`,
+ * which are UNIQUE at the DB level. Returns null for any other error.
+ */
+function uniqueViolationMessage(err: unknown): string | null {
+  const pgErr = (err as { code?: unknown; detail?: unknown }) ?? {};
+  const cause = (err as { cause?: { code?: unknown; detail?: unknown } })?.cause ?? {};
+  const code = pgErr.code ?? cause.code;
+  if (code !== '23505') return null;
+  const detail = String(pgErr.detail ?? cause.detail ?? '');
+  if (detail.includes('github_repo_id')) {
+    const value = /=\(([^)]*)\)/.exec(detail)?.[1] ?? '';
+    return `GitHub repository id "${value}" is already in use`;
+  }
+  if (detail.includes('slug')) {
+    const value = /=\(([^)]*)\)/.exec(detail)?.[1] ?? '';
+    return `Slug "${value}" is already in use`;
+  }
+  return 'A repository with the same slug or GitHub repository id already exists';
+}
+
+export function createRepositoriesService(db: Db): RepositoriesService {
+  async function createRepository(input: CreateRepositoryInput): Promise<Repository> {
+    const parsed = createRepositoryRequestSchema.safeParse(input);
+    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
+    const data = parsed.data;
+
+    let row: RepositoryRow;
+    try {
+      row = await db.transaction(async (tx) => {
+        const [bySlug] = await tx
+          .select({ id: repositories.id })
+          .from(repositories)
+          .where(eq(repositories.slug, data.slug))
+          .limit(1);
+        if (bySlug) {
+          throw new ApiError(409, `Slug "${data.slug}" is already in use`);
+        }
+
+        if (data.githubRepoId !== undefined && data.githubRepoId !== null) {
+          const [byGithubRepoId] = await tx
+            .select({ id: repositories.id })
+            .from(repositories)
+            .where(eq(repositories.githubRepoId, data.githubRepoId))
+            .limit(1);
+          if (byGithubRepoId) {
+            throw new ApiError(
+              409,
+              `GitHub repository id "${data.githubRepoId}" is already in use`,
+            );
+          }
+        }
+
+        const [inserted] = await tx
+          .insert(repositories)
+          .values({
+            name: data.name,
+            slug: data.slug,
+            gitUrl: data.gitUrl ?? null,
+            folderHint: data.folderHint ?? null,
+            defaultBranch: data.defaultBranch ?? 'main',
+            descriptionMd: data.descriptionMd ?? '',
+            githubRepoId: data.githubRepoId ?? null,
+            githubFullName: data.githubFullName ?? null,
+            githubInstallationId: data.githubInstallationId ?? null,
+          })
+          .returning();
+        return inserted;
+      });
+    } catch (err) {
+      const conflict = uniqueViolationMessage(err);
+      if (conflict) throw new ApiError(409, conflict);
+      throw err;
+    }
+
+    return row;
+  }
+
+  async function listRepositories(): Promise<Repository[]> {
+    return db.select().from(repositories).orderBy(asc(repositories.id));
+  }
+
+  async function updateRepository(
+    id: number,
+    patch: UpdateRepositoryPatch,
+  ): Promise<Repository> {
+    const parsed = updateRepositoryRequestSchema.safeParse(patch);
+    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
+    const data = parsed.data;
+
+    let row: RepositoryRow;
+    try {
+      row = await db.transaction(async (tx) => {
+        const [existing] = await tx
+          .select()
+          .from(repositories)
+          .where(eq(repositories.id, id))
+          .limit(1);
+        if (!existing) throw new ApiError(404, `Repository ${id} not found`);
+
+        if (data.slug !== undefined && data.slug !== existing.slug) {
+          const [bySlug] = await tx
+            .select({ id: repositories.id })
+            .from(repositories)
+            .where(eq(repositories.slug, data.slug))
+            .limit(1);
+          if (bySlug) {
+            throw new ApiError(409, `Slug "${data.slug}" is already in use`);
+          }
+        }
+
+        if (
+          data.githubRepoId !== undefined &&
+          data.githubRepoId !== null &&
+          data.githubRepoId !== existing.githubRepoId
+        ) {
+          const [byGithubRepoId] = await tx
+            .select({ id: repositories.id })
+            .from(repositories)
+            .where(eq(repositories.githubRepoId, data.githubRepoId))
+            .limit(1);
+          if (byGithubRepoId) {
+            throw new ApiError(
+              409,
+              `GitHub repository id "${data.githubRepoId}" is already in use`,
+            );
+          }
+        }
+
+        // Only supplied fields are patched; `null` clears a nullable field,
+        // while an omitted (`undefined`) field leaves the row untouched.
+        const updates: Partial<RepositoryRow> = {};
+        if (data.name !== undefined) updates.name = data.name;
+        if (data.slug !== undefined) updates.slug = data.slug;
+        if (data.gitUrl !== undefined) updates.gitUrl = data.gitUrl;
+        if (data.folderHint !== undefined) updates.folderHint = data.folderHint;
+        if (data.defaultBranch !== undefined) updates.defaultBranch = data.defaultBranch;
+        if (data.descriptionMd !== undefined) updates.descriptionMd = data.descriptionMd;
+        if (data.githubRepoId !== undefined) updates.githubRepoId = data.githubRepoId;
+        if (data.githubFullName !== undefined) updates.githubFullName = data.githubFullName;
+        if (data.githubInstallationId !== undefined) {
+          updates.githubInstallationId = data.githubInstallationId;
+        }
+
+        let updated = existing;
+        if (Object.keys(updates).length > 0) {
+          [updated] = await tx
+            .update(repositories)
+            .set(updates)
+            .where(eq(repositories.id, id))
+            .returning();
+        }
+
+        return updated;
+      });
+    } catch (err) {
+      const conflict = uniqueViolationMessage(err);
+      if (conflict) throw new ApiError(409, conflict);
+      throw err;
+    }
+
+    return row;
+  }
+
+  return { createRepository, listRepositories, updateRepository };
+}

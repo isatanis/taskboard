@@ -9,6 +9,7 @@ import {
 import type { Db } from './db/client.js';
 import { createAuthEntryRoutes, createSessionAuthRoutes } from './routes/auth.js';
 import { createProjectsRoutes } from './routes/projects.js';
+import { createRepositoriesRoutes } from './routes/repositories.js';
 import { createSettingsRoutes } from './routes/settings.js';
 
 export interface AppDeps {
@@ -41,6 +42,7 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
   app.route('/api/v1/auth', createSessionAuthRoutes());
   app.route('/api/v1/settings', createSettingsRoutes());
   app.route('/api/v1/projects', createProjectsRoutes());
+  app.route('/api/v1/repositories', createRepositoriesRoutes());
 
   // Bearer-token guard for the MCP endpoint (Task 3.1 replaces the
   // placeholder handler). Registered outside `/api/v1/*` on purpose: it
