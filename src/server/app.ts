@@ -15,11 +15,13 @@ import { createIssuesRoutes } from './routes/issues.js';
 import { createProjectsRoutes } from './routes/projects.js';
 import { createRepositoriesRoutes } from './routes/repositories.js';
 import { createSettingsRoutes } from './routes/settings.js';
+import { createWebhookRoutes } from './routes/webhook.js';
 import { createMcpServer } from './mcp/server.js';
 
 export interface AppDeps {
   db: Db;
   githubClient?: GitHubAppClient;
+  githubWebhookSecret?: string;
 }
 
 export function createApp(deps: AppDeps): Hono<AuthEnv> {
@@ -52,6 +54,10 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
   app.route('/api/v1/repositories', createRepositoriesRoutes());
   app.route('/api/v1/issues', createIssuesRoutes());
   app.route('/api/v1/github', createGithubRoutes(githubClient));
+
+  // Authenticated by HMAC signature, not session/CSRF: mounted outside
+  // `/api/v1` so the CSRF middleware above never applies to it.
+  app.route('/webhooks/github', createWebhookRoutes(deps.githubWebhookSecret));
 
   // Bearer-token guard for the MCP endpoint. Registered outside
   // `/api/v1/*` on purpose: it requires neither a session cookie nor

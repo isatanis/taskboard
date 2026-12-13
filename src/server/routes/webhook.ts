@@ -1,0 +1,174 @@
+import { and, eq } from 'drizzle-orm';
+import { Hono } from 'hono';
+import type { AuthEnv } from '../auth/middleware.js';
+import { issues, pullRequests, repositories } from '../db/schema.js';
+import { verifyGithubSignature } from '../github/client.js';
+import { extractIssueKeys, parseIssueKeyFromBranch } from '../lib/prLink.js';
+import { createProjectsService } from '../services/projects.js';
+import { createPullRequestsService } from '../services/pullRequests.js';
+import type { PrState } from '../../shared/contracts.js';
+
+const HANDLED_ACTIONS = new Set(['opened', 'reopened', 'synchronize', 'closed']);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function stringOrNull(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
+}
+
+/**
+ * GitHub `pull_request` webhook. Mounted outside `/api/v1` (no session or
+ * CSRF): authenticity comes solely from the HMAC signature over the raw
+ * body, which is read before any JSON parsing. An unconfigured secret fails
+ * closed (401) rather than accepting unsigned deliveries.
+ */
+export function createWebhookRoutes(
+  githubWebhookSecret: string | undefined,
+): Hono<AuthEnv> {
+  const routes = new Hono<AuthEnv>();
+
+  routes.post('/', async (c) => {
+    const rawBody = Buffer.from(await c.req.raw.clone().arrayBuffer());
+
+    if (!githubWebhookSecret || githubWebhookSecret.trim() === '') {
+      return c.json({ error: 'Invalid signature' }, 401);
+    }
+    if (
+      !verifyGithubSignature(
+        rawBody,
+        c.req.header('x-hub-signature-256'),
+        githubWebhookSecret,
+      )
+    ) {
+      return c.json({ error: 'Invalid signature' }, 401);
+    }
+
+    if (c.req.header('x-github-event') !== 'pull_request') {
+      return c.body(null, 204);
+    }
+
+    let payload: unknown;
+    try {
+      payload = JSON.parse(rawBody.toString('utf8')) as unknown;
+    } catch {
+      return c.body(null, 204);
+    }
+    if (!isRecord(payload)) return c.body(null, 204);
+
+    const action = payload.action;
+    if (typeof action !== 'string' || !HANDLED_ACTIONS.has(action)) {
+      return c.body(null, 204);
+    }
+
+    const repositoryPayload = payload.repository;
+    const githubRepoId = isRecord(repositoryPayload)
+      ? repositoryPayload.id
+      : undefined;
+    if (
+      typeof githubRepoId !== 'number' ||
+      !Number.isInteger(githubRepoId) ||
+      githubRepoId <= 0
+    ) {
+      return c.body(null, 204);
+    }
+
+    const db = c.get('db');
+    if (!db) return c.json({ error: 'Internal server error' }, 500);
+
+    const [repository] = await db
+      .select({ id: repositories.id })
+      .from(repositories)
+      .where(eq(repositories.githubRepoId, githubRepoId))
+      .limit(1);
+    if (!repository) return c.body(null, 204);
+
+    const prPayload = payload.pull_request;
+    if (!isRecord(prPayload)) return c.body(null, 204);
+
+    const number = prPayload.number;
+    if (
+      typeof number !== 'number' ||
+      !Number.isInteger(number) ||
+      number <= 0
+    ) {
+      return c.body(null, 204);
+    }
+    const url = stringOrNull(prPayload.html_url);
+    if (!url) return c.body(null, 204);
+
+    const title = stringOrNull(prPayload.title);
+    const body = stringOrNull(prPayload.body);
+    const head = isRecord(prPayload.head) ? prPayload.head : {};
+    const branch = stringOrNull(head.ref);
+    const user = isRecord(prPayload.user) ? prPayload.user : {};
+    const authorLogin = stringOrNull(user.login);
+
+    const state: PrState =
+      prPayload.state === 'closed'
+        ? prPayload.merged === true
+          ? 'merged'
+          : 'closed'
+        : 'open';
+
+    const [previous] = await db
+      .select({ state: pullRequests.state })
+      .from(pullRequests)
+      .where(
+        and(
+          eq(pullRequests.repositoryId, repository.id),
+          eq(pullRequests.number, number),
+        ),
+      )
+      .limit(1);
+    const prevState = previous?.state ?? null;
+
+    const prefixes = (await createProjectsService(db).listProjects()).map(
+      (project) => project.keyPrefix,
+    );
+    const branchKey = branch
+      ? parseIssueKeyFromBranch(branch, prefixes)
+      : null;
+    const candidates = [
+      ...new Set(
+        [branchKey, ...extractIssueKeys(`${title ?? ''}\n${body ?? ''}`, prefixes)].filter(
+          (key): key is string => key !== null,
+        ),
+      ),
+    ];
+
+    const prService = createPullRequestsService(db);
+    const prInput = {
+      repositoryId: repository.id,
+      number,
+      title,
+      url,
+      state,
+      branch,
+      authorLogin,
+    };
+    const pr = await prService.upsertGithubPullRequest(prInput);
+
+    for (const key of candidates) {
+      const [issue] = await db
+        .select({ id: issues.id })
+        .from(issues)
+        .where(eq(issues.key, key))
+        .limit(1);
+      if (!issue) continue;
+      await prService.linkPullRequest(key, prInput);
+    }
+
+    // `applyPullRequestMerged` appends a `pr_merged` activity on every call
+    // (it is not self-idempotent), so it may run only on the transition
+    // into `merged` — duplicate deliveries must not re-apply the rule.
+    if (prevState !== 'merged' && state === 'merged') {
+      await prService.applyPullRequestMerged(pr.id);
+    }
+
+    return c.json({ ok: true });
+  });
+
+  return routes;
+}

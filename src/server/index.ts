@@ -21,7 +21,11 @@ const githubClient = createGitHubAppClient(
     : null,
 );
 
-const app = createApp({ db, githubClient });
+const app = createApp({
+  db,
+  githubClient,
+  githubWebhookSecret: env.GITHUB_WEBHOOK_SECRET,
+});
 
 serve({ fetch: app.fetch, port: env.PORT }, (info) => {
   console.log(`taskboard listening on http://localhost:${info.port}`);
