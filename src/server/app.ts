@@ -8,7 +8,9 @@ import {
   type AuthEnv,
 } from './auth/middleware.js';
 import type { Db } from './db/client.js';
+import { createGitHubAppClient, type GitHubAppClient } from './github/client.js';
 import { createAuthEntryRoutes, createSessionAuthRoutes } from './routes/auth.js';
+import { createGithubRoutes } from './routes/github.js';
 import { createIssuesRoutes } from './routes/issues.js';
 import { createProjectsRoutes } from './routes/projects.js';
 import { createRepositoriesRoutes } from './routes/repositories.js';
@@ -17,10 +19,12 @@ import { createMcpServer } from './mcp/server.js';
 
 export interface AppDeps {
   db: Db;
+  githubClient?: GitHubAppClient;
 }
 
 export function createApp(deps: AppDeps): Hono<AuthEnv> {
   const app = new Hono<AuthEnv>();
+  const githubClient = deps.githubClient ?? createGitHubAppClient(null);
 
   app.use('*', secureHeaders());
   // Make the Db available to auth middleware/handlers via context variables.
@@ -47,6 +51,7 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
   app.route('/api/v1/projects', createProjectsRoutes());
   app.route('/api/v1/repositories', createRepositoriesRoutes());
   app.route('/api/v1/issues', createIssuesRoutes());
+  app.route('/api/v1/github', createGithubRoutes(githubClient));
 
   // Bearer-token guard for the MCP endpoint. Registered outside
   // `/api/v1/*` on purpose: it requires neither a session cookie nor

@@ -453,3 +453,43 @@ export const issueContextResponseSchema = z.object({
 });
 
 export type IssueContextResponse = z.infer<typeof issueContextResponseSchema>;
+
+// GitHub picker schemas (Task 4.2). The list endpoint returns the client's
+// normalized installation repositories verbatim; the import endpoint takes
+// the selected GitHub ids and reports per-item outcomes in `failed` while
+// the pinned `{ created, updated }` counters stay at the top level.
+export const githubInstallationRepositorySchema = z.object({
+  githubRepoId: positiveIntSchema('GitHub repository id'),
+  fullName: z.string(),
+  htmlUrl: z.string(),
+  defaultBranch: z.string(),
+  description: z.string().nullable(),
+});
+
+export const githubStatusResponseSchema = z.object({
+  configured: z.boolean(),
+  installationIds: z.array(positiveIntSchema('Installation id')),
+});
+
+export const importRepositoriesRequestSchema = z.object({
+  installationId: positiveIntSchema('GitHub installation id'),
+  githubRepoIds: z.array(positiveIntSchema('GitHub repository id')),
+});
+
+export const importRepositoriesResponseSchema = z.object({
+  created: z.number().int().nonnegative(),
+  updated: z.number().int().nonnegative(),
+  failed: z.array(
+    z.object({
+      githubRepoId: positiveIntSchema('GitHub repository id'),
+      error: z.string(),
+    }),
+  ),
+});
+
+export type GitHubInstallationRepositoryResponse = z.infer<
+  typeof githubInstallationRepositorySchema
+>;
+export type GitHubStatusResponse = z.infer<typeof githubStatusResponseSchema>;
+export type ImportRepositoriesRequest = z.infer<typeof importRepositoriesRequestSchema>;
+export type ImportRepositoriesResponse = z.infer<typeof importRepositoriesResponseSchema>;
