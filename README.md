@@ -96,12 +96,14 @@ commit a `.env` file. In Compose, `DATABASE_URL` is built automatically from
 the `POSTGRES_*` values and points at the `db` service.
 
 > **Coolify port routing:** the `app` service publishes
-> `${PORT:-8787}:${PORT:-8787}` so local `docker compose` works with
-> `curl localhost:8787/...`. For Coolify's container-port/domain routing
-> you may remove that `ports:` publish and rely on `expose:`/domain
-> routing to the container port instead — do not keep both if the host
-> port collides. (This changes only the local Compose file; the app
-> itself still listens on `PORT` inside the container.)
+> `127.0.0.1:${PORT:-8787}:${PORT:-8787}` (loopback only) so local
+> `docker compose` works with `curl localhost:8787/...` without exposing
+> the app on all interfaces; Coolify's proxy is the entry point. For
+> Coolify's container-port/domain routing you may remove that `ports:`
+> publish and rely on `expose:`/domain routing to the container port
+> instead — do not keep both if the host port collides. (This changes
+> only the local Compose file; the app itself still listens on `PORT`
+> inside the container.)
 
 ### Run locally
 
@@ -148,8 +150,9 @@ what still needs a real Coolify/GitHub at deploy time.
 3. **Attach the domain (TLS via Coolify).** Assign your domain to the
    `app` service in Coolify and let Coolify terminate TLS (Let's Encrypt
    is automatic). Only the `app` service is exposed; `db` publishes no
-   port. If Coolify routes by container port/domain and the host `ports:`
-   publish collides, remove `ports:` from the `app` service and rely on
+   port. The default `ports:` publish is loopback-only
+   (`127.0.0.1:${PORT:-8787}:...`); if Coolify routes by container
+   port/domain, remove `ports:` from the `app` service and rely on
    `expose:`/domain routing to the container port (the note above) —
    the app itself still listens on `PORT` inside the container.
 
