@@ -9,6 +9,8 @@ import {
   useParams,
 } from 'react-router-dom';
 import { api } from './api/client.js';
+import LoginPage from './pages/LoginPage.js';
+import SetupPage from './pages/SetupPage.js';
 import type { MeResponse, SetupStateResponse } from '../shared/contracts.js';
 
 /**
@@ -60,8 +62,9 @@ function LoginRoute() {
     };
   }, []);
 
+  if (needsSetup === null) return <p className="auth-loading">Loading…</p>;
   if (needsSetup) return <Navigate to="/setup" replace />;
-  return <PlaceholderPage title="Login" />;
+  return <LoginPage />;
 }
 
 type GuardState =
@@ -209,7 +212,7 @@ export default function App() {
   return (
     <Routes>
       <Route path="/login" element={<LoginRoute />} />
-      <Route path="/setup" element={<PlaceholderPage title="Setup" />} />
+      <Route path="/setup" element={<SetupPage />} />
       <Route element={<AuthGuard />}>
         <Route index element={<Navigate to="/issues" replace />} />
         <Route path="/issues" element={<PlaceholderPage title="Issues" />} />
