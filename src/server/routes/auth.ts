@@ -1,4 +1,4 @@
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, ne, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { hashPassword, verifyPassword } from '../auth/password.js';
@@ -158,7 +158,16 @@ export function createSessionAuthRoutes(): Hono<AuthEnv> {
     const db = c.get('db');
     if (!db) return error(c, 500, 'Internal server error');
     const passwordHash = await hashPassword(newPassword);
-    await db.update(users).set({ passwordHash }).where(eq(users.id, user.id));
+    // Revoke every other session in the same transaction as the hash
+    // update: a stolen session elsewhere stops working immediately, while
+    // the session performing the change stays signed in.
+    const currentSessionId = c.get('sessionId');
+    await db.transaction(async (tx) => {
+      await tx.update(users).set({ passwordHash }).where(eq(users.id, user.id));
+      await tx
+        .delete(sessions)
+        .where(and(eq(sessions.userId, user.id), ne(sessions.id, currentSessionId)));
+    });
     return c.json({ ok: true });
   });
 

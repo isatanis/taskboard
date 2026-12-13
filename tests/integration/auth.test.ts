@@ -255,6 +255,41 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('auth routes', () => {
     expect(newLogin.status).toBe(200);
   });
 
+  it('change-password revokes other sessions but keeps the current one', async () => {
+    const { cookies: sessionACookies } = await setupUser();
+    const loginB = await postJson('/api/v1/auth/login', { email: EMAIL, password: PASSWORD });
+    expect(loginB.status).toBe(200);
+    const sessionBCookies = cookieMap(loginB);
+    expect(await testDb.select().from(sessions)).toHaveLength(2);
+
+    const changed = await postJson(
+      '/api/v1/auth/change-password',
+      { currentPassword: PASSWORD, newPassword: 'a brand new password 123' },
+      { cookie: cookieHeader(sessionACookies), csrfToken: sessionACookies.get('tb_csrf')! },
+    );
+    expect(changed.status).toBe(200);
+    expect(await testDb.select().from(sessions)).toHaveLength(1);
+
+    const meB = await app.request('/api/v1/auth/me', {
+      headers: { cookie: cookieHeader(sessionBCookies) },
+    });
+    expect(meB.status).toBe(401);
+
+    const meA = await app.request('/api/v1/auth/me', {
+      headers: { cookie: cookieHeader(sessionACookies) },
+    });
+    expect(meA.status).toBe(200);
+    expect(await meA.json()).toEqual({ id: expect.any(Number), email: EMAIL });
+
+    const oldLogin = await postJson('/api/v1/auth/login', { email: EMAIL, password: PASSWORD });
+    expect(oldLogin.status).toBe(401);
+    const newLogin = await postJson('/api/v1/auth/login', {
+      email: EMAIL,
+      password: 'a brand new password 123',
+    });
+    expect(newLogin.status).toBe(200);
+  });
+
   it('logout deletes the session row, clears cookies, and the old cookie stops working', async () => {
     const { cookies } = await setupUser();
     const cookie = cookieHeader(cookies);
