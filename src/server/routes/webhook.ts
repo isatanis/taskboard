@@ -10,6 +10,12 @@ import type { PrState } from '../../shared/contracts.js';
 
 const HANDLED_ACTIONS = new Set(['opened', 'reopened', 'synchronize', 'closed']);
 
+// Bounds webhook memory while allowing large legit PR payloads: GitHub
+// `pull_request` payloads are normally well under 1 MiB, so 5 MiB is ample
+// headroom without letting an unauthenticated sender force unbounded
+// buffering before the HMAC check runs.
+export const WEBHOOK_MAX_BODY_BYTES = 5 * 1024 * 1024;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -30,7 +36,30 @@ export function createWebhookRoutes(
   const routes = new Hono<AuthEnv>();
 
   routes.post('/', async (c) => {
-    const rawBody = Buffer.from(await c.req.raw.clone().arrayBuffer());
+    // Stream-count the body (never clone a whole unbounded body into memory
+    // before the signature check); over the cap -> 413 before any
+    // signature/parse work. At/under the cap the accumulated bytes are the
+    // exact raw body the HMAC is computed over.
+    let rawBody: Buffer;
+    const bodyStream = c.req.raw.body;
+    if (!bodyStream) {
+      rawBody = Buffer.alloc(0);
+    } else {
+      const reader = bodyStream.getReader();
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > WEBHOOK_MAX_BODY_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          return c.json({ error: 'Payload too large' }, 413);
+        }
+        chunks.push(Buffer.from(value));
+      }
+      rawBody = Buffer.concat(chunks);
+    }
 
     if (!githubWebhookSecret || githubWebhookSecret.trim() === '') {
       return c.json({ error: 'Invalid signature' }, 401);

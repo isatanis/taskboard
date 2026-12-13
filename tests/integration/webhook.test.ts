@@ -342,6 +342,13 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('POST /webhooks/github (pull_req
     expect(await rowsOfKind(issue.id, 'pr_linked')).toHaveLength(1);
   });
 
+  it('oversized body (>5 MiB cap) → 413 whether correctly signed or unsigned', async () => {
+    const oversized = 'x'.repeat(5 * 1024 * 1024 + 1);
+    expect((await postWebhook(oversized)).status).toBe(413);
+    expect((await postWebhook(oversized, { signature: null })).status).toBe(413);
+    expect(await testDb.select().from(pullRequests)).toHaveLength(0);
+  });
+
   it('closed without merge → PR closed, issue status untouched, no pr_merged', async () => {
     const { project } = await seedProjectAndRepo();
     const issue = await seedIssue15(project.id, 'in_progress');

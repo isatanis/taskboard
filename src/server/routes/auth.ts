@@ -1,5 +1,6 @@
 import { and, eq, ne, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { hashPassword, verifyPassword } from '../auth/password.js';
 import {
@@ -26,6 +27,13 @@ function error(c: AuthContext, status: ContentfulStatusCode, message: string) {
 async function parseJsonBody(c: AuthContext): Promise<unknown> {
   return c.req.json().catch(() => null);
 }
+
+// Auth JSON bodies are tiny (credentials only); cap them well below any
+// legit payload so oversized bodies are rejected (413) before parsing.
+const authBodyLimit = bodyLimit({
+  maxSize: 64 * 1024,
+  onError: (c) => c.json({ error: 'Payload too large' }, 413),
+});
 
 function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
   return errorObj.issues[0]?.message ?? 'Invalid request';
@@ -60,7 +68,7 @@ export function createAuthEntryRoutes(
     return c.json({ needsSetup: existing.length === 0 });
   });
 
-  routes.post('/setup', async (c) => {
+  routes.post('/setup', authBodyLimit, async (c) => {
     const parsed = setupRequestSchema.safeParse(await parseJsonBody(c));
     if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
     const { email, password } = parsed.data;
@@ -96,7 +104,7 @@ export function createAuthEntryRoutes(
     return c.json({ id: user.id, email: user.email }, 201);
   });
 
-  routes.post('/login', async (c) => {
+  routes.post('/login', authBodyLimit, async (c) => {
     const parsed = loginRequestSchema.safeParse(await parseJsonBody(c));
     if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
     const { email, password } = parsed.data;
@@ -146,7 +154,7 @@ export function createSessionAuthRoutes(): Hono<AuthEnv> {
     return c.json({ id: user.id, email: user.email });
   });
 
-  routes.post('/change-password', requireSession, async (c) => {
+  routes.post('/change-password', authBodyLimit, requireSession, async (c) => {
     const parsed = changePasswordRequestSchema.safeParse(await parseJsonBody(c));
     if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
     const { currentPassword, newPassword } = parsed.data;

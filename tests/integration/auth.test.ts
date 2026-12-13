@@ -290,6 +290,23 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('auth routes', () => {
     expect(newLogin.status).toBe(200);
   });
 
+  it('oversized auth JSON (>64 KiB) → 413 on setup, login, and change-password', async () => {
+    const big = 'x'.repeat(70 * 1024);
+    const setupRes = await postJson('/api/v1/auth/setup', { email: EMAIL, password: big });
+    expect(setupRes.status).toBe(413);
+
+    const loginRes = await postJson('/api/v1/auth/login', { email: EMAIL, password: big });
+    expect(loginRes.status).toBe(413);
+
+    const { cookies } = await setupUser();
+    const changeRes = await postJson(
+      '/api/v1/auth/change-password',
+      { currentPassword: big, newPassword: 'a brand new password 123' },
+      { cookie: cookieHeader(cookies), csrfToken: cookies.get('tb_csrf')! },
+    );
+    expect(changeRes.status).toBe(413);
+  });
+
   it('logout deletes the session row, clears cookies, and the old cookie stops working', async () => {
     const { cookies } = await setupUser();
     const cookie = cookieHeader(cookies);
