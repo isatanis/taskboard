@@ -1,0 +1,130 @@
+import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/server';
+import { serveStatic } from '@hono/node-server/serve-static';
+import { Hono } from 'hono';
+import { secureHeaders } from 'hono/secure-headers';
+import {
+  createLoginRateLimiter,
+  csrfProtection,
+  requireMcpToken,
+  type AuthEnv,
+} from './auth/middleware.js';
+import type { Db } from './db/client.js';
+import { createGitHubAppClient, type GitHubAppClient } from './github/client.js';
+import { createAuthEntryRoutes, createSessionAuthRoutes } from './routes/auth.js';
+import { createGithubRoutes } from './routes/github.js';
+import { createIssuesRoutes } from './routes/issues.js';
+import { createProjectsRoutes } from './routes/projects.js';
+import { createRepositoriesRoutes } from './routes/repositories.js';
+import { createSettingsRoutes } from './routes/settings.js';
+import { createWebhookRoutes } from './routes/webhook.js';
+import { createMcpServer } from './mcp/server.js';
+
+export interface AppDeps {
+  db: Db;
+  githubClient?: GitHubAppClient;
+  githubWebhookSecret?: string;
+  // Absolute path to the built SPA (`dist/web`). When set, the app serves
+  // static assets plus an index.html fallback for page routes. `index.ts`
+  // derives the default from `import.meta.url` (never `process.cwd()`), so
+  // the built server works from any working directory; tests inject a
+  // temporary web root. Omit it (unit tests) to disable static serving.
+  webRoot?: string;
+}
+
+function isNonPagePath(path: string): boolean {
+  return (
+    path === '/healthz' ||
+    path.startsWith('/healthz/') ||
+    path === '/mcp' ||
+    path.startsWith('/mcp/') ||
+    path === '/api' ||
+    path.startsWith('/api/') ||
+    path === '/webhooks' ||
+    path.startsWith('/webhooks/')
+  );
+}
+
+function hasFileExtension(path: string): boolean {
+  const lastSegment = path.split('/').pop() ?? '';
+  return lastSegment.includes('.');
+}
+
+function hasTraversalSegment(path: string): boolean {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(path);
+  } catch {
+    return true;
+  }
+  if (decoded.includes('\\')) return true;
+  return decoded.split('/').some((segment) => segment === '..' || segment === '.');
+}
+
+export function createApp(deps: AppDeps): Hono<AuthEnv> {
+  const app = new Hono<AuthEnv>();
+  const githubClient = deps.githubClient ?? createGitHubAppClient(null);
+
+  app.use('*', secureHeaders());
+  // Make the Db available to auth middleware/handlers via context variables.
+  // `deps.db` may be undefined when the app is constructed only for /healthz
+  // (tests/unit/healthz.test.ts); auth routes then fail closed (401/500).
+  app.use('*', async (c, next) => {
+    c.set('db', deps.db);
+    await next();
+  });
+
+  app.get('/healthz', (c) => c.json({ status: 'ok' }));
+
+  // Pre-session entry points (setup/login) are registered BEFORE
+  // csrfProtection so they are exempt from the double-submit check by
+  // mounting order. All routes registered after the csrfProtection line
+  // (session auth below, and every later /api/v1 route) require a matching
+  // x-csrf-token header on mutations. Do not move routes above that line.
+  const rateLimiter = createLoginRateLimiter();
+  app.route('/api/v1/auth', createAuthEntryRoutes(rateLimiter));
+
+  app.use('/api/v1/*', csrfProtection);
+  app.route('/api/v1/auth', createSessionAuthRoutes());
+  app.route('/api/v1/settings', createSettingsRoutes());
+  app.route('/api/v1/projects', createProjectsRoutes());
+  app.route('/api/v1/repositories', createRepositoriesRoutes());
+  app.route('/api/v1/issues', createIssuesRoutes(githubClient));
+  app.route('/api/v1/github', createGithubRoutes(githubClient));
+
+  // Authenticated by HMAC signature, not session/CSRF: mounted outside
+  // `/api/v1` so the CSRF middleware above never applies to it.
+  app.route('/webhooks/github', createWebhookRoutes(deps.githubWebhookSecret));
+
+  // Bearer-token guard for the MCP endpoint. Registered outside
+  // `/api/v1/*` on purpose: it requires neither a session cookie nor
+  // CSRF — only the bearer token. Stateless Streamable HTTP: a fresh
+  // server + transport per request, no session ids.
+  app.all('/mcp', requireMcpToken, async (c) => {
+    const server = createMcpServer({ ...deps, githubClient }, c.get('mcpToken'));
+    const transport = new WebStandardStreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+    });
+    await server.connect(transport);
+    return transport.handleRequest(c.req.raw);
+  });
+
+  if (deps.webRoot) {
+    const webRoot = deps.webRoot;
+    const staticMiddleware = serveStatic({ root: webRoot });
+    const indexMiddleware = serveStatic({ root: webRoot, path: 'index.html' });
+    app.use('*', async (c, next) => {
+      if (c.req.method !== 'GET' && c.req.method !== 'HEAD') return next();
+      if (isNonPagePath(c.req.path) || hasTraversalSegment(c.req.path)) return next();
+      const file = await staticMiddleware(c, async () => undefined);
+      if (file) return file;
+      if (hasFileExtension(c.req.path)) return next();
+      const index = await indexMiddleware(c, async () => undefined);
+      if (index) return index;
+      return next();
+    });
+  }
+
+  app.notFound((c) => c.json({ error: 'Not found' }, 404));
+
+  return app;
+}

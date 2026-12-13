@@ -1,0 +1,420 @@
+import { and, asc, eq, sql } from 'drizzle-orm';
+import { z } from 'zod';
+import type { Db } from '../db/client.js';
+import {
+  activities,
+  issuePullRequests,
+  issues,
+  projects,
+  pullRequests,
+  repositories,
+} from '../db/schema.js';
+import type { GitHubAppClient } from '../github/client.js';
+import { ApiError } from '../lib/errors.js';
+import {
+  linkPullRequestByUrlRequestSchema,
+  prStateSchema,
+  type IssueStatus,
+  type OnPrMerged,
+  type PrState,
+} from '../../shared/contracts.js';
+
+export interface LinkPullRequestByUrlInput {
+  url: string;
+  repositoryId?: number;
+}
+
+export interface LinkPullRequestInput {
+  repositoryId: number;
+  number?: number | null;
+  title?: string | null;
+  url: string;
+  state: PrState;
+  branch?: string | null;
+  authorLogin?: string | null;
+}
+
+export interface UpsertGithubPullRequestInput {
+  repositoryId: number;
+  number: number;
+  title?: string | null;
+  url: string;
+  state: PrState;
+  branch?: string | null;
+  authorLogin?: string | null;
+}
+
+export type PullRequest = typeof pullRequests.$inferSelect;
+
+export interface PullRequestsServiceDeps {
+  githubClient?: Pick<GitHubAppClient, 'getPullRequest'>;
+}
+
+export interface PullRequestsService {
+  linkPullRequestByUrl(
+    issueKey: string,
+    input: LinkPullRequestByUrlInput,
+  ): Promise<PullRequest>;
+  linkPullRequest(issueKey: string, pr: LinkPullRequestInput): Promise<PullRequest>;
+  upsertGithubPullRequest(pr: UpsertGithubPullRequestInput): Promise<PullRequest>;
+  applyPullRequestMerged(pullRequestId: number): Promise<void>;
+}
+
+type IssueRow = typeof issues.$inferSelect;
+type PullRequestRow = typeof pullRequests.$inferSelect;
+
+/** Minimal executor surface shared by the Db and a transaction handle. */
+type Executor = Pick<Db, 'select' | 'insert' | 'update' | 'delete'>;
+
+const positiveInt = (label: string) =>
+  z.number().int(`${label} must be an integer`).positive(`${label} must be positive`);
+
+const linkPullRequestSchema = z.object({
+  repositoryId: positiveInt('Repository id'),
+  number: positiveInt('Pull request number').nullable().optional(),
+  title: z.string().nullable().optional(),
+  url: z.string().trim().min(1, 'URL is required'),
+  state: prStateSchema,
+  branch: z.string().nullable().optional(),
+  authorLogin: z.string().nullable().optional(),
+});
+
+const upsertGithubPullRequestSchema = linkPullRequestSchema.extend({
+  number: positiveInt('Pull request number'),
+});
+
+function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
+  return errorObj.issues[0]?.message ?? 'Invalid request';
+}
+
+function normalizeKey(key: string): string {
+  return key.trim().toUpperCase();
+}
+
+export function parseGithubPullRequestUrl(
+  rawUrl: string,
+): { owner: string; repo: string; number: number } | null {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  const host = url.hostname.toLowerCase();
+  if (host !== 'github.com' && host !== 'www.github.com') return null;
+  const match = /^\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:\/|$)/.exec(url.pathname);
+  if (!match) return null;
+  return { owner: match[1], repo: match[2], number: Number(match[3]) };
+}
+
+function parseGithubOwnerRepo(rawUrl: string): { owner: string; repo: string } | null {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  const host = url.hostname.toLowerCase();
+  if (host !== 'github.com' && host !== 'www.github.com') return null;
+  const match = /^\/([^/]+)\/([^/]+)(?:\/|$)/.exec(url.pathname);
+  if (!match) return null;
+  return { owner: match[1], repo: match[2] };
+}
+
+/**
+ * Pure merge-rule core: the status an issue should move to when a linked PR
+ * merges, or null when the issue must be left untouched (already terminal,
+ * or the project's `on_pr_merged` setting is `none`).
+ */
+export function targetStatusOnPrMerged(
+  status: IssueStatus,
+  setting: OnPrMerged,
+): IssueStatus | null {
+  if (status === 'done' || status === 'cancelled') return null;
+  if (setting === 'none') return null;
+  return setting === 'done' ? 'done' : 'review';
+}
+
+async function findIssueByKey(executor: Executor, rawKey: string): Promise<IssueRow> {
+  const key = normalizeKey(rawKey);
+  const [row] = key
+    ? await executor.select().from(issues).where(eq(issues.key, key)).limit(1)
+    : [];
+  if (!row) throw new ApiError(404, `Issue ${normalizeKey(rawKey) || rawKey} not found`);
+  return row;
+}
+
+async function assertRepositoryExists(executor: Executor, id: number): Promise<void> {
+  const [row] = await executor
+    .select({ id: repositories.id })
+    .from(repositories)
+    .where(eq(repositories.id, id))
+    .limit(1);
+  if (!row) throw new ApiError(422, `Unknown repository id(s): ${id}`);
+}
+
+async function resolveRepository(
+  executor: Executor,
+  url: string,
+  explicitRepositoryId: number | undefined,
+): Promise<{ id: number; githubFullName: string | null }> {
+  if (explicitRepositoryId !== undefined) {
+    const [row] = await executor
+      .select({ id: repositories.id, githubFullName: repositories.githubFullName })
+      .from(repositories)
+      .where(eq(repositories.id, explicitRepositoryId))
+      .limit(1);
+    if (!row) throw new ApiError(422, `Unknown repository id(s): ${explicitRepositoryId}`);
+    return row;
+  }
+  const ownerRepo = parseGithubPullRequestUrl(url) ?? parseGithubOwnerRepo(url);
+  if (ownerRepo) {
+    const fullName = `${ownerRepo.owner}/${ownerRepo.repo}`;
+    const [row] = await executor
+      .select({ id: repositories.id, githubFullName: repositories.githubFullName })
+      .from(repositories)
+      .where(sql`lower(${repositories.githubFullName}) = ${fullName.toLowerCase()}`)
+      .limit(1);
+    if (row) return row;
+    throw new ApiError(
+      422,
+      `Repository ${fullName} is not registered — register the repository first or pass repositoryId`,
+    );
+  }
+  throw new ApiError(
+    422,
+    `Cannot resolve a repository for this URL — register the repository first or pass repositoryId`,
+  );
+}
+
+type PullRequestValues = typeof pullRequests.$inferInsert;
+
+/**
+ * Inserts the PR row, or returns the existing row for
+ * `(repository_id, number)` without overwriting it — a manual re-link must
+ * never clobber fields a webhook sync already filled in. Rows without a
+ * number have no natural key, so every call inserts a new row.
+ */
+async function insertPrForLink(executor: Executor, values: PullRequestValues): Promise<PullRequestRow> {
+  if (values.number === null || values.number === undefined) {
+    const [inserted] = await executor.insert(pullRequests).values(values).returning();
+    return inserted;
+  }
+  const [inserted] = await executor
+    .insert(pullRequests)
+    .values(values)
+    .onConflictDoNothing({
+      target: [pullRequests.repositoryId, pullRequests.number],
+      where: sql`${pullRequests.number} IS NOT NULL`,
+    })
+    .returning();
+  if (inserted) return inserted;
+  const [existing] = await executor
+    .select()
+    .from(pullRequests)
+    .where(
+      and(
+        eq(pullRequests.repositoryId, values.repositoryId),
+        eq(pullRequests.number, values.number),
+      ),
+    )
+    .limit(1);
+  return existing;
+}
+
+async function linkIssueToPr(
+  executor: Executor,
+  issueId: number,
+  pr: PullRequestRow,
+): Promise<void> {
+  const [link] = await executor
+    .insert(issuePullRequests)
+    .values({ issueId, pullRequestId: pr.id })
+    .onConflictDoNothing()
+    .returning();
+  if (link) {
+    await executor.insert(activities).values({
+      issueId,
+      kind: 'pr_linked',
+      payload: { pullRequestId: pr.id, url: pr.url },
+    });
+  }
+}
+
+export function createPullRequestsService(
+  db: Db,
+  deps?: PullRequestsServiceDeps,
+): PullRequestsService {
+  // Enrichment is best-effort: a fetch/upsert failure leaves the manual row
+  // untouched and never fails the link. A fetched `merged` state is stored
+  // as-is; applying the merge rule is the webhook's job, so manual linking
+  // must not call applyPullRequestMerged here.
+  async function enrichFromGithub(
+    pr: PullRequestRow,
+    githubFullName: string | null,
+    number: number | null,
+  ): Promise<PullRequestRow> {
+    const githubClient = deps?.githubClient;
+    if (!githubClient || !githubFullName || number === null) return pr;
+    try {
+      const fetched = await githubClient.getPullRequest(githubFullName, number);
+      return await upsertGithubPullRequest({
+        repositoryId: pr.repositoryId,
+        number,
+        title: fetched.title,
+        url: pr.url,
+        state: fetched.state,
+        branch: fetched.branch,
+        authorLogin: fetched.authorLogin,
+      });
+    } catch {
+      return pr;
+    }
+  }
+
+  async function linkPullRequestByUrl(
+    issueKey: string,
+    input: LinkPullRequestByUrlInput,
+  ): Promise<PullRequest> {
+    const parsed = linkPullRequestByUrlRequestSchema.safeParse(input);
+    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
+    const { url, repositoryId } = parsed.data;
+    try {
+      new URL(url);
+    } catch {
+      throw new ApiError(400, `Invalid URL: ${url}`);
+    }
+    const github = parseGithubPullRequestUrl(url);
+
+    const { pr, githubFullName } = await db.transaction(async (tx) => {
+      const issue = await findIssueByKey(tx, issueKey);
+      const resolved = await resolveRepository(tx, url, repositoryId);
+      const pr = await insertPrForLink(tx, {
+        repositoryId: resolved.id,
+        number: github?.number ?? null,
+        title: null,
+        url,
+        state: 'open',
+        branch: null,
+        authorLogin: null,
+      });
+      await linkIssueToPr(tx, issue.id, pr);
+      return { pr, githubFullName: resolved.githubFullName };
+    });
+
+    return enrichFromGithub(pr, githubFullName, github?.number ?? null);
+  }
+
+  async function linkPullRequest(
+    issueKey: string,
+    prInput: LinkPullRequestInput,
+  ): Promise<PullRequest> {
+    const parsed = linkPullRequestSchema.safeParse(prInput);
+    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
+    const data = parsed.data;
+
+    return db.transaction(async (tx) => {
+      const issue = await findIssueByKey(tx, issueKey);
+      await assertRepositoryExists(tx, data.repositoryId);
+      const pr = await insertPrForLink(tx, {
+        repositoryId: data.repositoryId,
+        number: data.number ?? null,
+        title: data.title ?? null,
+        url: data.url,
+        state: data.state,
+        branch: data.branch ?? null,
+        authorLogin: data.authorLogin ?? null,
+      });
+      await linkIssueToPr(tx, issue.id, pr);
+      return pr;
+    });
+  }
+
+  async function upsertGithubPullRequest(
+    prInput: UpsertGithubPullRequestInput,
+  ): Promise<PullRequest> {
+    const parsed = upsertGithubPullRequestSchema.safeParse(prInput);
+    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
+    const data = parsed.data;
+
+    return db.transaction(async (tx) => {
+      await assertRepositoryExists(tx, data.repositoryId);
+      const [row] = await tx
+        .insert(pullRequests)
+        .values({
+          repositoryId: data.repositoryId,
+          number: data.number,
+          title: data.title ?? null,
+          url: data.url,
+          state: data.state,
+          branch: data.branch ?? null,
+          authorLogin: data.authorLogin ?? null,
+        })
+        .onConflictDoUpdate({
+          target: [pullRequests.repositoryId, pullRequests.number],
+          // `targetWhere` is the arbiter-index inference predicate; the
+          // deprecated `where` lands after SET as the update condition and
+          // Postgres then cannot infer the partial unique index (42P10).
+          targetWhere: sql`${pullRequests.number} IS NOT NULL`,
+          set: {
+            title: data.title ?? null,
+            url: data.url,
+            state: data.state,
+            branch: data.branch ?? null,
+            authorLogin: data.authorLogin ?? null,
+          },
+        })
+        .returning();
+      return row;
+    });
+  }
+
+  async function applyPullRequestMerged(pullRequestId: number): Promise<void> {
+    await db.transaction(async (tx) => {
+      const [pr] = await tx
+        .select()
+        .from(pullRequests)
+        .where(eq(pullRequests.id, pullRequestId))
+        .limit(1);
+      if (!pr) throw new ApiError(404, `Pull request ${pullRequestId} not found`);
+
+      const linked = await tx
+        .select({ issue: issues, onPrMerged: projects.onPrMerged })
+        .from(issuePullRequests)
+        .innerJoin(issues, eq(issuePullRequests.issueId, issues.id))
+        .innerJoin(projects, eq(projects.id, issues.projectId))
+        .where(eq(issuePullRequests.pullRequestId, pullRequestId))
+        .orderBy(asc(issues.id));
+
+      for (const { issue, onPrMerged } of linked) {
+        // Idempotent per (issue, pullRequestId): a prior application (e.g.
+        // a redelivered webhook after a crash between upsert and apply)
+        // already recorded `pr_merged` for this PR — skip it.
+        const [alreadyApplied] = await tx
+          .select({ id: activities.id })
+          .from(activities)
+          .where(
+            and(
+              eq(activities.issueId, issue.id),
+              eq(activities.kind, 'pr_merged'),
+              sql`${activities.payload}->>'pullRequestId' = ${String(pr.id)}`,
+            ),
+          )
+          .limit(1);
+        if (alreadyApplied) continue;
+        const target = targetStatusOnPrMerged(issue.status, onPrMerged);
+        if (target === null) continue;
+        if (issue.status !== target) {
+          await tx.update(issues).set({ status: target }).where(eq(issues.id, issue.id));
+        }
+        await tx.insert(activities).values({
+          issueId: issue.id,
+          kind: 'pr_merged',
+          payload: { pullRequestId: pr.id, url: pr.url },
+        });
+      }
+    });
+  }
+
+  return { linkPullRequestByUrl, linkPullRequest, upsertGithubPullRequest, applyPullRequestMerged };
+}

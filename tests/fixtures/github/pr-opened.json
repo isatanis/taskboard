@@ -1,0 +1,22 @@
+{
+  "action": "opened",
+  "repository": {
+    "id": 424242,
+    "full_name": "acme/api",
+    "html_url": "https://github.com/acme/api"
+  },
+  "pull_request": {
+    "number": 42,
+    "title": "Fix auth (IS-15)",
+    "body": "Fixes IS-15 by tightening the session check.",
+    "html_url": "https://github.com/acme/api/pull/42",
+    "state": "open",
+    "merged": false,
+    "head": {
+      "ref": "IS-15-fix-auth"
+    },
+    "user": {
+      "login": "dev"
+    }
+  }
+}

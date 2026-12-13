@@ -1,0 +1,218 @@
+import { sql } from 'drizzle-orm';
+import {
+  integer,
+  jsonb,
+  pgEnum,
+  pgTable,
+  primaryKey,
+  text,
+  timestamp,
+  unique,
+  uniqueIndex,
+} from 'drizzle-orm/pg-core';
+
+export const issueStatusEnum = pgEnum('issue_status', [
+  'backlog',
+  'todo',
+  'in_progress',
+  'review',
+  'done',
+  'cancelled',
+]);
+
+export const priorityEnum = pgEnum('priority', [
+  'urgent',
+  'high',
+  'medium',
+  'low',
+  'none',
+]);
+
+export const assigneeKindEnum = pgEnum('assignee_kind', [
+  'unassigned',
+  'user',
+  'agent',
+]);
+
+export const onPrMergedEnum = pgEnum('on_pr_merged', [
+  'none',
+  'review',
+  'done',
+]);
+
+export const prStateEnum = pgEnum('pr_state', ['open', 'merged', 'closed']);
+
+export const authorKindEnum = pgEnum('author_kind', [
+  'user',
+  'agent',
+  'github',
+]);
+
+export const activityKindEnum = pgEnum('activity_kind', [
+  'created',
+  'status_changed',
+  'repo_linked',
+  'pr_linked',
+  'pr_merged',
+]);
+
+const timestamps = {
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true })
+    .defaultNow()
+    .notNull()
+    .$onUpdateFn(() => new Date()),
+};
+
+export const users = pgTable('users', {
+  id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+  email: text('email').notNull().unique(),
+  passwordHash: text('password_hash').notNull(),
+  ...timestamps,
+});
+
+export const sessions = pgTable('sessions', {
+  id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+  userId: integer('user_id')
+    .notNull()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  tokenHash: text('token_hash').notNull().unique(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  lastUsedAt: timestamp('last_used_at', { withTimezone: true }).defaultNow().notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+});
+
+export const apiTokens = pgTable('api_tokens', {
+  id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+  name: text('name').notNull(),
+  tokenHash: text('token_hash').notNull().unique(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
+  revokedAt: timestamp('revoked_at', { withTimezone: true }),
+});
+
+export const projects = pgTable('projects', {
+  id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+  name: text('name').notNull(),
+  slug: text('slug').notNull().unique(),
+  descriptionMd: text('description_md').notNull().default(''),
+  keyPrefix: text('key_prefix').notNull().unique(),
+  issueCounter: integer('issue_counter').notNull().default(0),
+  onPrMerged: onPrMergedEnum('on_pr_merged').notNull().default('review'),
+  ...timestamps,
+});
+
+export const repositories = pgTable('repositories', {
+  id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+  name: text('name').notNull(),
+  slug: text('slug').notNull().unique(),
+  gitUrl: text('git_url'),
+  folderHint: text('folder_hint'),
+  defaultBranch: text('default_branch').notNull().default('main'),
+  descriptionMd: text('description_md').notNull().default(''),
+  githubRepoId: integer('github_repo_id').unique(),
+  githubFullName: text('github_full_name'),
+  githubInstallationId: integer('github_installation_id'),
+  ...timestamps,
+});
+
+export const projectRepositories = pgTable(
+  'project_repositories',
+  {
+    projectId: integer('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    repositoryId: integer('repository_id')
+      .notNull()
+      .references(() => repositories.id, { onDelete: 'cascade' }),
+  },
+  (table) => [primaryKey({ columns: [table.projectId, table.repositoryId] })],
+);
+
+export const issues = pgTable(
+  'issues',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    projectId: integer('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    key: text('key').notNull(),
+    title: text('title').notNull(),
+    descriptionMd: text('description_md').notNull().default(''),
+    acceptanceCriteriaMd: text('acceptance_criteria_md'),
+    status: issueStatusEnum('status').notNull().default('backlog'),
+    priority: priorityEnum('priority').notNull().default('none'),
+    labels: text('labels').array().notNull().default(sql`'{}'::text[]`),
+    assigneeKind: assigneeKindEnum('assignee_kind').notNull().default('unassigned'),
+    ...timestamps,
+  },
+  (table) => [unique('issues_project_id_key_unique').on(table.projectId, table.key)],
+);
+
+export const issueRepositories = pgTable(
+  'issue_repositories',
+  {
+    issueId: integer('issue_id')
+      .notNull()
+      .references(() => issues.id, { onDelete: 'cascade' }),
+    repositoryId: integer('repository_id')
+      .notNull()
+      .references(() => repositories.id, { onDelete: 'cascade' }),
+  },
+  (table) => [primaryKey({ columns: [table.issueId, table.repositoryId] })],
+);
+
+export const pullRequests = pgTable(
+  'pull_requests',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    repositoryId: integer('repository_id')
+      .notNull()
+      .references(() => repositories.id, { onDelete: 'cascade' }),
+    number: integer('number'),
+    title: text('title'),
+    url: text('url').notNull(),
+    state: prStateEnum('state').notNull().default('open'),
+    branch: text('branch'),
+    authorLogin: text('author_login'),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex('pull_requests_repository_number_unique')
+      .on(table.repositoryId, table.number)
+      .where(sql`${table.number} IS NOT NULL`),
+  ],
+);
+
+export const issuePullRequests = pgTable(
+  'issue_pull_requests',
+  {
+    issueId: integer('issue_id')
+      .notNull()
+      .references(() => issues.id, { onDelete: 'cascade' }),
+    pullRequestId: integer('pull_request_id')
+      .notNull()
+      .references(() => pullRequests.id, { onDelete: 'cascade' }),
+  },
+  (table) => [primaryKey({ columns: [table.issueId, table.pullRequestId] })],
+);
+
+export const comments = pgTable('comments', {
+  id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+  issueId: integer('issue_id')
+    .notNull()
+    .references(() => issues.id, { onDelete: 'cascade' }),
+  authorKind: authorKindEnum('author_kind').notNull(),
+  bodyMd: text('body_md').notNull(),
+  ...timestamps,
+});
+
+export const activities = pgTable('activities', {
+  id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+  issueId: integer('issue_id')
+    .notNull()
+    .references(() => issues.id, { onDelete: 'cascade' }),
+  kind: activityKindEnum('kind').notNull(),
+  payload: jsonb('payload').notNull().default(sql`'{}'::jsonb`),
+  ...timestamps,
+});
