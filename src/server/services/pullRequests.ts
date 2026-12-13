@@ -387,6 +387,21 @@ export function createPullRequestsService(
         .orderBy(asc(issues.id));
 
       for (const { issue, onPrMerged } of linked) {
+        // Idempotent per (issue, pullRequestId): a prior application (e.g.
+        // a redelivered webhook after a crash between upsert and apply)
+        // already recorded `pr_merged` for this PR — skip it.
+        const [alreadyApplied] = await tx
+          .select({ id: activities.id })
+          .from(activities)
+          .where(
+            and(
+              eq(activities.issueId, issue.id),
+              eq(activities.kind, 'pr_merged'),
+              sql`${activities.payload}->>'pullRequestId' = ${String(pr.id)}`,
+            ),
+          )
+          .limit(1);
+        if (alreadyApplied) continue;
         const target = targetStatusOnPrMerged(issue.status, onPrMerged);
         if (target === null) continue;
         if (issue.status !== target) {

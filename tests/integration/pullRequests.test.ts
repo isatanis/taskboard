@@ -483,6 +483,32 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
     await expect(prs.applyPullRequestMerged(999999)).rejects.toMatchObject({ status: 404 });
   });
 
+  it('applyPullRequestMerged called twice is idempotent: exactly one pr_merged per issue', async () => {
+    const session = await setupSession();
+    const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
+    const issuesService = createIssuesService(testDb);
+    const prs = createPullRequestsService(testDb);
+    const issue = await createIssueOk(session, { projectId: (await createProjectOk(session)).id, title: 'Idem' });
+    await issuesService.updateIssue(issue.id, { status: 'in_progress' });
+
+    const pr = await prs.linkPullRequest(issue.key, {
+      repositoryId: repo.id,
+      number: 777,
+      title: 'Idem PR',
+      url: 'https://github.com/acme/api/pull/777',
+      state: 'merged',
+    });
+
+    await prs.applyPullRequestMerged(pr.id);
+    await prs.applyPullRequestMerged(pr.id);
+
+    const [row] = await testDb.select().from(issues).where(eq(issues.id, issue.id));
+    expect(row.status).toBe('review');
+    const merged = await prMergedRows(issue.id);
+    expect(merged).toHaveLength(1);
+    expect(merged[0].payload).toEqual({ pullRequestId: pr.id, url: pr.url });
+  });
+
   it('completeIssue with a GitHub URL links first, then writes the summary comment exactly once', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);

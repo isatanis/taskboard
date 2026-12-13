@@ -1,7 +1,7 @@
-import { and, eq } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import { Hono } from 'hono';
 import type { AuthEnv } from '../auth/middleware.js';
-import { issues, pullRequests, repositories } from '../db/schema.js';
+import { issues, repositories } from '../db/schema.js';
 import { verifyGithubSignature } from '../github/client.js';
 import { extractIssueKeys, parseIssueKeyFromBranch } from '../lib/prLink.js';
 import { createProjectsService } from '../services/projects.js';
@@ -141,18 +141,6 @@ export function createWebhookRoutes(
           : 'closed'
         : 'open';
 
-    const [previous] = await db
-      .select({ state: pullRequests.state })
-      .from(pullRequests)
-      .where(
-        and(
-          eq(pullRequests.repositoryId, repository.id),
-          eq(pullRequests.number, number),
-        ),
-      )
-      .limit(1);
-    const prevState = previous?.state ?? null;
-
     const prefixes = (await createProjectsService(db).listProjects()).map(
       (project) => project.keyPrefix,
     );
@@ -189,10 +177,11 @@ export function createWebhookRoutes(
       await prService.linkPullRequest(key, prInput);
     }
 
-    // `applyPullRequestMerged` appends a `pr_merged` activity on every call
-    // (it is not self-idempotent), so it may run only on the transition
-    // into `merged` — duplicate deliveries must not re-apply the rule.
-    if (prevState !== 'merged' && state === 'merged') {
+    // Apply on EVERY merged delivery: `applyPullRequestMerged` is
+    // idempotent per (issue, pullRequestId), so a redelivery after a crash
+    // between the upsert above and applying the rule still recovers —
+    // gating on the previous state would lose the merge rule forever.
+    if (state === 'merged') {
       await prService.applyPullRequestMerged(pr.id);
     }
 
