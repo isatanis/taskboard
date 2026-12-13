@@ -19,11 +19,19 @@ interface RecordedCall {
   authorization: string | null;
 }
 
-function jsonResponse(body: unknown, status = 200): Response {
+function jsonResponse(
+  body: unknown,
+  status = 200,
+  extraHeaders: Record<string, string> = {},
+): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { 'content-type': 'application/json; charset=utf-8' },
+    headers: { 'content-type': 'application/json; charset=utf-8', ...extraHeaders },
   });
+}
+
+function pathOf(url: string): string {
+  return url.split('?')[0] ?? url;
 }
 
 function makeMockFetch() {
@@ -43,7 +51,7 @@ function makeMockFetch() {
         expires_at: new Date(Date.now() + 3_600_000).toISOString(),
       });
     }
-    if (url.endsWith('/installation/repositories')) {
+    if (pathOf(url).endsWith('/installation/repositories')) {
       return jsonResponse({
         total_count: 2,
         repositories: [
@@ -64,7 +72,7 @@ function makeMockFetch() {
         ],
       });
     }
-    if (url.endsWith('/app/installations')) {
+    if (pathOf(url).endsWith('/app/installations')) {
       return jsonResponse([{ id: 42 }, { id: 7 }]);
     }
     if (url.endsWith('/repos/octo/hello/installation')) {
@@ -111,7 +119,7 @@ describe('GitHubAppClient.listInstallationRepositories', () => {
         description: null,
       },
     ]);
-    const repoCall = calls.find((c) => c.url.endsWith('/installation/repositories'));
+    const repoCall = calls.find((c) => pathOf(c.url).endsWith('/installation/repositories'));
     expect(repoCall?.authorization).toBe('Bearer installation-token-42');
   });
 
@@ -132,6 +140,81 @@ describe('GitHubAppClient.listInstallationRepositories', () => {
 
     await expect(client.listInstallationRepositories(42)).resolves.toHaveLength(2);
     expect(tokenCallCount()).toBe(1);
+  });
+
+  it('merges repositories across 2 pages in order (total_count)', async () => {
+    const calls: RecordedCall[] = [];
+    const fetchFn = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const authorization = new Headers(init?.headers).get('authorization');
+      calls.push({ url, method, authorization });
+      if (method === 'POST' && url.endsWith('/app/installations/42/access_tokens')) {
+        return jsonResponse({
+          token: 'installation-token-42',
+          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        });
+      }
+      if (pathOf(url).endsWith('/installation/repositories')) {
+        const page = new URL(url).searchParams.get('page') ?? '1';
+        if (page === '2') {
+          return jsonResponse({
+            total_count: 3,
+            repositories: [
+              {
+                id: 103,
+                full_name: 'octo/third',
+                html_url: 'https://github.com/octo/third',
+                default_branch: 'main',
+                description: 'Third repo',
+              },
+            ],
+          });
+        }
+        return jsonResponse({
+          total_count: 3,
+          repositories: [
+            {
+              id: 101,
+              full_name: 'octo/hello',
+              html_url: 'https://github.com/octo/hello',
+              default_branch: 'main',
+              description: 'Hello repo',
+            },
+            {
+              id: 102,
+              full_name: 'octo/world',
+              html_url: 'https://github.com/octo/world',
+              default_branch: 'develop',
+              description: null,
+            },
+          ],
+        });
+      }
+      return jsonResponse({ message: 'Not Found' }, 404);
+    });
+    const client = createGitHubAppClient(config, fetchFn);
+
+    const repos = await client.listInstallationRepositories(42);
+
+    expect(repos.map((r) => r.githubRepoId)).toEqual([101, 102, 103]);
+    expect(repos[2]).toEqual({
+      githubRepoId: 103,
+      fullName: 'octo/third',
+      htmlUrl: 'https://github.com/octo/third',
+      defaultBranch: 'main',
+      description: 'Third repo',
+    });
+    const repoCalls = calls.filter((c) =>
+      pathOf(c.url).endsWith('/installation/repositories'),
+    );
+    expect(repoCalls).toHaveLength(2);
+    expect(repoCalls[0]?.url).toContain('per_page=100');
+    expect(repoCalls[0]?.url).toContain('page=1');
+    expect(repoCalls[1]?.url).toContain('page=2');
+    expect(repoCalls.every((c) => c.authorization === 'Bearer installation-token-42')).toBe(
+      true,
+    );
   });
 });
 
@@ -179,9 +262,71 @@ describe('GitHubAppClient.connectionStatus', () => {
       configured: true,
       installationIds: [42, 7],
     });
-    const appCall = calls.find((c) => c.url.endsWith('/app/installations'));
+    const appCall = calls.find((c) => pathOf(c.url).endsWith('/app/installations'));
     // App JWT is a three-part JWT sent as Bearer.
     expect(appCall?.authorization).toMatch(/^Bearer eyJ[^.]+\.[^.]+\./);
+  });
+
+  it('merges installations across 2 pages in order (Link header)', async () => {
+    const calls: RecordedCall[] = [];
+    const nextUrl =
+      'https://api.github.com/app/installations?per_page=100&page=2';
+    const fetchFn = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const authorization = new Headers(init?.headers).get('authorization');
+      calls.push({ url, method, authorization });
+      if (pathOf(url).endsWith('/app/installations')) {
+        if (url === nextUrl || new URL(url).searchParams.get('page') === '2') {
+          return jsonResponse([{ id: 99 }]);
+        }
+        return jsonResponse([{ id: 42 }, { id: 7 }], 200, {
+          link: `<${nextUrl}>; rel="next", <${nextUrl}>; rel="last"`,
+        });
+      }
+      return jsonResponse({ message: 'Not Found' }, 404);
+    });
+    const client = createGitHubAppClient(config, fetchFn);
+
+    await expect(client.connectionStatus()).resolves.toEqual({
+      configured: true,
+      installationIds: [42, 7, 99],
+    });
+    const appCalls = calls.filter((c) => pathOf(c.url).endsWith('/app/installations'));
+    expect(appCalls).toHaveLength(2);
+    expect(appCalls[1]?.url).toBe(nextUrl);
+  });
+
+  it('merges installations across a full first page (per_page=100, no Link)', async () => {
+    const calls: RecordedCall[] = [];
+    const fetchFn = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const authorization = new Headers(init?.headers).get('authorization');
+      calls.push({ url, method, authorization });
+      if (pathOf(url).endsWith('/app/installations')) {
+        const page = new URL(url).searchParams.get('page') ?? '1';
+        if (page === '2') {
+          return jsonResponse([{ id: 101 }]);
+        }
+        return jsonResponse(
+          Array.from({ length: 100 }, (_, i) => ({ id: i + 1 })),
+        );
+      }
+      return jsonResponse({ message: 'Not Found' }, 404);
+    });
+    const client = createGitHubAppClient(config, fetchFn);
+
+    const status = await client.connectionStatus();
+
+    expect(status.configured).toBe(true);
+    expect(status.installationIds).toHaveLength(101);
+    expect(status.installationIds[0]).toBe(1);
+    expect(status.installationIds[99]).toBe(100);
+    expect(status.installationIds[100]).toBe(101);
+    const appCalls = calls.filter((c) => pathOf(c.url).endsWith('/app/installations'));
+    expect(appCalls).toHaveLength(2);
+    expect(appCalls[1]?.url).toContain('page=2');
   });
 });
 

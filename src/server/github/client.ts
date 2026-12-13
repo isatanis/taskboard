@@ -47,6 +47,15 @@ export function verifyGithubSignature(
 }
 
 const TOKEN_EXPIRY_SKEW_MS = 60_000;
+const PER_PAGE = 100;
+
+function nextLinkUrl(
+  headers: Record<string, string | undefined> | undefined,
+): string | null {
+  const link = headers?.link ?? headers?.Link;
+  if (!link) return null;
+  return link.match(/<([^>]+)>\s*;\s*rel="next"/)?.[1] ?? null;
+}
 
 export function createGitHubAppClient(
   github: GitHubAppConfig | null,
@@ -118,10 +127,69 @@ export function createGitHubAppClient(
   return {
     async listInstallationRepositories(installationId) {
       const token = await getInstallationToken(installationId);
-      const { data } = await octokit.request('GET /installation/repositories', {
-        headers: bearer(token),
-      });
-      return data.repositories.map((repo) => ({
+      const repositories: Array<{
+        id: number;
+        full_name: string;
+        html_url: string;
+        default_branch: string;
+        description: string | null;
+      }> = [];
+      let page = 1;
+      let nextUrl: string | null = null;
+      let totalCount: number | undefined;
+      let prevPageSignature: string | null = null;
+      const visited = new Set<string>();
+      while (true) {
+        if (nextUrl !== null) {
+          if (visited.has(nextUrl)) break;
+          visited.add(nextUrl);
+        }
+        const response = (
+          nextUrl !== null
+            ? await octokit.request(nextUrl, { headers: bearer(token) })
+            : await octokit.request('GET /installation/repositories', {
+                per_page: PER_PAGE,
+                page,
+                headers: bearer(token),
+              })
+        ) as unknown as {
+          data: {
+            total_count?: number;
+            repositories: typeof repositories;
+          };
+          headers: Record<string, string | undefined>;
+        };
+        const { data } = response;
+        if (data.repositories.length === 0) break;
+        const pageSignature = data.repositories.map((r) => r.id).join(',');
+        if (pageSignature === prevPageSignature) break;
+        prevPageSignature = pageSignature;
+        repositories.push(...data.repositories);
+        if (typeof data.total_count === 'number') {
+          totalCount = data.total_count;
+        }
+        const linkNext = nextLinkUrl(response.headers);
+        if (linkNext !== null) {
+          nextUrl = /^https?:\/\//i.test(linkNext) ? linkNext : null;
+          page += 1;
+          continue;
+        }
+        if (totalCount !== undefined && repositories.length < totalCount) {
+          nextUrl = null;
+          page += 1;
+          continue;
+        }
+        if (
+          data.repositories.length === PER_PAGE &&
+          (totalCount === undefined || repositories.length < totalCount)
+        ) {
+          nextUrl = null;
+          page += 1;
+          continue;
+        }
+        break;
+      }
+      return repositories.map((repo) => ({
         githubRepoId: Number(repo.id),
         fullName: repo.full_name,
         htmlUrl: repo.html_url,
@@ -174,12 +242,50 @@ export function createGitHubAppClient(
 
     async connectionStatus() {
       const token = await getAppToken();
-      const { data } = await octokit.request('GET /app/installations', {
-        headers: bearer(token),
-      });
+      const installationIds: number[] = [];
+      let page = 1;
+      let nextUrl: string | null = null;
+      let prevPageSignature: string | null = null;
+      const visited = new Set<string>();
+      while (true) {
+        if (nextUrl !== null) {
+          if (visited.has(nextUrl)) break;
+          visited.add(nextUrl);
+        }
+        const response = (
+          nextUrl !== null
+            ? await octokit.request(nextUrl, { headers: bearer(token) })
+            : await octokit.request('GET /app/installations', {
+                per_page: PER_PAGE,
+                page,
+                headers: bearer(token),
+              })
+        ) as unknown as {
+          data: Array<{ id: number }>;
+          headers: Record<string, string | undefined>;
+        };
+        const { data } = response;
+        if (data.length === 0) break;
+        const pageSignature = data.map((installation) => installation.id).join(',');
+        if (pageSignature === prevPageSignature) break;
+        prevPageSignature = pageSignature;
+        installationIds.push(...data.map((installation) => installation.id));
+        const linkNext = nextLinkUrl(response.headers);
+        if (linkNext !== null) {
+          nextUrl = /^https?:\/\//i.test(linkNext) ? linkNext : null;
+          page += 1;
+          continue;
+        }
+        if (data.length === PER_PAGE) {
+          nextUrl = null;
+          page += 1;
+          continue;
+        }
+        break;
+      }
       return {
         configured: true,
-        installationIds: data.map((installation) => installation.id),
+        installationIds,
       };
     },
   };
