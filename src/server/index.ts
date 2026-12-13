@@ -1,4 +1,5 @@
 import { serve } from '@hono/node-server';
+import { fileURLToPath } from 'node:url';
 import { createApp } from './app.js';
 import { createDb, runMigrations } from './db/client.js';
 import { parseEnv } from './env.js';
@@ -21,10 +22,16 @@ const githubClient = createGitHubAppClient(
     : null,
 );
 
+// `../../dist/web` resolves to the built SPA both from the built server
+// (`dist/server/index.js`) and from source under tsx (`src/server/index.ts`),
+// independent of the process working directory.
+const webRoot = fileURLToPath(new URL('../../dist/web', import.meta.url));
+
 const app = createApp({
   db,
   githubClient,
   githubWebhookSecret: env.GITHUB_WEBHOOK_SECRET,
+  webRoot,
 });
 
 serve({ fetch: app.fetch, port: env.PORT }, (info) => {

@@ -1,4 +1,5 @@
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/server';
+import { serveStatic } from '@hono/node-server/serve-static';
 import { Hono } from 'hono';
 import { secureHeaders } from 'hono/secure-headers';
 import {
@@ -22,6 +23,35 @@ export interface AppDeps {
   db: Db;
   githubClient?: GitHubAppClient;
   githubWebhookSecret?: string;
+  // Absolute path to the built SPA (`dist/web`). When set, the app serves
+  // static assets plus an index.html fallback for page routes. `index.ts`
+  // derives the default from `import.meta.url` (never `process.cwd()`), so
+  // the built server works from any working directory; tests inject a
+  // temporary web root. Omit it (unit tests) to disable static serving.
+  webRoot?: string;
+}
+
+function isNonPagePath(path: string): boolean {
+  return (
+    path === '/healthz' ||
+    path === '/mcp' ||
+    path.startsWith('/mcp/') ||
+    path === '/api' ||
+    path.startsWith('/api/') ||
+    path === '/webhooks' ||
+    path.startsWith('/webhooks/')
+  );
+}
+
+function hasTraversalSegment(path: string): boolean {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(path);
+  } catch {
+    return true;
+  }
+  if (decoded.includes('\\')) return true;
+  return decoded.split('/').some((segment) => segment === '..' || segment === '.');
 }
 
 export function createApp(deps: AppDeps): Hono<AuthEnv> {
@@ -71,6 +101,23 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
     await server.connect(transport);
     return transport.handleRequest(c.req.raw);
   });
+
+  if (deps.webRoot) {
+    const webRoot = deps.webRoot;
+    const staticMiddleware = serveStatic({ root: webRoot });
+    const indexMiddleware = serveStatic({ root: webRoot, path: 'index.html' });
+    app.use('*', async (c, next) => {
+      if (c.req.method !== 'GET' && c.req.method !== 'HEAD') return next();
+      if (isNonPagePath(c.req.path) || hasTraversalSegment(c.req.path)) return next();
+      const file = await staticMiddleware(c, async () => undefined);
+      if (file) return file;
+      const index = await indexMiddleware(c, async () => undefined);
+      if (index) return index;
+      return next();
+    });
+  }
+
+  app.notFound((c) => c.json({ error: 'Not found' }, 404));
 
   return app;
 }

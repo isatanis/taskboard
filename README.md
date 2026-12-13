@@ -62,3 +62,46 @@ Claude Code (`.mcp.json`):
 
 - **`work_on_issue` prompt:** invoke the `work_on_issue` prompt with an `issue_key` argument (for example `IS-1`). It loads the issue context and presents it as a ready-to-work message: the issue, its repositories (with folder hints), linked pull requests, recent comments, and the instruction block.
 - **`get_issue_context` tool:** call the `get_issue_context` tool with `{ "issue_key": "IS-1" }` to fetch the same context programmatically and include it in your workflow.
+
+## Deployment (Docker / Coolify)
+
+`docker-compose.yml` runs two services: `app` (the Hono server, which also
+serves the built SPA from `dist/web`) and `db` (`postgres:16-alpine`, data in
+the `pgdata` volume, no published port). The app waits for the database to be
+healthy, runs Drizzle migrations on boot, and listens on `PORT` (default
+`8787`). Migrations are read from `./migrations` relative to the working
+directory, so run the built server from the app root (`node
+dist/server/index.js`); the Dockerfile sets `WORKDIR /app` and copies
+`migrations/` there.
+
+### Environment
+
+Set these variables (see `.env.example` for the full list):
+
+- `SESSION_SECRET` — required; the server refuses to start without it.
+- `POSTGRES_PASSWORD` — required by Postgres; use a strong, unique value.
+- `POSTGRES_USER` / `POSTGRES_DB` — default to `taskboard`.
+- `PORT` — defaults to `8787`.
+- `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET` —
+  optional. The private key may be a PEM with newlines escaped as literal
+  `\n`. Leave all three empty to run without the GitHub integration.
+
+In Coolify, set these as environment variables on the application — do not
+commit a `.env` file. In Compose, `DATABASE_URL` is built automatically from
+the `POSTGRES_*` values and points at the `db` service.
+
+### Run locally
+
+```bash
+cp .env.example .env   # then fill in SESSION_SECRET and POSTGRES_PASSWORD
+docker compose up --build
+curl localhost:8787/healthz
+```
+
+Stop with `docker compose down`. Add `-v` only when you intend to delete the
+database volume as well.
+
+### Health check
+
+`GET /healthz` returns `200 {"status":"ok"}` and is what the image
+`HEALTHCHECK` polls.
