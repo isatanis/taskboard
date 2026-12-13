@@ -941,3 +941,258 @@ a {
     width: auto;
   }
 }
+
+.section-heading {
+  margin: 24px 0 12px;
+  font-size: 20px;
+  letter-spacing: -0.01em;
+}
+
+.entity-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.entity-card {
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface);
+}
+
+.entity-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.entity-title {
+  font-size: 17px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.entity-slug {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.entity-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.entity-description {
+  margin-top: 10px;
+}
+
+.entity-actions {
+  margin-top: 14px;
+}
+
+.entity-actions .secondary-button {
+  width: 100%;
+}
+
+.entity-edit-form {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+
+.key-prefix-chip,
+.mono-chip {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.key-prefix-chip {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 700;
+}
+
+.mono-input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: 0.08em;
+}
+
+.mono-input:disabled {
+  background: var(--surface-2);
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+.check-fieldset {
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.check-fieldset legend {
+  padding: 0 6px;
+  font-weight: 600;
+  font-size: 15px;
+}
+
+.check-fieldset legend + .state-message,
+.check-fieldset .inline-error {
+  margin-top: 8px;
+}
+
+.form-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.form-actions .primary-button,
+.form-actions .secondary-button {
+  width: 100%;
+}
+
+.hint-card {
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  font-size: 15px;
+}
+
+.hint-card p {
+  margin: 0;
+}
+
+.hint-card .hint-card-title {
+  margin-bottom: 6px;
+  font-weight: 700;
+}
+
+.hint-card code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.9em;
+  overflow-wrap: anywhere;
+}
+
+.github-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.picker-controls {
+  align-items: end;
+}
+
+.picker-list-action {
+  display: flex;
+}
+
+.picker-list-action .secondary-button {
+  width: 100%;
+}
+
+.picker-repo-check {
+  align-items: flex-start;
+  padding-top: 10px;
+  padding-bottom: 10px;
+}
+
+.picker-repo-check input {
+  margin-top: 2px;
+}
+
+.picker-repo-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.picker-repo-name {
+  overflow-wrap: anywhere;
+}
+
+.picker-repo-meta {
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.import-summary {
+  padding: 12px 16px;
+  border: 1px solid var(--status-done);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--status-done) 8%, var(--surface));
+  font-size: 15px;
+}
+
+.import-summary p {
+  margin: 0;
+  font-weight: 600;
+}
+
+.import-failed-list {
+  margin: 8px 0 0;
+  padding-left: 20px;
+}
+
+.import-failed-list li {
+  overflow-wrap: anywhere;
+}
+
+.folder-hint-line {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+
+.folder-hint-label {
+  font-weight: 700;
+  color: var(--accent-ink);
+}
+
+.folder-hint-line code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.95em;
+}
+
+.folder-hint-missing {
+  margin-top: 12px;
+  margin-bottom: 0;
+}
+
+.github-link-chip,
+.github-git-link {
+  min-height: 44px;
+  color: var(--accent-ink);
+}
+
+@media (min-width: 640px) {
+  .entity-actions .secondary-button,
+  .form-actions .primary-button,
+  .form-actions .secondary-button,
+  .picker-list-action .secondary-button {
+    width: auto;
+  }
+
+  .form-actions {
+    flex-direction: row;
+  }
+
+  .picker-controls {
+    grid-template-columns: 1fr auto;
+  }
+}

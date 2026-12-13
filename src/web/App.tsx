@@ -11,6 +11,8 @@ import { api } from './api/client.js';
 import IssueDetailPage from './pages/IssueDetailPage.js';
 import IssuesPage from './pages/IssuesPage.js';
 import LoginPage from './pages/LoginPage.js';
+import ProjectsPage from './pages/ProjectsPage.js';
+import RepositoriesPage from './pages/RepositoriesPage.js';
 import SetupPage from './pages/SetupPage.js';
 import type { MeResponse, SetupStateResponse } from '../shared/contracts.js';
 
@@ -214,8 +216,8 @@ export default function App() {
         <Route path="/issues" element={<IssuesPage />} />
         <Route path="/issues/:key" element={<IssueDetailPage />} />
         <Route path="/board" element={<PlaceholderPage title="Board" />} />
-        <Route path="/projects" element={<PlaceholderPage title="Projects" />} />
-        <Route path="/repositories" element={<PlaceholderPage title="Repositories" />} />
+        <Route path="/projects" element={<ProjectsPage />} />
+        <Route path="/repositories" element={<RepositoriesPage />} />
         <Route path="/settings" element={<PlaceholderPage title="Settings" />} />
       </Route>
       <Route path="*" element={<Navigate to="/issues" replace />} />
