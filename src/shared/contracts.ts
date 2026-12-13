@@ -171,3 +171,148 @@ export const repositoryResponseSchema = z.object({
 export type CreateRepositoryRequest = z.infer<typeof createRepositoryRequestSchema>;
 export type UpdateRepositoryRequest = z.infer<typeof updateRepositoryRequestSchema>;
 export type RepositoryResponse = z.infer<typeof repositoryResponseSchema>;
+
+// Issue schemas (Task 2.4). `addCommentRequestSchema.authorKind` is optional
+// at the REST layer (the UI posts as `user` by default); the service input
+// itself always carries an explicit author kind.
+
+export const issueStatusSchema = z.enum([
+  'backlog',
+  'todo',
+  'in_progress',
+  'review',
+  'done',
+  'cancelled',
+]);
+
+export const prioritySchema = z.enum(['urgent', 'high', 'medium', 'low', 'none']);
+
+export const assigneeKindSchema = z.enum(['unassigned', 'user', 'agent']);
+
+export const authorKindSchema = z.enum(['user', 'agent', 'github']);
+
+export const prStateSchema = z.enum(['open', 'merged', 'closed']);
+
+export const activityKindSchema = z.enum([
+  'created',
+  'status_changed',
+  'repo_linked',
+  'pr_linked',
+  'pr_merged',
+]);
+
+const positiveIntSchema = (label: string) =>
+  z.number().int(`${label} must be an integer`).positive(`${label} must be positive`);
+
+export const createIssueRequestSchema = z.object({
+  projectId: positiveIntSchema('Project id'),
+  title: z.string().trim().min(1, 'Title is required'),
+  descriptionMd: z.string().optional(),
+  acceptanceCriteriaMd: z.string().nullable().optional(),
+  priority: prioritySchema.optional(),
+  labels: z.array(z.string()).optional(),
+  assigneeKind: assigneeKindSchema.optional(),
+  repositoryIds: repositoryIdsSchema,
+});
+
+export const updateIssueRequestSchema = z.object({
+  title: z.string().trim().min(1, 'Title is required').optional(),
+  descriptionMd: z.string().optional(),
+  acceptanceCriteriaMd: z.string().nullable().optional(),
+  status: issueStatusSchema.optional(),
+  priority: prioritySchema.optional(),
+  labels: z.array(z.string()).optional(),
+  assigneeKind: assigneeKindSchema.optional(),
+});
+
+export const setIssueRepositoriesRequestSchema = z.object({
+  repositoryIds: z.array(positiveIntSchema('Repository id')),
+});
+
+export const addCommentRequestSchema = z.object({
+  authorKind: authorKindSchema.optional(),
+  bodyMd: z.string().trim().min(1, 'Comment body is required'),
+});
+
+export const completeIssueRequestSchema = z.object({
+  summary: z.string().trim().min(1, 'Summary is required'),
+  pullRequestUrls: z.array(z.string().trim().min(1)).optional(),
+});
+
+export const issueResponseSchema = z.object({
+  id: z.number(),
+  projectId: z.number(),
+  key: z.string(),
+  title: z.string(),
+  descriptionMd: z.string(),
+  acceptanceCriteriaMd: z.string().nullable(),
+  status: issueStatusSchema,
+  priority: prioritySchema,
+  labels: z.array(z.string()),
+  assigneeKind: assigneeKindSchema,
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const commentResponseSchema = z.object({
+  id: z.number(),
+  issueId: z.number(),
+  authorKind: authorKindSchema,
+  bodyMd: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const activityResponseSchema = z.object({
+  id: z.number(),
+  issueId: z.number(),
+  kind: activityKindSchema,
+  payload: z.record(z.string(), z.unknown()),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const pullRequestResponseSchema = z.object({
+  id: z.number(),
+  repositoryId: z.number(),
+  number: z.number().nullable(),
+  title: z.string().nullable(),
+  url: z.string(),
+  state: prStateSchema,
+  branch: z.string().nullable(),
+  authorLogin: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const timelineItemSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('comment'), comment: commentResponseSchema }),
+  z.object({ kind: z.literal('activity'), activity: activityResponseSchema }),
+]);
+
+export const issueListItemResponseSchema = issueResponseSchema.extend({
+  repositories: z.array(repositoryResponseSchema),
+  pullRequests: z.array(pullRequestResponseSchema),
+});
+
+export const issueDetailResponseSchema = issueListItemResponseSchema.extend({
+  timeline: z.array(timelineItemSchema),
+});
+
+export type IssueStatus = z.infer<typeof issueStatusSchema>;
+export type Priority = z.infer<typeof prioritySchema>;
+export type AssigneeKind = z.infer<typeof assigneeKindSchema>;
+export type AuthorKind = z.infer<typeof authorKindSchema>;
+export type PrState = z.infer<typeof prStateSchema>;
+export type CreateIssueRequest = z.infer<typeof createIssueRequestSchema>;
+export type UpdateIssueRequest = z.infer<typeof updateIssueRequestSchema>;
+export type SetIssueRepositoriesRequest = z.infer<typeof setIssueRepositoriesRequestSchema>;
+export type AddCommentRequest = z.infer<typeof addCommentRequestSchema>;
+export type CompleteIssueRequest = z.infer<typeof completeIssueRequestSchema>;
+export type IssueResponse = z.infer<typeof issueResponseSchema>;
+export type CommentResponse = z.infer<typeof commentResponseSchema>;
+export type ActivityResponse = z.infer<typeof activityResponseSchema>;
+export type PullRequestResponse = z.infer<typeof pullRequestResponseSchema>;
+export type TimelineItem = z.infer<typeof timelineItemSchema>;
+export type IssueListItemResponse = z.infer<typeof issueListItemResponseSchema>;
+export type IssueDetailResponse = z.infer<typeof issueDetailResponseSchema>;
