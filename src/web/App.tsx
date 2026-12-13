@@ -15,6 +15,7 @@ import IssuesPage from './pages/IssuesPage.js';
 import LoginPage from './pages/LoginPage.js';
 import ProjectsPage from './pages/ProjectsPage.js';
 import RepositoriesPage from './pages/RepositoriesPage.js';
+import SettingsPage from './pages/SettingsPage.js';
 import SetupPage from './pages/SetupPage.js';
 import type { MeResponse, SetupStateResponse } from '../shared/contracts.js';
 
@@ -35,14 +36,6 @@ const NAV_ITEMS: { to: string; label: string; mobileLabel?: string }[] = [
   { to: '/repositories', label: 'Repositories', mobileLabel: 'Repos' },
   { to: '/settings', label: 'Settings' },
 ];
-
-function PlaceholderPage({ title }: { title: string }) {
-  return (
-    <main className="page">
-      <h1>{title}</h1>
-    </main>
-  );
-}
 
 /** `/login` probes setup-state once so an unconfigured app lands on `/setup`. */
 function LoginRoute() {
@@ -222,7 +215,7 @@ export default function App() {
         <Route path="/board" element={<BoardPage />} />
         <Route path="/projects" element={<ProjectsPage />} />
         <Route path="/repositories" element={<RepositoriesPage />} />
-        <Route path="/settings" element={<PlaceholderPage title="Settings" />} />
+        <Route path="/settings" element={<SettingsPage />} />
       </Route>
       <Route path="*" element={<Navigate to="/issues" replace />} />
     </Routes>

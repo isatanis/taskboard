@@ -1363,3 +1363,153 @@ a {
     min-width: 160px;
   }
 }
+
+.settings-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  font-weight: 600;
+}
+
+.token-reveal {
+  margin-top: 20px;
+  padding: 16px;
+  border: 2px solid var(--accent);
+  border-radius: 16px;
+  background: var(--accent-soft);
+}
+
+.token-reveal-title {
+  margin: 0 0 8px;
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.token-warning {
+  margin: 0 0 14px;
+  font-size: 15px;
+}
+
+.token-warning code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.9em;
+  overflow-wrap: anywhere;
+}
+
+.token-reveal-value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow-wrap: anywhere;
+}
+
+.token-reveal-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.token-reveal-actions .primary-button,
+.token-reveal-actions .secondary-button {
+  width: 100%;
+}
+
+.copy-status {
+  margin: 12px 0 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.copy-status-error {
+  color: var(--accent-ink);
+}
+
+.token-list {
+  margin-top: 8px;
+}
+
+.token-row {
+  padding: 14px 0;
+  border-top: 1px solid var(--border);
+}
+
+.token-row--revoked {
+  opacity: 0.6;
+}
+
+.token-row-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.token-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.token-actions {
+  margin-top: 12px;
+}
+
+.token-actions .secondary-button {
+  width: 100%;
+}
+
+.revoke-arm-text {
+  margin: 0 0 8px;
+  font-weight: 600;
+  font-size: 15px;
+}
+
+.revoke-arm-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.revoke-arm-actions .primary-button,
+.revoke-arm-actions .secondary-button {
+  width: 100%;
+}
+
+.success-message {
+  margin: 0 0 16px;
+  padding: 12px;
+  border: 1px solid var(--status-done);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--status-done) 8%, var(--surface));
+  color: var(--status-done);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.github-status-line {
+  margin: 0 0 10px;
+}
+
+.github-connected {
+  border-color: var(--status-done);
+  color: var(--status-done);
+  font-weight: 700;
+}
+
+@media (min-width: 640px) {
+  .token-reveal-actions,
+  .revoke-arm-actions {
+    flex-direction: row;
+  }
+
+  .token-reveal-actions .primary-button,
+  .token-reveal-actions .secondary-button,
+  .revoke-arm-actions .primary-button,
+  .revoke-arm-actions .secondary-button,
+  .token-actions .secondary-button {
+    width: auto;
+  }
+}
