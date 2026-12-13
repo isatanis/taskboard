@@ -8,6 +8,8 @@ import {
   useNavigate,
 } from 'react-router-dom';
 import { api } from './api/client.js';
+import QuickCreate from './components/QuickCreate.js';
+import BoardPage from './pages/BoardPage.js';
 import IssueDetailPage from './pages/IssueDetailPage.js';
 import IssuesPage from './pages/IssuesPage.js';
 import LoginPage from './pages/LoginPage.js';
@@ -182,6 +184,8 @@ function Layout({ email, children }: { email: string; children: ReactNode }) {
 
       {children}
 
+      <QuickCreate />
+
       <nav className="bottombar" aria-label="Quick navigation">
         {NAV_ITEMS.map((item) => (
           <NavLink
@@ -215,7 +219,7 @@ export default function App() {
         <Route index element={<Navigate to="/issues" replace />} />
         <Route path="/issues" element={<IssuesPage />} />
         <Route path="/issues/:key" element={<IssueDetailPage />} />
-        <Route path="/board" element={<PlaceholderPage title="Board" />} />
+        <Route path="/board" element={<BoardPage />} />
         <Route path="/projects" element={<ProjectsPage />} />
         <Route path="/repositories" element={<RepositoriesPage />} />
         <Route path="/settings" element={<PlaceholderPage title="Settings" />} />
