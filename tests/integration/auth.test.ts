@@ -111,6 +111,16 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('auth routes', () => {
     expect((await testDb.select().from(users))).toHaveLength(1);
   });
 
+  it('concurrent setups with different emails create exactly one user ([201, 404])', async () => {
+    const results = await Promise.all([
+      postJson('/api/v1/auth/setup', { email: 'first@example.com', password: PASSWORD }),
+      postJson('/api/v1/auth/setup', { email: 'second@example.com', password: PASSWORD }),
+    ]);
+    const statuses = results.map((r) => r.status).sort((a, b) => a - b);
+    expect(statuses).toEqual([201, 404]);
+    expect(await testDb.select().from(users)).toHaveLength(1);
+  });
+
   it('setup with a password shorter than 12 chars returns 400 and creates no user', async () => {
     const res = await postJson('/api/v1/auth/setup', { email: EMAIL, password: 'short' });
     expect(res.status).toBe(400);

@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { hashPassword, verifyPassword } from '../auth/password.js';
@@ -68,21 +68,29 @@ export function createAuthEntryRoutes(
     const db = c.get('db');
     if (!db) return error(c, 500, 'Internal server error');
 
-    const existing = await db.select({ id: users.id }).from(users).limit(1);
-    if (existing.length > 0) return error(c, 404, 'Not found');
-
-    const passwordHash = await hashPassword(password);
-    let user: { id: number; email: string };
-    try {
-      [user] = await db
-        .insert(users)
-        .values({ email, passwordHash })
-        .returning({ id: users.id, email: users.email });
-    } catch (err) {
-      // Lost a setup race against the existence check above.
-      if (isUniqueViolation(err)) return error(c, 404, 'Not found');
-      throw err;
-    }
+    // Single-user invariant: a bare existence-check -> hash -> insert check
+    // is racy (two concurrent setups with different emails both pass the
+    // check). Serialize setups with a transaction-scoped advisory lock taken
+    // BEFORE the existence check, and insert inside the same transaction.
+    const created = await db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(727272)`);
+      const existing = await tx.select({ id: users.id }).from(users).limit(1);
+      if (existing.length > 0) return null;
+      const passwordHash = await hashPassword(password);
+      try {
+        const [user] = await tx
+          .insert(users)
+          .values({ email, passwordHash })
+          .returning({ id: users.id, email: users.email });
+        return user;
+      } catch (err) {
+        // Lost a setup race against the existence check above.
+        if (isUniqueViolation(err)) return null;
+        throw err;
+      }
+    });
+    if (!created) return error(c, 404, 'Not found');
+    const user = created;
 
     await issueSessionCookie(c, user.id);
     return c.json({ id: user.id, email: user.email }, 201);
