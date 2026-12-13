@@ -45,6 +45,31 @@ describe('api()', () => {
     expect(new Headers(init.headers).get('x-csrf-token')).toBeNull();
   });
 
+  it('GET/HEAD/OPTIONS strip a caller-supplied x-csrf-token', async () => {
+    fetchMock.mockImplementation(async () => jsonResponse(200, {}));
+    await api('/api/v1/auth/setup-state', { headers: { 'x-csrf-token': 'caller-supplied' } });
+    await api('/api/v1/auth/setup-state', {
+      method: 'HEAD',
+      headers: { 'X-CSRF-Token': 'caller-supplied' },
+    });
+    await api('/api/v1/auth/setup-state', {
+      method: 'OPTIONS',
+      headers: { 'x-csrf-token': 'caller-supplied' },
+    });
+    for (const [, init] of fetchMock.mock.calls as [string, RequestInit][]) {
+      expect(new Headers(init.headers).get('x-csrf-token')).toBeNull();
+    }
+  });
+
+  it('malformed percent-encoding in tb_csrf is treated as a missing token (no URIError)', async () => {
+    vi.stubGlobal('document', { cookie: 'tb_csrf=%E0%A4%A' });
+    fetchMock.mockResolvedValue(jsonResponse(201, { id: 1 }));
+    const result = await api('/api/v1/auth/setup', { method: 'POST' });
+    expect(result).toEqual({ id: 1 });
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(new Headers(init.headers).get('x-csrf-token')).toBeNull();
+  });
+
   it('401 JSON {error} rejects with ApiError status 401 and the server message', async () => {
     fetchMock.mockResolvedValue(jsonResponse(401, { error: 'Invalid email or password' }));
     const err = await api('/api/v1/auth/login', { method: 'POST' }).catch((e: unknown) => e);

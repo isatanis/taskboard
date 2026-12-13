@@ -60,6 +60,9 @@ a {
 }
 
 .wordmark {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
   color: var(--text);
   font-size: 18px;
   font-weight: 700;
@@ -133,11 +136,24 @@ a {
 }
 
 .bottombar .nav-link {
-  flex: 1;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  padding: 0 4px;
+  font-size: 12px;
+}
+
+.bottombar .nav-label {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .bottombar .quick-create {
-  margin-inline-start: auto;
+  flex: 0 0 44px;
+  padding: 0;
 }
 
 .nav-link {

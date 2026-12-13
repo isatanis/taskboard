@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Navigate,
   NavLink,
@@ -8,7 +8,7 @@ import {
   useNavigate,
   useParams,
 } from 'react-router-dom';
-import { api, ApiError } from './api/client.js';
+import { api } from './api/client.js';
 import type { MeResponse, SetupStateResponse } from '../shared/contracts.js';
 
 /**
@@ -21,11 +21,11 @@ function openQuickCreate(): void {
   window.dispatchEvent(new CustomEvent(QUICK_CREATE_EVENT));
 }
 
-const NAV_ITEMS = [
+const NAV_ITEMS: { to: string; label: string; mobileLabel?: string }[] = [
   { to: '/issues', label: 'Issues' },
   { to: '/board', label: 'Board' },
-  { to: '/projects', label: 'Projects' },
-  { to: '/repositories', label: 'Repositories' },
+  { to: '/projects', label: 'Projects', mobileLabel: 'Proj.' },
+  { to: '/repositories', label: 'Repositories', mobileLabel: 'Repos' },
   { to: '/settings', label: 'Settings' },
 ];
 
@@ -119,6 +119,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
 
 function Layout({ email, children }: { email: string; children: ReactNode }) {
   const navigate = useNavigate();
+  const loggingOut = useRef(false);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -132,11 +133,15 @@ function Layout({ email, children }: { email: string; children: ReactNode }) {
   }, []);
 
   async function logout() {
+    if (loggingOut.current) return;
+    loggingOut.current = true;
     try {
       await api('/api/v1/auth/logout', { method: 'POST' });
-    } catch (err) {
-      if (!(err instanceof ApiError)) throw err;
+    } catch {
+      // Swallow every failure (including network errors): the user still
+      // leaves the authenticated shell and lands on /login.
     } finally {
+      loggingOut.current = false;
       navigate('/login', { replace: true });
     }
   }
@@ -181,9 +186,10 @@ function Layout({ email, children }: { email: string; children: ReactNode }) {
           <NavLink
             key={item.to}
             to={item.to}
+            aria-label={item.label}
             className={({ isActive }) => (isActive ? 'nav-link active' : 'nav-link')}
           >
-            {item.label}
+            <span className="nav-label">{item.mobileLabel ?? item.label}</span>
           </NavLink>
         ))}
         <button

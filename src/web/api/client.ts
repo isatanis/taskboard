@@ -15,7 +15,11 @@ function readCsrfToken(): string | null {
   for (const part of document.cookie.split(';')) {
     const [rawName, ...rawValue] = part.split('=');
     if (rawName?.trim() === CSRF_COOKIE) {
-      return decodeURIComponent(rawValue.join('=').trim()) || null;
+      try {
+        return decodeURIComponent(rawValue.join('=').trim()) || null;
+      } catch {
+        return null;
+      }
     }
   }
   return null;
@@ -30,7 +34,9 @@ function readCsrfToken(): string | null {
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const method = (init.method ?? 'GET').toUpperCase();
   const headers = new Headers(init.headers);
-  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    headers.delete('x-csrf-token');
+  } else {
     const token = readCsrfToken();
     if (token) headers.set('x-csrf-token', token);
   }
