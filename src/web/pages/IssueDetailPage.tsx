@@ -41,6 +41,7 @@ export default function IssueDetailPage() {
   const [statusError, setStatusError] = useState<string | null>(null);
 
   const [selectedRepositoryIds, setSelectedRepositoryIds] = useState<number[]>([]);
+  const [repoSelectionDirty, setRepoSelectionDirty] = useState(false);
   const [repoBusy, setRepoBusy] = useState(false);
   const [repoError, setRepoError] = useState<string | null>(null);
 
@@ -93,10 +94,11 @@ export default function IssueDetailPage() {
 
   const linkedIdsKey = issue?.repositories.map((repository) => repository.id).join(',') ?? '';
   useEffect(() => {
+    if (repoSelectionDirty) return;
     setSelectedRepositoryIds(
       linkedIdsKey === '' ? [] : linkedIdsKey.split(',').map((id) => Number(id)),
     );
-  }, [linkedIdsKey]);
+  }, [linkedIdsKey, repoSelectionDirty]);
 
   async function changeStatus(status: IssueStatus) {
     if (issue === null || statusBusy !== null) return;
@@ -131,6 +133,7 @@ export default function IssueDetailPage() {
         `/api/v1/issues/${String(issue.id)}/repositories`,
         jsonInit('PUT', { repositoryIds: selectedRepositoryIds }),
       );
+      setRepoSelectionDirty(false);
       await refetch();
     } catch (err) {
       setRepoError(errorMessage(err));
@@ -349,6 +352,7 @@ export default function IssueDetailPage() {
                     type="checkbox"
                     checked={selectedRepositoryIds.includes(repository.id)}
                     onChange={(event) => {
+                      setRepoSelectionDirty(true);
                       setSelectedRepositoryIds((current) =>
                         event.target.checked
                           ? [...current, repository.id]

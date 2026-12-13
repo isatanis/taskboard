@@ -587,7 +587,7 @@ a {
 }
 
 .pr-chip {
-  min-height: 36px;
+  min-height: 44px;
   border-color: var(--pr-color, var(--border));
   background: color-mix(in srgb, var(--pr-color, var(--border)) 12%, var(--surface));
   color: var(--pr-color, var(--text));
@@ -911,6 +911,12 @@ a {
 
 .timeline-activity time {
   font-size: 13px;
+}
+
+.timeline-pr-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
 }
 
 @media (min-width: 640px) {

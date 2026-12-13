@@ -111,7 +111,12 @@ export default function Timeline({ items }: { items: readonly TimelineItem[] }) 
               {url !== null && (
                 <>
                   {' '}
-                  <a href={url} target="_blank" rel="noopener noreferrer">
+                  <a
+                    className="timeline-pr-link"
+                    href={url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
                     View pull request
                   </a>
                 </>
