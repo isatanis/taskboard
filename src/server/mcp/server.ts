@@ -20,8 +20,10 @@ export function createMcpServer(deps: AppDeps, _tokenRecord: McpToken): McpServe
   const services: McpServices = {
     projects: createProjectsService(deps.db),
     repositories: createRepositoriesService(deps.db),
-    issues: createIssuesService(deps.db),
-    pullRequests: createPullRequestsService(deps.db),
+    issues: createIssuesService(deps.db, { githubClient: deps.githubClient }),
+    pullRequests: createPullRequestsService(deps.db, {
+      githubClient: deps.githubClient,
+    }),
   };
   const server = new McpServer({ name: 'taskboard', version: '0.1.0' });
   registerTools(server, services);

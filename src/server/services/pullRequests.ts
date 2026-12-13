@@ -9,6 +9,7 @@ import {
   pullRequests,
   repositories,
 } from '../db/schema.js';
+import type { GitHubAppClient } from '../github/client.js';
 import { ApiError } from '../lib/errors.js';
 import {
   linkPullRequestByUrlRequestSchema,
@@ -44,6 +45,10 @@ export interface UpsertGithubPullRequestInput {
 }
 
 export type PullRequest = typeof pullRequests.$inferSelect;
+
+export interface PullRequestsServiceDeps {
+  githubClient?: Pick<GitHubAppClient, 'getPullRequest'>;
+}
 
 export interface PullRequestsService {
   linkPullRequestByUrl(
@@ -148,24 +153,29 @@ async function assertRepositoryExists(executor: Executor, id: number): Promise<v
   if (!row) throw new ApiError(422, `Unknown repository id(s): ${id}`);
 }
 
-async function resolveRepositoryId(
+async function resolveRepository(
   executor: Executor,
   url: string,
   explicitRepositoryId: number | undefined,
-): Promise<number> {
+): Promise<{ id: number; githubFullName: string | null }> {
   if (explicitRepositoryId !== undefined) {
-    await assertRepositoryExists(executor, explicitRepositoryId);
-    return explicitRepositoryId;
+    const [row] = await executor
+      .select({ id: repositories.id, githubFullName: repositories.githubFullName })
+      .from(repositories)
+      .where(eq(repositories.id, explicitRepositoryId))
+      .limit(1);
+    if (!row) throw new ApiError(422, `Unknown repository id(s): ${explicitRepositoryId}`);
+    return row;
   }
   const ownerRepo = parseGithubPullRequestUrl(url) ?? parseGithubOwnerRepo(url);
   if (ownerRepo) {
     const fullName = `${ownerRepo.owner}/${ownerRepo.repo}`;
     const [row] = await executor
-      .select({ id: repositories.id })
+      .select({ id: repositories.id, githubFullName: repositories.githubFullName })
       .from(repositories)
       .where(sql`lower(${repositories.githubFullName}) = ${fullName.toLowerCase()}`)
       .limit(1);
-    if (row) return row.id;
+    if (row) return row;
     throw new ApiError(
       422,
       `Repository ${fullName} is not registered — register the repository first or pass repositoryId`,
@@ -231,7 +241,37 @@ async function linkIssueToPr(
   }
 }
 
-export function createPullRequestsService(db: Db): PullRequestsService {
+export function createPullRequestsService(
+  db: Db,
+  deps?: PullRequestsServiceDeps,
+): PullRequestsService {
+  // Enrichment is best-effort: a fetch/upsert failure leaves the manual row
+  // untouched and never fails the link. A fetched `merged` state is stored
+  // as-is; applying the merge rule is the webhook's job, so manual linking
+  // must not call applyPullRequestMerged here.
+  async function enrichFromGithub(
+    pr: PullRequestRow,
+    githubFullName: string | null,
+    number: number | null,
+  ): Promise<PullRequestRow> {
+    const githubClient = deps?.githubClient;
+    if (!githubClient || !githubFullName || number === null) return pr;
+    try {
+      const fetched = await githubClient.getPullRequest(githubFullName, number);
+      return await upsertGithubPullRequest({
+        repositoryId: pr.repositoryId,
+        number,
+        title: fetched.title,
+        url: pr.url,
+        state: fetched.state,
+        branch: fetched.branch,
+        authorLogin: fetched.authorLogin,
+      });
+    } catch {
+      return pr;
+    }
+  }
+
   async function linkPullRequestByUrl(
     issueKey: string,
     input: LinkPullRequestByUrlInput,
@@ -246,11 +286,11 @@ export function createPullRequestsService(db: Db): PullRequestsService {
     }
     const github = parseGithubPullRequestUrl(url);
 
-    return db.transaction(async (tx) => {
+    const { pr, githubFullName } = await db.transaction(async (tx) => {
       const issue = await findIssueByKey(tx, issueKey);
-      const resolvedRepositoryId = await resolveRepositoryId(tx, url, repositoryId);
+      const resolved = await resolveRepository(tx, url, repositoryId);
       const pr = await insertPrForLink(tx, {
-        repositoryId: resolvedRepositoryId,
+        repositoryId: resolved.id,
         number: github?.number ?? null,
         title: null,
         url,
@@ -259,8 +299,10 @@ export function createPullRequestsService(db: Db): PullRequestsService {
         authorLogin: null,
       });
       await linkIssueToPr(tx, issue.id, pr);
-      return pr;
+      return { pr, githubFullName: resolved.githubFullName };
     });
+
+    return enrichFromGithub(pr, githubFullName, github?.number ?? null);
   }
 
   async function linkPullRequest(

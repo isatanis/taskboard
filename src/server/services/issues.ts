@@ -10,6 +10,7 @@ import {
   pullRequests,
   repositories,
 } from '../db/schema.js';
+import type { GitHubAppClient } from '../github/client.js';
 import { ApiError } from '../lib/errors.js';
 import { buildInstructionBlock } from '../lib/instructions.js';
 import {
@@ -63,6 +64,10 @@ export interface AddCommentInput {
 export interface CompleteIssueInput {
   summary: string;
   pullRequestUrls?: string[];
+}
+
+export interface IssuesServiceDeps {
+  githubClient?: Pick<GitHubAppClient, 'getPullRequest'>;
 }
 
 export type Issue = typeof issues.$inferSelect;
@@ -232,7 +237,7 @@ function escapeLike(term: string): string {
   return term.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
 }
 
-export function createIssuesService(db: Db): IssuesService {
+export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesService {
   async function createIssue(input: CreateIssueInput): Promise<IssueDetail> {
     const parsed = createIssueRequestSchema.safeParse(input);
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
@@ -472,6 +477,7 @@ export function createIssuesService(db: Db): IssuesService {
       const mod = (await import(specifier)) as {
         createPullRequestsService: (
           serviceDb: Db,
+          serviceDeps?: IssuesServiceDeps,
         ) => {
           linkPullRequestByUrl: (
             issueKey: string,
@@ -479,7 +485,9 @@ export function createIssuesService(db: Db): IssuesService {
           ) => Promise<unknown>;
         };
       };
-      const prService = mod.createPullRequestsService(db);
+      const prService = mod.createPullRequestsService(db, {
+        githubClient: deps?.githubClient,
+      });
       for (const url of urls) {
         await prService.linkPullRequestByUrl(normalized, { url });
       }

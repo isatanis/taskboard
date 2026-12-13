@@ -12,6 +12,10 @@ import {
 import { createIssuesService } from '../../src/server/services/issues.js';
 import { createPullRequestsService } from '../../src/server/services/pullRequests.js';
 import { ApiError } from '../../src/server/lib/errors.js';
+import type {
+  GitHubAppClient,
+  GitHubPullRequestInfo,
+} from '../../src/server/github/client.js';
 import type { IssueStatus, OnPrMerged } from '../../src/shared/contracts.js';
 
 const EMAIL = 'owner@example.com';
@@ -113,6 +117,32 @@ async function prMergedRows(issueId: number) {
 
 async function linkRows() {
   return testDb.select().from(issuePullRequests).orderBy(asc(issuePullRequests.issueId));
+}
+
+function makeFakeGithubClient(
+  impl?: (fullName: string, number: number) => Promise<GitHubPullRequestInfo>,
+) {
+  const calls: Array<{ fullName: string; number: number }> = [];
+  const client: GitHubAppClient = {
+    async listInstallationRepositories() {
+      return [];
+    },
+    async getPullRequest(fullName, number) {
+      calls.push({ fullName, number });
+      if (impl) return impl(fullName, number);
+      return {
+        title: 'Real PR title',
+        state: 'open',
+        branch: 'IS-1-real-branch',
+        authorLogin: 'dev',
+        htmlUrl: `https://github.com/${fullName}/pull/${number}`,
+      };
+    },
+    async connectionStatus() {
+      return { configured: true, installationIds: [] };
+    },
+  };
+  return { client, calls };
 }
 
 describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual link route', () => {
@@ -508,6 +538,228 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
     expect(
       await testDb.select().from(comments).where(eq(comments.issueId, issue.id)),
     ).toHaveLength(1);
+    expect(await prLinkedRows(issue.id)).toHaveLength(1);
+  });
+
+  it('manual link with linked repo enriches from GitHub API (title/state/branch/author)', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
+    const issue = await createIssueOk(session, { projectId: project.id, title: 'Enrich me' });
+
+    const fake = makeFakeGithubClient();
+    const prs = createPullRequestsService(testDb, { githubClient: fake.client });
+    const pr = await prs.linkPullRequestByUrl('IS-1', {
+      url: 'https://github.com/acme/api/pull/42',
+    });
+
+    expect(fake.calls).toEqual([{ fullName: 'acme/api', number: 42 }]);
+    expect(pr).toMatchObject({
+      repositoryId: repo.id,
+      number: 42,
+      title: 'Real PR title',
+      state: 'open',
+      branch: 'IS-1-real-branch',
+      authorLogin: 'dev',
+      url: 'https://github.com/acme/api/pull/42',
+    });
+
+    const rows = await testDb.select().from(pullRequests);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      title: 'Real PR title',
+      state: 'open',
+      branch: 'IS-1-real-branch',
+      authorLogin: 'dev',
+    });
+    expect(await linkRows()).toEqual([{ issueId: issue.id, pullRequestId: pr.id }]);
+    expect(await prLinkedRows(issue.id)).toHaveLength(1);
+  });
+
+  it('GitHub fetch throwing keeps the manual row as-is (title=null, state=open) and the link succeeds', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
+    const issue = await createIssueOk(session, { projectId: project.id, title: 'Fetch fails' });
+
+    const fake = makeFakeGithubClient(async () => {
+      throw new Error('boom');
+    });
+    const prs = createPullRequestsService(testDb, { githubClient: fake.client });
+    const pr = await prs.linkPullRequestByUrl('IS-1', {
+      url: 'https://github.com/acme/api/pull/42',
+    });
+
+    expect(fake.calls).toEqual([{ fullName: 'acme/api', number: 42 }]);
+    expect(pr).toMatchObject({
+      repositoryId: repo.id,
+      number: 42,
+      title: null,
+      state: 'open',
+      branch: null,
+      authorLogin: null,
+    });
+    expect(await testDb.select().from(pullRequests)).toHaveLength(1);
+    expect(await linkRows()).toHaveLength(1);
+    expect(await prLinkedRows(issue.id)).toHaveLength(1);
+  });
+
+  it('fetch failure on relink keeps a webhook-enriched existing row as-is', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
+    const issue = await createIssueOk(session, { projectId: project.id, title: 'Keep webhook row' });
+
+    const seeded = await createPullRequestsService(testDb).upsertGithubPullRequest({
+      repositoryId: repo.id,
+      number: 42,
+      title: 'Webhook title',
+      url: 'https://github.com/acme/api/pull/42',
+      state: 'open',
+      branch: 'IS-1-webhook',
+      authorLogin: 'webhook-dev',
+    });
+
+    const fake = makeFakeGithubClient(async () => {
+      throw new Error('boom');
+    });
+    const prs = createPullRequestsService(testDb, { githubClient: fake.client });
+    const pr = await prs.linkPullRequestByUrl('IS-1', {
+      url: 'https://github.com/acme/api/pull/42',
+    });
+
+    expect(pr.id).toBe(seeded.id);
+    expect(pr).toMatchObject({
+      title: 'Webhook title',
+      state: 'open',
+      branch: 'IS-1-webhook',
+      authorLogin: 'webhook-dev',
+    });
+    expect(await testDb.select().from(pullRequests)).toHaveLength(1);
+    expect(await prLinkedRows(issue.id)).toHaveLength(1);
+  });
+
+  it('fetched merged state is stored but manual link does not apply the merge rule', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
+    const issue = await createIssueOk(session, { projectId: project.id, title: 'Already merged' });
+    await createIssuesService(testDb).updateIssue(issue.id, { status: 'in_progress' });
+
+    const seeded = await createPullRequestsService(testDb).upsertGithubPullRequest({
+      repositoryId: repo.id,
+      number: 42,
+      title: 'Stale title',
+      url: 'https://github.com/acme/api/pull/42',
+      state: 'open',
+      branch: 'stale-branch',
+      authorLogin: 'old',
+    });
+
+    const fake = makeFakeGithubClient(async () => ({
+      title: 'Merged title',
+      state: 'merged',
+      branch: 'IS-1-merged',
+      authorLogin: 'dev',
+      htmlUrl: 'https://github.com/acme/api/pull/42',
+    }));
+    const prs = createPullRequestsService(testDb, { githubClient: fake.client });
+    const pr = await prs.linkPullRequestByUrl('IS-1', {
+      url: 'https://github.com/acme/api/pull/42',
+    });
+
+    expect(pr.id).toBe(seeded.id);
+    expect(pr).toMatchObject({
+      title: 'Merged title',
+      state: 'merged',
+      branch: 'IS-1-merged',
+      authorLogin: 'dev',
+    });
+    const [row] = await testDb.select().from(issues).where(eq(issues.id, issue.id));
+    expect(row.status).toBe('in_progress');
+    expect(await prMergedRows(issue.id)).toHaveLength(0);
+    expect(await prLinkedRows(issue.id)).toHaveLength(1);
+  });
+
+  it('no GitHub fetch for an unlinked resolved repo or a numberless URL', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const linkedRepo = await createRepoOk(session, { githubFullName: 'acme/api' });
+    const manualRepo = await createRepoOk(session, { name: 'Manual', slug: 'manual' });
+    await createIssueOk(session, { projectId: project.id, title: 'Unlinked repo' });
+    await createIssueOk(session, { projectId: project.id, title: 'Numberless URL' });
+
+    const fake = makeFakeGithubClient();
+    const prs = createPullRequestsService(testDb, { githubClient: fake.client });
+
+    const unlinked = await prs.linkPullRequestByUrl('IS-1', {
+      url: 'https://github.com/acme/api/pull/9',
+      repositoryId: manualRepo.id,
+    });
+    expect(unlinked).toMatchObject({ repositoryId: manualRepo.id, number: 9, title: null });
+
+    const numberless = await prs.linkPullRequestByUrl('IS-2', {
+      url: 'https://gitlab.example.com/acme/api/-/merge_requests/9',
+      repositoryId: linkedRepo.id,
+    });
+    expect(numberless).toMatchObject({
+      repositoryId: linkedRepo.id,
+      number: null,
+      title: null,
+      state: 'open',
+    });
+
+    expect(fake.calls).toEqual([]);
+  });
+
+  it('route manual link enriches when the app githubClient is injected', async () => {
+    const fake = makeFakeGithubClient();
+    app = createApp({ db: testDb, githubClient: fake.client });
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
+    const issue = await createIssueOk(session, { projectId: project.id, title: 'Via route enrich' });
+
+    const res = await app.request(`/api/v1/issues/${issue.id}/pull-requests`, {
+      method: 'POST',
+      headers: authHeaders(session),
+      body: JSON.stringify({ url: 'https://github.com/acme/api/pull/5' }),
+    });
+    expect(res.status).toBe(201);
+    const pr = await res.json();
+    expect(pr).toMatchObject({
+      repositoryId: repo.id,
+      number: 5,
+      title: 'Real PR title',
+      state: 'open',
+      branch: 'IS-1-real-branch',
+      authorLogin: 'dev',
+    });
+    expect(fake.calls).toEqual([{ fullName: 'acme/api', number: 5 }]);
+    expect(await prLinkedRows(issue.id)).toHaveLength(1);
+  });
+
+  it('completeIssue enriches the linked PR via the injected githubClient', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    await createRepoOk(session, { githubFullName: 'acme/api' });
+    const issue = await createIssueOk(session, { projectId: project.id, title: 'Complete enrich' });
+
+    const fake = makeFakeGithubClient();
+    const issuesService = createIssuesService(testDb, { githubClient: fake.client });
+    const completed = await issuesService.completeIssue('IS-1', {
+      summary: 'Shipped it',
+      pullRequestUrls: ['https://github.com/acme/api/pull/7'],
+    });
+
+    expect(fake.calls).toEqual([{ fullName: 'acme/api', number: 7 }]);
+    expect(completed.pullRequests).toHaveLength(1);
+    expect(completed.pullRequests[0]).toMatchObject({
+      number: 7,
+      title: 'Real PR title',
+      branch: 'IS-1-real-branch',
+      authorLogin: 'dev',
+    });
     expect(await prLinkedRows(issue.id)).toHaveLength(1);
   });
 });

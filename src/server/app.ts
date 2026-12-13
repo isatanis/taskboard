@@ -52,7 +52,7 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
   app.route('/api/v1/settings', createSettingsRoutes());
   app.route('/api/v1/projects', createProjectsRoutes());
   app.route('/api/v1/repositories', createRepositoriesRoutes());
-  app.route('/api/v1/issues', createIssuesRoutes());
+  app.route('/api/v1/issues', createIssuesRoutes(githubClient));
   app.route('/api/v1/github', createGithubRoutes(githubClient));
 
   // Authenticated by HMAC signature, not session/CSRF: mounted outside
@@ -64,7 +64,7 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
   // CSRF — only the bearer token. Stateless Streamable HTTP: a fresh
   // server + transport per request, no session ids.
   app.all('/mcp', requireMcpToken, async (c) => {
-    const server = createMcpServer(deps, c.get('mcpToken'));
+    const server = createMcpServer({ ...deps, githubClient }, c.get('mcpToken'));
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
     });

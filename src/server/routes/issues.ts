@@ -5,6 +5,7 @@ import { requireSession, type AuthContext, type AuthEnv } from '../auth/middlewa
 import { issues as issuesTable } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
 import { createIssuesService, type ListIssuesFilters } from '../services/issues.js';
+import type { GitHubAppClient } from '../github/client.js';
 import { createPullRequestsService } from '../services/pullRequests.js';
 import {
   addCommentRequestSchema,
@@ -88,7 +89,9 @@ function parseListFilters(c: AuthContext):
  * mounted after `csrfProtection` in `createApp`, so mutations additionally
  * require the `x-csrf-token` header.
  */
-export function createIssuesRoutes(): Hono<AuthEnv> {
+export function createIssuesRoutes(
+  githubClient?: Pick<GitHubAppClient, 'getPullRequest'>,
+): Hono<AuthEnv> {
   const routes = new Hono<AuthEnv>();
 
   routes.get('/', requireSession, async (c) => {
@@ -221,10 +224,13 @@ export function createIssuesRoutes(): Hono<AuthEnv> {
         .limit(1);
       if (!issue) return error(c, 404, `Issue ${id} not found`);
 
-      const pr = await createPullRequestsService(db).linkPullRequestByUrl(issue.key, {
-        url: parsed.data.url,
-        repositoryId: parsed.data.repositoryId,
-      });
+      const pr = await createPullRequestsService(db, { githubClient }).linkPullRequestByUrl(
+        issue.key,
+        {
+          url: parsed.data.url,
+          repositoryId: parsed.data.repositoryId,
+        },
+      );
       return c.json(pr, 201);
     } catch (err) {
       const response = apiErrorResponse(c, err);
