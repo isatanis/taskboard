@@ -539,11 +539,13 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     const search = filters.search?.trim();
     if (search) {
       const pattern = `%${escapeLike(search)}%`;
+      // Partial key matches too (e.g. "TB-1" finds TB-12), not only exact
+      // keys — the palette searches as the user types a key prefix.
       conditions.push(
         or(
           ilike(issues.title, pattern),
           ilike(issues.descriptionMd, pattern),
-          sql`upper(${issues.key}) = ${search.toUpperCase()}`,
+          ilike(issues.key, pattern),
         ),
       );
     }

@@ -330,6 +330,26 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
     expect(gamma.key).toBe('IS-3');
   });
 
+  it('list search matches partial issue keys case-insensitively', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    for (let n = 1; n <= 11; n += 1) {
+      await createIssueOk(session, { projectId: project.id, title: `Filler task ${n}` });
+    }
+
+    const prefix = await (await listIssues(session, '?search=IS-1')).json();
+    expect(keysOf(prefix)).toEqual(['IS-1', 'IS-10', 'IS-11']);
+
+    const lower = await (await listIssues(session, '?search=is-1')).json();
+    expect(keysOf(lower)).toEqual(['IS-1', 'IS-10', 'IS-11']);
+
+    const substring = await (await listIssues(session, '?search=S-1')).json();
+    expect(keysOf(substring)).toEqual(['IS-1', 'IS-10', 'IS-11']);
+
+    const all = await (await listIssues(session, '?search=IS-')).json();
+    expect(keysOf(all)).toEqual(Array.from({ length: 11 }, (_, i) => `IS-${i + 1}`));
+  });
+
   it('invalid list filter values return 400; unauthenticated list returns 401', async () => {
     const session = await setupSession();
     await createProjectOk(session);
