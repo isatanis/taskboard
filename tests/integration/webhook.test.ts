@@ -101,6 +101,16 @@ async function seedIssue15(
   return last;
 }
 
+/** Seeded after seedIssue15, so the project counter yields IS-16. */
+async function seedIssue16(projectId: number): Promise<{ id: number; key: string }> {
+  const issue = await createIssuesService(testDb).createIssue({
+    projectId,
+    title: 'Issue 16',
+  });
+  expect(issue.key).toBe('IS-16');
+  return { id: issue.id, key: issue.key };
+}
+
 async function activityRows(issueId: number) {
   return testDb
     .select()
@@ -347,6 +357,131 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('POST /webhooks/github (pull_req
     expect((await postWebhook(oversized)).status).toBe(413);
     expect((await postWebhook(oversized, { signature: null })).status).toBe(413);
     expect(await testDb.select().from(pullRequests)).toHaveLength(0);
+  });
+
+  it('merged PR transitions the branch issue but not a body-only follow-up mention (TB-10)', async () => {
+    const { project } = await seedProjectAndRepo();
+    const issue15 = await seedIssue15(project.id, 'in_progress');
+    const issue16 = await seedIssue16(project.id);
+
+    const body =
+      'Fixes IS-15 by tightening the session check. Follow-up filed as IS-16.';
+    const opened = variant(PR_OPENED_RAW, (p) => {
+      p.pull_request.body = body;
+    });
+    const merged = variant(PR_MERGED_RAW, (p) => {
+      p.pull_request.body = body;
+    });
+
+    expect((await postWebhook(opened)).status).toBe(200);
+    // Both keys link for visibility at open; neither has moved yet.
+    expect(await testDb.select().from(issuePullRequests)).toHaveLength(2);
+    expect(await issueStatus(issue15.id)).toBe('in_progress');
+    expect(await issueStatus(issue16.id)).toBe('backlog');
+
+    expect((await postWebhook(merged)).status).toBe(200);
+
+    const [pr] = await testDb.select().from(pullRequests);
+    expect(pr.state).toBe('merged');
+    // Branch-named IS-15 follows the default onPrMerged=review rule...
+    expect(await issueStatus(issue15.id)).toBe('review');
+    expect(await rowsOfKind(issue15.id, 'pr_merged')).toHaveLength(1);
+    // ...while the body-only follow-up mention IS-16 stays linked but put.
+    expect(await issueStatus(issue16.id)).toBe('backlog');
+    expect(await rowsOfKind(issue16.id, 'pr_linked')).toHaveLength(1);
+    expect(await rowsOfKind(issue16.id, 'pr_merged')).toHaveLength(0);
+
+    const links = await testDb.select().from(issuePullRequests);
+    expect(links.map((l) => l.issueId).sort((a, b) => a - b)).toEqual([
+      issue15.id,
+      issue16.id,
+    ]);
+    expect(links.every((l) => l.pullRequestId === pr.id)).toBe(true);
+  });
+
+  it("merged with on_pr_merged='none' → branch issue status unchanged but pr_merged recorded once; mere mention gets none (TB-12)", async () => {
+    const { project } = await seedProjectAndRepo('none');
+    const issue15 = await seedIssue15(project.id, 'in_progress');
+    const issue16 = await seedIssue16(project.id);
+    await createIssuesService(testDb).updateIssue(issue16.id, { status: 'in_progress' });
+
+    const applyPayload = (raw: string) =>
+      variant(raw, (p) => {
+        p.pull_request.title = 'Fix the session check';
+        p.pull_request.body = 'Follow-up filed as IS-16.';
+        p.pull_request.head.ref = 'IS-15-fix-auth';
+      });
+
+    expect((await postWebhook(applyPayload(PR_OPENED_RAW))).status).toBe(200);
+    // Both keys link for visibility at open.
+    expect(await testDb.select().from(issuePullRequests)).toHaveLength(2);
+
+    expect((await postWebhook(applyPayload(PR_MERGED_RAW))).status).toBe(200);
+    // Redelivery must not duplicate the activity.
+    expect((await postWebhook(applyPayload(PR_MERGED_RAW))).status).toBe(200);
+
+    const [pr] = await testDb.select().from(pullRequests);
+    expect(pr.state).toBe('merged');
+
+    // `none` must not move status, but the merge is still visible.
+    expect(await issueStatus(issue15.id)).toBe('in_progress');
+    const merged = await rowsOfKind(issue15.id, 'pr_merged');
+    expect(merged).toHaveLength(1);
+    expect(merged[0].payload).toEqual({ pullRequestId: pr.id, url: pr.url });
+
+    // A plain body mention links but is not transition-eligible: no move,
+    // no pr_merged (TB-10 semantics preserved).
+    expect(await issueStatus(issue16.id)).toBe('in_progress');
+    expect(await rowsOfKind(issue16.id, 'pr_linked')).toHaveLength(1);
+    expect(await rowsOfKind(issue16.id, 'pr_merged')).toHaveLength(0);
+  });
+
+  it("merged with on_pr_merged='none' → closing-reference issue records pr_merged without moving (TB-12)", async () => {
+    const { project } = await seedProjectAndRepo('none');
+    const issue15 = await seedIssue15(project.id, 'in_progress');
+
+    const applyPayload = (raw: string) =>
+      variant(raw, (p) => {
+        p.pull_request.title = 'Fix the session check';
+        p.pull_request.body = 'Fixes IS-15 by tightening the session check.';
+        p.pull_request.head.ref = 'fix-session-check';
+      });
+
+    expect((await postWebhook(applyPayload(PR_OPENED_RAW))).status).toBe(200);
+    expect((await postWebhook(applyPayload(PR_MERGED_RAW))).status).toBe(200);
+
+    expect(await issueStatus(issue15.id)).toBe('in_progress');
+    expect(await rowsOfKind(issue15.id, 'pr_merged')).toHaveLength(1);
+  });
+
+  it('closing reference transitions without a branch key; plain title mention only links (TB-10)', async () => {
+    const { project } = await seedProjectAndRepo();
+    const issue15 = await seedIssue15(project.id, 'in_progress');
+    const issue16 = await seedIssue16(project.id);
+    await createIssuesService(testDb).updateIssue(issue16.id, {
+      status: 'in_progress',
+    });
+
+    const applyPayload = (raw: string) =>
+      variant(raw, (p) => {
+        p.pull_request.title = 'Fix the session check (IS-15)';
+        p.pull_request.body = 'Resolves IS-16.';
+        p.pull_request.head.ref = 'fix-session-check';
+      });
+
+    expect((await postWebhook(applyPayload(PR_OPENED_RAW))).status).toBe(200);
+    expect((await postWebhook(applyPayload(PR_MERGED_RAW))).status).toBe(200);
+
+    // Title/body linking is kept: both issues are linked to the PR.
+    expect(await testDb.select().from(issuePullRequests)).toHaveLength(2);
+    expect(await rowsOfKind(issue15.id, 'pr_linked')).toHaveLength(1);
+    expect(await rowsOfKind(issue16.id, 'pr_linked')).toHaveLength(1);
+
+    // Only the closing reference transitions; the plain title mention does not.
+    expect(await issueStatus(issue16.id)).toBe('review');
+    expect(await rowsOfKind(issue16.id, 'pr_merged')).toHaveLength(1);
+    expect(await issueStatus(issue15.id)).toBe('in_progress');
+    expect(await rowsOfKind(issue15.id, 'pr_merged')).toHaveLength(0);
   });
 
   it('closed without merge → PR closed, issue status untouched, no pr_merged', async () => {

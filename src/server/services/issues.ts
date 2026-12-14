@@ -12,6 +12,7 @@ import {
   repositories,
 } from '../db/schema.js';
 import type { GitHubAppClient } from '../github/client.js';
+import { agentTokenAttribution, type AgentTokenActor } from '../lib/attribution.js';
 import { ApiError } from '../lib/errors.js';
 import { buildInstructionBlock } from '../lib/instructions.js';
 import {
@@ -131,16 +132,28 @@ export interface IssueContext {
 }
 
 export interface IssuesService {
-  createIssue(input: CreateIssueInput): Promise<IssueDetail>;
+  createIssue(input: CreateIssueInput, actor?: AgentTokenActor): Promise<IssueDetail>;
   listIssues(filters: ListIssuesFilters): Promise<IssueListItem[]>;
   getIssueByKey(key: string): Promise<IssueDetail>;
   getIssueContext(key: string): Promise<IssueContext>;
-  updateIssue(id: number, patch: UpdateIssuePatch): Promise<IssueDetail>;
+  updateIssue(
+    id: number,
+    patch: UpdateIssuePatch,
+    actor?: AgentTokenActor,
+  ): Promise<IssueDetail>;
   setIssueRepositories(issueId: number, repositoryIds: number[]): Promise<IssueDetail>;
-  addComment(issueId: number, input: AddCommentInput): Promise<Comment>;
-  claimIssue(key: string): Promise<IssueDetail>;
+  addComment(
+    issueId: number,
+    input: AddCommentInput,
+    actor?: AgentTokenActor,
+  ): Promise<Comment>;
+  claimIssue(key: string, actor?: AgentTokenActor): Promise<IssueDetail>;
   heartbeatIssue(key: string): Promise<IssueDetail>;
-  completeIssue(key: string, input: CompleteIssueInput): Promise<IssueDetail>;
+  completeIssue(
+    key: string,
+    input: CompleteIssueInput,
+    actor?: AgentTokenActor,
+  ): Promise<IssueDetail>;
   askQuestion(key: string, input: AskQuestionInput): Promise<IssueQuestion>;
   answerQuestion(key: string, input: AnswerQuestionInput): Promise<IssueQuestion>;
   answerQuestionById(
@@ -296,7 +309,10 @@ function escapeLike(term: string): string {
 export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesService {
   const now = deps?.now ?? (() => new Date());
 
-  async function createIssue(input: CreateIssueInput): Promise<IssueDetail> {
+  async function createIssue(
+    input: CreateIssueInput,
+    actor?: AgentTokenActor,
+  ): Promise<IssueDetail> {
     const parsed = createIssueRequestSchema.safeParse(input);
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
     const data = parsed.data;
@@ -329,7 +345,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         })
         .returning();
 
-      await insertActivity(tx, inserted.id, 'created', {});
+      await insertActivity(tx, inserted.id, 'created', agentTokenAttribution(actor));
       if (repositoryIds.length > 0) {
         await tx
           .insert(issueRepositories)
@@ -421,7 +437,11 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     };
   }
 
-  async function updateIssue(id: number, patch: UpdateIssuePatch): Promise<IssueDetail> {
+  async function updateIssue(
+    id: number,
+    patch: UpdateIssuePatch,
+    actor?: AgentTokenActor,
+  ): Promise<IssueDetail> {
     const parsed = updateIssueRequestSchema.safeParse(patch);
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
     const data = parsed.data;
@@ -461,6 +481,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         await insertActivity(tx, id, 'status_changed', {
           from: existing.status,
           to: data.status,
+          ...agentTokenAttribution(actor),
         });
       }
       return updated;
@@ -493,7 +514,17 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     return toDetail(db, row);
   }
 
-  async function addComment(issueId: number, input: AddCommentInput): Promise<Comment> {
+  async function addComment(
+    issueId: number,
+    input: AddCommentInput,
+    actor?: AgentTokenActor,
+  ): Promise<Comment> {
+    // v1: the comments table has no metadata column, so the calling token's
+    // identity cannot ride on the comment row without a schema change —
+    // `authorKind` is the attribution the timeline contract carries today.
+    // The actor param keeps the mutating-call shape uniform with
+    // claim/complete/create, whose activity payloads do record it.
+    void actor;
     const parsed = addCommentRequestSchema.safeParse(input);
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
 
@@ -511,7 +542,10 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     });
   }
 
-  async function claimIssue(key: string): Promise<IssueDetail> {
+  async function claimIssue(
+    key: string,
+    actor?: AgentTokenActor,
+  ): Promise<IssueDetail> {
     const normalized = normalizeKey(key);
     const row = await db.transaction(async (tx) => {
       // Lock the row so `existing.status` below is the status this claim
@@ -568,6 +602,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         from: existing.status,
         to: 'in_progress',
         ...(existing.status === 'in_progress' ? { reclaimed: true } : {}),
+        ...agentTokenAttribution(actor),
       });
       return updated;
     });
@@ -600,6 +635,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
   async function completeIssue(
     key: string,
     input: CompleteIssueInput,
+    actor?: AgentTokenActor,
   ): Promise<IssueDetail> {
     const parsed = completeIssueRequestSchema.safeParse(input);
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
@@ -622,6 +658,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           linkPullRequestByUrl: (
             issueKey: string,
             linkInput: { url: string; repositoryId?: number },
+            actor?: AgentTokenActor,
           ) => Promise<unknown>;
         };
       };
@@ -629,11 +666,15 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         githubClient: deps?.githubClient,
       });
       for (const url of urls) {
-        await prService.linkPullRequestByUrl(normalized, { url });
+        await prService.linkPullRequestByUrl(normalized, { url }, actor);
       }
     }
 
-    await addComment(existing.id, { authorKind: 'agent', bodyMd: parsed.data.summary });
+    await addComment(
+      existing.id,
+      { authorKind: 'agent', bodyMd: parsed.data.summary },
+      actor,
+    );
 
     return getIssueByKey(normalized);
   }

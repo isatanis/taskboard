@@ -416,6 +416,7 @@ export const mcpCreateIssueInputSchema = z.object({
   acceptance_criteria_md: z.string().nullable().optional(),
   priority: prioritySchema.optional(),
   labels: z.array(z.string()).optional(),
+  assignee_kind: assigneeKindSchema.optional(),
   repository_ids: repositoryIdsSchema,
 });
 
@@ -559,3 +560,92 @@ export type GitHubInstallationResponse = z.infer<typeof githubInstallationSchema
 export type GitHubStatusResponse = z.infer<typeof githubStatusResponseSchema>;
 export type ImportRepositoriesRequest = z.infer<typeof importRepositoriesRequestSchema>;
 export type ImportRepositoriesResponse = z.infer<typeof importRepositoriesResponseSchema>;
+
+// Insights schemas (TB-5). Read-only aggregation over the existing
+// issue/activity/comment/PR history. Durations are milliseconds; a null
+// average/median means "no sample in range yet" — the UI must render that
+// as an honest empty state, never as 0. `rangeStart` is null for `all`.
+// Stuck and open-PR counts describe the current moment (not the selected
+// range), so the UI labels them as such.
+
+export const insightsRangeSchema = z.enum(['7d', '30d', '90d', 'all']);
+
+export const insightsFlowBucketSchema = z.object({
+  weekStart: z.string(),
+  created: z.number().int().nonnegative(),
+  completed: z.number().int().nonnegative(),
+});
+
+export const insightsDurationStatsSchema = z.object({
+  averageMs: z.number().nullable(),
+  medianMs: z.number().nullable(),
+  sampleCount: z.number().int().nonnegative(),
+});
+
+export const insightsTimeInStatusSchema = z.object({
+  status: z.enum(['backlog', 'todo', 'in_progress', 'blocked', 'review']),
+  averageMs: z.number().nullable(),
+  sampleCount: z.number().int().nonnegative(),
+});
+
+export const insightsStuckIssueSchema = z.object({
+  issueKey: z.string(),
+  title: z.string(),
+  status: issueStatusSchema,
+  priority: prioritySchema,
+  since: z.string(),
+  ageMs: z.number().nonnegative(),
+  olderThan7d: z.boolean(),
+});
+
+export const insightsResponseSchema = z.object({
+  range: insightsRangeSchema,
+  rangeStart: z.string().nullable(),
+  generatedAt: z.string(),
+  createdInRange: z.number().int().nonnegative(),
+  completedInRange: z.number().int().nonnegative(),
+  flow: z.array(insightsFlowBucketSchema),
+  leadTime: insightsDurationStatsSchema,
+  timeInStatus: z.array(insightsTimeInStatusSchema),
+  stuck: z.array(insightsStuckIssueSchema),
+  stuckOlderThan3d: z.number().int().nonnegative(),
+  stuckOlderThan7d: z.number().int().nonnegative(),
+  prHandoff: z.object({
+    averageMergedToDoneMs: z.number().nullable(),
+    sampleCount: z.number().int().nonnegative(),
+    openLinkedOlderThan7dCount: z.number().int().nonnegative(),
+  }),
+  agentThroughput: z.object({
+    completedInRange: z.number().int().nonnegative(),
+    averageClaimToCompletionMs: z.number().nullable(),
+    claimDurationSampleCount: z.number().int().nonnegative(),
+    agentCommentsInRange: z.number().int().nonnegative(),
+  }),
+  byPriority: z.array(
+    z.object({
+      priority: prioritySchema,
+      count: z.number().int().nonnegative(),
+    }),
+  ),
+  topLabels: z.array(
+    z.object({
+      label: z.string(),
+      count: z.number().int().positive(),
+    }),
+  ),
+  byProject: z.array(
+    z.object({
+      projectId: z.number(),
+      projectName: z.string(),
+      projectKey: z.string(),
+      count: z.number().int().positive(),
+    }),
+  ),
+});
+
+export type InsightsRange = z.infer<typeof insightsRangeSchema>;
+export type InsightsFlowBucket = z.infer<typeof insightsFlowBucketSchema>;
+export type InsightsDurationStats = z.infer<typeof insightsDurationStatsSchema>;
+export type InsightsTimeInStatus = z.infer<typeof insightsTimeInStatusSchema>;
+export type InsightsStuckIssue = z.infer<typeof insightsStuckIssueSchema>;
+export type InsightsResponse = z.infer<typeof insightsResponseSchema>;

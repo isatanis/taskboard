@@ -11,9 +11,11 @@
     "dev:server": "tsx watch src/server/index.ts",
     "dev:web": "vite",
     "build": "vite build && tsc -p tsconfig.server.json",
+    "build:runner": "tsc -p runner/tsconfig.json --noEmit false",
     "start": "node dist/server/index.js",
+    "runner": "tsx runner/src/index.ts",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit -p tsconfig.server.json && tsc --noEmit -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.server.json && tsc --noEmit -p tsconfig.json && tsc --noEmit -p runner/tsconfig.json",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate"
   },

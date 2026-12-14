@@ -10,6 +10,7 @@ import {
   repositories,
 } from '../db/schema.js';
 import type { GitHubAppClient } from '../github/client.js';
+import { agentTokenAttribution, type AgentTokenActor } from '../lib/attribution.js';
 import { ApiError } from '../lib/errors.js';
 import {
   linkPullRequestByUrlRequestSchema,
@@ -54,10 +55,22 @@ export interface PullRequestsService {
   linkPullRequestByUrl(
     issueKey: string,
     input: LinkPullRequestByUrlInput,
+    actor?: AgentTokenActor,
   ): Promise<PullRequest>;
   linkPullRequest(issueKey: string, pr: LinkPullRequestInput): Promise<PullRequest>;
   upsertGithubPullRequest(pr: UpsertGithubPullRequestInput): Promise<PullRequest>;
-  applyPullRequestMerged(pullRequestId: number): Promise<void>;
+  /**
+   * Apply the `onPrMerged` rule for a merged PR. When `transitionIssueKeys`
+   * is given, only linked issues with those keys are eligible (the webhook
+   * passes the branch key + closing references; plain mentions stay linked
+   * but untouched). When omitted, every explicitly linked issue is eligible
+   * (manual links are intentional associations). Eligible non-terminal
+   * issues always record one `pr_merged` activity — under `none` the status
+   * is left unchanged but the merge is still recorded (TB-12). Linked issues
+   * outside the set, and terminal issues, get no status change and no
+   * `pr_merged` activity.
+   */
+  applyPullRequestMerged(pullRequestId: number, transitionIssueKeys?: string[]): Promise<void>;
 }
 
 type IssueRow = typeof issues.$inferSelect;
@@ -123,8 +136,11 @@ function parseGithubOwnerRepo(rawUrl: string): { owner: string; repo: string } |
 
 /**
  * Pure merge-rule core: the status an issue should move to when a linked PR
- * merges, or null when the issue must be left untouched (already terminal,
- * or the project's `on_pr_merged` setting is `none`).
+ * merges, or null when no status move applies (already terminal, or the
+ * project's `on_pr_merged` setting is `none`). Callers must not conflate
+ * the two null cases: terminal issues are left entirely untouched, while a
+ * non-terminal issue under `none` keeps its status but still records the
+ * merge (TB-12).
  */
 export function targetStatusOnPrMerged(
   status: IssueStatus,
@@ -226,6 +242,7 @@ async function linkIssueToPr(
   executor: Executor,
   issueId: number,
   pr: PullRequestRow,
+  actor?: AgentTokenActor,
 ): Promise<void> {
   const [link] = await executor
     .insert(issuePullRequests)
@@ -236,7 +253,7 @@ async function linkIssueToPr(
     await executor.insert(activities).values({
       issueId,
       kind: 'pr_linked',
-      payload: { pullRequestId: pr.id, url: pr.url },
+      payload: { pullRequestId: pr.id, url: pr.url, ...agentTokenAttribution(actor) },
     });
   }
 }
@@ -275,6 +292,7 @@ export function createPullRequestsService(
   async function linkPullRequestByUrl(
     issueKey: string,
     input: LinkPullRequestByUrlInput,
+    actor?: AgentTokenActor,
   ): Promise<PullRequest> {
     const parsed = linkPullRequestByUrlRequestSchema.safeParse(input);
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
@@ -298,7 +316,7 @@ export function createPullRequestsService(
         branch: null,
         authorLogin: null,
       });
-      await linkIssueToPr(tx, issue.id, pr);
+      await linkIssueToPr(tx, issue.id, pr, actor);
       return { pr, githubFullName: resolved.githubFullName };
     });
 
@@ -369,7 +387,14 @@ export function createPullRequestsService(
     });
   }
 
-  async function applyPullRequestMerged(pullRequestId: number): Promise<void> {
+  async function applyPullRequestMerged(
+    pullRequestId: number,
+    transitionIssueKeys?: string[],
+  ): Promise<void> {
+    const transitionKeySet =
+      transitionIssueKeys === undefined
+        ? null
+        : new Set(transitionIssueKeys.map((key) => normalizeKey(key)));
     await db.transaction(async (tx) => {
       const [pr] = await tx
         .select()
@@ -387,6 +412,9 @@ export function createPullRequestsService(
         .orderBy(asc(issues.id));
 
       for (const { issue, onPrMerged } of linked) {
+        if (transitionKeySet !== null && !transitionKeySet.has(issue.key.toUpperCase())) {
+          continue;
+        }
         // Idempotent per (issue, pullRequestId): a prior application (e.g.
         // a redelivered webhook after a crash between upsert and apply)
         // already recorded `pr_merged` for this PR — skip it.
@@ -402,13 +430,29 @@ export function createPullRequestsService(
           )
           .limit(1);
         if (alreadyApplied) continue;
+        // Terminal issues are never touched — no move, no activity.
+        if (issue.status === 'done' || issue.status === 'cancelled') continue;
+        // TB-12: `none` means "do not change status on merge", not "pretend
+        // the merge never happened". A non-terminal eligible issue under
+        // `none` gets no status move (target is null) but still records
+        // exactly one `pr_merged` activity below, so inbox/insights
+        // consumers can see the merge.
         const target = targetStatusOnPrMerged(issue.status, onPrMerged);
-        if (target === null) continue;
-        if (issue.status !== target) {
+        if (target !== null && issue.status !== target) {
           await tx
             .update(issues)
             .set({ status: target, claimedAt: null, heartbeatAt: null })
             .where(eq(issues.id, issue.id));
+          // Record the transition like every other status change (same
+          // {from,to} payload): Insights derives time-in-status and lead
+          // time from status_changed activities, and this merge-driven
+          // move previously left no trace, silently stretching the prior
+          // status interval. The pr_merged payload below is unchanged.
+          await tx.insert(activities).values({
+            issueId: issue.id,
+            kind: 'status_changed',
+            payload: { from: issue.status, to: target },
+          });
         }
         await tx.insert(activities).values({
           issueId: issue.id,

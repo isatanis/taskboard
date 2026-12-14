@@ -13,10 +13,11 @@ import { registerTools, registerWorkOnIssuePrompt, type McpServices } from './to
  * request and passes `sessionIdGenerator: undefined`).
  *
  * `tokenRecord` is the narrowed bearer-token identity (`{ id, name }`)
- * set by `requireMcpToken` — never the full `api_tokens` row. Tools do
- * not need it yet; later tools receive it for attribution.
+ * set by `requireMcpToken` — never the full `api_tokens` row. It is
+ * threaded into the mutating tools so the service layer can record token
+ * attribution in activity payloads; the hash/plaintext never reach here.
  */
-export function createMcpServer(deps: AppDeps, _tokenRecord: McpToken): McpServer {
+export function createMcpServer(deps: AppDeps, tokenRecord: McpToken): McpServer {
   const services: McpServices = {
     projects: createProjectsService(deps.db),
     repositories: createRepositoriesService(deps.db),
@@ -26,7 +27,7 @@ export function createMcpServer(deps: AppDeps, _tokenRecord: McpToken): McpServe
     }),
   };
   const server = new McpServer({ name: 'taskboard', version: '0.1.0' });
-  registerTools(server, services);
+  registerTools(server, services, tokenRecord);
   registerWorkOnIssuePrompt(server, services);
   return server;
 }

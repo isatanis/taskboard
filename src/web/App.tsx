@@ -10,6 +10,7 @@ import {
 import { api } from './api/client.js';
 import QuickCreate from './components/QuickCreate.js';
 import BoardPage from './pages/BoardPage.js';
+import InsightsPage from './pages/InsightsPage.js';
 import IssueDetailPage from './pages/IssueDetailPage.js';
 import IssuesPage from './pages/IssuesPage.js';
 import LoginPage from './pages/LoginPage.js';
@@ -32,6 +33,12 @@ function openQuickCreate(): void {
 const NAV_ITEMS = [
   { to: '/issues', label: 'Issues', icon: 'M3 5h2m4 0h12M3 12h2m4 0h12M3 19h2m4 0h12' },
   { to: '/board', label: 'Board', icon: 'M3 4h6v16H3zM15 4h6v10h-6z' },
+  {
+    to: '/insights',
+    label: 'Insights',
+    mobileLabel: 'Stats',
+    icon: 'M4 20h16M7 20v-6M12 20V6M17 20v-9',
+  },
   { to: '/projects', label: 'Projects', icon: 'M2 5h8l2 3h10v12H2zM2 11h20' },
   {
     to: '/repositories',
@@ -231,6 +238,7 @@ export default function App() {
         <Route path="/issues" element={<IssuesPage />} />
         <Route path="/issues/:key" element={<IssueDetailPage />} />
         <Route path="/board" element={<BoardPage />} />
+        <Route path="/insights" element={<InsightsPage />} />
         <Route path="/projects" element={<ProjectsPage />} />
         <Route path="/repositories" element={<RepositoriesPage />} />
         <Route path="/settings" element={<SettingsPage />} />
