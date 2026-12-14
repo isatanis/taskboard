@@ -73,7 +73,14 @@ function makeMockFetch() {
       });
     }
     if (pathOf(url).endsWith('/app/installations')) {
-      return jsonResponse([{ id: 42 }, { id: 7 }]);
+      return jsonResponse([
+        {
+          id: 42,
+          account: { login: 'acme', type: 'Organization' },
+          target_type: 'Organization',
+        },
+        { id: 7, account: { login: 'isa', type: 'User' }, target_type: 'User' },
+      ]);
     }
     if (url.endsWith('/repos/octo/hello/installation')) {
       return jsonResponse({ id: 42 });
@@ -225,7 +232,7 @@ describe('GitHubAppClient unconfigured', () => {
 
     await expect(client.connectionStatus()).resolves.toEqual({
       configured: false,
-      installationIds: [],
+      installations: [],
     });
     await expect(client.listInstallationRepositories(42)).rejects.toMatchObject({
       status: 503,
@@ -246,7 +253,7 @@ describe('GitHubAppClient unconfigured', () => {
       const client = createGitHubAppClient(cfg, fetchFn);
       await expect(client.connectionStatus()).resolves.toEqual({
         configured: false,
-        installationIds: [],
+        installations: [],
       });
     }
     expect(fetchFn).not.toHaveBeenCalled();
@@ -254,13 +261,16 @@ describe('GitHubAppClient unconfigured', () => {
 });
 
 describe('GitHubAppClient.connectionStatus', () => {
-  it('lists installation ids via the app-level call', async () => {
+  it('lists installations with their account via the app-level call', async () => {
     const { fetchFn, calls } = makeMockFetch();
     const client = createGitHubAppClient(config, fetchFn);
 
     await expect(client.connectionStatus()).resolves.toEqual({
       configured: true,
-      installationIds: [42, 7],
+      installations: [
+        { id: 42, accountLogin: 'acme', accountType: 'Organization' },
+        { id: 7, accountLogin: 'isa', accountType: 'User' },
+      ],
     });
     const appCall = calls.find((c) => pathOf(c.url).endsWith('/app/installations'));
     // App JWT is a three-part JWT sent as Bearer.
@@ -290,7 +300,12 @@ describe('GitHubAppClient.connectionStatus', () => {
 
     await expect(client.connectionStatus()).resolves.toEqual({
       configured: true,
-      installationIds: [42, 7, 99],
+      installations: [
+        // No account reported: login/type stay null so the UI falls back to the id.
+        { id: 42, accountLogin: null, accountType: null },
+        { id: 7, accountLogin: null, accountType: null },
+        { id: 99, accountLogin: null, accountType: null },
+      ],
     });
     const appCalls = calls.filter((c) => pathOf(c.url).endsWith('/app/installations'));
     expect(appCalls).toHaveLength(2);
@@ -320,10 +335,10 @@ describe('GitHubAppClient.connectionStatus', () => {
     const status = await client.connectionStatus();
 
     expect(status.configured).toBe(true);
-    expect(status.installationIds).toHaveLength(101);
-    expect(status.installationIds[0]).toBe(1);
-    expect(status.installationIds[99]).toBe(100);
-    expect(status.installationIds[100]).toBe(101);
+    expect(status.installations).toHaveLength(101);
+    expect(status.installations[0]?.id).toBe(1);
+    expect(status.installations[99]?.id).toBe(100);
+    expect(status.installations[100]?.id).toBe(101);
     const appCalls = calls.filter((c) => pathOf(c.url).endsWith('/app/installations'));
     expect(appCalls).toHaveLength(2);
     expect(appCalls[1]?.url).toContain('page=2');
