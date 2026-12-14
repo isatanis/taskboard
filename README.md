@@ -48,6 +48,7 @@ One honest limitation: there is no realtime push (websocket/SSE) yet. Agent upda
 - **Repositories.** Register repositories and link them to projects and to issues.
 - **GitHub pull requests.** A webhook links pull requests whose branch, title, or body mentions an issue key. Each project's `onPrMerged` rule is `none`, `review`, or `done` (default `review`).
 - **MCP.** A remote MCP endpoint at `POST /mcp` so agents can list, create, claim, comment on, and complete issues. Fifteen tools and a `work_on_issue` prompt are registered.
+- **Agent runner.** An optional standalone program (`runner/`) on your own machine that polls for `todo` issues assigned to an agent, claims them, and spawns a headless agent CLI session per issue. Taskboard stays the control plane; the runner is the execution plane.
 - **Self-hosted.** One Node process serves the API, the MCP endpoint, and the built SPA. PostgreSQL is the database. Docker Compose runs the app and Postgres together.
 
 ## Quick start
@@ -73,6 +74,50 @@ Create a token under **Settings → MCP tokens** (the plaintext `tb_…` value i
 
 Client examples, the tool list, and the `work_on_issue` prompt: [MCP](docs/mcp.md).
 
+## Agent runner
+
+Taskboard's MCP transport is stateless — the server cannot wake an agent when an issue becomes ready. The runner (`runner/`, a standalone program outside `src/server`) fills that gap on your own machine: it polls for issues that are `todo` and assigned to an agent, claims one, and spawns your agent CLI (Claude Code, Cursor, …) in the repository folder with the issue context as the prompt.
+
+**Control plane / execution plane:** Taskboard is the control plane and the only source of truth — it owns claims, status, and comments, and it never executes agent code. The runner is the execution plane and owns only process lifecycle: poll → claim → spawn → wait → record the outcome. It talks to Taskboard solely through the token-authenticated MCP endpoint, and imports nothing from `src/server/`.
+
+### Setup
+
+1. Create a **dedicated API token for this runner/machine** under Settings → MCP tokens (plaintext shown once; never reuse your interactive token — revocation stays scoped to the runner).
+2. Point each repository's `folder_hint` at a checkout on this machine (or set `RUNNER_WORKSPACE_ROOT` for the fallback described below), and configure your agent CLI's own MCP client as in [MCP](docs/mcp.md) — the spawned agent authenticates with its own config; the runner keeps its token out of child environments.
+3. Set the environment (table below) and run:
+
+```bash
+npm run runner            # poll forever
+npm run runner -- --once  # one poll cycle (dry-run friendly with a fake agent command)
+```
+
+`RUNNER_AGENT_COMMAND` is an argv template executed without a shell. `{prompt}` (the rendered `get_issue_context` prompt), `{issue_key}`, and `{folder}` are substituted per token; the prompt also arrives on stdin. For shell features, point the template at a wrapper script. Examples, the outcome state machine, and troubleshooting: [Agent runner](docs/runner.md).
+
+On each cycle the runner first resumes `blocked` issues that have a new user comment (fresh agent session seeded by a fresh context fetch; no new comment, no respawn), then claims `todo`+agent issues while slots remain — a lost claim race is logged as a skip and never spawns. A clean exit ends the run (the agent reports completion itself via `complete_issue`); a crash or timeout posts a failure comment and releases the issue to `todo` with exponential backoff, stopping at the retry cap instead of looping a poison issue forever ([details](docs/runner.md#outcomes)).
+
+### Environment variables
+
+| Variable | Required | Default | Notes |
+|---|---|---|---|
+| `RUNNER_BASE_URL` | No | `http://localhost:8787` | Taskboard origin; the client appends `/mcp`. http(s) only, no embedded credentials. |
+| `RUNNER_API_TOKEN` | Yes | — | Dedicated per-runner `tb_…` token. Never logged; stripped from spawned agents' environments. |
+| `RUNNER_AGENT_COMMAND` | Yes | — | Agent command template, e.g. `claude -p "{prompt}"` or a wrapper script with `{prompt}`. |
+| `RUNNER_POLL_INTERVAL_MS` | No | `30000` | Minimum `1000`. |
+| `RUNNER_MAX_CONCURRENT` | No | `1` | Parallel agent sessions per runner (1–16). |
+| `RUNNER_RUN_TIMEOUT_MS` | No | `1800000` (30 min) | Per-run timeout; SIGTERM, then SIGKILL after `RUNNER_KILL_GRACE_MS`. |
+| `RUNNER_KILL_GRACE_MS` | No | `5000` | Grace between SIGTERM and SIGKILL on timeout. |
+| `RUNNER_WORKSPACE_ROOT` | No | runner's working directory | Base for relative `folder_hint`s and the `<workspace>/<repo>` fallback when a repository has no hint. |
+| `RUNNER_MAX_RETRIES` | No | `3` | Consecutive crash/timeout attempts before the runner stops retrying an issue. |
+| `RUNNER_RETRY_BACKOFF_MS` | No | `60000` | First retry delay; doubles per failure. |
+| `RUNNER_RETRY_MAX_BACKOFF_MS` | No | `900000` (15 min) | Backoff cap. |
+
+### Safety limits
+
+- **No sandboxing (v1):** the runner and every agent it spawns run with your ordinary user permissions — same files, network, and credentials as your shell. Only queue `todo`+agent work you would hand to an agent session yourself.
+- Per-run timeout, bounded concurrency, and a retry cap with backoff bound each run and stop poison issues from looping ([outcomes](docs/runner.md#outcomes)).
+- The runner token is removed from agent child environments, prompts are passed as argv/stdin data (never through a shell), and logs never print the token.
+- Retry/blocked state is in memory only: restarting the runner resets failure counters, and blocked baselines are rebuilt from the issue timeline.
+
 ## GitHub integration
 
 Optional. A GitHub App sends `pull_request` events to `https://<domain>/webhooks/github`. Taskboard links pull requests that mention an issue key and applies that project's `onPrMerged` rule. Leave `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, and `GITHUB_WEBHOOK_SECRET` empty to run without GitHub; empty values count as unset and the server still boots.
@@ -93,6 +138,7 @@ Full table: [Configuration](docs/configuration.md).
 | [Configuration](docs/configuration.md) | Environment variables |
 | [Deployment](docs/deployment.md) | Docker Compose and Coolify |
 | [MCP](docs/mcp.md) | Tokens, client config, tools, `work_on_issue` |
+| [Agent runner](docs/runner.md) | Polling runner: command templates, outcomes, blocked/resume, safety limits |
 | [GitHub integration](docs/github-integration.md) | GitHub App, pull-request linking, `onPrMerged` |
 | [Architecture](docs/architecture.md) | Stack, layout, data model, security model |
 | [Development](docs/development.md) | Contributor commands, tests, migrations |
@@ -102,7 +148,7 @@ Full table: [Configuration](docs/configuration.md).
 
 ## Architecture
 
-Node.js 22 or newer, strict TypeScript (ESM), Hono, React 19 and Vite, PostgreSQL via Drizzle ORM and `pg`, Zod contracts in `src/shared/contracts.ts`, and Octokit for the optional GitHub App.
+Node.js 22 or newer, strict TypeScript (ESM), Hono, React 19 and Vite, PostgreSQL via Drizzle ORM and `pg`, Zod contracts in `src/shared/contracts.ts`, and Octokit for the optional GitHub App. The optional agent runner in `runner/` is a separate Node program with its own tsconfig; it executes agents on your machine and is never started by the server.
 
 How the process is layered, what the tables are, and which security checks fail closed: [Architecture](docs/architecture.md).
 

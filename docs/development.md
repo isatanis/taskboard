@@ -11,8 +11,10 @@ Prerequisite: Node.js 22 or newer. For a local server outside Compose, copy `.en
 | Dev API server (watch, port 8787) | `npm run dev:server` |
 | Dev web app (Vite; proxies `/api`, `/mcp`, `/webhooks`, `/healthz` to 8787) | `npm run dev:web` |
 | Build (`dist/web` and `dist/server`) | `npm run build` |
+| Build runner (`dist-runner/`) | `npm run build:runner` |
 | Start built server | `npm start` |
-| Typecheck (both tsconfigs) | `npm run typecheck` |
+| Agent runner (poll; `-- --once` for one cycle) | `npm run runner` |
+| Typecheck (server, web, and runner tsconfigs) | `npm run typecheck` |
 | Tests | `npm test` |
 | One test file | `npx vitest run tests/unit/prLink.test.ts` |
 | New migration | `npm run db:generate` |
@@ -24,7 +26,7 @@ Prerequisite: Node.js 22 or newer. For a local server outside Compose, copy `.en
 
 ## Tests
 
-Unit tests in `tests/unit/` do not need Postgres. Integration tests in `tests/integration/` do. They build the app with `createApp` and call `app.request(...)`.
+Unit tests in `tests/unit/` do not need Postgres. Integration tests in `tests/integration/` do. They build the app with `createApp` and call `app.request(...)`. Runner logic is covered infrastructure-free in `tests/unit/runner*.test.ts` (fake client/spawner and fake HTTP transport) plus `tests/integration/runner.test.ts`, which drives the runner against the real MCP endpoint in-process. Runner usage: [Agent runner](runner.md).
 
 Integration tests **silently skip** when `TEST_DATABASE_URL` is unset (one warning line). A green `npm test` without that variable says nothing about routes, services, auth, MCP, or webhooks. Do not report integration tests as passing unless you set it.
 

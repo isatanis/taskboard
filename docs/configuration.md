@@ -45,11 +45,31 @@ Postgres itself receives the raw password from `POSTGRES_PASSWORD`. If the passw
 
 When you set `DATABASE_URL` yourself (no Compose), percent-encode any reserved characters in the password. That path is not the Compose interpolation above.
 
+## Agent runner variables
+
+The standalone runner (`runner/`) reads its own `RUNNER_*` variables — none of them are read by the server, and server variables are not read by the runner. Set them only on the machine that runs the runner.
+
+| Variable | Required? | Default | Notes |
+|---|---|---|---|
+| `RUNNER_BASE_URL` | No | `http://localhost:8787` | Taskboard origin (client appends `/mcp`). |
+| `RUNNER_API_TOKEN` | Yes | None | Dedicated per-runner `tb_…` token, created separately from any human token. |
+| `RUNNER_AGENT_COMMAND` | Yes | None | Agent command template with `{prompt}`/`{issue_key}`/`{folder}` placeholders, run without a shell. |
+| `RUNNER_POLL_INTERVAL_MS` | No | `30000` | Minimum `1000`. |
+| `RUNNER_MAX_CONCURRENT` | No | `1` | Parallel agent sessions (1–16). |
+| `RUNNER_RUN_TIMEOUT_MS` | No | `1800000` | Per-run timeout before SIGTERM/SIGKILL. |
+| `RUNNER_KILL_GRACE_MS` | No | `5000` | SIGTERM→SIGKILL grace on timeout. |
+| `RUNNER_WORKSPACE_ROOT` | No | Runner's working directory | Base for relative `folder_hint`s and the workspace fallback folder. |
+| `RUNNER_MAX_RETRIES` | No | `3` | Consecutive crash/timeout attempts before retrying stops. |
+| `RUNNER_RETRY_BACKOFF_MS` / `RUNNER_RETRY_MAX_BACKOFF_MS` | No | `60000` / `900000` | Exponential retry backoff and its cap. |
+
+Setup, safety limits, and examples: [Agent runner](runner.md) and the README [Agent runner](../README.md#agent-runner) section. Never put `RUNNER_API_TOKEN` in the server's `.env` or in git.
+
 ## What not to set where
 
 - **Compose and Coolify:** set `SESSION_SECRET`, `POSTGRES_PASSWORD`, and optionally `POSTGRES_USER`, `POSTGRES_DB`, `PORT`, and the `GITHUB_*` variables. Do not set `DATABASE_URL`. Do not commit a `.env` file. Coolify steps: [Deployment](deployment.md).
 - **Local server outside Compose:** set `DATABASE_URL` and `SESSION_SECRET`. `POSTGRES_*` are unused.
 - **Tests:** `TEST_DATABASE_URL` is read by the test setup, not by `parseEnv`. It is not an app setting. See [Development](development.md).
+- **Agent runner:** `RUNNER_*` variables belong in the runner process's environment on your own machine — not in the server's `DATABASE_URL`/`SESSION_SECRET` environment, and never committed. See [Agent runner](runner.md).
 
 ## See also
 

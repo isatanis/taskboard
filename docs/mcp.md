@@ -94,8 +94,11 @@ Claude Code (`.mcp.json`):
 
 An agent that cannot proceed without a human decision calls `ask_question` (question, options, recommended default, why it cannot proceed): the question is recorded as open, the issue moves to `blocked`, and the agent ends its run. Answer it from the issue page (or `POST /api/v1/issues/:id/questions/:questionId/answer`); answering returns the issue to `todo`. On resume the agent reads `pendingQuestion`/`lastAnsweredQuestion` from `get_issue_context`. Low-risk ambiguity should not block: proceed with a reasonable default and note the assumption in a comment.
 
+If you run the [agent runner](runner.md), you do not move the issue yourself: the runner polls `blocked` issues assigned to an agent and, only after a new user comment appears, resumes the issue with a fresh agent session seeded by `get_issue_context`. Without a new comment it never re-spawns.
+
 ## See also
 
 - [Getting started](getting-started.md)
 - [Deployment](deployment.md)
 - [GitHub integration](github-integration.md)
+- [Agent runner](runner.md)
