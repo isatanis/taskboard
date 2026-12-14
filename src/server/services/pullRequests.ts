@@ -12,6 +12,7 @@ import {
 import type { GitHubAppClient } from '../github/client.js';
 import { agentTokenAttribution, type AgentTokenActor } from '../lib/attribution.js';
 import { ApiError } from '../lib/errors.js';
+import { maybeCompleteParent } from '../lib/subIssues.js';
 import {
   linkPullRequestByUrlRequestSchema,
   prStateSchema,
@@ -459,6 +460,9 @@ export function createPullRequestsService(
           kind: 'pr_merged',
           payload: { pullRequestId: pr.id, url: pr.url },
         });
+        // TB-3: a merged PR can move a sub-issue to a terminal state, which
+        // may complete its parent exactly like a REST/MCP status change.
+        await maybeCompleteParent(tx, issue.parentId);
       }
     });
   }

@@ -15,6 +15,7 @@ import type { GitHubAppClient } from '../github/client.js';
 import { agentTokenAttribution, type AgentTokenActor } from '../lib/attribution.js';
 import { ApiError } from '../lib/errors.js';
 import { buildInstructionBlock } from '../lib/instructions.js';
+import { countSubIssues, maybeCompleteParent, type SubIssueCounts } from '../lib/subIssues.js';
 import {
   addCommentRequestSchema,
   answerQuestionRequestSchema,
@@ -40,6 +41,7 @@ export interface CreateIssueInput {
   labels?: string[];
   assigneeKind?: AssigneeKind;
   repositoryIds?: number[];
+  parentId?: number | null;
 }
 
 export interface ListIssuesFilters {
@@ -58,6 +60,8 @@ export interface UpdateIssuePatch {
   priority?: Priority;
   labels?: string[];
   assigneeKind?: AssigneeKind;
+  // TB-3: number attaches as a sub-issue of that parent; null detaches.
+  parentId?: number | null;
 }
 
 export interface AddCommentInput {
@@ -103,11 +107,22 @@ export type TimelineItem =
 export interface IssueRelations {
   repositories: Repository[];
   pullRequests: PullRequest[];
+  parentKey: string | null;
+  subIssueCounts: SubIssueCounts;
 }
 
 export type IssueListItem = Issue & IssueRelations;
 
-export type IssueDetail = IssueListItem & { timeline: TimelineItem[] };
+export type IssueDetail = IssueListItem & {
+  timeline: TimelineItem[];
+  subIssues: IssueListItem[];
+};
+
+export interface IssueContextSummary {
+  key: string;
+  title: string;
+  status: IssueStatus;
+}
 
 export interface IssueContext {
   issue: {
@@ -129,6 +144,10 @@ export interface IssueContext {
   lastAnsweredQuestion: IssueQuestion | null;
   recentComments: Comment[];
   instruction: string;
+  parent: IssueContextSummary | null;
+  siblings: IssueContextSummary[];
+  subIssues: IssueContextSummary[];
+  subIssueCounts: SubIssueCounts;
 }
 
 export interface IssuesService {
@@ -162,6 +181,7 @@ export interface IssuesService {
     input: AnswerQuestionInput,
   ): Promise<IssueQuestion>;
   listQuestions(issueId: number): Promise<IssueQuestion[]>;
+  deleteIssue(id: number): Promise<void>;
 }
 
 type IssueRow = typeof issues.$inferSelect;
@@ -204,7 +224,8 @@ async function insertActivity(
   await executor.insert(activities).values({ issueId, kind, payload });
 }
 
-async function loadRelations(executor: Executor, issueId: number): Promise<IssueRelations> {
+async function loadRelations(executor: Executor, row: IssueRow): Promise<IssueRelations> {
+  const issueId = row.id;
   const repoRows = await executor
     .select({ repository: repositories })
     .from(issueRepositories)
@@ -217,10 +238,74 @@ async function loadRelations(executor: Executor, issueId: number): Promise<Issue
     .innerJoin(pullRequests, eq(issuePullRequests.pullRequestId, pullRequests.id))
     .where(eq(issuePullRequests.issueId, issueId))
     .orderBy(asc(pullRequests.id));
+  const childRows = await executor
+    .select({ status: issues.status })
+    .from(issues)
+    .where(eq(issues.parentId, issueId));
+  let parentKey: string | null = null;
+  if (row.parentId !== null) {
+    const [parent] = await executor
+      .select({ key: issues.key })
+      .from(issues)
+      .where(eq(issues.id, row.parentId))
+      .limit(1);
+    parentKey = parent?.key ?? null;
+  }
   return {
     repositories: repoRows.map((r) => r.repository),
     pullRequests: prRows.map((r) => r.pullRequest),
+    parentKey,
+    subIssueCounts: countSubIssues(childRows.map((c) => c.status)),
   };
+}
+
+function toContextSummary(row: IssueRow): IssueContextSummary {
+  return { key: row.key, title: row.title, status: row.status };
+}
+
+/**
+ * Validates a proposed parent for single-level sub-issues (TB-3). Rejects
+ * (400) a sub under a sub, self-parenting, parenting an issue that already
+ * has sub-issues, and cross-project parents. Returns the parent row.
+ */
+async function assertValidParent(
+  executor: Executor,
+  parentId: number,
+  projectId: number,
+  childId?: number,
+): Promise<IssueRow> {
+  if (childId !== undefined && parentId === childId) {
+    throw new ApiError(400, 'An issue cannot be a sub-issue of itself');
+  }
+  const [parent] = await executor
+    .select()
+    .from(issues)
+    .where(eq(issues.id, parentId))
+    .limit(1);
+  if (!parent) throw new ApiError(404, `Issue ${parentId} not found`);
+  if (parent.parentId !== null) {
+    throw new ApiError(
+      400,
+      `Issue ${parent.key} is a sub-issue and cannot have sub-issues (single-level only)`,
+    );
+  }
+  if (parent.projectId !== projectId) {
+    throw new ApiError(400, 'A sub-issue must belong to the same project as its parent');
+  }
+  if (childId !== undefined) {
+    const [child] = await executor
+      .select({ id: issues.id })
+      .from(issues)
+      .where(eq(issues.parentId, childId))
+      .limit(1);
+    if (child) {
+      throw new ApiError(
+        400,
+        'An issue with sub-issues cannot become a sub-issue (single-level only)',
+      );
+    }
+  }
+  return parent;
 }
 
 async function loadTimeline(executor: Executor, issueId: number): Promise<TimelineItem[]> {
@@ -262,11 +347,28 @@ async function withRelations(
   executor: Executor,
   row: IssueRow,
 ): Promise<IssueListItem> {
-  return { ...row, ...(await loadRelations(executor, row.id)) };
+  return { ...row, ...(await loadRelations(executor, row)) };
+}
+
+async function loadSubIssueRows(executor: Executor, parentId: number): Promise<IssueRow[]> {
+  return executor
+    .select()
+    .from(issues)
+    .where(eq(issues.parentId, parentId))
+    .orderBy(asc(issues.id));
 }
 
 async function toDetail(executor: Executor, row: IssueRow): Promise<IssueDetail> {
-  return { ...(await withRelations(executor, row)), timeline: await loadTimeline(executor, row.id) };
+  const subRows = await loadSubIssueRows(executor, row.id);
+  const subIssues: IssueListItem[] = [];
+  for (const subRow of subRows) {
+    subIssues.push(await withRelations(executor, subRow));
+  }
+  return {
+    ...(await withRelations(executor, row)),
+    timeline: await loadTimeline(executor, row.id),
+    subIssues,
+  };
 }
 
 async function findIssueById(executor: Executor, id: number): Promise<IssueRow> {
@@ -316,11 +418,24 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     const parsed = createIssueRequestSchema.safeParse(input);
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
     const data = parsed.data;
-    const repositoryIds = dedupe(data.repositoryIds ?? []);
+    const parentId = data.parentId ?? null;
 
     const row = await db.transaction(async (tx) => {
-      // Repositories are checked before the counter moves so a rejected
-      // create never burns an issue number.
+      // Parent validation runs before the counter moves so a rejected
+      // sub-issue create never burns an issue number (same for repos).
+      const parent =
+        parentId !== null
+          ? await assertValidParent(tx, parentId, data.projectId)
+          : null;
+      let repositoryIds = dedupe(data.repositoryIds ?? []);
+      if (parent !== null && data.repositoryIds === undefined) {
+        const parentRepos = await tx
+          .select({ repositoryId: issueRepositories.repositoryId })
+          .from(issueRepositories)
+          .where(eq(issueRepositories.issueId, parent.id))
+          .orderBy(asc(issueRepositories.repositoryId));
+        repositoryIds = parentRepos.map((r) => r.repositoryId);
+      }
       await assertRepositoriesExist(tx, repositoryIds);
 
       const [project] = await tx
@@ -339,9 +454,12 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           title: data.title,
           descriptionMd: data.descriptionMd ?? '',
           acceptanceCriteriaMd: data.acceptanceCriteriaMd ?? null,
-          priority: data.priority ?? 'none',
-          labels: data.labels ?? [],
+          // A sub inherits priority/labels from its parent when the caller
+          // omits them; an explicit value (including []) always wins.
+          priority: data.priority ?? parent?.priority ?? 'none',
+          labels: data.labels ?? (parent !== null ? [...parent.labels] : []),
           assigneeKind: data.assigneeKind ?? 'unassigned',
+          parentId,
         })
         .returning();
 
@@ -410,6 +528,20 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       .filter((t): t is { kind: 'comment'; comment: Comment } => t.kind === 'comment')
       .map((t) => t.comment);
     const questions = await loadQuestions(db, detail.id);
+    let parent: IssueContextSummary | null = null;
+    let siblings: IssueContextSummary[] = [];
+    if (detail.parentId !== null) {
+      const [parentRow] = await db
+        .select()
+        .from(issues)
+        .where(eq(issues.id, detail.parentId))
+        .limit(1);
+      parent = parentRow ? toContextSummary(parentRow) : null;
+      const siblingRows = await loadSubIssueRows(db, detail.parentId);
+      siblings = siblingRows
+        .filter((r) => r.id !== detail.id)
+        .map(toContextSummary);
+    }
     return {
       issue: {
         key: detail.key,
@@ -434,6 +566,10 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       lastAnsweredQuestion: questions.find((q) => q.status === 'answered') ?? null,
       recentComments: allComments.slice(-10),
       instruction: buildInstructionBlock(detail.key),
+      parent,
+      siblings,
+      subIssues: detail.subIssues.map(toContextSummary),
+      subIssueCounts: detail.subIssueCounts,
     };
   }
 
@@ -471,6 +607,12 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       if (data.priority !== undefined) updates.priority = data.priority;
       if (data.labels !== undefined) updates.labels = data.labels;
       if (data.assigneeKind !== undefined) updates.assigneeKind = data.assigneeKind;
+      if (data.parentId !== undefined) {
+        if (data.parentId !== null) {
+          await assertValidParent(tx, data.parentId, existing.projectId, id);
+        }
+        updates.parentId = data.parentId;
+      }
 
       let updated = existing;
       if (Object.keys(updates).length > 0) {
@@ -483,6 +625,13 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           to: data.status,
           ...agentTokenAttribution(actor),
         });
+      }
+      // Rollup (TB-3): check both the old and new parent so a terminal
+      // transition, an attach, and a detach that leaves only terminal subs
+      // all complete their parent. Manual completion of a parent never
+      // touches its subs — this only ever moves the parent to done.
+      for (const affectedParentId of new Set([existing.parentId, updated.parentId])) {
+        await maybeCompleteParent(tx, affectedParentId);
       }
       return updated;
     });
@@ -809,6 +958,15 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     return loadQuestions(db, issueId);
   }
 
+  async function deleteIssue(id: number): Promise<void> {
+    // The parent_id self-FK cascades, so deleting a parent deletes its
+    // sub-issues (and their comments/activities via their own cascades).
+    await db.transaction(async (tx) => {
+      await findIssueById(tx, id);
+      await tx.delete(issues).where(eq(issues.id, id));
+    });
+  }
+
   return {
     createIssue,
     listIssues,
@@ -824,5 +982,6 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     answerQuestion,
     answerQuestionById,
     listQuestions,
+    deleteIssue,
   };
 }

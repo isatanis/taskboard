@@ -12,6 +12,32 @@ function errorMessage(err: unknown): string {
   return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
 }
 
+/**
+ * Orders subs directly beneath their parent when both survive the active
+ * filters; a sub whose parent is filtered out keeps its own place so status
+ * filters keep working on both levels.
+ */
+function groupedIssues(issues: IssueListItemResponse[]): IssueListItemResponse[] {
+  const presentIds = new Set(issues.map((i) => i.id));
+  const childrenByParentId = new Map<number, IssueListItemResponse[]>();
+  for (const issue of issues) {
+    if (issue.parentId !== null && presentIds.has(issue.parentId)) {
+      const siblings = childrenByParentId.get(issue.parentId) ?? [];
+      siblings.push(issue);
+      childrenByParentId.set(issue.parentId, siblings);
+    }
+  }
+  const ordered: IssueListItemResponse[] = [];
+  for (const issue of issues) {
+    if (issue.parentId !== null && presentIds.has(issue.parentId)) continue;
+    ordered.push(issue);
+    for (const child of childrenByParentId.get(issue.id) ?? []) {
+      ordered.push(child);
+    }
+  }
+  return ordered;
+}
+
 export default function IssuesPage() {
   const [projects, setProjects] = useState<ProjectResponse[]>([]);
   const [projectsError, setProjectsError] = useState<string | null>(null);
@@ -176,8 +202,12 @@ export default function IssuesPage() {
             <span>Status</span>
             <span>Priority</span>
           </div>
-          {issues.map((issue) => (
-            <IssueCard key={issue.id} issue={issue} />
+          {groupedIssues(issues).map((issue) => (
+            <IssueCard
+              key={issue.id}
+              issue={issue}
+              isSub={issue.parentId !== null && issues.some((i) => i.id === issue.parentId)}
+            />
           ))}
         </div>
       )}

@@ -54,9 +54,15 @@ function activitySummary(activity: ActivityResponse): string {
       const from = statusText(payload.from);
       const to = statusText(payload.to);
       const suffix = payload.reclaimed === true ? ' (stale claim reclaimed)' : '';
-      if (from !== null && to !== null) return `Status changed from ${from} to ${to}${suffix}`;
-      if (to !== null) return `Status changed to ${to}${suffix}`;
-      return 'Status changed';
+      const base =
+        from !== null && to !== null
+          ? `Status changed from ${from} to ${to}`
+          : to !== null
+            ? `Status changed to ${to}`
+            : 'Status changed';
+      const reasonSuffix =
+        payload.reason === 'sub_issues_completed' ? ' (all sub-issues completed)' : '';
+      return `${base}${suffix}${reasonSuffix}`;
     }
     case 'repo_linked': {
       const ids = Array.isArray(payload.repositoryIds)

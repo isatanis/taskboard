@@ -189,6 +189,9 @@ function toIssueListItemOutput(item: IssueListItem): IssueListItemResponse {
     assigneeKind: item.assigneeKind,
     claimedAt: item.claimedAt?.toISOString() ?? null,
     heartbeatAt: item.heartbeatAt?.toISOString() ?? null,
+    parentId: item.parentId,
+    parentKey: item.parentKey,
+    subIssueCounts: item.subIssueCounts,
     createdAt: item.createdAt.toISOString(),
     updatedAt: item.updatedAt.toISOString(),
     repositories: item.repositories.map(toRepositoryOutput),
@@ -204,6 +207,7 @@ function toIssueDetailOutput(detail: IssueDetail): IssueDetailResponse {
         ? { kind: 'comment' as const, comment: toCommentOutput(t.comment) }
         : toActivityOutput(t.activity),
     ),
+    subIssues: detail.subIssues.map(toIssueListItemOutput),
   };
 }
 
@@ -234,6 +238,10 @@ function toIssueContextOutput(ctx: IssueContext): IssueContextResponse {
       : null,
     recentComments: ctx.recentComments.map(toCommentOutput),
     instruction: ctx.instruction,
+    parent: ctx.parent,
+    siblings: ctx.siblings,
+    subIssues: ctx.subIssues,
+    subIssueCounts: ctx.subIssueCounts,
   };
 }
 
@@ -297,6 +305,26 @@ function renderIssueContextPrompt(ctx: IssueContext): string {
     );
   } else {
     lines.push('- (none)');
+  }
+  if (ctx.parent !== null) {
+    lines.push(
+      '',
+      `Parent issue: ${ctx.parent.key}: ${ctx.parent.title} [${ctx.parent.status}]`,
+    );
+    lines.push('Sibling sub-issues:');
+    if (ctx.siblings.length === 0) lines.push('- (none)');
+    for (const s of ctx.siblings) {
+      lines.push(`- ${s.key}: ${s.title} [${s.status}]`);
+    }
+  }
+  if (ctx.subIssues.length > 0) {
+    lines.push(
+      '',
+      `Sub-issues (${ctx.subIssueCounts.done + ctx.subIssueCounts.cancelled}/${ctx.subIssueCounts.total} done):`,
+    );
+    for (const s of ctx.subIssues) {
+      lines.push(`- ${s.key}: ${s.title} [${s.status}]`);
+    }
   }
   lines.push('', 'Recent comments:');
   if (ctx.recentComments.length === 0) {
@@ -441,13 +469,35 @@ export function registerTools(
     'create_issue',
     {
       title: 'Create issue',
-      description: 'Create an issue in the project named by `project_key` (its key prefix).',
+      description: 'Create an issue in the project named by `project_key` (its key prefix), or as a sub-issue of `parent_key` (inherits the parent project).',
       inputSchema: mcpCreateIssueInputSchema,
       outputSchema: issueDetailResponseSchema,
     },
     async (args) => {
       try {
-        const projectId = await projectIdForKey(services, args.project_key);
+        // With `parent_key` the sub-issue inherits the parent's project;
+        // without it `project_key` is required.
+        let parentId: number | undefined;
+        let projectId: number | undefined;
+        if (args.parent_key !== undefined) {
+          const parent = await services.issues.getIssueByKey(args.parent_key);
+          parentId = parent.id;
+          projectId = parent.projectId;
+          if (args.project_key !== undefined) {
+            const namedProjectId = await projectIdForKey(services, args.project_key);
+            if (namedProjectId !== projectId) {
+              throw new ApiError(
+                400,
+                `project_key ${args.project_key} does not match the project of parent issue ${parent.key}`,
+              );
+            }
+          }
+        } else if (args.project_key !== undefined) {
+          projectId = await projectIdForKey(services, args.project_key);
+        }
+        if (projectId === undefined) {
+          throw new ApiError(400, 'project_key is required unless parent_key is given');
+        }
         const issue = await services.issues.createIssue(
           {
             projectId,
@@ -458,6 +508,7 @@ export function registerTools(
             labels: args.labels,
             assigneeKind: args.assignee_kind,
             repositoryIds: args.repository_ids,
+            parentId,
           },
           actor,
         );
@@ -525,6 +576,13 @@ export function registerTools(
     async (args) => {
       try {
         const existing = await services.issues.getIssueByKey(args.issue_key);
+        let parentId: number | null | undefined;
+        if (args.parent_key !== undefined) {
+          parentId =
+            args.parent_key === null
+              ? null
+              : (await services.issues.getIssueByKey(args.parent_key)).id;
+        }
         const issue = await services.issues.updateIssue(
           existing.id,
           {
@@ -535,6 +593,7 @@ export function registerTools(
             priority: args.priority,
             labels: args.labels,
             assigneeKind: args.assignee_kind,
+            parentId,
           },
           actor,
         );

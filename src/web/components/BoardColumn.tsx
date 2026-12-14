@@ -58,7 +58,7 @@ export default function BoardColumn({
         {issues.map((issue) => (
           <Link
             key={issue.id}
-            className={`issue-card board-card${draggingId === issue.id ? ' dragging' : ''}`}
+            className={`issue-card board-card${issue.parentId !== null ? ' issue-card--sub' : ''}${draggingId === issue.id ? ' dragging' : ''}`}
             to={`/issues/${encodeURIComponent(issue.key)}`}
             aria-label={`${issue.key}: ${issue.title}`}
             draggable
@@ -72,9 +72,27 @@ export default function BoardColumn({
                 <span className="agent-badge">Agent</span>
               )}
             </span>
-            <span className="issue-card-title">{issue.title}</span>
+            <span className="issue-card-title">
+              {issue.parentId !== null && (
+                <span className="sub-issue-marker" aria-hidden="true">
+                  ↳{' '}
+                </span>
+              )}
+              {issue.title}
+            </span>
             <span className="issue-card-meta">
               <PriorityPill priority={issue.priority} />
+              {issue.subIssueCounts.total > 0 && (
+                <span className="sub-progress">
+                  {issue.subIssueCounts.done + issue.subIssueCounts.cancelled}/
+                  {issue.subIssueCounts.total} done
+                </span>
+              )}
+              {issue.parentKey !== null && (
+                <span className="sub-progress" title={`Sub-issue of ${issue.parentKey}`}>
+                  of {issue.parentKey}
+                </span>
+              )}
             </span>
             <RepoChips repositories={issue.repositories} />
           </Link>

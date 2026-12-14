@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+  index,
   integer,
   jsonb,
   pgEnum,
@@ -9,6 +10,7 @@ import {
   timestamp,
   unique,
   uniqueIndex,
+  type AnyPgColumn,
 } from 'drizzle-orm/pg-core';
 
 export const issueStatusEnum = pgEnum('issue_status', [
@@ -152,9 +154,17 @@ export const issues = pgTable(
     assigneeKind: assigneeKindEnum('assignee_kind').notNull().default('unassigned'),
     claimedAt: timestamp('claimed_at', { withTimezone: true }),
     heartbeatAt: timestamp('heartbeat_at', { withTimezone: true }),
+    // Single-level only (TB-3): a sub-issue cannot have children, enforced
+    // in the issues service. Cascade so deleting a parent deletes its subs.
+    parentId: integer('parent_id').references((): AnyPgColumn => issues.id, {
+      onDelete: 'cascade',
+    }),
     ...timestamps,
   },
-  (table) => [unique('issues_project_id_key_unique').on(table.projectId, table.key)],
+  (table) => [
+    unique('issues_project_id_key_unique').on(table.projectId, table.key),
+    index('issues_parent_id_idx').on(table.parentId),
+  ],
 );
 
 export const issueRepositories = pgTable(
