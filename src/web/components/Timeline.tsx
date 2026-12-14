@@ -11,6 +11,7 @@ const AUTHOR_LABELS: Record<AuthorKind, string> = {
   user: 'User',
   agent: 'Agent',
   github: 'GitHub',
+  system: 'System',
 };
 
 const ISSUE_STATUSES: readonly string[] = [
@@ -76,6 +77,13 @@ function activitySummary(activity: ActivityResponse): string {
       return 'Pull request linked';
     case 'pr_merged':
       return 'Pull request merged';
+    case 'automation_applied': {
+      const name = payloadText(payload.name);
+      const automationId = payloadText(payload.automationId);
+      if (name !== null) return `Automation "${name}" applied`;
+      if (automationId !== null) return `Automation #${automationId} applied`;
+      return 'Automation applied';
+    }
     default: {
       const parts: string[] = [];
       for (const [key, value] of Object.entries(payload)) {

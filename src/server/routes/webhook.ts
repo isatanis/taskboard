@@ -180,6 +180,10 @@ export function createWebhookRoutes(
     // idempotent per (issue, pullRequestId), so a redelivery after a crash
     // between the upsert above and applying the rule still recovers —
     // gating on the previous state would lose the merge rule forever.
+    // Automations run inside that call, after `onPrMerged` commits and
+    // after the HMAC/parse/link handling above — never before. Their
+    // failure mode is log-and-skip (see `applyPullRequestMerged`), so an
+    // automation failure still returns this route's normal `{ ok: true }`.
     if (state === 'merged') {
       await prService.applyPullRequestMerged(pr.id, transitionKeys);
     }

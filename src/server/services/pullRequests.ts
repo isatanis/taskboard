@@ -11,6 +11,7 @@ import {
 } from '../db/schema.js';
 import type { GitHubAppClient } from '../github/client.js';
 import { agentTokenAttribution, type AgentTokenActor } from '../lib/attribution.js';
+import { createAutomationsService } from './automations.js';
 import { ApiError } from '../lib/errors.js';
 import { maybeCompleteParent } from '../lib/subIssues.js';
 import {
@@ -396,7 +397,7 @@ export function createPullRequestsService(
       transitionIssueKeys === undefined
         ? null
         : new Set(transitionIssueKeys.map((key) => normalizeKey(key)));
-    await db.transaction(async (tx) => {
+    const linkedIssueIds = await db.transaction(async (tx) => {
       const [pr] = await tx
         .select()
         .from(pullRequests)
@@ -412,6 +413,7 @@ export function createPullRequestsService(
         .where(eq(issuePullRequests.pullRequestId, pullRequestId))
         .orderBy(asc(issues.id));
 
+      const appliedIssueIds: number[] = [];
       for (const { issue, onPrMerged } of linked) {
         if (transitionKeySet !== null && !transitionKeySet.has(issue.key.toUpperCase())) {
           continue;
@@ -440,10 +442,7 @@ export function createPullRequestsService(
         // consumers can see the merge.
         const target = targetStatusOnPrMerged(issue.status, onPrMerged);
         if (target !== null && issue.status !== target) {
-          await tx
-            .update(issues)
-            .set({ status: target, claimedAt: null, heartbeatAt: null })
-            .where(eq(issues.id, issue.id));
+          await tx.update(issues).set({ status: target }).where(eq(issues.id, issue.id));
           // Record the transition like every other status change (same
           // {from,to} payload): Insights derives time-in-status and lead
           // time from status_changed activities, and this merge-driven
@@ -460,11 +459,32 @@ export function createPullRequestsService(
           kind: 'pr_merged',
           payload: { pullRequestId: pr.id, url: pr.url },
         });
+        appliedIssueIds.push(issue.id);
         // TB-3: a merged PR can move a sub-issue to a terminal state, which
         // may complete its parent exactly like a REST/MCP status change.
         await maybeCompleteParent(tx, issue.parentId);
       }
+      return appliedIssueIds;
     });
+
+    // Precedence (TB-4): the per-project `onPrMerged` rule above commits
+    // first; `pr_merged` automations then evaluate on the resulting
+    // state, so the final status is deterministic. The engine is
+    // idempotent per (issue, rule, PR), so a redelivery does not refire.
+    // Failure mode: an automation failure here is logged and swallowed —
+    // it must never fail the merge application or the webhook delivery
+    // that triggered it (the webhook's normal response is preserved).
+    const automations = createAutomationsService(db);
+    for (const issueId of linkedIssueIds) {
+      try {
+        await automations.runForEvent({ type: 'pr_merged', issueId, pullRequestId });
+      } catch (err) {
+        console.error(
+          `Automation evaluation failed for issue ${issueId} on PR merge`,
+          err,
+        );
+      }
+    }
   }
 
   return { linkPullRequestByUrl, linkPullRequest, upsertGithubPullRequest, applyPullRequestMerged };

@@ -2,9 +2,14 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom';
 import type {
   ApiTokenMetadata,
+  AutomationAction,
+  AutomationConditions,
+  AutomationResponse,
+  AutomationTrigger,
   ChangePasswordRequest,
   CreateApiTokenResponse,
   GitHubStatusResponse,
+  ProjectResponse,
 } from '../../shared/contracts.js';
 import { api, ApiError } from '../api/client.js';
 import { githubInstallationLabel } from '../lib/githubInstallationLabel.js';
@@ -28,6 +33,74 @@ function formatDate(iso: string): string {
 
 type CopyState = 'idle' | 'copied' | 'unavailable';
 
+const AUTOMATION_STATUSES = [
+  'backlog',
+  'todo',
+  'in_progress',
+  'blocked',
+  'review',
+  'done',
+  'cancelled',
+] as const;
+const AUTOMATION_PRIORITIES = ['urgent', 'high', 'medium', 'low', 'none'] as const;
+const AUTOMATION_ASSIGNEE_KINDS = ['unassigned', 'user', 'agent'] as const;
+const AUTOMATION_TRIGGER_TYPES: Array<{ value: AutomationTrigger['type']; label: string }> = [
+  { value: 'issue_created', label: 'Issue created' },
+  { value: 'status_changed', label: 'Status changed to…' },
+  { value: 'pr_merged', label: 'Pull request merged' },
+  { value: 'agent_comment', label: 'Agent comment added' },
+  { value: 'agent_claimed', label: 'Issue claimed by an agent' },
+];
+
+function automationTriggerLabel(trigger: AutomationTrigger): string {
+  switch (trigger.type) {
+    case 'issue_created':
+      return 'Issue created';
+    case 'status_changed':
+      return `Status changed to ${trigger.status}`;
+    case 'pr_merged':
+      return 'Pull request merged';
+    case 'agent_comment':
+      return 'Agent comment added';
+    case 'agent_claimed':
+      return 'Issue claimed by an agent';
+  }
+}
+
+function automationConditionsLabel(
+  conditions: AutomationConditions,
+  projects: ProjectResponse[],
+): string {
+  const parts: string[] = [];
+  if (conditions.projectId != null) {
+    const project = projects.find((p) => p.id === conditions.projectId);
+    parts.push(project ? `project ${project.keyPrefix}` : `project #${conditions.projectId}`);
+  }
+  if (conditions.labelIncludes != null) parts.push(`label includes "${conditions.labelIncludes}"`);
+  if (conditions.priority != null) parts.push(`priority is ${conditions.priority}`);
+  if (conditions.assigneeKind != null) parts.push(`assignee is ${conditions.assigneeKind}`);
+  return parts.length > 0 ? parts.join(' · ') : 'any issue';
+}
+
+function automationActionsLabel(actions: AutomationAction[]): string {
+  return actions
+    .map((action) => {
+      switch (action.type) {
+        case 'set_status':
+          return `set status ${action.status}`;
+        case 'set_priority':
+          return `set priority ${action.priority}`;
+        case 'add_label':
+          return `add label "${action.label}"`;
+        case 'set_assignee_kind':
+          return `set assignee ${action.assigneeKind}`;
+        case 'post_comment':
+          return 'post comment';
+      }
+    })
+    .join(', ');
+}
+
 export default function SettingsPage() {
   const [tokens, setTokens] = useState<ApiTokenMetadata[] | null>(null);
   const [tokensError, setTokensError] = useState<string | null>(null);
@@ -45,6 +118,28 @@ export default function SettingsPage() {
 
   const [githubStatus, setGithubStatus] = useState<GitHubStatusResponse | null>(null);
   const [githubError, setGithubError] = useState<string | null>(null);
+
+  const [automations, setAutomations] = useState<AutomationResponse[] | null>(null);
+  const [automationsError, setAutomationsError] = useState<string | null>(null);
+  const [projects, setProjects] = useState<ProjectResponse[]>([]);
+  const [editingAutomationId, setEditingAutomationId] = useState<number | null>(null);
+  const [automationName, setAutomationName] = useState('');
+  const [automationEnabled, setAutomationEnabled] = useState(true);
+  const [automationTriggerType, setAutomationTriggerType] =
+    useState<AutomationTrigger['type']>('issue_created');
+  const [automationTriggerStatus, setAutomationTriggerStatus] = useState<string>('review');
+  const [condProjectId, setCondProjectId] = useState('');
+  const [condLabel, setCondLabel] = useState('');
+  const [condPriority, setCondPriority] = useState('');
+  const [condAssigneeKind, setCondAssigneeKind] = useState('');
+  const [actStatus, setActStatus] = useState('');
+  const [actPriority, setActPriority] = useState('');
+  const [actLabel, setActLabel] = useState('');
+  const [actAssigneeKind, setActAssigneeKind] = useState('');
+  const [actComment, setActComment] = useState('');
+  const [automationFormError, setAutomationFormError] = useState<string | null>(null);
+  const [automationBusy, setAutomationBusy] = useState(false);
+  const automationSubmitting = useRef(false);
 
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -71,10 +166,177 @@ export default function SettingsPage() {
     }
   }, []);
 
+  const loadAutomations = useCallback(async () => {
+    try {
+      setAutomations(await api<AutomationResponse[]>('/api/v1/automations'));
+      setAutomationsError(null);
+    } catch (err) {
+      setAutomationsError(errorMessage(err));
+    }
+  }, []);
+
+  const loadProjects = useCallback(async () => {
+    try {
+      setProjects(await api<ProjectResponse[]>('/api/v1/projects'));
+    } catch {
+      setProjects([]);
+    }
+  }, []);
+
   useEffect(() => {
     void loadTokens();
     void loadGithubStatus();
-  }, [loadTokens, loadGithubStatus]);
+    void loadAutomations();
+    void loadProjects();
+  }, [loadTokens, loadGithubStatus, loadAutomations, loadProjects]);
+
+  function resetAutomationForm() {
+    setEditingAutomationId(null);
+    setAutomationName('');
+    setAutomationEnabled(true);
+    setAutomationTriggerType('issue_created');
+    setAutomationTriggerStatus('review');
+    setCondProjectId('');
+    setCondLabel('');
+    setCondPriority('');
+    setCondAssigneeKind('');
+    setActStatus('');
+    setActPriority('');
+    setActLabel('');
+    setActAssigneeKind('');
+    setActComment('');
+    setAutomationFormError(null);
+  }
+
+  function fillAutomationForm(automation: AutomationResponse) {
+    setEditingAutomationId(automation.id);
+    setAutomationName(automation.name);
+    setAutomationEnabled(automation.enabled);
+    setAutomationTriggerType(automation.trigger.type);
+    setAutomationTriggerStatus(
+      automation.trigger.type === 'status_changed' ? automation.trigger.status : 'review',
+    );
+    setCondProjectId(
+      automation.conditions.projectId != null ? String(automation.conditions.projectId) : '',
+    );
+    setCondLabel(automation.conditions.labelIncludes ?? '');
+    setCondPriority(automation.conditions.priority ?? '');
+    setCondAssigneeKind(automation.conditions.assigneeKind ?? '');
+    const byType = (type: AutomationAction['type']) =>
+      automation.actions.find((a) => a.type === type);
+    const setStatus = byType('set_status');
+    const setPriority = byType('set_priority');
+    const addLabel = byType('add_label');
+    const setAssignee = byType('set_assignee_kind');
+    const postComment = byType('post_comment');
+    setActStatus(setStatus?.type === 'set_status' ? setStatus.status : '');
+    setActPriority(setPriority?.type === 'set_priority' ? setPriority.priority : '');
+    setActLabel(addLabel?.type === 'add_label' ? addLabel.label : '');
+    setActAssigneeKind(setAssignee?.type === 'set_assignee_kind' ? setAssignee.assigneeKind : '');
+    setActComment(postComment?.type === 'post_comment' ? postComment.bodyMd : '');
+    setAutomationFormError(null);
+  }
+
+  async function onSubmitAutomation(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (automationSubmitting.current) return;
+    const name = automationName.trim();
+    if (name === '') {
+      setAutomationFormError('Name is required');
+      return;
+    }
+    if (
+      automationTriggerType === 'status_changed' &&
+      !(AUTOMATION_STATUSES as readonly string[]).includes(automationTriggerStatus)
+    ) {
+      setAutomationFormError('Choose the status the trigger waits for');
+      return;
+    }
+    const actions: AutomationAction[] = [];
+    if (actStatus !== '') {
+      actions.push({ type: 'set_status', status: actStatus as (typeof AUTOMATION_STATUSES)[number] });
+    }
+    if (actPriority !== '') {
+      actions.push({ type: 'set_priority', priority: actPriority as (typeof AUTOMATION_PRIORITIES)[number] });
+    }
+    if (actLabel.trim() !== '') {
+      actions.push({ type: 'add_label', label: actLabel.trim() });
+    }
+    if (actAssigneeKind !== '') {
+      actions.push({
+        type: 'set_assignee_kind',
+        assigneeKind: actAssigneeKind as (typeof AUTOMATION_ASSIGNEE_KINDS)[number],
+      });
+    }
+    if (actComment.trim() !== '') {
+      actions.push({ type: 'post_comment', bodyMd: actComment.trim() });
+    }
+    if (actions.length === 0) {
+      setAutomationFormError('Pick at least one action');
+      return;
+    }
+    const trigger: AutomationTrigger =
+      automationTriggerType === 'status_changed'
+        ? {
+            type: 'status_changed',
+            status: automationTriggerStatus as (typeof AUTOMATION_STATUSES)[number],
+          }
+        : { type: automationTriggerType };
+    const conditions: AutomationConditions = {
+      ...(condProjectId !== ''
+        ? { projectId: Number(condProjectId) }
+        : {}),
+      ...(condLabel.trim() !== '' ? { labelIncludes: condLabel.trim() } : {}),
+      ...(condPriority !== ''
+        ? { priority: condPriority as (typeof AUTOMATION_PRIORITIES)[number] }
+        : {}),
+      ...(condAssigneeKind !== ''
+        ? { assigneeKind: condAssigneeKind as (typeof AUTOMATION_ASSIGNEE_KINDS)[number] }
+        : {}),
+    };
+    automationSubmitting.current = true;
+    setAutomationBusy(true);
+    setAutomationFormError(null);
+    try {
+      if (editingAutomationId !== null) {
+        await api(
+          `/api/v1/automations/${String(editingAutomationId)}`,
+          jsonInit('PATCH', { name, enabled: automationEnabled, trigger, conditions, actions }),
+        );
+      } else {
+        await api('/api/v1/automations', jsonInit('POST', { name, enabled: automationEnabled, trigger, conditions, actions }));
+      }
+      resetAutomationForm();
+      await loadAutomations();
+    } catch (err) {
+      setAutomationFormError(errorMessage(err));
+    } finally {
+      automationSubmitting.current = false;
+      setAutomationBusy(false);
+    }
+  }
+
+  async function toggleAutomation(automation: AutomationResponse, enabled: boolean) {
+    try {
+      await api(
+        `/api/v1/automations/${String(automation.id)}`,
+        jsonInit('PATCH', { enabled }),
+      );
+      await loadAutomations();
+    } catch (err) {
+      setAutomationsError(errorMessage(err));
+    }
+  }
+
+  async function deleteAutomation(id: number) {
+    try {
+      await api(`/api/v1/automations/${String(id)}`, { method: 'DELETE' });
+      if (editingAutomationId === id) resetAutomationForm();
+      await loadAutomations();
+    } catch (err) {
+      setAutomationsError(errorMessage(err));
+    }
+  }
 
   async function onCreateToken(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -367,6 +629,333 @@ export default function SettingsPage() {
             })}
           </div>
         )}
+      </section>
+
+      <section className="detail-section" aria-labelledby="settings-automations-title">
+        <h2 id="settings-automations-title">Automations</h2>
+
+        <div>
+          <p className="state-message">
+            Rules run server-side when an event matches. All enabled matching rules run in
+            creation order; when two rules set the same field, the later one wins. Automation
+            comments are attributed to <strong>System</strong> and every applied rule is recorded
+            in the issue timeline.
+          </p>
+
+          <div className="hint-card" role="note">
+            <p className="hint-card-title">Suggested presets (examples only — not pre-enabled)</p>
+            <p>
+              “Agent reports completion → status <code>review</code>” — when an agent comment is
+              added, set status to review.
+            </p>
+            <p>
+              “New <code>urgent</code> issue → add label <code>needs-attention</code>” — when an
+              issue is created with priority urgent, add the label needs-attention.
+            </p>
+            <div className="form-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => {
+                  resetAutomationForm();
+                  setAutomationName('Agent reports completion → review');
+                  setAutomationTriggerType('agent_comment');
+                  setActStatus('review');
+                }}
+              >
+                Use preset: agent completion → review
+              </button>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => {
+                  resetAutomationForm();
+                  setAutomationName('New urgent issue → needs-attention');
+                  setAutomationTriggerType('issue_created');
+                  setCondPriority('urgent');
+                  setActLabel('needs-attention');
+                }}
+              >
+                Use preset: urgent issue → needs-attention
+              </button>
+            </div>
+          </div>
+
+          <form className="auth-form" onSubmit={onSubmitAutomation} noValidate>
+            {automationFormError !== null && (
+              <p className="inline-error" role="alert">
+                {automationFormError}
+              </p>
+            )}
+            <div className="field">
+              <label htmlFor="automation-name">Rule name</label>
+              <input
+                id="automation-name"
+                type="text"
+                autoComplete="off"
+                placeholder="e.g. Flag review work"
+                value={automationName}
+                disabled={automationBusy}
+                onChange={(event) => setAutomationName(event.target.value)}
+                required
+              />
+            </div>
+            <label className="toggle-label" htmlFor="automation-enabled">
+              <input
+                id="automation-enabled"
+                type="checkbox"
+                checked={automationEnabled}
+                disabled={automationBusy}
+                onChange={(event) => setAutomationEnabled(event.target.checked)}
+              />
+              Enabled
+            </label>
+            <div className="field">
+              <label htmlFor="automation-trigger">When this happens</label>
+              <select
+                id="automation-trigger"
+                value={automationTriggerType}
+                disabled={automationBusy}
+                onChange={(event) =>
+                  setAutomationTriggerType(event.target.value as AutomationTrigger['type'])
+                }
+              >
+                {AUTOMATION_TRIGGER_TYPES.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {automationTriggerType === 'status_changed' && (
+              <div className="field">
+                <label htmlFor="automation-trigger-status">Status changed to</label>
+                <select
+                  id="automation-trigger-status"
+                  value={automationTriggerStatus}
+                  disabled={automationBusy}
+                  onChange={(event) => setAutomationTriggerStatus(event.target.value)}
+                >
+                  {AUTOMATION_STATUSES.map((status) => (
+                    <option key={status} value={status}>
+                      {status}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+            <div className="field">
+              <label htmlFor="automation-cond-project">Only in project (optional)</label>
+              <select
+                id="automation-cond-project"
+                value={condProjectId}
+                disabled={automationBusy}
+                onChange={(event) => setCondProjectId(event.target.value)}
+              >
+                <option value="">Any project</option>
+                {projects.map((project) => (
+                  <option key={project.id} value={project.id}>
+                    {project.name} ({project.keyPrefix})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="automation-cond-label">Only when label includes (optional)</label>
+              <input
+                id="automation-cond-label"
+                type="text"
+                autoComplete="off"
+                value={condLabel}
+                disabled={automationBusy}
+                onChange={(event) => setCondLabel(event.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="automation-cond-priority">Only when priority is (optional)</label>
+              <select
+                id="automation-cond-priority"
+                value={condPriority}
+                disabled={automationBusy}
+                onChange={(event) => setCondPriority(event.target.value)}
+              >
+                <option value="">Any priority</option>
+                {AUTOMATION_PRIORITIES.map((priority) => (
+                  <option key={priority} value={priority}>
+                    {priority}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="automation-cond-assignee">Only when assignee is (optional)</label>
+              <select
+                id="automation-cond-assignee"
+                value={condAssigneeKind}
+                disabled={automationBusy}
+                onChange={(event) => setCondAssigneeKind(event.target.value)}
+              >
+                <option value="">Any assignee</option>
+                {AUTOMATION_ASSIGNEE_KINDS.map((kind) => (
+                  <option key={kind} value={kind}>
+                    {kind}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="automation-act-status">Then set status (optional)</label>
+              <select
+                id="automation-act-status"
+                value={actStatus}
+                disabled={automationBusy}
+                onChange={(event) => setActStatus(event.target.value)}
+              >
+                <option value="">No status change</option>
+                {AUTOMATION_STATUSES.map((status) => (
+                  <option key={status} value={status}>
+                    {status}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="automation-act-priority">Then set priority (optional)</label>
+              <select
+                id="automation-act-priority"
+                value={actPriority}
+                disabled={automationBusy}
+                onChange={(event) => setActPriority(event.target.value)}
+              >
+                <option value="">No priority change</option>
+                {AUTOMATION_PRIORITIES.map((priority) => (
+                  <option key={priority} value={priority}>
+                    {priority}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="automation-act-label">Then add label — union, keeps others (optional)</label>
+              <input
+                id="automation-act-label"
+                type="text"
+                autoComplete="off"
+                placeholder="e.g. needs-review"
+                value={actLabel}
+                disabled={automationBusy}
+                onChange={(event) => setActLabel(event.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="automation-act-assignee">Then set assignee kind (optional)</label>
+              <select
+                id="automation-act-assignee"
+                value={actAssigneeKind}
+                disabled={automationBusy}
+                onChange={(event) => setActAssigneeKind(event.target.value)}
+              >
+                <option value="">No assignee change</option>
+                {AUTOMATION_ASSIGNEE_KINDS.map((kind) => (
+                  <option key={kind} value={kind}>
+                    {kind}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="automation-act-comment">Then post this comment as System (optional)</label>
+              <textarea
+                id="automation-act-comment"
+                rows={3}
+                value={actComment}
+                disabled={automationBusy}
+                onChange={(event) => setActComment(event.target.value)}
+              />
+            </div>
+            <div className="form-actions">
+              <button type="submit" className="primary-button" disabled={automationBusy}>
+                {automationBusy
+                  ? 'Saving…'
+                  : editingAutomationId !== null
+                    ? 'Save changes'
+                    : 'Create automation'}
+              </button>
+              {editingAutomationId !== null && (
+                <button
+                  type="button"
+                  className="secondary-button"
+                  disabled={automationBusy}
+                  onClick={resetAutomationForm}
+                >
+                  Cancel edit
+                </button>
+              )}
+            </div>
+          </form>
+
+          {automationsError !== null && (
+            <div className="inline-error" role="alert">
+              <p>{automationsError}</p>
+              <button type="button" className="secondary-button" onClick={() => void loadAutomations()}>
+                Retry
+              </button>
+            </div>
+          )}
+
+          {automations === null && automationsError === null && (
+            <p className="state-message" aria-busy="true">
+              Loading automations…
+            </p>
+          )}
+
+          {automations !== null && automations.length === 0 && (
+            <p className="state-message">No automations yet — create your first rule above.</p>
+          )}
+
+          {automations !== null && automations.length > 0 && (
+            <div className="token-list">
+              {automations.map((automation) => (
+                <div key={automation.id} className="token-row">
+                  <div className="token-row-top">
+                    <span className="entity-title">{automation.name}</span>
+                    {!automation.enabled && <span className="chip">Disabled</span>}
+                  </div>
+                  <div className="token-meta">
+                    <span>When: {automationTriggerLabel(automation.trigger)}</span>
+                    <span>If: {automationConditionsLabel(automation.conditions, projects)}</span>
+                    <span>Then: {automationActionsLabel(automation.actions)}</span>
+                  </div>
+                  <div className="token-actions">
+                    <label className="toggle-label" htmlFor={`automation-toggle-${String(automation.id)}`}>
+                      <input
+                        id={`automation-toggle-${String(automation.id)}`}
+                        type="checkbox"
+                        checked={automation.enabled}
+                        onChange={(event) => void toggleAutomation(automation, event.target.checked)}
+                      />
+                      Enabled
+                    </label>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => fillAutomationForm(automation)}
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => void deleteAutomation(automation.id)}
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </section>
 
       <section className="detail-section" aria-labelledby="settings-github-title">
