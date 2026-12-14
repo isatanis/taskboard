@@ -79,7 +79,8 @@ function makeMockFetch() {
           account: { login: 'acme', type: 'Organization' },
           target_type: 'Organization',
         },
-        { id: 7, account: { login: 'isa', type: 'User' }, target_type: 'User' },
+        // No `login`/`type` on the account: `slug`/`target_type` are the fallbacks.
+        { id: 7, account: { slug: 'isa' }, target_type: 'User' },
       ]);
     }
     if (url.endsWith('/repos/octo/hello/installation')) {
