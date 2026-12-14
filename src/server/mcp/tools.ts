@@ -16,6 +16,12 @@ import type {
 } from '../services/issues.js';
 import type { PullRequestsService, PullRequest } from '../services/pullRequests.js';
 import {
+  toAutomationResponse,
+  type Automation,
+  type AutomationsService,
+} from '../services/automations.js';
+import {
+  automationResponseSchema,
   commentResponseSchema,
   issueDetailResponseSchema,
   issueListItemResponseSchema,
@@ -23,6 +29,10 @@ import {
   issueQuestionResponseSchema,
   mcpAddCommentInputSchema,
   mcpAskQuestionInputSchema,
+  mcpCreateAutomationInputSchema,
+  mcpDeleteAutomationInputSchema,
+  mcpListAutomationsInputSchema,
+  mcpUpdateAutomationInputSchema,
   mcpClaimIssueInputSchema,
   mcpCompleteIssueInputSchema,
   mcpCreateIssueInputSchema,
@@ -40,6 +50,9 @@ import {
   projectResponseSchema,
   pullRequestResponseSchema,
   repositoryResponseSchema,
+  type AutomationAction,
+  type AutomationConditions,
+  type AutomationResponse,
   type CommentResponse,
   type IssueContextResponse,
   type IssueDetailResponse,
@@ -55,6 +68,7 @@ export interface McpServices {
   repositories: RepositoriesService;
   issues: IssuesService;
   pullRequests: PullRequestsService;
+  automations: AutomationsService;
 }
 
 /**
@@ -245,6 +259,47 @@ function toIssueContextOutput(ctx: IssueContext): IssueContextResponse {
   };
 }
 
+function toAutomationOutput(a: Automation): AutomationResponse {
+  return toAutomationResponse(a);
+}
+
+// Snake_case MCP condition/action translation via these two converters.
+function fromMcpConditions(input: {
+  project_id?: number | null;
+  label_includes?: string | null;
+  priority?: AutomationConditions['priority'];
+  assignee_kind?: AutomationConditions['assigneeKind'];
+}): AutomationConditions {
+  return {
+    ...(input.project_id !== undefined ? { projectId: input.project_id } : {}),
+    ...(input.label_includes !== undefined ? { labelIncludes: input.label_includes } : {}),
+    ...(input.priority !== undefined ? { priority: input.priority } : {}),
+    ...(input.assignee_kind !== undefined ? { assigneeKind: input.assignee_kind } : {}),
+  };
+}
+
+function fromMcpAction(
+  action:
+    | { type: 'set_status'; status: Extract<AutomationAction, { type: 'set_status' }>['status'] }
+    | { type: 'set_priority'; priority: Extract<AutomationAction, { type: 'set_priority' }>['priority'] }
+    | { type: 'add_label'; label: string }
+    | { type: 'set_assignee_kind'; assignee_kind: Extract<AutomationAction, { type: 'set_assignee_kind' }>['assigneeKind'] }
+    | { type: 'post_comment'; body_md: string },
+): AutomationAction {
+  switch (action.type) {
+    case 'set_status':
+      return { type: 'set_status', status: action.status };
+    case 'set_priority':
+      return { type: 'set_priority', priority: action.priority };
+    case 'add_label':
+      return { type: 'add_label', label: action.label };
+    case 'set_assignee_kind':
+      return { type: 'set_assignee_kind', assigneeKind: action.assignee_kind };
+    case 'post_comment':
+      return { type: 'post_comment', bodyMd: action.body_md };
+  }
+}
+
 /** Resolves a snake_case `project_key` (the project's `key_prefix`) to its id. */
 async function projectIdForKey(services: McpServices, projectKey: string): Promise<number> {
   const normalized = projectKey.trim().toUpperCase();
@@ -338,7 +393,7 @@ function renderIssueContextPrompt(ctx: IssueContext): string {
 }
 
 /**
- * Registers all 16 MCP tools plus the `work_on_issue` prompt on a fresh
+ * Registers all 20 MCP tools plus the `work_on_issue` prompt on a fresh
  * server instance. Every handler parses through its snake_case zod schema
  * (the SDK validates tool inputs and surfaces failures as `isError`
  * results), translates to the camelCase service inputs, and returns the
@@ -746,6 +801,91 @@ export function registerTools(
       try {
         const ctx = await services.issues.getIssueContext(args.issue_key);
         return toolSuccess(toIssueContextOutput(ctx));
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'list_automations',
+    {
+      title: 'List automations',
+      description: 'List all workflow automations in creation order.',
+      inputSchema: mcpListAutomationsInputSchema,
+      outputSchema: z.object({ automations: z.array(automationResponseSchema) }),
+    },
+    async () => {
+      try {
+        const rows = await services.automations.listAutomations();
+        return toolSuccess({ automations: rows.map(toAutomationOutput) });
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'create_automation',
+    {
+      title: 'Create automation',
+      description:
+        'Create a workflow automation rule. Conditions use `project_id` (see list_projects); rules run in creation order and the later rule wins on a shared field.',
+      inputSchema: mcpCreateAutomationInputSchema,
+      outputSchema: automationResponseSchema,
+    },
+    async (args) => {
+      try {
+        const row = await services.automations.createAutomation({
+          name: args.name,
+          enabled: args.enabled,
+          trigger: args.trigger,
+          conditions: args.conditions ? fromMcpConditions(args.conditions) : undefined,
+          actions: args.actions.map(fromMcpAction),
+        });
+        return toolSuccess(toAutomationOutput(row));
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'update_automation',
+    {
+      title: 'Update automation',
+      description: 'Patch an automation by id; only supplied fields change.',
+      inputSchema: mcpUpdateAutomationInputSchema,
+      outputSchema: automationResponseSchema,
+    },
+    async (args) => {
+      try {
+        const row = await services.automations.updateAutomation(args.id, {
+          name: args.name,
+          enabled: args.enabled,
+          trigger: args.trigger,
+          conditions: args.conditions ? fromMcpConditions(args.conditions) : undefined,
+          actions: args.actions?.map(fromMcpAction),
+        });
+        return toolSuccess(toAutomationOutput(row));
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'delete_automation',
+    {
+      title: 'Delete automation',
+      description: 'Delete an automation rule by id.',
+      inputSchema: mcpDeleteAutomationInputSchema,
+      outputSchema: z.object({ id: z.number(), deleted: z.boolean() }),
+    },
+    async (args) => {
+      try {
+        await services.automations.deleteAutomation(args.id);
+        return toolSuccess({ id: args.id, deleted: true });
       } catch (err) {
         return toolFailure(err);
       }

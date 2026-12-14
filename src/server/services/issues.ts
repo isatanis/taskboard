@@ -13,6 +13,12 @@ import {
 } from '../db/schema.js';
 import type { GitHubAppClient } from '../github/client.js';
 import { agentTokenAttribution, type AgentTokenActor } from '../lib/attribution.js';
+import {
+  createAutomationRunContext,
+  createAutomationsService,
+  type AutomationEvent,
+  type AutomationsService,
+} from './automations.js';
 import { ApiError } from '../lib/errors.js';
 import { buildInstructionBlock } from '../lib/instructions.js';
 import { countSubIssues, maybeCompleteParent, type SubIssueCounts } from '../lib/subIssues.js';
@@ -88,6 +94,7 @@ export interface AnswerQuestionInput {
 export interface IssuesServiceDeps {
   githubClient?: Pick<GitHubAppClient, 'getPullRequest'>;
   now?: () => Date;
+  automations?: AutomationsService;
 }
 
 /** A claim without a heartbeat for this long can be reclaimed by another agent. */
@@ -410,6 +417,24 @@ function escapeLike(term: string): string {
 
 export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesService {
   const now = deps?.now ?? (() => new Date());
+  const automations = deps?.automations ?? createAutomationsService(db);
+
+  // Automations run after the primary mutation commits, so an automation
+  // failure never undoes or fails the originating REST/MCP/service
+  // operation (the engine also logs-and-skips per rule). All events from
+  // one operation share a run context: the same rule cannot apply twice
+  // and the per-event action cap spans the whole cascade.
+  async function runAutomations(events: AutomationEvent[]): Promise<void> {
+    if (events.length === 0) return;
+    const ctx = createAutomationRunContext();
+    for (const event of events) {
+      try {
+        await automations.runForEvent(event, ctx);
+      } catch (err) {
+        console.error('Automation evaluation failed', err);
+      }
+    }
+  }
 
   async function createIssue(
     input: CreateIssueInput,
@@ -473,7 +498,9 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       return inserted;
     });
 
-    return toDetail(db, row);
+    await runAutomations([{ type: 'issue_created', issueId: row.id }]);
+    // Reload: automations may have changed fields after the insert.
+    return toDetail(db, await findIssueById(db, row.id));
   }
 
   async function listIssues(filters: ListIssuesFilters): Promise<IssueListItem[]> {
@@ -582,8 +609,12 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
     const data = parsed.data;
 
+    let beforeStatus: IssueStatus | undefined;
+    let beforeAssigneeKind: AssigneeKind | undefined;
     const row = await db.transaction(async (tx) => {
       const existing = await findIssueById(tx, id);
+      beforeStatus = existing.status;
+      beforeAssigneeKind = existing.assigneeKind;
 
       const updates: Partial<IssueRow> = {};
       if (data.title !== undefined) updates.title = data.title;
@@ -636,7 +667,21 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       return updated;
     });
 
-    return toDetail(db, row);
+    // Deterministic event order for one patch: the status change first,
+    // then an assignee-becomes-agent transition (`agent_claimed`).
+    const events: AutomationEvent[] = [];
+    if (
+      data.status !== undefined &&
+      beforeStatus !== undefined &&
+      data.status !== beforeStatus
+    ) {
+      events.push({ type: 'status_changed', issueId: id, from: beforeStatus, to: data.status });
+    }
+    if (data.assigneeKind === 'agent' && beforeAssigneeKind !== undefined && beforeAssigneeKind !== 'agent') {
+      events.push({ type: 'agent_claimed', issueId: id });
+    }
+    await runAutomations(events);
+    return toDetail(db, await findIssueById(db, row.id));
   }
 
   async function setIssueRepositories(
@@ -677,9 +722,9 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     const parsed = addCommentRequestSchema.safeParse(input);
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
 
-    return db.transaction(async (tx) => {
+    const inserted = await db.transaction(async (tx) => {
       await findIssueById(tx, issueId);
-      const [inserted] = await tx
+      const [row] = await tx
         .insert(comments)
         .values({
           issueId,
@@ -687,8 +732,17 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           bodyMd: parsed.data.bodyMd,
         })
         .returning();
-      return inserted;
+      return row;
     });
+
+    // Only agent comments trigger; user/github/system comments never do
+    // (automation `system` comments are inserted directly by the engine).
+    if (inserted.authorKind === 'agent') {
+      await runAutomations([
+        { type: 'agent_comment', issueId, commentId: inserted.id },
+      ]);
+    }
+    return inserted;
   }
 
   async function claimIssue(
@@ -696,6 +750,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     actor?: AgentTokenActor,
   ): Promise<IssueDetail> {
     const normalized = normalizeKey(key);
+    let beforeStatus: IssueStatus | undefined;
     const row = await db.transaction(async (tx) => {
       // Lock the row so `existing.status` below is the status this claim
       // actually transitions from (activity payload + 409 message), not a
@@ -711,6 +766,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       if (!existing) {
         throw new ApiError(404, `Issue ${normalized || key} not found`);
       }
+      beforeStatus = existing.status;
       // The claim itself is the guard: only a backlog/todo row transitions,
       // or an in_progress row whose heartbeat went stale (lease reclaim),
       // so a second/concurrent claim updates zero rows and fails with 409
@@ -756,7 +812,21 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       return updated;
     });
 
-    return toDetail(db, row);
+    // A successful claim is an `agent_claimed` event (and, like
+    // `updateIssue`, the status change evaluates first). One shared run
+    // context bounds the whole claim cascade.
+    const events: AutomationEvent[] = [];
+    if (beforeStatus !== undefined && beforeStatus !== 'in_progress') {
+      events.push({
+        type: 'status_changed',
+        issueId: row.id,
+        from: beforeStatus,
+        to: 'in_progress',
+      });
+    }
+    events.push({ type: 'agent_claimed', issueId: row.id });
+    await runAutomations(events);
+    return toDetail(db, await findIssueById(db, row.id));
   }
 
   async function heartbeatIssue(key: string): Promise<IssueDetail> {

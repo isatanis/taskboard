@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+  boolean,
   index,
   integer,
   jsonb,
@@ -12,6 +13,11 @@ import {
   uniqueIndex,
   type AnyPgColumn,
 } from 'drizzle-orm/pg-core';
+import type {
+  AutomationAction,
+  AutomationConditions,
+  AutomationTrigger,
+} from '../../shared/contracts.js';
 
 export const issueStatusEnum = pgEnum('issue_status', [
   'backlog',
@@ -49,6 +55,7 @@ export const authorKindEnum = pgEnum('author_kind', [
   'user',
   'agent',
   'github',
+  'system',
 ]);
 
 export const questionStatusEnum = pgEnum('question_status', [
@@ -62,6 +69,7 @@ export const activityKindEnum = pgEnum('activity_kind', [
   'repo_linked',
   'pr_linked',
   'pr_merged',
+  'automation_applied',
 ]);
 
 const timestamps = {
@@ -256,5 +264,22 @@ export const activities = pgTable('activities', {
     .references(() => issues.id, { onDelete: 'cascade' }),
   kind: activityKindEnum('kind').notNull(),
   payload: jsonb('payload').notNull().default(sql`'{}'::jsonb`),
+  ...timestamps,
+});
+
+// Trigger/conditions/actions are jsonb shapes validated by the Zod
+// contracts (`automationTriggerSchema` etc.); the engine loads enabled
+// rows in creation (id) order and filters in memory, so no per-field
+// columns are needed for the small v1 catalog.
+export const automations = pgTable('automations', {
+  id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+  name: text('name').notNull(),
+  enabled: boolean('enabled').notNull().default(true),
+  trigger: jsonb('trigger').$type<AutomationTrigger>().notNull(),
+  conditions: jsonb('conditions')
+    .$type<AutomationConditions>()
+    .notNull()
+    .default(sql`'{}'::jsonb`),
+  actions: jsonb('actions').$type<AutomationAction[]>().notNull(),
   ...timestamps,
 });

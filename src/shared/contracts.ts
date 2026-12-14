@@ -195,7 +195,7 @@ export const prioritySchema = z.enum(['urgent', 'high', 'medium', 'low', 'none']
 
 export const assigneeKindSchema = z.enum(['unassigned', 'user', 'agent']);
 
-export const authorKindSchema = z.enum(['user', 'agent', 'github']);
+export const authorKindSchema = z.enum(['user', 'agent', 'github', 'system']);
 
 export const prStateSchema = z.enum(['open', 'merged', 'closed']);
 
@@ -205,6 +205,7 @@ export const activityKindSchema = z.enum([
   'repo_linked',
   'pr_linked',
   'pr_merged',
+  'automation_applied',
 ]);
 
 const positiveIntSchema = (label: string) =>
@@ -551,6 +552,125 @@ export const issueContextResponseSchema = z.object({
 
 export type IssueContextResponse = z.infer<typeof issueContextResponseSchema>;
 export type IssueContextSummary = z.infer<typeof issueContextSummarySchema>;
+
+// Automation schemas (TB-4). A rule is name + enabled + trigger +
+// AND-combined conditions + actions, evaluated server-side in creation
+// order (later rules win on a shared field). Triggers/actions are a
+// deliberately small v1 catalog; shapes are stored as jsonb and validated
+// here so REST, MCP, and the engine share one contract.
+
+export const automationTriggerSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('issue_created') }),
+  z.object({ type: z.literal('status_changed'), status: issueStatusSchema }),
+  z.object({ type: z.literal('pr_merged') }),
+  z.object({ type: z.literal('agent_comment') }),
+  z.object({ type: z.literal('agent_claimed') }),
+]);
+
+// Absent or null fields impose no condition; present fields must all match.
+export const automationConditionsSchema = z.object({
+  projectId: positiveIntSchema('Project id').nullable().optional(),
+  labelIncludes: z.string().trim().min(1, 'Label is required').nullable().optional(),
+  priority: prioritySchema.nullable().optional(),
+  assigneeKind: assigneeKindSchema.nullable().optional(),
+});
+
+export const automationActionSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('set_status'), status: issueStatusSchema }),
+  z.object({ type: z.literal('set_priority'), priority: prioritySchema }),
+  z.object({ type: z.literal('add_label'), label: z.string().trim().min(1, 'Label is required') }),
+  z.object({
+    type: z.literal('set_assignee_kind'),
+    assigneeKind: assigneeKindSchema,
+  }),
+  z.object({
+    type: z.literal('post_comment'),
+    bodyMd: z.string().trim().min(1, 'Comment body is required'),
+  }),
+]);
+
+export const createAutomationRequestSchema = z.object({
+  name: z.string().trim().min(1, 'Name is required'),
+  enabled: z.boolean().optional(),
+  trigger: automationTriggerSchema,
+  conditions: automationConditionsSchema.optional(),
+  actions: z.array(automationActionSchema).min(1, 'At least one action is required'),
+});
+
+export const updateAutomationRequestSchema = z.object({
+  name: z.string().trim().min(1, 'Name is required').optional(),
+  enabled: z.boolean().optional(),
+  trigger: automationTriggerSchema.optional(),
+  conditions: automationConditionsSchema.optional(),
+  actions: z.array(automationActionSchema).min(1, 'At least one action is required').optional(),
+});
+
+export const automationResponseSchema = z.object({
+  id: z.number(),
+  name: z.string(),
+  enabled: z.boolean(),
+  trigger: automationTriggerSchema,
+  conditions: automationConditionsSchema,
+  actions: z.array(automationActionSchema),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export type AutomationTrigger = z.infer<typeof automationTriggerSchema>;
+export type AutomationConditions = z.infer<typeof automationConditionsSchema>;
+export type AutomationAction = z.infer<typeof automationActionSchema>;
+export type CreateAutomationRequest = z.infer<typeof createAutomationRequestSchema>;
+export type UpdateAutomationRequest = z.infer<typeof updateAutomationRequestSchema>;
+export type AutomationResponse = z.infer<typeof automationResponseSchema>;
+
+// Automation MCP schemas (TB-4). Snake_case agent-facing layer mirroring
+// the REST shapes above; handlers translate to the camelCase service
+// inputs. `conditions.project_id` is the numeric project id (agents can
+// resolve it via `list_projects`).
+
+export const mcpListAutomationsInputSchema = z.object({});
+
+export const mcpAutomationConditionsSchema = z.object({
+  project_id: positiveIntSchema('Project id').nullable().optional(),
+  label_includes: z.string().trim().min(1, 'Label is required').nullable().optional(),
+  priority: prioritySchema.nullable().optional(),
+  assignee_kind: assigneeKindSchema.nullable().optional(),
+});
+
+export const mcpAutomationActionSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('set_status'), status: issueStatusSchema }),
+  z.object({ type: z.literal('set_priority'), priority: prioritySchema }),
+  z.object({ type: z.literal('add_label'), label: z.string().trim().min(1, 'Label is required') }),
+  z.object({
+    type: z.literal('set_assignee_kind'),
+    assignee_kind: assigneeKindSchema,
+  }),
+  z.object({
+    type: z.literal('post_comment'),
+    body_md: z.string().trim().min(1, 'Comment body is required'),
+  }),
+]);
+
+export const mcpCreateAutomationInputSchema = z.object({
+  name: z.string().trim().min(1, 'Name is required'),
+  enabled: z.boolean().optional(),
+  trigger: automationTriggerSchema,
+  conditions: mcpAutomationConditionsSchema.optional(),
+  actions: z.array(mcpAutomationActionSchema).min(1, 'At least one action is required'),
+});
+
+export const mcpUpdateAutomationInputSchema = z.object({
+  id: positiveIntSchema('Automation id'),
+  name: z.string().trim().min(1, 'Name is required').optional(),
+  enabled: z.boolean().optional(),
+  trigger: automationTriggerSchema.optional(),
+  conditions: mcpAutomationConditionsSchema.optional(),
+  actions: z.array(mcpAutomationActionSchema).min(1, 'At least one action is required').optional(),
+});
+
+export const mcpDeleteAutomationInputSchema = z.object({
+  id: positiveIntSchema('Automation id'),
+});
 
 // GitHub picker schemas (Task 4.2). The list endpoint returns the client's
 // normalized installation repositories verbatim; the import endpoint takes

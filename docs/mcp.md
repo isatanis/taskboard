@@ -69,7 +69,7 @@ Claude Code (`.mcp.json`):
 
 ## Tools
 
-`src/server/mcp/tools.ts` registers these 16 tools, plus the `work_on_issue` prompt. Names below are the MCP identifiers.
+`src/server/mcp/tools.ts` registers these 20 tools, plus the `work_on_issue` prompt. Names below are the MCP identifiers.
 
 | Name | Kind | Purpose |
 |---|---|---|
@@ -89,6 +89,10 @@ Claude Code (`.mcp.json`):
 | `complete_issue` | Tool | Post `summary` as an agent comment and link any `pull_request_urls`. Does not change status; a merged pull request applies `onPrMerged`. |
 | `link_pull_request` | Tool | Link a pull request URL to an issue. GitHub URLs resolve the repository by `owner/name` unless you pass `repository_id`. |
 | `get_issue_context` | Tool | Issue, repositories (with folder hints), pull requests, pending/last-answered structured question, recent comments, and the instruction block. For a sub-issue it also includes `parent` and `siblings`; for a parent it includes `subIssues` and `subIssueCounts` progress. |
+| `list_automations` | Tool | List workflow automations in creation order. |
+| `create_automation` | Tool | Create a rule: `trigger`, AND-combined `conditions` (`project_id`, `label_includes`, `priority`, `assignee_kind`), and `actions`. Rules you create take effect immediately. |
+| `update_automation` | Tool | Patch a rule by `id`, including the `enabled` toggle. Only fields you send change. |
+| `delete_automation` | Tool | Delete a rule by `id`. |
 | `work_on_issue` | Prompt | Same context as `get_issue_context`, rendered as one user message. Argument: `issue_key`. |
 
 `complete_issue` leaves status alone on purpose. Moving an issue to `review` or `done` when a pull request merges is the project's `onPrMerged` rule, applied by the webhook. See [GitHub integration](github-integration.md).
@@ -98,6 +102,8 @@ An agent that cannot proceed without a human decision calls `ask_question` (ques
 If you run the [agent runner](runner.md), you do not move the issue yourself: the runner polls `blocked` issues assigned to an agent and, only after a new user comment appears, resumes the issue with a fresh agent session seeded by `get_issue_context`. Without a new comment it never re-spawns.
 
 Sub-issues are single-level: creating or attaching a sub-issue under a sub-issue (or attaching a parent that already has sub-issues) fails with a clear error. When every sub-issue of a parent reaches `done` or `cancelled` — by REST, MCP, or a merged pull request — the parent moves to `done` automatically with a system activity entry. Manually completing a parent does not close its open sub-issues. Claiming and completing a sub-issue work exactly like a top-level issue.
+
+Automations generalize that idea: an agent can create its own follow-up rules (for example, "when I complete an issue in project X, move it to review" — trigger `agent_comment`, action `set_status` to `review`). Enabled matching rules run in creation order, and when two rules set the same field the later one wins. Automation comments are attributed to the `system` author kind, and every applied rule appears in the timeline as `automation_applied`. On a PR merge, `onPrMerged` applies first and `pr_merged` automations evaluate afterwards on the resulting state.
 
 ## See also
 
