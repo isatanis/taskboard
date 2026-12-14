@@ -130,7 +130,7 @@ GitHub webhook ─────────────────────�
 A mobile-first responsive SPA. Pages: `/login`, `/setup` (only on first setup),
 `/issues`, `/projects`, `/repositories`, `/settings`.
 
-- **Mobile:** project chips, a filterable (project/status/"agent's"/search) issue card
+- **Mobile:** project chips, a filterable (project/status/"assigned to agent"/search) issue card
   list — key, title, status, priority, repo chips, agent label. Detail: markdown
   reading, a large touch-friendly status changer, add/remove repo, writing comments, PR chips
   (colored by status, opening in GitHub on tap). A quick-create button on every page.
