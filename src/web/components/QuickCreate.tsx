@@ -9,9 +9,10 @@ import type {
 import { api, ApiError } from '../api/client.js';
 import { PRIORITIES, priorityLabel } from './PriorityPill.js';
 
-// Mirrors QUICK_CREATE_EVENT exported from App.tsx (Cmd/Ctrl+K and the `+`
-// buttons dispatch it on `window`). Duplicated as a literal to avoid a
-// circular import between App and this component.
+// Mirrors QUICK_CREATE_EVENT exported from App.tsx (the `+` buttons
+// dispatch it on `window`; ⌘K/Ctrl+K opens the command palette instead).
+// Duplicated as a literal to avoid a circular import between App and
+// this component.
 const QUICK_CREATE_EVENT = 'taskboard:quick-create';
 
 function errorMessage(err: unknown): string {

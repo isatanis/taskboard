@@ -1,0 +1,206 @@
+// Pure model for the command palette (TB-1): shortcut classification,
+// command filtering, issue-result ordering, and the agent handoff prompt.
+// Kept free of React and DOM globals so the keyboard guards and search
+// ordering can be unit-tested without a browser; the component passes
+// plain snapshots of the real event/target in.
+
+/** Window event the shell dispatches to open the palette (topbar button). */
+export const COMMAND_PALETTE_EVENT = 'taskboard:command-palette';
+
+/** How many issue results the palette shows at once. */
+export const ISSUE_RESULT_LIMIT = 8;
+
+export interface ShortcutEventLike {
+  key: string;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+  repeat?: boolean;
+}
+
+const EDITABLE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
+
+/**
+ * Structural editable check: true for form fields and contentEditable
+ * hosts. Accepts plain snapshots (`{ tagName }`, `{ isContentEditable }`)
+ * as well as real elements, so tests need no DOM.
+ */
+export function isEditableTarget(target: unknown): boolean {
+  if (target === null || typeof target !== 'object') return false;
+  const candidate = target as { tagName?: unknown; isContentEditable?: unknown };
+  if (candidate.isContentEditable === true) return true;
+  return (
+    typeof candidate.tagName === 'string' &&
+    EDITABLE_TAGS.has(candidate.tagName.toUpperCase())
+  );
+}
+
+export type GlobalShortcutAction =
+  | 'toggle-palette'
+  | 'open-palette-create'
+  | 'open-help'
+  | 'none';
+
+/**
+ * Classify a keydown for the palette's global shortcuts. Rules:
+ * - ⌘K/Ctrl+K toggles the palette from anywhere, including form fields
+ *   (it is a chord, not a single-key shortcut) — except that it never
+ *   stacks the palette over another modal dialog.
+ * - Single keys (`C`, `?`) only fire outside form fields, with no
+ *   modifiers, never on key-repeat, and never while the palette/help or
+ *   another modal is open.
+ * - Any other meta/ctrl chord (e.g. Ctrl+C copy) is left alone.
+ */
+export function classifyGlobalShortcut(input: {
+  event: ShortcutEventLike;
+  editable: boolean;
+  paletteOpen: boolean;
+  helpOpen: boolean;
+  modalOpen: boolean;
+}): GlobalShortcutAction {
+  const { event, editable, paletteOpen, helpOpen, modalOpen } = input;
+  if (event.repeat === true) return 'none';
+
+  const chord = (event.metaKey === true || event.ctrlKey === true) && event.altKey !== true;
+  if (chord) {
+    if (event.key.toLowerCase() !== 'k') return 'none';
+    if (modalOpen && !paletteOpen && !helpOpen) return 'none';
+    return 'toggle-palette';
+  }
+  if (event.metaKey === true || event.ctrlKey === true || event.altKey === true) {
+    return 'none';
+  }
+  if (paletteOpen || helpOpen || modalOpen || editable) return 'none';
+
+  if (event.key === '?' || (event.key === '/' && event.shiftKey === true)) {
+    return 'open-help';
+  }
+  if (event.key.length === 1 && event.key.toLowerCase() === 'c') {
+    return 'open-palette-create';
+  }
+  return 'none';
+}
+
+/** Wrap-around index movement for ↑/↓ navigation in the palette list. */
+export function moveActiveIndex(current: number, delta: number, length: number): number {
+  if (length <= 0) return 0;
+  return (((current + delta) % length) + length) % length;
+}
+
+export interface PaletteCommand {
+  id: string;
+  label: string;
+  hint?: string;
+  keywords: string;
+  path?: string;
+}
+
+const NAV_COMMANDS: PaletteCommand[] = [
+  { id: 'go-board', label: 'Go to Board', keywords: 'board kanban navigate', path: '/board' },
+  { id: 'go-issues', label: 'Go to Issues', keywords: 'issues list navigate', path: '/issues' },
+  {
+    id: 'go-projects',
+    label: 'Go to Projects',
+    keywords: 'projects navigate',
+    path: '/projects',
+  },
+  {
+    id: 'go-repositories',
+    label: 'Go to Repositories',
+    keywords: 'repositories repos navigate',
+    path: '/repositories',
+  },
+  {
+    id: 'go-settings',
+    label: 'Go to Settings',
+    keywords: 'settings navigate preferences',
+    path: '/settings',
+  },
+];
+
+const ACTION_COMMANDS: PaletteCommand[] = [
+  {
+    id: 'create-issue',
+    label: 'Create issue',
+    hint: 'C',
+    keywords: 'create new issue add ticket',
+  },
+  {
+    id: 'create-issue-agent',
+    label: 'Create issue assigned to agent',
+    keywords: 'create new issue agent assign handoff',
+  },
+  {
+    id: 'shortcuts-help',
+    label: 'Keyboard shortcuts',
+    hint: '?',
+    keywords: 'keyboard shortcuts help hotkeys',
+  },
+];
+
+/** Every static palette command (navigation + actions), in display order. */
+export const PALETTE_COMMANDS: readonly PaletteCommand[] = [...NAV_COMMANDS, ...ACTION_COMMANDS];
+
+/**
+ * Filter commands by an every-token substring match over label+keywords,
+ * so "go board" and "board" both find "Go to Board". Empty query returns
+ * all commands.
+ */
+export function filterCommands<T extends { label: string; keywords: string }>(
+  commands: readonly T[],
+  query: string,
+): T[] {
+  const tokens = query.trim().toLowerCase().split(/\s+/).filter((token) => token !== '');
+  if (tokens.length === 0) return [...commands];
+  return commands.filter((command) => {
+    const haystack = `${command.label} ${command.keywords}`.toLowerCase();
+    return tokens.every((token) => haystack.includes(token));
+  });
+}
+
+/**
+ * Order issue search results for the palette: exact key first, then key
+ * prefixes, then other key substrings, then the rest (title/description
+ * hits). Stable within each rank, preserving the server's id order.
+ */
+export function sortIssueResults<T extends { key: string }>(
+  issues: readonly T[],
+  query: string,
+): T[] {
+  const needle = query.trim().toUpperCase();
+  if (needle === '') return [...issues];
+  const rankOf = (issue: T): number => {
+    const key = issue.key.toUpperCase();
+    if (key === needle) return 0;
+    if (key.startsWith(needle)) return 1;
+    if (key.includes(needle)) return 2;
+    return 3;
+  };
+  return issues
+    .map((issue, index) => ({ issue, index }))
+    .sort((a, b) => rankOf(a.issue) - rankOf(b.issue) || a.index - b.index)
+    .map((entry) => entry.issue);
+}
+
+/** Prompt snippet copied for an agent handoff from the palette. */
+export function agentPromptForIssue(issue: { key: string; title: string }): string {
+  return [
+    `Work on Taskboard issue ${issue.key}: "${issue.title}"`,
+    `Use get_issue_context(${issue.key}), claim the issue, implement it in a dedicated worktree, run the tests, open a PR mentioning ${issue.key}, then complete_issue with the PR link.`,
+  ].join('\n');
+}
+
+/**
+ * The exact shortcuts the palette implements, shown by the help overlay.
+ * Keep in sync with `classifyGlobalShortcut` and the palette's own key
+ * handling — the overlay must never document a dead shortcut.
+ */
+export const SHORTCUTS: readonly { keys: string; description: string }[] = [
+  { keys: '⌘K / Ctrl+K', description: 'Open or close the command palette' },
+  { keys: 'C', description: 'Open the palette’s create-issue form' },
+  { keys: '?', description: 'Show this shortcuts list' },
+  { keys: '↑ / ↓', description: 'Move through palette results' },
+  { keys: 'Enter', description: 'Open the selected issue or run the selected command' },
+  { keys: 'Esc', description: 'Close the palette or help (clears the search first)' },
+];

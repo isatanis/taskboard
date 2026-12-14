@@ -9,6 +9,8 @@ import {
   useNavigate,
 } from 'react-router-dom';
 import { api } from './api/client.js';
+import CommandPalette from './components/CommandPalette.js';
+import { COMMAND_PALETTE_EVENT } from './components/commandPaletteModel.js';
 import QuickCreate from './components/QuickCreate.js';
 import BoardPage from './pages/BoardPage.js';
 import InsightsPage from './pages/InsightsPage.js';
@@ -28,13 +30,20 @@ import type {
 } from '../shared/contracts.js';
 
 /**
- * Dispatched on `window` by the shell (Cmd/Ctrl+K and the `+` button).
- * The quick-create dialog (Task 5.5) listens for this event name.
+ * Dispatched on `window` by the shell (the `+` buttons). The
+ * quick-create dialog (Task 5.5) listens for this event name.
+ * ⌘K/Ctrl+K belongs to the command palette instead (see
+ * CommandPalette), so the `+` buttons keep opening quick-create
+ * directly.
  */
 export const QUICK_CREATE_EVENT = 'taskboard:quick-create';
 
 function openQuickCreate(): void {
   window.dispatchEvent(new CustomEvent(QUICK_CREATE_EVENT));
+}
+
+function openCommandPalette(): void {
+  window.dispatchEvent(new CustomEvent(COMMAND_PALETTE_EVENT));
 }
 
 interface NavItem {
@@ -182,16 +191,6 @@ function AuthGuard() {
   );
 }
 
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  return (
-    target.isContentEditable ||
-    target.tagName === 'INPUT' ||
-    target.tagName === 'TEXTAREA' ||
-    target.tagName === 'SELECT'
-  );
-}
-
 function Layout({ email, children }: { email: string; children: ReactNode }) {
   const navigate = useNavigate();
   const location = useLocation();
@@ -223,17 +222,6 @@ function Layout({ email, children }: { email: string; children: ReactNode }) {
     return () => window.removeEventListener(INBOX_CHANGED_EVENT, onInboxChanged);
   }, [refreshUnreadCount]);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'k') return;
-      if (isEditableTarget(event.target)) return;
-      event.preventDefault();
-      openQuickCreate();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
-
   async function logout() {
     if (loggingOut.current) return;
     loggingOut.current = true;
@@ -260,13 +248,33 @@ function Layout({ email, children }: { email: string; children: ReactNode }) {
         <div className="topbar-actions">
           <button
             type="button"
+            className="command-palette-trigger"
+            aria-label="Open command palette (Cmd+K)"
+            onClick={openCommandPalette}
+          >
+            <svg
+              aria-hidden="true"
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+            >
+              <circle cx="11" cy="11" r="6" />
+              <path d="M20 20l-3.8-3.8" />
+            </svg>
+            <span className="command-palette-trigger-label">Search</span>
+            <kbd>⌘K</kbd>
+          </button>
+          <button
+            type="button"
             className="quick-create"
-            aria-label="Quick create (Cmd+K)"
+            aria-label="Quick create issue"
             onClick={openQuickCreate}
           >
             <span aria-hidden="true">+</span>
             <span className="quick-create-label">New issue</span>
-            <kbd>⌘ K</kbd>
           </button>
           <span className="user-email">{email}</span>
           <button type="button" className="logout" onClick={logout}>
@@ -277,6 +285,7 @@ function Layout({ email, children }: { email: string; children: ReactNode }) {
 
       {children}
 
+      <CommandPalette />
       <QuickCreate />
 
       <nav className="bottombar" aria-label="Quick navigation">
@@ -284,7 +293,7 @@ function Layout({ email, children }: { email: string; children: ReactNode }) {
         <button
           type="button"
           className="quick-create"
-          aria-label="Quick create (Cmd+K)"
+          aria-label="Quick create issue"
           onClick={openQuickCreate}
         >
           <span aria-hidden="true">+</span>
