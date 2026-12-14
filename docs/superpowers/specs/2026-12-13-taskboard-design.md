@@ -1,199 +1,199 @@
-# Taskboard — Tasarım Spec'i
+# Taskboard — Design Spec
 
-- **Tarih:** 13 Aralık 2026
-- **Durum:** Tasarım onaylandı, spec incelemesi bekleniyor
-- **Kapsam:** Kişisel kullanım için self-hosted (Coolify) issue tracker + MCP sunucusu
+- **Date:** December 13, 2026
+- **Status:** Design approved, spec review pending
+- **Scope:** Self-hosted issue tracker (Coolify) + MCP server for personal use
 
-## 1. Özet
+## 1. Summary
 
-Birden fazla dağınık repo/project için tek merkezden task yönetimi. Her issue'ya bir veya
-birden fazla repo bağlanabilir. Issue'lar web UI'dan (mobil öncelikli) oluşturulabilir ve
-AI agent'lar (Cursor / Claude Code) uzak MCP endpoint'i üzerinden aynı issue'ları okuyup
-güncelleyebilir. Kod, agent'ın makinesindeki local repolarda yazılır; sunucu asla clone
-yapmaz veya kod yazmaz — repoları yalnızca isim/context olarak bilir.
+Centralized task management for multiple scattered repos/projects. Each issue can be
+linked to one or more repos. Issues can be created from the web UI (mobile-first), and
+AI agents (Cursor / Claude Code) can read and update the same issues over a remote MCP
+endpoint. Code is written in local repos on the agent's machine; the server never clones
+or writes code — it knows repos only by name/context.
 
-GitHub App entegrasyonu repoları GitHub kimliğiyle kaydeder ve Linear'daki gibi PR
-bağlama + durum senkronu sağlar.
+The GitHub App integration registers repos with their GitHub identity and provides PR
+linking + status sync, like Linear.
 
-## 2. Kilitli kararlar
+## 2. Locked decisions
 
-| Konu | Karar |
+| Topic | Decision |
 |---|---|
-| Mimari | Self-hosted, Coolify'da tek `app` container + Postgres |
-| Kullanıcı | Tek kullanıcı (kişisel). Kayıt yok; ilk kurulumda tek hesap |
-| Repo modeli | Global repo kayıtları; issue↔repo çoktan çoğa; projede varsayılan repolar |
-| Repo→klasör eşleşmesi | İsim + opsiyonel `folder_hint` alanı; MCP agent'a döner, sunucu dosyaya dokunmaz |
-| Auth | Uygulama içi email+şifre login (Argon2id, session cookie) + ayrı MCP bearer token |
-| GitHub | GitHub App: repo seçici + `pull_request` webhook senkronu MVP'de |
-| Kod yazma yeri | Agent'ın makinesinde Cursor / Claude Code (local repolar) |
-| MCP transport | Streamable HTTP (`/mcp`), bearer token korumalı, stateless |
+| Architecture | Self-hosted, a single `app` container + Postgres on Coolify |
+| User | Single user (personal). No registration; one account on first setup |
+| Repo model | Global repo records; issue↔repo is many-to-many; default repos per project |
+| Repo→folder mapping | Name + optional `folder_hint` field; returned to the MCP agent, the server never touches files |
+| Auth | In-app email + password login (Argon2id, session cookie) + a separate MCP bearer token |
+| GitHub | GitHub App: repo picker + `pull_request` webhook sync in the MVP |
+| Where code is written | Cursor / Claude Code on the agent's machine (local repos) |
+| MCP transport | Streamable HTTP (`/mcp`), protected by a bearer token, stateless |
 
-Bilerek kapsam dışı: çoklu kullanıcı/izinler, GitHub Issues çift yönlü senkron,
-sunucuda repo clone etme, otomatik (headless) agent runner, push bildirimi.
+Deliberately out of scope: multi-user/permissions, two-way GitHub Issues sync,
+server-side repo cloning, an automatic (headless) agent runner, push notifications.
 
-## 3. Mimari
+## 3. Architecture
 
 ```
-Mobil/masaüstü tarayıcı ─┐
+Mobile/desktop browser ─┐
 Cursor (mcp.json) ───────┼─ HTTPS ─→ app container ─→ Postgres
 Claude Code (.mcp.json) ─┘            │
                                       └─ GitHub API (App installation token)
 GitHub webhook ─────────────────────→ POST /webhooks/github
 ```
 
-- **Stack:** TypeScript, Node 22, **Hono** sunucusu + **Vite/React SPA** (aynı proses,
-  statik dosyalar Hono'dan servis edilir), **Drizzle ORM** + **Postgres**.
-- **Service katmanı:** İş mantığı tek katmanda; REST (`/api/v1/*`) ve MCP araçları
-  aynı servisleri çağırır. UI'da yapılabilen her şey MCP'den de yapılabilir.
-- **Tek container:** Build edilmiş SPA + API + MCP aynı Docker image'da. Coolify compose:
-  `app` (domain + TLS Coolify'da) + `db` (`postgres:16-alpine`, volume `pgdata`, port dışa kapalı).
-- Migrations uygulama açılışında idempotent çalışır. `GET /healthz` sağlık kontrolü.
-- Next.js bilinçli olarak seçilmedi: SSR gerekmiyor (login arkasında kişisel uygulama),
-  MCP SDK'sının HTTP transport'u bağımsız sunucuda en sorunsuz çalışıyor, image hafif.
+- **Stack:** TypeScript, Node 22, a **Hono** server + a **Vite/React SPA** (same process,
+  static files served by Hono), **Drizzle ORM** + **Postgres**.
+- **Service layer:** Business logic lives in a single layer; REST (`/api/v1/*`) and the MCP tools
+  call the same services. Everything doable in the UI can also be done over MCP.
+- **Single container:** The built SPA + API + MCP are in the same Docker image. Coolify compose:
+  `app` (domain + TLS in Coolify) + `db` (`postgres:16-alpine`, `pgdata` volume, port closed externally).
+- Migrations run idempotently at app startup. `GET /healthz` is the health check.
+- Next.js was deliberately not chosen: SSR is not needed (a personal app behind login), the
+  MCP SDK's HTTP transport works most smoothly in a standalone server, and the image stays light.
 
-## 4. Veri modeli
+## 4. Data model
 
-- `users` — tek satır: email, `password_hash` (Argon2id).
-- `sessions` — opaque token hash'i, son kullanım, expiry (30 gün).
-- `api_tokens` — MCP token'ları: isim, `token_hash` (SHA-256), son kullanım, iptal zamanı.
-  Düz token yalnızca üretim anında bir kez gösterilir.
-- `projects` — name, slug, açıklama, `key_prefix` (2–5 uppercase harf, projeler arası unique;
-  örn. `IS`), `issue_counter` (atomik artan sayaç), `on_pr_merged` ayarı (`none` | `review` | `done`, varsayılan `review`).
-- `repositories` — name/slug, `git_url?`, `folder_hint?` (klasör adı veya path şablonu),
-  `default_branch`, açıklama/stack notu (markdown), `github_repo_id?`, `github_full_name?`
-  (`owner/name`), `github_installation_id?`. GitHub'suz manual kayıt da desteklenir.
-- `project_repositories` — projenin varsayılan repoları (project_id, repository_id).
-- `issues` — project_id, key (`{PREFIX}-{n}`, proje içinde unique), title,
-  `description_md`, `acceptance_criteria_md?`, status, priority, label'lar (text array),
+- `users` — a single row: email, `password_hash` (Argon2id).
+- `sessions` — opaque token hash, last used, expiry (30 days).
+- `api_tokens` — MCP tokens: name, `token_hash` (SHA-256), last used, revocation time.
+  The plaintext token is shown only once, at creation time.
+- `projects` — name, slug, description, `key_prefix` (2–5 uppercase letters, unique across projects;
+  e.g. `IS`), `issue_counter` (atomically incremented counter), `on_pr_merged` setting (`none` | `review` | `done`, default `review`).
+- `repositories` — name/slug, `git_url?`, `folder_hint?` (folder name or path template),
+  `default_branch`, description/stack note (markdown), `github_repo_id?`, `github_full_name?`
+  (`owner/name`), `github_installation_id?`. Manual registration without GitHub is also supported.
+- `project_repositories` — the project's default repos (project_id, repository_id).
+- `issues` — project_id, key (`{PREFIX}-{n}`, unique within a project), title,
+  `description_md`, `acceptance_criteria_md?`, status, priority, labels (text array),
   `assignee_kind` (`unassigned` | `user` | `agent`), timestamps.
   Status enum: `backlog | todo | in_progress | review | done | cancelled`.
   Priority enum: `urgent | high | medium | low | none`.
-- `issue_repositories` — issue↔repo bağı (issue_id, repository_id).
-- `pull_requests` — repository_id, number (manual URL linklerinde nullable), title, url,
+- `issue_repositories` — issue↔repo link (issue_id, repository_id).
+- `pull_requests` — repository_id, number (nullable for manual URL links), title, url,
   state (`open | merged | closed`), branch, author login. Unique: (repository_id, number).
-- `issue_pull_requests` — issue↔PR bağı (issue_id, pull_request_id), unique ikili.
+- `issue_pull_requests` — issue↔PR link (issue_id, pull_request_id), unique pair.
 - `comments` — issue_id, `author_kind` (`user` | `agent` | `github`), `body_md`.
 - `activities` — issue_id, kind (`created | status_changed | repo_linked | pr_linked | pr_merged`),
-  payload (jsonb), timestamps. UI timeline'da yorumlarla birleşir.
+  payload (jsonb), timestamps. Merged with comments in the UI timeline.
 
-## 5. GitHub App entegrasyonu
+## 5. GitHub App integration
 
 - **Permissions (minimal):** Metadata (read), Pull requests (read). Webhook: `pull_request`.
-- **Repo kaydı:** UI'da "GitHub'dan ekle" → App installation'ın repoları listelenir,
-  seçilenler `full_name`, URL, default branch ile kaydedilir. Installation token'ı yalnızca
-  sunucu tarafında, App JWT → installation token akışıyla üretilir; private key ve webhook
-  secret Coolify env'inde durur, agent'a/tarayıcıya asla gitmez.
-- **PR bağlama yolları:**
-  1. *Dal adı:* `{KEY}-{slug}` deseni (örn. `IS-15-fix-auth`) — webhook dal adından bağlar.
-  2. *PR açıklaması/başlığı:* issue key'i geçiyorsa bağlar (regex `\b{PREFIX}-\d+\b`, case-insensitive).
-  3. *Manuel:* UI'dan PR URL'si yapıştırılır; repo GitHub'a bağlıysa sunucu API'den doğrular.
-  4. *Agent:* `link_pull_request` aracı — PR açar açmaz bağlar (webhook gecikmesi beklenmez).
-- **Webhook işleme:** `X-Hub-Signature-256` HMAC doğrulaması zorunlu. Olaylar:
-  `opened`/`reopened`/`synchronize` → PR upsert + bağlama; `closed` + `merged=true` →
-  state `merged`, `pr_merged` aktivitesi, proje ayarı gereği issue durumu `review`
-  (varsayılan) veya `done` olarak güncellenir (`done`/`cancelled` issue'lara dokunulmaz).
-  Tekrar teslimlerde idempotency: PR upsert + (issue, PR) unique bağı sayesinde tekrar kaydı oluşmaz.
-- **Sınır:** GitHub Issues senkronu yok. PR CI/check durumu MVP dışı (faz 2).
+- **Repo registration:** In the UI, "Add from GitHub" → the App installation's repos are listed,
+  and the selected ones are saved with their `full_name`, URL, and default branch. The installation token is produced only
+  server-side, via the App JWT → installation token flow; the private key and webhook
+  secret live in the Coolify env and never reach the agent/browser.
+- **PR linking paths:**
+  1. *Branch name:* the `{KEY}-{slug}` pattern (e.g. `IS-15-fix-auth`) — the webhook links from the branch name.
+  2. *PR description/title:* links if the issue key appears (regex `\b{PREFIX}-\d+\b`, case-insensitive).
+  3. *Manual:* a PR URL is pasted in the UI; if the repo is linked to GitHub, the server verifies it via the API.
+  4. *Agent:* the `link_pull_request` tool — links as soon as the PR is opened (no waiting for webhook delay).
+- **Webhook handling:** `X-Hub-Signature-256` HMAC verification is mandatory. Events:
+  `opened`/`reopened`/`synchronize` → PR upsert + linking; `closed` + `merged=true` →
+  state `merged`, a `pr_merged` activity, and the issue status is updated to `review`
+  (default) or `done` according to the project setting (`done`/`cancelled` issues are not touched).
+  For idempotency on redeliveries: no duplicate records are created, thanks to the PR upsert + the unique (issue, PR) link.
+- **Boundary:** No GitHub Issues sync. PR CI/check status is out of MVP scope (phase 2).
 
-## 6. MCP sunucusu
+## 6. MCP server
 
-- **Endpoint:** `POST/GET /mcp`, Streamable HTTP (stateless), `Authorization: Bearer <token>` zorunlu.
-  Token yoksa/geçersizse 401. Tüm araç girdileri zod şemasıyla doğrulanır; hatalar agent'ın
-  düzeltip tekrar deneyebileceği yapılandırılmış mesajlar döner.
-- **Araçlar:**
+- **Endpoint:** `POST/GET /mcp`, Streamable HTTP (stateless), `Authorization: Bearer <token>` required.
+  Without a token or with an invalid token: 401. All tool inputs are validated with zod schemas; errors return
+  structured messages that the agent can correct and retry with.
+- **Tools:**
 
-  | Grup | Araçlar |
+  | Group | Tools |
   |---|---|
-  | Projeler | `list_projects`, `create_project` |
-  | Repolar | `list_repositories`, `register_repository`, `update_repository` |
-  | Issue'lar | `create_issue`, `list_issues`, `get_issue`, `update_issue`, `add_comment`, `claim_issue`, `complete_issue` |
+  | Projects | `list_projects`, `create_project` |
+  | Repositories | `list_repositories`, `register_repository`, `update_repository` |
+  | Issues | `create_issue`, `list_issues`, `get_issue`, `update_issue`, `add_comment`, `claim_issue`, `complete_issue` |
   | PR | `link_pull_request` |
 
   `create_issue`: project, title, description, acceptance criteria, `repository_ids[]`,
-  label/priority. `list_issues`: project/status/repo/assignee filtreleri + arama.
-  `complete_issue`: özet + PR URL'leri; custom tamamlanmış notu yorum olarak da ekler.
-- ⭐ **`get_issue_context(issue_key)`** — agent'ın ana aracı, tek dönüşte:
+  label/priority. `list_issues`: project/status/repo/assignee filters + search.
+  `complete_issue`: summary + PR URLs; also adds a custom completion note as a comment.
+- ⭐ **`get_issue_context(issue_key)`** — the agent's main tool, in a single response:
   issue (key, title, description, acceptance criteria, status, priority) +
   repositories (name, `github_full_name?`, `folder_hint?`, default branch) +
-  linked pull requests (state, url, branch) + son yorumlar +
-  **talimat bloğu:** *"Yalnızca listelenen repolara dokun. Her repoda `{KEY}-<slug>` dalı aç.
-  PR açıklamasında key'i belirt. Testleri koş. İlerlemeyi `add_comment` ile yaz;
-  bitince `complete_issue`'u PR linkleriyle çağır. `folder_hint` yoksa workspace'te
-  repo slug'ı ile aynı isimli klasörü bul; bulamazsan kullanıcıya sor."*
-- Aynı içerik MCP **Prompt**'u (`work_on_issue`) olarak da sunulur.
-- **İstemci config'i:** Cursor `mcp.json` ve Claude Code `.mcp.json` içinde uzak HTTP
-  sunucu tanımı (url + header). Token makinedeki config dosyasında durur; repoya
-  commit'lenmemesi gerektiği kurulum notunda belirtilir.
+  linked pull requests (state, url, branch) + recent comments +
+  **instruction block:** *"Work only in the repositories listed above. In each repository, create a branch named `{KEY}-<slug>`.
+  Mention the issue key in the PR description. Run the tests. Report progress with `add_comment`;
+  when finished call `complete_issue` with the PR links. If `folder_hint` is missing, find the folder in the workspace
+  with the same name as the repository slug; if you cannot find it, ask the user."*
+- The same content is also served as an MCP **Prompt** (`work_on_issue`).
+- **Client config:** the remote HTTP server definition (url + header) in Cursor's `mcp.json` and Claude Code's `.mcp.json`.
+  The token lives in the config file on the machine; the setup notes state that it must not be
+  committed to the repo.
 
 ## 7. UI
 
-Mobil öncelikli responsive SPA. Sayfalar: `/login`, `/setup` (yalnızca ilk kurulumda),
+A mobile-first responsive SPA. Pages: `/login`, `/setup` (only on first setup),
 `/issues`, `/projects`, `/repositories`, `/settings`.
 
-- **Mobil:** proje çipleri, filtrenebilir (proje/durum/"agent'ta olanlar"/arama) issue kart
-  listesi — key, başlık, durum, öncelik, repo çipleri, agent etiketi. Detayda markdown
-  okuma, büyük dokunmatik durum değiştirme, repo ekle/çıkar, yorum yazma, PR çipleri
-  (duruma göre renkli, dokununca GitHub'da açılır). Her sayfada hızlı oluşturma butonu.
-- **Masaüstü:** aynı liste + durum kolonlarıyla sürükle-bırak kanban board;
-  `Cmd/Ctrl+K` hızlı issue oluşturma.
-- **Repolar sayfası:** "GitHub'dan ekle" akışı + manuel repo ekleme, `folder_hint` düzenleme.
-- **Ayarlar:** MCP token üret/iptal, GitHub App bağlantı durumu, proje bazlı
-  `on_pr_merged` ayarı, şifre değiştirme.
+- **Mobile:** project chips, a filterable (project/status/"agent's"/search) issue card
+  list — key, title, status, priority, repo chips, agent label. Detail: markdown
+  reading, a large touch-friendly status changer, add/remove repo, writing comments, PR chips
+  (colored by status, opening in GitHub on tap). A quick-create button on every page.
+- **Desktop:** the same list + a drag-and-drop kanban board with status columns;
+  `Cmd/Ctrl+K` quick issue creation.
+- **Repositories page:** the "Add from GitHub" flow + manual repo addition, `folder_hint` editing.
+- **Settings:** create/revoke MCP tokens, GitHub App connection status, the per-project
+  `on_pr_merged` setting, change password.
 
-## 8. Auth ve güvenlik
+## 8. Auth and security
 
-- Tek kullanıcı; ilk kurulum endpoint'i (`/setup`) kullanıcı varken kapalıdır (404).
-- Şifre Argon2id ile hash'lenir, minimum 12 karakter.
-- Oturum: opaque token, DB'de hash'li; cookie `httpOnly; Secure; SameSite=Lax; Path=/`.
-- CSRF: SameSite + mutasyonlarda double-submit CSRF token header'ı.
-- Login rate-limit (IP+email, örn. 15 dakikada 5 deneme), güvenlik header'ları (Hono secureHeaders).
-- MCP token'ı oturumdan bağımsızdır: sızarsa yalnızca token iptal edilir, hesap etkilenmez.
-  DB'de SHA-256 hash saklanır; token `tb_` öneki + 32 byte rastgele.
-- Secret'lar (SESSION_SECRET, GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY, GITHUB_WEBHOOK_SECRET,
-  DATABASE_URL) Coolify env'inde; repoda yalnızca `.env.example` (değersiz şablon).
-- TLS Coolify (Let's Encrypt) üzerinden. Ek ücretli servis yok.
+- Single user; the first-setup endpoint (`/setup`) is closed (404) while a user exists.
+- Passwords are hashed with Argon2id, minimum 12 characters.
+- Session: an opaque token, hashed in the DB; cookie `httpOnly; Secure; SameSite=Lax; Path=/`.
+- CSRF: SameSite + a double-submit CSRF token header on mutations.
+- Login rate limiting (IP + email, e.g. 5 attempts in 15 minutes), security headers (Hono secureHeaders).
+- The MCP token is independent of the session: if it leaks, only the token is revoked and the account is unaffected.
+  The DB stores a SHA-256 hash; the token is a `tb_` prefix + 32 random bytes.
+- Secrets (SESSION_SECRET, GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY, GITHUB_WEBHOOK_SECRET,
+  DATABASE_URL) live in the Coolify env; the repo holds only `.env.example` (a valueless template).
+- TLS via Coolify (Let's Encrypt). No additional paid service.
 
-## 9. Uçtan uca agent akışı (multi-repo örnek)
+## 9. End-to-end agent flow (multi-repo example)
 
-1. Kullanıcı UI'dan proje + repoları kaydeder (`api` GitHub'dan, `web` manual + hint ile).
-2. Issue oluşturulur (`IS-15`), iki repo bağlanır — UI'dan veya agent `create_issue` ile.
-3. Kullanıcı Cursor/Claude Code'da *"IS-15 üzerinde çalış"* der; agent `claim_issue` çağırır
-   (durum `in_progress`, atanan: agent).
-4. Agent `get_issue_context` alır; hint'lere göre local klasörleri bulur, her birinde
-   `IS-15-<slug>` dalında çalışır, testleri koşar.
-5. Agent her repoda PR açıp `link_pull_request` çağırır; webhook da aynı PR'ları bağlar
-   (idempotent). UI'da iki PR çipi görünür.
-6. Agent `add_comment` + `complete_issue` ile bitirir. PR merge olunca webhook issue'yu
-   varsayılan kurala göre `review` durumuna alır.
+1. The user registers a project + repos from the UI (`api` from GitHub, `web` manually with a hint).
+2. An issue is created (`IS-15`), two repos are linked — from the UI or via the agent's `create_issue`.
+3. The user says *"work on IS-15"* in Cursor/Claude Code; the agent calls `claim_issue`
+   (status `in_progress`, assignee: agent).
+4. The agent gets `get_issue_context`; finds the local folders from the hints and, in each one,
+   works on the `IS-15-<slug>` branch and runs the tests.
+5. The agent opens a PR in each repo and calls `link_pull_request`; the webhook also links the same PRs
+   (idempotent). Two PR chips appear in the UI.
+6. The agent finishes with `add_comment` + `complete_issue`. When the PR is merged, the webhook moves the issue
+   to the `review` status per the default rule.
 
-## 10. Fazlar
+## 10. Phases
 
-- **MVP:** Auth + MCP token, proje/repo/issue CRUD, GitHub repo seçici, MCP araçları +
-  `work_on_issue` prompt'u, PR webhook senkronu (`on_pr_merged` kuralı), mobil
-  liste+detay, masaüstü board, Coolify compose deploy.
-- **Faz 2:** PR CI/check durumu çipleri, commit mesajından linkleme, PWA manifesti,
-  JSON export/import, issue ilişkileri (örn. blocked-by), light tema.
-- **Kapsam dışı:** yukarıda Bölüm 2'de listelenenler.
+- **MVP:** Auth + MCP token, project/repo/issue CRUD, the GitHub repo picker, MCP tools +
+  the `work_on_issue` prompt, PR webhook sync (the `on_pr_merged` rule), the mobile
+  list + detail, the desktop board, the Coolify compose deploy.
+- **Phase 2:** PR CI/check status chips, linking from commit messages, a PWA manifest,
+  JSON export/import, issue relations (e.g. blocked-by), a light theme.
+- **Out of scope:** the items listed in Section 2 above.
 
-## 11. Test stratejisi
+## 11. Test strategy
 
-- **Unit:** issue key üretimi (sayaç + prefix), PR bağlama parser'ı (dal adı/açıklama),
-  merge→durum kuralı, token/session hashleme.
-- **Entegrasyon:** API + auth akışları, MCP araçları (SDK client ile bellek içi test),
-  webhook imza doğrulama + idempotency (fixture payload'larla), GitHub API mock'lu repo seçici.
-- **Deploy smoke:** Coolify'da build + migration + `/healthz` + login + MCP `tools/list`.
+- **Unit:** issue key generation (counter + prefix), the PR linking parser (branch name/description),
+  the merge→status rule, token/session hashing.
+- **Integration:** API + auth flows, MCP tools (in-memory test with the SDK client),
+  webhook signature verification + idempotency (with fixture payloads), the repo picker with a mocked GitHub API.
+- **Deploy smoke:** build + migration + `/healthz` + login + MCP `tools/list` on Coolify.
 
 ## 12. Deployment (Coolify)
 
-- Tek repo, tek Dockerfile (multi-stage: web build + server build, tek Node runtime).
-- Compose: `app` + `db`; yalnızca `app` domain'e açık. Env şablonu `.env.example`'da.
-- Migration'lar açılışta çalışır. Postgres yedeği Coolify backup zamanlamasıyla (opsiyonel ayar).
+- A single repo, a single Dockerfile (multi-stage: web build + server build, a single Node runtime).
+- Compose: `app` + `db`; only `app` is exposed to the domain. The env template is in `.env.example`.
+- Migrations run at startup. Postgres backups via Coolify's backup scheduling (optional setting).
 
-## 13. Riskler ve notlar
+## 13. Risks and notes
 
-- MCP token'ı agent makinelerindeki config dosyalarında düz durur — kişisel kullanımda
-  kabul edilebilir risk; token iptali anında koruma sağlar. Config'lerin repoya girmemesi gerekir.
-- `folder_hint` mutlak path içerebilir; bu bilgi yalnızca token'lı MCP çağrısıyla agent'a döner.
-- GitHub App yalnızca kullanıcının kurduğu organization/account repolarını görür;
-  kurulum kapsamı dışında kalan repolar manual kayıtla eklenir.
-- Webhook teslimleri tekrarlanabilir; idempotency Bölüm 5'teki unique kısıtlarla sağlanır.
+- The MCP token sits in plaintext in config files on agent machines — an acceptable risk for personal use;
+  revoking the token provides immediate protection. Configs must not enter the repo.
+- `folder_hint` may contain an absolute path; this information is returned to the agent only via an authenticated MCP call.
+- The GitHub App only sees the organization/account repos installed by the user;
+  repos outside the installation scope are added via manual registration.
+- Webhook deliveries can repeat; idempotency is ensured by the unique constraints in Section 5.

@@ -546,7 +546,7 @@ export function verifyGithubSignature(rawBody: Buffer, signatureHeader: string |
 
 **Interfaces:**
 - Consumes: `GitHubAppClient.getPullRequest`.
-- Produces: in `linkPullRequestByUrl`, when the resolved repository has `githubFullName` and the URL yielded a number, best-effort fetch: on success fill `title/state/branch/authorLogin`; on fetch failure keep the manual row as-is (link still succeeds — verification is enrichment, never a hard gate, matching spec "sunucu API'den doğrular" as best-effort). The fetcher is injected (`deps.githubClient?`) so tests use a fake; production wiring in `index.ts`.
+- Produces: in `linkPullRequestByUrl`, when the resolved repository has `githubFullName` and the URL yielded a number, best-effort fetch: on success fill `title/state/branch/authorLogin`; on fetch failure keep the manual row as-is (link still succeeds — verification is enrichment, never a hard gate, matching spec "the server verifies it via the API" as best-effort). The fetcher is injected (`deps.githubClient?`) so tests use a fake; production wiring in `index.ts`.
 
 - [ ] **Step 1: Failing tests:** linked GitHub repo + fake client returning title/branch → stored row carries them; fake client throws → link still created with `title=null`.
 - [ ] **Step 2: Run, verify FAIL.**
