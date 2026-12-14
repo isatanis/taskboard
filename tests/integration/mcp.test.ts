@@ -210,6 +210,11 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
     expect(claimed.isError).toBe(false);
     expect(claimed.structured).toMatchObject({ status: 'in_progress', assigneeKind: 'agent' });
 
+    // atomic claim: a second claim on the same issue is an error, not a re-claim
+    const claimedAgain = await callTool('claim_issue', { issue_key: 'IS-1' });
+    expect(claimedAgain.isError).toBe(true);
+    expect(claimedAgain.text).toContain('cannot be claimed');
+
     // add_comment (authorKind is always 'agent' over MCP)
     const comment = await callTool('add_comment', {
       issue_key: 'IS-1',
@@ -235,6 +240,11 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
     const updated = await callTool('update_issue', { issue_key: 'IS-1', priority: 'high' });
     expect(updated.isError).toBe(false);
     expect(updated.structured).toMatchObject({ priority: 'high' });
+
+    // update_issue blocked (agent waiting for a human answer)
+    const blocked = await callTool('update_issue', { issue_key: 'IS-1', status: 'blocked' });
+    expect(blocked.isError).toBe(false);
+    expect(blocked.structured).toMatchObject({ status: 'blocked' });
 
     // link_pull_request with a GitHub URL resolved by github_full_name
     const pr = await callTool('link_pull_request', {

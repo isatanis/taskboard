@@ -548,7 +548,58 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
     await expect(service.completeIssue('IS-1', { summary: '  ' })).rejects.toMatchObject({
       status: 400,
     });
-    await expect(service.claimIssue('IS-1')).resolves.toMatchObject({ status: 'in_progress' });
+    // Second claim must fail atomically (409) and write no duplicate activity.
+    await expect(service.claimIssue('IS-1')).rejects.toMatchObject({ status: 409 });
+    const afterSecondClaim = await service.getIssueByKey('IS-1');
+    const transitions = afterSecondClaim.timeline.filter(
+      (t) => t.kind === 'activity' && t.activity.kind === 'status_changed',
+    );
+    expect(transitions).toHaveLength(1);
+  });
+
+  it('claimIssue is atomic under concurrency; blocked is claimable only after returning to todo; terminal issues cannot be claimed', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const created = await createIssueOk(session, { projectId: project.id, title: 'Race me' });
+    const service = createIssuesService(testDb);
+
+    const results = await Promise.allSettled([
+      service.claimIssue('IS-1'),
+      service.claimIssue('IS-1'),
+    ]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    const rejected = results.filter((r) => r.status === 'rejected');
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0].status === 'rejected' && rejected[0].reason).toMatchObject({
+      status: 409,
+    });
+
+    const claimed = await service.getIssueByKey('IS-1');
+    const claimTransitions = claimed.timeline.filter(
+      (t) => t.kind === 'activity' && t.activity.kind === 'status_changed',
+    );
+    expect(claimTransitions).toHaveLength(1);
+    expect(claimTransitions[0].kind === 'activity' && claimTransitions[0].activity.payload).toEqual({
+      from: 'backlog',
+      to: 'in_progress',
+    });
+
+    // Blocked: valid transition, but not claimable while blocked.
+    const blocked = await service.updateIssue(created.id, { status: 'blocked' });
+    expect(blocked.status).toBe('blocked');
+    await expect(service.claimIssue('IS-1')).rejects.toMatchObject({ status: 409 });
+
+    // Human answers and returns the issue to todo; claim succeeds again.
+    await service.updateIssue(created.id, { status: 'todo' });
+    await expect(service.claimIssue('IS-1')).resolves.toMatchObject({
+      status: 'in_progress',
+      assigneeKind: 'agent',
+    });
+
+    // Terminal issues can never be claimed.
+    const terminal = await createIssueOk(session, { projectId: project.id, title: 'Terminal' });
+    await service.updateIssue(terminal.id, { status: 'done' });
+    await expect(service.claimIssue('IS-2')).rejects.toMatchObject({ status: 409 });
   });
 
   it('getIssueContext returns pinned shape: issue subset, repo/PR subsets, last-10 comments ascending, instruction', async () => {

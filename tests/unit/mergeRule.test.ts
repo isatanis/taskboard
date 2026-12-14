@@ -7,7 +7,7 @@ import type { IssueStatus } from '../../src/shared/contracts.js';
 
 describe('targetStatusOnPrMerged (pure merge rule)', () => {
   it("setting 'none' never moves any status", () => {
-    for (const status of ['backlog', 'todo', 'in_progress', 'review', 'done', 'cancelled'] as IssueStatus[]) {
+    for (const status of ['backlog', 'todo', 'in_progress', 'blocked', 'review', 'done', 'cancelled'] as IssueStatus[]) {
       expect(targetStatusOnPrMerged(status, 'none')).toBeNull();
     }
   });
@@ -16,6 +16,9 @@ describe('targetStatusOnPrMerged (pure merge rule)', () => {
     expect(targetStatusOnPrMerged('backlog', 'review')).toBe('review');
     expect(targetStatusOnPrMerged('todo', 'review')).toBe('review');
     expect(targetStatusOnPrMerged('in_progress', 'review')).toBe('review');
+    // blocked is not terminal: a merged PR still moves it (the pending
+    // question comment stays visible in the timeline).
+    expect(targetStatusOnPrMerged('blocked', 'review')).toBe('review');
     expect(targetStatusOnPrMerged('review', 'review')).toBe('review');
     expect(targetStatusOnPrMerged('done', 'review')).toBeNull();
     expect(targetStatusOnPrMerged('cancelled', 'review')).toBeNull();
@@ -24,6 +27,7 @@ describe('targetStatusOnPrMerged (pure merge rule)', () => {
   it("setting 'done' targets done except done/cancelled which are never touched", () => {
     expect(targetStatusOnPrMerged('backlog', 'done')).toBe('done');
     expect(targetStatusOnPrMerged('in_progress', 'done')).toBe('done');
+    expect(targetStatusOnPrMerged('blocked', 'done')).toBe('done');
     expect(targetStatusOnPrMerged('review', 'done')).toBe('done');
     expect(targetStatusOnPrMerged('done', 'done')).toBeNull();
     expect(targetStatusOnPrMerged('cancelled', 'done')).toBeNull();

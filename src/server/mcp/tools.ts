@@ -504,7 +504,7 @@ export function registerTools(server: McpServer, services: McpServices): void {
     'claim_issue',
     {
       title: 'Claim issue',
-      description: 'Claim an issue by key: status becomes `in_progress` and the assignee becomes the agent.',
+      description: 'Claim an issue by key: status becomes `in_progress` and the assignee becomes the agent. Only a `backlog`/`todo` issue can be claimed; claiming an already-claimed, `blocked`, `review`, or terminal issue fails.',
       inputSchema: mcpClaimIssueInputSchema,
       outputSchema: issueDetailResponseSchema,
     },

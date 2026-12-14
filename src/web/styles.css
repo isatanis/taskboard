@@ -14,6 +14,7 @@
   --status-backlog: #5e625d;
   --status-todo: #225799;
   --status-in-progress: #905000;
+  --status-blocked: #9a3b12;
   --status-review: #874371;
   --status-done: #12644c;
   --status-cancelled: #a32e31;
@@ -707,6 +708,11 @@ code, kbd, time {
   --fill: linear-gradient(to right, var(--mark) 50%, transparent 50%);
 }
 
+.status-pill--blocked, .status-option--blocked, .board-column--blocked {
+  --mark: var(--status-blocked);
+  --fill: repeating-linear-gradient(90deg, var(--mark) 0 3px, transparent 3px 6px);
+}
+
 .status-pill--review, .status-option--review, .board-column--review {
   --mark: var(--status-review);
   --fill: conic-gradient(var(--mark) 75%, transparent 75%);
@@ -1243,7 +1249,7 @@ code {
 
   .board-columns {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
     gap: clamp(8px, 1vw, 16px);
   }
 

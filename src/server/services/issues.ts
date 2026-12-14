@@ -441,12 +441,40 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
   async function claimIssue(key: string): Promise<IssueDetail> {
     const normalized = normalizeKey(key);
     const row = await db.transaction(async (tx) => {
-      const existing = await findIssueByKey(tx, normalized);
+      // Lock the row so `existing.status` below is the status this claim
+      // actually transitions from (activity payload + 409 message), not a
+      // stale read taken before a concurrent status change.
+      const [existing] = normalized
+        ? await tx
+            .select()
+            .from(issues)
+            .where(eq(issues.key, normalized))
+            .for('update')
+            .limit(1)
+        : [];
+      if (!existing) {
+        throw new ApiError(404, `Issue ${normalized || key} not found`);
+      }
+      // The claim itself is the guard: only a backlog/todo row transitions,
+      // so a second/concurrent claim updates zero rows and fails with 409
+      // instead of silently re-claiming (possibly terminal) work. A
+      // read-then-update check would race between concurrent claims.
       const [updated] = await tx
         .update(issues)
         .set({ status: 'in_progress', assigneeKind: 'agent' })
-        .where(eq(issues.id, existing.id))
+        .where(
+          and(
+            eq(issues.id, existing.id),
+            inArray(issues.status, ['backlog', 'todo']),
+          ),
+        )
         .returning();
+      if (!updated) {
+        throw new ApiError(
+          409,
+          `Issue ${normalized} cannot be claimed from status ${existing.status}`,
+        );
+      }
       await insertActivity(tx, existing.id, 'status_changed', {
         from: existing.status,
         to: 'in_progress',
