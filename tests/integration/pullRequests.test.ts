@@ -139,7 +139,7 @@ function makeFakeGithubClient(
       };
     },
     async connectionStatus() {
-      return { configured: true, installationIds: [] };
+      return { configured: true, installations: [] };
     },
   };
   return { client, calls };

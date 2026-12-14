@@ -17,6 +17,12 @@ export interface GitHubInstallationRepository {
   description: string | null;
 }
 
+export interface GitHubInstallation {
+  id: number;
+  accountLogin: string | null;
+  accountType: string | null;
+}
+
 export interface GitHubPullRequestInfo {
   title: string;
   state: PrState;
@@ -30,7 +36,7 @@ export interface GitHubAppClient {
     installationId: number,
   ): Promise<GitHubInstallationRepository[]>;
   getPullRequest(fullName: string, number: number): Promise<GitHubPullRequestInfo>;
-  connectionStatus(): Promise<{ configured: boolean; installationIds: number[] }>;
+  connectionStatus(): Promise<{ configured: boolean; installations: GitHubInstallation[] }>;
 }
 
 export function verifyGithubSignature(
@@ -48,6 +54,10 @@ export function verifyGithubSignature(
 
 const TOKEN_EXPIRY_SKEW_MS = 60_000;
 const PER_PAGE = 100;
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() !== '' ? value : null;
+}
 
 function nextLinkUrl(
   headers: Record<string, string | undefined> | undefined,
@@ -79,7 +89,7 @@ export function createGitHubAppClient(
         throw new ApiError(503, 'GitHub App not configured');
       },
       async connectionStatus() {
-        return { configured: false, installationIds: [] };
+        return { configured: false, installations: [] };
       },
     };
   }
@@ -242,7 +252,7 @@ export function createGitHubAppClient(
 
     async connectionStatus() {
       const token = await getAppToken();
-      const installationIds: number[] = [];
+      const installations: GitHubInstallation[] = [];
       let page = 1;
       let nextUrl: string | null = null;
       let prevPageSignature: string | null = null;
@@ -261,7 +271,15 @@ export function createGitHubAppClient(
                 headers: bearer(token),
               })
         ) as unknown as {
-          data: Array<{ id: number }>;
+          data: Array<{
+            id: number;
+            account?: {
+              login?: string;
+              slug?: string;
+              type?: string;
+            } | null;
+            target_type?: string;
+          }>;
           headers: Record<string, string | undefined>;
         };
         const { data } = response;
@@ -269,7 +287,17 @@ export function createGitHubAppClient(
         const pageSignature = data.map((installation) => installation.id).join(',');
         if (pageSignature === prevPageSignature) break;
         prevPageSignature = pageSignature;
-        installationIds.push(...data.map((installation) => installation.id));
+        installations.push(
+          ...data.map((installation) => ({
+            id: Number(installation.id),
+            accountLogin:
+              nonEmptyString(installation.account?.login) ??
+              nonEmptyString(installation.account?.slug),
+            accountType:
+              nonEmptyString(installation.account?.type) ??
+              nonEmptyString(installation.target_type),
+          })),
+        );
         const linkNext = nextLinkUrl(response.headers);
         if (linkNext !== null) {
           nextUrl = /^https?:\/\//i.test(linkNext) ? linkNext : null;
@@ -285,7 +313,7 @@ export function createGitHubAppClient(
       }
       return {
         configured: true,
-        installationIds,
+        installations,
       };
     },
   };

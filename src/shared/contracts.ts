@@ -471,9 +471,18 @@ export const githubInstallationRepositorySchema = z.object({
   description: z.string().nullable(),
 });
 
+export const githubInstallationSchema = z.object({
+  id: positiveIntSchema('GitHub installation id'),
+  // Account the GitHub App is installed on (an organization, a user, or an
+  // enterprise). Null when GitHub reports no account for the installation;
+  // the web UI then falls back to the numeric installation id.
+  accountLogin: z.string().min(1).nullable(),
+  accountType: z.string().min(1).nullable(),
+});
+
 export const githubStatusResponseSchema = z.object({
   configured: z.boolean(),
-  installationIds: z.array(positiveIntSchema('Installation id')),
+  installations: z.array(githubInstallationSchema),
 });
 
 export const importRepositoriesRequestSchema = z.object({
@@ -495,6 +504,7 @@ export const importRepositoriesResponseSchema = z.object({
 export type GitHubInstallationRepositoryResponse = z.infer<
   typeof githubInstallationRepositorySchema
 >;
+export type GitHubInstallationResponse = z.infer<typeof githubInstallationSchema>;
 export type GitHubStatusResponse = z.infer<typeof githubStatusResponseSchema>;
 export type ImportRepositoriesRequest = z.infer<typeof importRepositoriesRequestSchema>;
 export type ImportRepositoriesResponse = z.infer<typeof importRepositoriesResponseSchema>;

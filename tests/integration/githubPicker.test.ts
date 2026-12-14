@@ -61,7 +61,12 @@ function makeFakeClient(): { client: GitHubAppClient; state: FakeState } {
     },
     async connectionStatus() {
       if (state.statusError) throw state.statusError;
-      return { configured: true, installationIds: [INSTALLATION_ID] };
+      return {
+        configured: true,
+        installations: [
+          { id: INSTALLATION_ID, accountLogin: 'acme', accountType: 'Organization' },
+        ],
+      };
     },
   };
   return { client, state };
@@ -148,7 +153,10 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('github picker routes', () => {
 
     const status = await getStatus(session);
     expect(status.status).toBe(200);
-    expect(await status.json()).toEqual({ configured: true, installationIds: [42] });
+    expect(await status.json()).toEqual({
+      configured: true,
+      installations: [{ id: 42, accountLogin: 'acme', accountType: 'Organization' }],
+    });
 
     const list = await listRepos(session, INSTALLATION_ID);
     expect(list.status).toBe(200);
@@ -289,7 +297,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('github picker routes', () => {
 
     const status = await getStatus(session);
     expect(status.status).toBe(200);
-    expect(await status.json()).toEqual({ configured: false, installationIds: [] });
+    expect(await status.json()).toEqual({ configured: false, installations: [] });
 
     const list = await listRepos(session, INSTALLATION_ID);
     expect(list.status).toBe(503);

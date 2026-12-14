@@ -7,6 +7,7 @@ import type {
   GitHubStatusResponse,
 } from '../../shared/contracts.js';
 import { api, ApiError } from '../api/client.js';
+import { githubInstallationLabel } from '../lib/githubInstallationLabel.js';
 
 function errorMessage(err: unknown): string {
   return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
@@ -396,18 +397,18 @@ export default function SettingsPage() {
               <p className="github-status-line">
                 <span className="chip github-connected">Connected</span>
               </p>
-              {githubStatus.installationIds.length === 0 ? (
+              {githubStatus.installations.length === 0 ? (
                 <p className="state-message">
                   No GitHub App installations found. Install the GitHub App on an account, then
                   reload this page.
                 </p>
               ) : (
                 <>
-                  <p className="state-message">Installation IDs:</p>
+                  <p className="state-message">Installed on:</p>
                   <ul className="chip-row">
-                    {githubStatus.installationIds.map((id) => (
-                      <li key={id} className="chip mono-chip">
-                        {id}
+                    {githubStatus.installations.map((installation) => (
+                      <li key={installation.id} className="chip mono-chip">
+                        {githubInstallationLabel(installation)}
                       </li>
                     ))}
                   </ul>

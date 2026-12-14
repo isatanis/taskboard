@@ -9,6 +9,7 @@ import type {
 } from '../../shared/contracts.js';
 import { api, ApiError } from '../api/client.js';
 import Markdown from '../components/Markdown.js';
+import { githubInstallationLabel } from '../lib/githubInstallationLabel.js';
 
 function errorMessage(err: unknown): string {
   return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
@@ -219,9 +220,9 @@ function GithubPicker({ onImported }: { onImported: () => Promise<void> }) {
         if (cancelled) return;
         setStatus(fresh);
         setInstallationId((current) =>
-          current !== '' && fresh.installationIds.includes(current as number)
+          current !== '' && fresh.installations.some((inst) => inst.id === current)
             ? current
-            : (fresh.installationIds[0] ?? ''),
+            : (fresh.installations[0]?.id ?? ''),
         );
       })
       .catch((err: unknown) => {
@@ -326,7 +327,7 @@ function GithubPicker({ onImported }: { onImported: () => Promise<void> }) {
 
   return (
     <div className="github-picker">
-      {status.installationIds.length === 0 ? (
+      {status.installations.length === 0 ? (
         <p className="state-message">
           No GitHub App installations found. Install the GitHub App on an account, then reload this
           page.
@@ -350,9 +351,9 @@ function GithubPicker({ onImported }: { onImported: () => Promise<void> }) {
                   setSummary(null);
                 }}
               >
-                {status.installationIds.map((id) => (
-                  <option key={id} value={id}>
-                    Installation {String(id)}
+                {status.installations.map((installation) => (
+                  <option key={installation.id} value={installation.id}>
+                    {githubInstallationLabel(installation)}
                   </option>
                 ))}
               </select>
@@ -428,10 +429,12 @@ function GithubPicker({ onImported }: { onImported: () => Promise<void> }) {
           )}
 
           {pickerRepos.length === 0 && listError === null && !listing && !hasListed && (
-            <p className="state-message">Choose an installation and list its repositories.</p>
+            <p className="state-message">
+              Choose an account (organization or user) and list its repositories.
+            </p>
           )}
           {pickerRepos.length === 0 && listError === null && !listing && hasListed && (
-            <p className="state-message">No repositories found for this installation.</p>
+            <p className="state-message">No repositories found for this account.</p>
           )}
 
           {importError !== null && (
