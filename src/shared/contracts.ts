@@ -414,6 +414,7 @@ export const mcpCreateIssueInputSchema = z.object({
   acceptance_criteria_md: z.string().nullable().optional(),
   priority: prioritySchema.optional(),
   labels: z.array(z.string()).optional(),
+  assignee_kind: assigneeKindSchema.optional(),
   repository_ids: repositoryIdsSchema,
 });
 

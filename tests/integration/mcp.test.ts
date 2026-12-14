@@ -307,6 +307,52 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
     expect(summaryComments[0].authorKind).toBe('agent');
   });
 
+  it('create_issue accepts assignee_kind=agent at creation (TB-7); omitting it stays unassigned', async () => {
+    const project = await callTool('create_project', {
+      name: 'Infra',
+      slug: 'infra',
+      key_prefix: 'IS',
+    });
+    expect(project.isError).toBe(false);
+
+    // Pre-assigned to the agent with no follow-up update call.
+    const agentIssue = await callTool('create_issue', {
+      project_key: 'IS',
+      title: 'Agent-ready work',
+      assignee_kind: 'agent',
+    });
+    expect(agentIssue.isError).toBe(false);
+    expect(agentIssue.structured).toMatchObject({
+      key: 'IS-1',
+      assigneeKind: 'agent',
+      status: 'backlog',
+    });
+
+    // Discoverable via the agent filter immediately.
+    const agentList = await callTool('list_issues', { assignee_kind: 'agent' });
+    expect(agentList.isError).toBe(false);
+    expect(
+      (agentList.structured.issues as Array<{ key: string }>).map((i) => i.key),
+    ).toContain('IS-1');
+
+    // Omitting assignee_kind keeps the current default.
+    const plainIssue = await callTool('create_issue', {
+      project_key: 'IS',
+      title: 'Unassigned work',
+    });
+    expect(plainIssue.isError).toBe(false);
+    expect(plainIssue.structured).toMatchObject({
+      key: 'IS-2',
+      assigneeKind: 'unassigned',
+    });
+
+    // ...and the agent filter does not pick it up.
+    const agentListAfter = await callTool('list_issues', { assignee_kind: 'agent' });
+    expect(
+      (agentListAfter.structured.issues as Array<{ key: string }>).map((i) => i.key),
+    ).not.toContain('IS-2');
+  });
+
   it('validation failure (missing title) is an isError tool result naming the field', async () => {
     const { res, isError, text } = await callTool('create_issue', {
       project_key: 'IS',
