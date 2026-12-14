@@ -144,9 +144,11 @@ export function createWebhookRoutes(
     const prefixes = (await createProjectsService(db).listProjects()).map(
       (project) => project.keyPrefix,
     );
-    // Linking and merge-transition are distinct (TB-10): every branch/title/
+    // Linking and merge eligibility are distinct (TB-10): every branch/title/
     // body key links for visibility, but only the branch key and explicit
-    // closing references are passed as transition-eligible on merge.
+    // closing references are transition-eligible on merge. Plain mentions
+    // get no status change and no `pr_merged` activity (TB-12 keeps that
+    // distinction while recording merges for eligible issues under `none`).
     const { linkedKeys: candidates, transitionKeys } = classifyPrIssueKeys(
       { branch, title, body },
       prefixes,
