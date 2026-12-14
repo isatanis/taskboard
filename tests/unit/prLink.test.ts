@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import {
   extractIssueKeys,
+  extractClosingIssueKeys,
+  classifyPrIssueKeys,
   parseIssueKeyFromBranch,
   slugifyBranchTitle,
   branchNameForIssue,
@@ -28,6 +30,89 @@ describe('extractIssueKeys', () => {
   it('returns an empty array when nothing matches', () => {
     expect(extractIssueKeys('no issue keys here', ['IS'])).toEqual([]);
     expect(extractIssueKeys('IS-15', [])).toEqual([]);
+  });
+});
+
+describe('extractClosingIssueKeys', () => {
+  it('extracts keys after closing keywords, case-insensitively', () => {
+    expect(extractClosingIssueKeys('Fixes IS-15 by tightening checks', ['IS'])).toEqual([
+      'IS-15',
+    ]);
+    expect(extractClosingIssueKeys('closes is-2', ['IS'])).toEqual(['IS-2']);
+    expect(extractClosingIssueKeys('Resolved: IS-3', ['IS'])).toEqual(['IS-3']);
+  });
+
+  it('treats a comma/and list after one keyword as closing every key in it', () => {
+    expect(extractClosingIssueKeys('Fixes IS-1, IS-2 and IS-3.', ['IS'])).toEqual([
+      'IS-1',
+      'IS-2',
+      'IS-3',
+    ]);
+  });
+
+  it('ignores plain mentions and keys with unknown prefixes', () => {
+    expect(extractClosingIssueKeys('Follow-ups filed in IS-16', ['IS'])).toEqual([]);
+    expect(extractClosingIssueKeys('Fixes XX-9 and IS-1', ['IS'])).toEqual(['IS-1']);
+    expect(extractClosingIssueKeys('Fixes IS-15', [])).toEqual([]);
+  });
+
+  it('deduplicates closing keys', () => {
+    expect(extractClosingIssueKeys('Fixes IS-1. Closes IS-1 again.', ['IS'])).toEqual([
+      'IS-1',
+    ]);
+  });
+});
+
+describe('classifyPrIssueKeys', () => {
+  it('links body/title mentions but only transitions the branch key (TB-10)', () => {
+    expect(
+      classifyPrIssueKeys(
+        {
+          branch: 'IS-15-fix-auth',
+          title: 'Fix auth (IS-15)',
+          body: 'Fixes IS-15. Follow-ups filed in IS-16 and IS-17.',
+        },
+        ['IS'],
+      ),
+    ).toEqual({
+      linkedKeys: ['IS-15', 'IS-16', 'IS-17'],
+      transitionKeys: ['IS-15'],
+    });
+  });
+
+  it('transitions a closing reference even without a branch key, while a plain title mention only links', () => {
+    expect(
+      classifyPrIssueKeys(
+        {
+          branch: 'fix-session-check',
+          title: 'Fix the session check (IS-15)',
+          body: 'Resolves IS-16.',
+        },
+        ['IS'],
+      ),
+    ).toEqual({
+      linkedKeys: ['IS-15', 'IS-16'],
+      transitionKeys: ['IS-16'],
+    });
+  });
+
+  it('links title/body mentions when there is no branch or closing key', () => {
+    expect(
+      classifyPrIssueKeys(
+        { branch: 'feature/foo', title: 'Work for IS-2', body: 'See also IS-3.' },
+        ['IS'],
+      ),
+    ).toEqual({ linkedKeys: ['IS-2', 'IS-3'], transitionKeys: [] });
+  });
+
+  it('returns empty classification when nothing matches', () => {
+    expect(
+      classifyPrIssueKeys({ branch: null, title: null, body: null }, ['IS']),
+    ).toEqual({ linkedKeys: [], transitionKeys: [] });
+    expect(classifyPrIssueKeys({}, ['IS'])).toEqual({
+      linkedKeys: [],
+      transitionKeys: [],
+    });
   });
 });
 
