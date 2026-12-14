@@ -426,7 +426,10 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
       expectedStatus: IssueStatus;
       expectedMergedActivities: number;
     }> = [
-      { setting: 'none', prefix: 'MN', status: 'in_progress', expectedStatus: 'in_progress', expectedMergedActivities: 0 },
+      // TB-12: `none` never moves status, but a non-terminal issue still
+      // records the merge — `none` means "do not transition", not "pretend
+      // the merge never happened".
+      { setting: 'none', prefix: 'MN', status: 'in_progress', expectedStatus: 'in_progress', expectedMergedActivities: 1 },
       { setting: 'none', prefix: 'MN', status: 'done', expectedStatus: 'done', expectedMergedActivities: 0 },
       { setting: 'none', prefix: 'MN', status: 'cancelled', expectedStatus: 'cancelled', expectedMergedActivities: 0 },
       { setting: 'review', prefix: 'MR', status: 'in_progress', expectedStatus: 'review', expectedMergedActivities: 1 },
@@ -509,28 +512,52 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
     expect(merged[0].payload).toEqual({ pullRequestId: pr.id, url: pr.url });
   });
 
-  it('applyPullRequestMerged with transition keys only transitions listed issues, leaving other linked issues untouched (TB-10)', async () => {
+  it('applyPullRequestMerged under onPrMerged=none records pr_merged once without moving status; redelivery idempotent (TB-12)', async () => {
     const session = await setupSession();
     const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
     const issuesService = createIssuesService(testDb);
     const prs = createPullRequestsService(testDb);
-    const project = await createProjectOk(session);
-    const transitioned = await createIssueOk(session, {
-      projectId: project.id,
-      title: 'Branch issue',
-    });
-    const mentioned = await createIssueOk(session, {
-      projectId: project.id,
-      title: 'Body-only mention',
-    });
-    await issuesService.updateIssue(transitioned.id, { status: 'in_progress' });
+    const project = await createProjectOk(session, { onPrMerged: 'none' });
+    const issue = await createIssueOk(session, { projectId: project.id, title: 'None rule merge' });
+    await issuesService.updateIssue(issue.id, { status: 'in_progress' });
 
-    const pr = await prs.linkPullRequest(transitioned.key, {
+    const pr = await prs.linkPullRequest(issue.key, {
+      repositoryId: repo.id,
+      number: 779,
+      title: 'None rule PR',
+      url: 'https://github.com/acme/api/pull/779',
+      state: 'merged',
+      branch: 'IS-1-none-rule',
+    });
+
+    await prs.applyPullRequestMerged(pr.id);
+    await prs.applyPullRequestMerged(pr.id);
+
+    const [row] = await testDb.select().from(issues).where(eq(issues.id, issue.id));
+    expect(row.status).toBe('in_progress');
+    const merged = await prMergedRows(issue.id);
+    expect(merged).toHaveLength(1);
+    expect(merged[0].payload).toEqual({ pullRequestId: pr.id, url: pr.url });
+  });
+
+  it('applyPullRequestMerged under none records pr_merged only for transition-eligible issues, not mere mentions (TB-12/TB-10)', async () => {
+    const session = await setupSession();
+    const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
+    const issuesService = createIssuesService(testDb);
+    const prs = createPullRequestsService(testDb);
+    const project = await createProjectOk(session, { onPrMerged: 'none' });
+    const branchIssue = await createIssueOk(session, { projectId: project.id, title: 'Branch issue' });
+    const mentioned = await createIssueOk(session, { projectId: project.id, title: 'Body-only mention' });
+    await issuesService.updateIssue(branchIssue.id, { status: 'in_progress' });
+    await issuesService.updateIssue(mentioned.id, { status: 'in_progress' });
+
+    const pr = await prs.linkPullRequest(branchIssue.key, {
       repositoryId: repo.id,
       number: 888,
       title: 'Shared PR',
       url: 'https://github.com/acme/api/pull/888',
       state: 'merged',
+      branch: 'IS-1-shared',
     });
     const samePr = await prs.linkPullRequest(mentioned.key, {
       repositoryId: repo.id,
@@ -538,23 +565,59 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
       title: 'Shared PR',
       url: 'https://github.com/acme/api/pull/888',
       state: 'merged',
+      branch: 'IS-1-shared',
     });
     expect(samePr.id).toBe(pr.id);
     expect(await linkRows()).toHaveLength(2);
 
-    await prs.applyPullRequestMerged(pr.id, [transitioned.key]);
+    // The webhook passes only the branch/closing keys as transition-eligible;
+    // the plain mention stays linked but gets no pr_merged and no move.
+    await prs.applyPullRequestMerged(pr.id, [branchIssue.key]);
+    await prs.applyPullRequestMerged(pr.id, [branchIssue.key]);
 
-    const [transitionedRow] = await testDb
-      .select()
-      .from(issues)
-      .where(eq(issues.id, transitioned.id));
-    const [mentionedRow] = await testDb
-      .select()
-      .from(issues)
-      .where(eq(issues.id, mentioned.id));
-    expect(transitionedRow.status).toBe('review');
-    expect(mentionedRow.status).toBe('backlog');
-    expect(await prMergedRows(transitioned.id)).toHaveLength(1);
+    const [branchRow] = await testDb.select().from(issues).where(eq(issues.id, branchIssue.id));
+    const [mentionedRow] = await testDb.select().from(issues).where(eq(issues.id, mentioned.id));
+    expect(branchRow.status).toBe('in_progress');
+    expect(await prMergedRows(branchIssue.id)).toHaveLength(1);
+    expect(mentionedRow.status).toBe('in_progress');
+    expect(await prMergedRows(mentioned.id)).toHaveLength(0);
+  });
+
+  it('applyPullRequestMerged with transition keys under review leaves mere mentions untouched (TB-10 semantics preserved)', async () => {
+    const session = await setupSession();
+    const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
+    const issuesService = createIssuesService(testDb);
+    const prs = createPullRequestsService(testDb);
+    const project = await createProjectOk(session);
+    const branchIssue = await createIssueOk(session, { projectId: project.id, title: 'Branch issue' });
+    const mentioned = await createIssueOk(session, { projectId: project.id, title: 'Body-only mention' });
+    await issuesService.updateIssue(branchIssue.id, { status: 'in_progress' });
+    await issuesService.updateIssue(mentioned.id, { status: 'in_progress' });
+
+    const pr = await prs.linkPullRequest(branchIssue.key, {
+      repositoryId: repo.id,
+      number: 889,
+      title: 'Shared PR',
+      url: 'https://github.com/acme/api/pull/889',
+      state: 'merged',
+      branch: 'IS-1-shared',
+    });
+    await prs.linkPullRequest(mentioned.key, {
+      repositoryId: repo.id,
+      number: 889,
+      title: 'Shared PR',
+      url: 'https://github.com/acme/api/pull/889',
+      state: 'merged',
+      branch: 'IS-1-shared',
+    });
+
+    await prs.applyPullRequestMerged(pr.id, [branchIssue.key]);
+
+    const [branchRow] = await testDb.select().from(issues).where(eq(issues.id, branchIssue.id));
+    const [mentionedRow] = await testDb.select().from(issues).where(eq(issues.id, mentioned.id));
+    expect(branchRow.status).toBe('review');
+    expect(await prMergedRows(branchIssue.id)).toHaveLength(1);
+    expect(mentionedRow.status).toBe('in_progress');
     expect(await prMergedRows(mentioned.id)).toHaveLength(0);
 
     // A later unfiltered call (explicit manual links) still applies to the
@@ -566,7 +629,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
       .where(eq(issues.id, mentioned.id));
     expect(mentionedAfter.status).toBe('review');
     expect(await prMergedRows(mentioned.id)).toHaveLength(1);
-    expect(await prMergedRows(transitioned.id)).toHaveLength(1);
+    expect(await prMergedRows(branchIssue.id)).toHaveLength(1);
   });
 
   it('completeIssue with a GitHub URL links first, then writes the summary comment exactly once', async () => {
