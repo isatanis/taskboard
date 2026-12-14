@@ -525,7 +525,7 @@ export function registerTools(
     'create_issue',
     {
       title: 'Create issue',
-      description: 'Create an issue in the project named by `project_key` (its key prefix), or as a sub-issue of `parent_key` (inherits the parent project).',
+      description: 'Create an issue in the project named by `project_key` (its key prefix), or as a sub-issue of `parent_key` (inherits the parent project). When `repository_ids` is omitted, a root issue inherits the project\'s default repositories and a sub-issue inherits its parent\'s; send `repository_ids: []` to link none.',
       inputSchema: mcpCreateIssueInputSchema,
       outputSchema: issueDetailResponseSchema,
     },

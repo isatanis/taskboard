@@ -309,6 +309,8 @@ export default function IssueDetailPage() {
     setSubBusy(true);
     setSubError(null);
     try {
+      // Always send the chosen ids (seeded from the parent above): an
+      // explicit [] is a deliberate clear, distinct from omitting the field.
       await api<IssueDetailResponse>(
         '/api/v1/issues',
         jsonInit('POST', {

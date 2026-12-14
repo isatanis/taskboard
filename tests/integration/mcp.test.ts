@@ -368,6 +368,89 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
     ).not.toContain('IS-2');
   });
 
+  it('create_issue repository precedence: omitted inherits project defaults, [] wins, duplicates dedupe, child inherits parent, unknown isError keeps counter', async () => {
+    const apiRepo = await createRepositoriesService(testDb).createRepository({
+      name: 'Api',
+      slug: 'api',
+    });
+    const webRepo = await createRepositoriesService(testDb).createRepository({
+      name: 'Web',
+      slug: 'web',
+    });
+    await createProjectsService(testDb).createProject({
+      name: 'Infra',
+      slug: 'infra',
+      keyPrefix: 'IS',
+      defaultRepositoryIds: [apiRepo.id, webRepo.id],
+    });
+    const repoIdsOf = (outcome: ToolCallOutcome) =>
+      (outcome.structured.repositories as Array<{ id: number }>).map((r) => r.id);
+
+    const omitted = await callTool('create_issue', { project_key: 'IS', title: 'Omitted' });
+    expect(omitted.isError).toBe(false);
+    expect(omitted.structured).toMatchObject({ key: 'IS-1', status: 'backlog' });
+    expect(repoIdsOf(omitted)).toEqual([apiRepo.id, webRepo.id]);
+
+    const none = await callTool('create_issue', {
+      project_key: 'IS',
+      title: 'Explicit none',
+      repository_ids: [],
+    });
+    expect(none.isError).toBe(false);
+    expect(none.structured.key).toBe('IS-2');
+    expect(repoIdsOf(none)).toEqual([]);
+
+    const deduped = await callTool('create_issue', {
+      project_key: 'IS',
+      title: 'Deduped',
+      repository_ids: [apiRepo.id, apiRepo.id],
+    });
+    expect(deduped.isError).toBe(false);
+    expect(deduped.structured.key).toBe('IS-3');
+    expect(repoIdsOf(deduped)).toEqual([apiRepo.id]);
+
+    const webOnlyParent = await callTool('create_issue', {
+      project_key: 'IS',
+      title: 'Web only parent',
+      repository_ids: [webRepo.id],
+    });
+    expect(webOnlyParent.isError).toBe(false);
+    expect(webOnlyParent.structured.key).toBe('IS-4');
+    expect(repoIdsOf(webOnlyParent)).toEqual([webRepo.id]);
+
+    const child = await callTool('create_issue', { parent_key: 'IS-4', title: 'Child' });
+    expect(child.isError).toBe(false);
+    expect(child.structured).toMatchObject({ key: 'IS-5', status: 'backlog', parentKey: 'IS-4' });
+    expect(repoIdsOf(child)).toEqual([webRepo.id]);
+
+    const repoLessParent = await callTool('create_issue', {
+      project_key: 'IS',
+      title: 'Repo-less parent',
+      repository_ids: [],
+    });
+    expect(repoLessParent.structured.key).toBe('IS-6');
+    const repoLessChild = await callTool('create_issue', {
+      parent_key: 'IS-6',
+      title: 'Repo-less child',
+    });
+    expect(repoLessChild.isError).toBe(false);
+    expect(repoLessChild.structured.key).toBe('IS-7');
+    expect(repoIdsOf(repoLessChild)).toEqual([]);
+
+    const bad = await callTool('create_issue', {
+      project_key: 'IS',
+      title: 'Bad repo',
+      repository_ids: [999999],
+    });
+    expect(bad.isError).toBe(true);
+    expect(bad.text).toContain('Unknown repository id(s): 999999');
+
+    const afterBad = await callTool('create_issue', { project_key: 'IS', title: 'After bad' });
+    expect(afterBad.isError).toBe(false);
+    expect(afterBad.structured.key).toBe('IS-8');
+    expect(repoIdsOf(afterBad)).toEqual([apiRepo.id, webRepo.id]);
+  });
+
   it('validation failure (missing title) is an isError tool result naming the field', async () => {
     const { res, isError, text } = await callTool('create_issue', {
       project_key: 'IS',

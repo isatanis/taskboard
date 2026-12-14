@@ -78,7 +78,7 @@ Claude Code (`.mcp.json`):
 | `list_repositories` | Tool | List registered repositories. |
 | `register_repository` | Tool | Register a repository. Repositories imported from GitHub also appear in the list. |
 | `update_repository` | Tool | Patch a repository by id. Only fields you send change. |
-| `create_issue` | Tool | Create an issue in the project named by `project_key` (the project's key prefix), or as a sub-issue with `parent_key` (the sub inherits the parent's project; `project_key` is then optional). |
+| `create_issue` | Tool | Create an issue in the project named by `project_key` (the project's key prefix), or as a sub-issue with `parent_key` (the sub inherits the parent's project; `project_key` is then optional). When `repository_ids` is omitted, a root issue inherits the project's default repositories and a sub-issue inherits its parent's repositories; send `repository_ids: []` to link none. |
 | `list_issues` | Tool | List issues. Optional filters: project key, status, repository, assignee kind, search text. |
 | `get_issue` | Tool | Get one issue by key (for example `IS-1`), including repositories, pull requests, and the timeline. |
 | `update_issue` | Tool | Patch an issue by key. Only fields you send change. Send `parent_key` to attach the issue as a sub-issue of that parent, or `parent_key: null` to detach it. |

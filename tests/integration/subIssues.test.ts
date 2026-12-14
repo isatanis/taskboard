@@ -200,6 +200,55 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('sub-issues (TB-3)', () => {
     expect(detail.subIssues[0].parentKey).toBe('IS-1');
   });
 
+  it('child omitted inherits parent repos (not project defaults); repo-less parent child gets none; explicit [] clears', async () => {
+    const session = await setupSession();
+    const apiRepo = await createRepoOk(session);
+    const webRepo = await createRepoOk(session, { name: 'Web', slug: 'web' });
+    const project = await createProjectOk(session, {
+      defaultRepositoryIds: [apiRepo.id, webRepo.id],
+    });
+
+    // Parent linked only to web (explicit wins over project defaults).
+    const parent = await createIssueOk(session, {
+      projectId: project.id,
+      title: 'Parent',
+      repositoryIds: [webRepo.id],
+    });
+    expect(parent.repositories.map((r: { id: number }) => r.id)).toEqual([webRepo.id]);
+
+    const child = await createIssueOk(session, {
+      projectId: project.id,
+      parentId: parent.id,
+      title: 'Child',
+    });
+    expect(child.key).toBe('IS-2');
+    expect(child.status).toBe('backlog');
+    expect(child.repositories.map((r: { id: number }) => r.id)).toEqual([webRepo.id]);
+
+    // Deliberate clear from the child form sends [] and must win over the parent.
+    const clearedChild = await createIssueOk(session, {
+      projectId: project.id,
+      parentId: parent.id,
+      title: 'Cleared child',
+      repositoryIds: [],
+    });
+    expect(clearedChild.repositories).toEqual([]);
+
+    // Child of a repo-less parent gets none, even though the project has defaults.
+    const repoLessParent = await createIssueOk(session, {
+      projectId: project.id,
+      title: 'Repo-less parent',
+      repositoryIds: [],
+    });
+    expect(repoLessParent.repositories).toEqual([]);
+    const orphanChild = await createIssueOk(session, {
+      projectId: project.id,
+      parentId: repoLessParent.id,
+      title: 'Orphan child',
+    });
+    expect(orphanChild.repositories).toEqual([]);
+  });
+
   it('regression: nesting a sub under a sub is rejected with ApiError 400 (create + attach + service)', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);

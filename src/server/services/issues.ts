@@ -7,6 +7,7 @@ import {
   issueQuestions,
   issueRepositories,
   issues,
+  projectRepositories,
   projects,
   pullRequests,
   repositories,
@@ -469,14 +470,28 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         parentId !== null
           ? await assertValidParent(tx, parentId, data.projectId)
           : null;
-      let repositoryIds = dedupe(data.repositoryIds ?? []);
-      if (parent !== null && data.repositoryIds === undefined) {
+      // Repository precedence: an explicit list (including []) always wins;
+      // omitted IDs inherit from the parent for a sub-issue, else from the
+      // project's default repositories for a root issue. Both joins are read
+      // in repository-id order inside this transaction, before the counter
+      // moves, so an unknown explicit id still fails without burning a key.
+      let repositoryIds: number[];
+      if (data.repositoryIds !== undefined) {
+        repositoryIds = dedupe(data.repositoryIds);
+      } else if (parent !== null) {
         const parentRepos = await tx
           .select({ repositoryId: issueRepositories.repositoryId })
           .from(issueRepositories)
           .where(eq(issueRepositories.issueId, parent.id))
           .orderBy(asc(issueRepositories.repositoryId));
         repositoryIds = parentRepos.map((r) => r.repositoryId);
+      } else {
+        const projectRepos = await tx
+          .select({ repositoryId: projectRepositories.repositoryId })
+          .from(projectRepositories)
+          .where(eq(projectRepositories.projectId, data.projectId))
+          .orderBy(asc(projectRepositories.repositoryId));
+        repositoryIds = projectRepos.map((r) => r.repositoryId);
       }
       await assertRepositoriesExist(tx, repositoryIds);
 

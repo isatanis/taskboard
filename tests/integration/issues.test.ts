@@ -262,6 +262,81 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
     expect(ok.key).toBe('IS-1');
   });
 
+  it('root creation inherits project default repositories only when repositoryIds is omitted (explicit [] wins, duplicates dedupe, unknown 422 keeps counter)', async () => {
+    const session = await setupSession();
+    const repoA = await createRepoOk(session);
+    const repoB = await createRepoOk(session, { name: 'Web', slug: 'web' });
+    const project = await createProjectOk(session, {
+      defaultRepositoryIds: [repoB.id, repoA.id],
+    });
+    expect(project.defaultRepositoryIds).toEqual([repoA.id, repoB.id]);
+
+    // Omitted -> both project defaults, in repository id order, one repo_linked activity.
+    const omitted = await createIssueOk(session, {
+      projectId: project.id,
+      title: 'Omitted repos',
+    });
+    expect(omitted.key).toBe('IS-1');
+    expect(omitted.status).toBe('backlog');
+    expect(omitted.repositories.map((r: { id: number }) => r.id)).toEqual([repoA.id, repoB.id]);
+    const omittedActs = await activityRows(omitted.id);
+    expect(omittedActs.map((a) => a.kind)).toEqual(['created', 'repo_linked']);
+    expect(omittedActs[1].payload).toEqual({ repositoryIds: [repoA.id, repoB.id] });
+
+    // Explicit [] -> none (deliberate clear wins over defaults).
+    const none = await createIssueOk(session, {
+      projectId: project.id,
+      title: 'Explicit none',
+      repositoryIds: [],
+    });
+    expect(none.key).toBe('IS-2');
+    expect(none.repositories).toEqual([]);
+    expect((await activityRows(none.id)).map((a) => a.kind)).toEqual(['created']);
+
+    // Explicit duplicates -> linked once.
+    const deduped = await createIssueOk(session, {
+      projectId: project.id,
+      title: 'Deduped',
+      repositoryIds: [repoA.id, repoA.id],
+    });
+    expect(deduped.key).toBe('IS-3');
+    expect(deduped.repositories.map((r: { id: number }) => r.id)).toEqual([repoA.id]);
+    const dedupedActs = await activityRows(deduped.id);
+    expect(dedupedActs.map((a) => a.kind)).toEqual(['created', 'repo_linked']);
+    expect(dedupedActs[1].payload).toEqual({ repositoryIds: [repoA.id] });
+
+    // Unknown id -> 422 and the project counter is not burned.
+    const bad = await postIssue(session, {
+      projectId: project.id,
+      title: 'Bad repo',
+      repositoryIds: [999999],
+    });
+    expect(bad.status).toBe(422);
+    const afterBad = await createIssueOk(session, {
+      projectId: project.id,
+      title: 'After bad',
+    });
+    expect(afterBad.key).toBe('IS-4');
+    expect(afterBad.repositories.map((r: { id: number }) => r.id)).toEqual([repoA.id, repoB.id]);
+
+    // Later project-default edits must not mutate already-created issues,
+    // but do apply to new omitted creates.
+    const patchRes = await app.request(`/api/v1/projects/${project.id}`, {
+      method: 'PATCH',
+      headers: authHeaders(session),
+      body: JSON.stringify({ defaultRepositoryIds: [] }),
+    });
+    expect(patchRes.status).toBe(200);
+    const reread = await (await getIssueByKey(session, 'IS-1')).json();
+    expect(reread.repositories.map((r: { id: number }) => r.id)).toEqual([repoA.id, repoB.id]);
+    const afterEdit = await createIssueOk(session, {
+      projectId: project.id,
+      title: 'After defaults cleared',
+    });
+    expect(afterEdit.key).toBe('IS-5');
+    expect(afterEdit.repositories).toEqual([]);
+  });
+
   it('list filters by project/status/repository/assignee/search return only the matching subset', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);
