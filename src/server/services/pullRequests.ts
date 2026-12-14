@@ -10,6 +10,7 @@ import {
   repositories,
 } from '../db/schema.js';
 import type { GitHubAppClient } from '../github/client.js';
+import { agentTokenAttribution, type AgentTokenActor } from '../lib/attribution.js';
 import { ApiError } from '../lib/errors.js';
 import {
   linkPullRequestByUrlRequestSchema,
@@ -54,6 +55,7 @@ export interface PullRequestsService {
   linkPullRequestByUrl(
     issueKey: string,
     input: LinkPullRequestByUrlInput,
+    actor?: AgentTokenActor,
   ): Promise<PullRequest>;
   linkPullRequest(issueKey: string, pr: LinkPullRequestInput): Promise<PullRequest>;
   upsertGithubPullRequest(pr: UpsertGithubPullRequestInput): Promise<PullRequest>;
@@ -226,6 +228,7 @@ async function linkIssueToPr(
   executor: Executor,
   issueId: number,
   pr: PullRequestRow,
+  actor?: AgentTokenActor,
 ): Promise<void> {
   const [link] = await executor
     .insert(issuePullRequests)
@@ -236,7 +239,7 @@ async function linkIssueToPr(
     await executor.insert(activities).values({
       issueId,
       kind: 'pr_linked',
-      payload: { pullRequestId: pr.id, url: pr.url },
+      payload: { pullRequestId: pr.id, url: pr.url, ...agentTokenAttribution(actor) },
     });
   }
 }
@@ -275,6 +278,7 @@ export function createPullRequestsService(
   async function linkPullRequestByUrl(
     issueKey: string,
     input: LinkPullRequestByUrlInput,
+    actor?: AgentTokenActor,
   ): Promise<PullRequest> {
     const parsed = linkPullRequestByUrlRequestSchema.safeParse(input);
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
@@ -298,7 +302,7 @@ export function createPullRequestsService(
         branch: null,
         authorLogin: null,
       });
-      await linkIssueToPr(tx, issue.id, pr);
+      await linkIssueToPr(tx, issue.id, pr, actor);
       return { pr, githubFullName: resolved.githubFullName };
     });
 

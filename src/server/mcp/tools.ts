@@ -1,5 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
+import type { McpToken } from '../auth/middleware.js';
+import type { AgentTokenActor } from '../lib/attribution.js';
 import { ApiError } from '../lib/errors.js';
 import type { ProjectsService, Project } from '../services/projects.js';
 import type { RepositoriesService, Repository } from '../services/repositories.js';
@@ -310,8 +312,17 @@ function renderIssueContextPrompt(ctx: IssueContext): string {
  * (the SDK validates tool inputs and surfaces failures as `isError`
  * results), translates to the camelCase service inputs, and returns the
  * mapped output as JSON text + `structuredContent`.
+ *
+ * The calling token's narrowed identity (`id`/`name` — never the hash or
+ * plaintext) is threaded into the mutating handlers as the service-layer
+ * actor, so activity payloads record which token acted (TB-9).
  */
-export function registerTools(server: McpServer, services: McpServices): void {
+export function registerTools(
+  server: McpServer,
+  services: McpServices,
+  token: McpToken,
+): void {
+  const actor: AgentTokenActor = { tokenId: token.id, tokenName: token.name };
   server.registerTool(
     'list_projects',
     {
@@ -434,16 +445,19 @@ export function registerTools(server: McpServer, services: McpServices): void {
     async (args) => {
       try {
         const projectId = await projectIdForKey(services, args.project_key);
-        const issue = await services.issues.createIssue({
-          projectId,
-          title: args.title,
-          descriptionMd: args.description_md,
-          acceptanceCriteriaMd: args.acceptance_criteria_md,
-          priority: args.priority,
-          labels: args.labels,
-          assigneeKind: args.assignee_kind,
-          repositoryIds: args.repository_ids,
-        });
+        const issue = await services.issues.createIssue(
+          {
+            projectId,
+            title: args.title,
+            descriptionMd: args.description_md,
+            acceptanceCriteriaMd: args.acceptance_criteria_md,
+            priority: args.priority,
+            labels: args.labels,
+            assigneeKind: args.assignee_kind,
+            repositoryIds: args.repository_ids,
+          },
+          actor,
+        );
         return toolSuccess(toIssueDetailOutput(issue));
       } catch (err) {
         return toolFailure(err);
@@ -508,15 +522,19 @@ export function registerTools(server: McpServer, services: McpServices): void {
     async (args) => {
       try {
         const existing = await services.issues.getIssueByKey(args.issue_key);
-        const issue = await services.issues.updateIssue(existing.id, {
-          title: args.title,
-          descriptionMd: args.description_md,
-          acceptanceCriteriaMd: args.acceptance_criteria_md,
-          status: args.status,
-          priority: args.priority,
-          labels: args.labels,
-          assigneeKind: args.assignee_kind,
-        });
+        const issue = await services.issues.updateIssue(
+          existing.id,
+          {
+            title: args.title,
+            descriptionMd: args.description_md,
+            acceptanceCriteriaMd: args.acceptance_criteria_md,
+            status: args.status,
+            priority: args.priority,
+            labels: args.labels,
+            assigneeKind: args.assignee_kind,
+          },
+          actor,
+        );
         return toolSuccess(toIssueDetailOutput(issue));
       } catch (err) {
         return toolFailure(err);
@@ -535,10 +553,14 @@ export function registerTools(server: McpServer, services: McpServices): void {
     async (args) => {
       try {
         const existing = await services.issues.getIssueByKey(args.issue_key);
-        const comment = await services.issues.addComment(existing.id, {
-          authorKind: 'agent',
-          bodyMd: args.body_md,
-        });
+        const comment = await services.issues.addComment(
+          existing.id,
+          {
+            authorKind: 'agent',
+            bodyMd: args.body_md,
+          },
+          actor,
+        );
         return toolSuccess(toCommentOutput(comment));
       } catch (err) {
         return toolFailure(err);
@@ -556,7 +578,7 @@ export function registerTools(server: McpServer, services: McpServices): void {
     },
     async (args) => {
       try {
-        const issue = await services.issues.claimIssue(args.issue_key);
+        const issue = await services.issues.claimIssue(args.issue_key, actor);
         return toolSuccess(toIssueDetailOutput(issue));
       } catch (err) {
         return toolFailure(err);
@@ -596,10 +618,14 @@ export function registerTools(server: McpServer, services: McpServices): void {
     },
     async (args) => {
       try {
-        const issue = await services.issues.completeIssue(args.issue_key, {
-          summary: args.summary,
-          pullRequestUrls: args.pull_request_urls,
-        });
+        const issue = await services.issues.completeIssue(
+          args.issue_key,
+          {
+            summary: args.summary,
+            pullRequestUrls: args.pull_request_urls,
+          },
+          actor,
+        );
         return toolSuccess(toIssueDetailOutput(issue));
       } catch (err) {
         return toolFailure(err);
