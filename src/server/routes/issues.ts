@@ -9,6 +9,7 @@ import type { GitHubAppClient } from '../github/client.js';
 import { createPullRequestsService } from '../services/pullRequests.js';
 import {
   addCommentRequestSchema,
+  answerQuestionRequestSchema,
   assigneeKindSchema,
   createIssueRequestSchema,
   issueStatusSchema,
@@ -232,6 +233,48 @@ export function createIssuesRoutes(
         },
       );
       return c.json(pr, 201);
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.get('/:id/questions', requireSession, async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) return error(c, 404, 'Not found');
+
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+
+    try {
+      return c.json(await createIssuesService(db).listQuestions(id));
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.post('/:id/questions/:questionId/answer', requireSession, async (c) => {
+    const id = Number(c.req.param('id'));
+    const questionId = Number(c.req.param('questionId'));
+    if (!Number.isInteger(id) || id <= 0 || !Number.isInteger(questionId) || questionId <= 0) {
+      return error(c, 404, 'Not found');
+    }
+
+    const parsed = answerQuestionRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+
+    try {
+      const question = await createIssuesService(db).answerQuestionById(id, questionId, {
+        answerMd: parsed.data.answerMd,
+        answeredByKind: 'user',
+      });
+      return c.json(question);
     } catch (err) {
       const response = apiErrorResponse(c, err);
       if (response) return response;

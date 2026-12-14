@@ -1,9 +1,10 @@
-import { and, asc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import {
   activities,
   comments,
   issuePullRequests,
+  issueQuestions,
   issueRepositories,
   issues,
   projects,
@@ -15,6 +16,8 @@ import { ApiError } from '../lib/errors.js';
 import { buildInstructionBlock } from '../lib/instructions.js';
 import {
   addCommentRequestSchema,
+  answerQuestionRequestSchema,
+  askQuestionRequestSchema,
   completeIssueRequestSchema,
   createIssueRequestSchema,
   setIssueRepositoriesRequestSchema,
@@ -66,12 +69,24 @@ export interface CompleteIssueInput {
   pullRequestUrls?: string[];
 }
 
+export interface AskQuestionInput {
+  questionMd: string;
+  options?: string[];
+  recommendedDefaultMd?: string | null;
+}
+
+export interface AnswerQuestionInput {
+  answerMd: string;
+  answeredByKind?: AuthorKind;
+}
+
 export interface IssuesServiceDeps {
   githubClient?: Pick<GitHubAppClient, 'getPullRequest'>;
 }
 
 export type Issue = typeof issues.$inferSelect;
 export type Comment = typeof comments.$inferSelect;
+export type IssueQuestion = typeof issueQuestions.$inferSelect;
 export type Activity = typeof activities.$inferSelect;
 export type Repository = typeof repositories.$inferSelect;
 export type PullRequest = typeof pullRequests.$inferSelect;
@@ -105,6 +120,8 @@ export interface IssueContext {
     defaultBranch: string;
   }>;
   pullRequests: Array<{ state: string; url: string; branch: string | null }>;
+  pendingQuestion: IssueQuestion | null;
+  lastAnsweredQuestion: IssueQuestion | null;
   recentComments: Comment[];
   instruction: string;
 }
@@ -119,6 +136,14 @@ export interface IssuesService {
   addComment(issueId: number, input: AddCommentInput): Promise<Comment>;
   claimIssue(key: string): Promise<IssueDetail>;
   completeIssue(key: string, input: CompleteIssueInput): Promise<IssueDetail>;
+  askQuestion(key: string, input: AskQuestionInput): Promise<IssueQuestion>;
+  answerQuestion(key: string, input: AnswerQuestionInput): Promise<IssueQuestion>;
+  answerQuestionById(
+    issueId: number,
+    questionId: number,
+    input: AnswerQuestionInput,
+  ): Promise<IssueQuestion>;
+  listQuestions(issueId: number): Promise<IssueQuestion[]>;
 }
 
 type IssueRow = typeof issues.$inferSelect;
@@ -207,6 +232,14 @@ async function loadTimeline(executor: Executor, issueId: number): Promise<Timeli
   return timeline;
 }
 
+async function loadQuestions(executor: Executor, issueId: number): Promise<IssueQuestion[]> {
+  return executor
+    .select()
+    .from(issueQuestions)
+    .where(eq(issueQuestions.issueId, issueId))
+    .orderBy(desc(issueQuestions.createdAt), desc(issueQuestions.id));
+}
+
 async function withRelations(
   executor: Executor,
   row: IssueRow,
@@ -230,6 +263,24 @@ async function findIssueByKey(executor: Executor, rawKey: string): Promise<Issue
     ? await executor.select().from(issues).where(eq(issues.key, key)).limit(1)
     : [];
   if (!row) throw new ApiError(404, `Issue ${normalizeKey(rawKey) || rawKey} not found`);
+  return row;
+}
+
+/**
+ * `findIssueByKey` under a row lock: serializes askQuestion against
+ * concurrent asks/claims so the one-open-question check and the blocked
+ * transition observe a stable status (same rationale as claimIssue).
+ */
+async function findIssueByKeyLocked(tx: Executor, normalizedKey: string): Promise<IssueRow> {
+  const [row] = normalizedKey
+    ? await tx
+        .select()
+        .from(issues)
+        .where(eq(issues.key, normalizedKey))
+        .for('update')
+        .limit(1)
+    : [];
+  if (!row) throw new ApiError(404, `Issue ${normalizedKey} not found`);
   return row;
 }
 
@@ -335,6 +386,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     const allComments = detail.timeline
       .filter((t): t is { kind: 'comment'; comment: Comment } => t.kind === 'comment')
       .map((t) => t.comment);
+    const questions = await loadQuestions(db, detail.id);
     return {
       issue: {
         key: detail.key,
@@ -355,6 +407,8 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         url: pr.url,
         branch: pr.branch,
       })),
+      pendingQuestion: questions.find((q) => q.status === 'open') ?? null,
+      lastAnsweredQuestion: questions.find((q) => q.status === 'answered') ?? null,
       recentComments: allComments.slice(-10),
       instruction: buildInstructionBlock(detail.key),
     };
@@ -526,6 +580,136 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     return getIssueByKey(normalized);
   }
 
+  async function askQuestion(key: string, input: AskQuestionInput): Promise<IssueQuestion> {
+    const parsed = askQuestionRequestSchema.safeParse(input);
+    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
+    const data = parsed.data;
+    const normalized = normalizeKey(key);
+
+    return db.transaction(async (tx) => {
+      const existing = await findIssueByKeyLocked(tx, normalized);
+      if (existing.status === 'done' || existing.status === 'cancelled') {
+        throw new ApiError(
+          409,
+          `Issue ${normalized} cannot ask a question from status ${existing.status}`,
+        );
+      }
+      const [open] = await tx
+        .select({ id: issueQuestions.id })
+        .from(issueQuestions)
+        .where(
+          and(
+            eq(issueQuestions.issueId, existing.id),
+            eq(issueQuestions.status, 'open'),
+          ),
+        )
+        .limit(1);
+      if (open) {
+        throw new ApiError(409, `Issue ${normalized} already has an open question`);
+      }
+      const [inserted] = await tx
+        .insert(issueQuestions)
+        .values({
+          issueId: existing.id,
+          authorKind: 'agent',
+          questionMd: data.questionMd,
+          options: data.options ?? [],
+          recommendedDefaultMd: data.recommendedDefaultMd ?? null,
+        })
+        .returning();
+      if (existing.status !== 'blocked') {
+        await tx
+          .update(issues)
+          .set({ status: 'blocked' })
+          .where(eq(issues.id, existing.id))
+          .returning();
+        await insertActivity(tx, existing.id, 'status_changed', {
+          from: existing.status,
+          to: 'blocked',
+        });
+      }
+      return inserted;
+    });
+  }
+
+  /**
+   * Shared answer core: conditional `open → answered` update (double
+   * answers lose with 404), then a blocked issue returns to `todo` so a
+   * runner can claim/resume it.
+   */
+  async function answerOpenQuestion(
+    issueId: number,
+    questionId: number | null,
+    answerMd: string,
+    answeredByKind: AuthorKind,
+  ): Promise<IssueQuestion> {
+    return db.transaction(async (tx) => {
+      const existing = await findIssueById(tx, issueId);
+      const conditions = [
+        eq(issueQuestions.issueId, issueId),
+        eq(issueQuestions.status, 'open'),
+      ];
+      if (questionId !== null) conditions.push(eq(issueQuestions.id, questionId));
+      const [answered] = await tx
+        .update(issueQuestions)
+        .set({ answerMd, answeredByKind, status: 'answered' })
+        .where(and(...conditions))
+        .returning();
+      if (!answered) {
+        throw new ApiError(404, `Issue ${existing.key} has no open question`);
+      }
+      if (existing.status === 'blocked') {
+        // Status predicate guards the transition: if a concurrent update
+        // already moved the issue out of blocked, don't revert it to todo
+        // or record a blocked -> todo change that never happened.
+        const [reopened] = await tx
+          .update(issues)
+          .set({ status: 'todo' })
+          .where(and(eq(issues.id, existing.id), eq(issues.status, 'blocked')))
+          .returning();
+        if (reopened) {
+          await insertActivity(tx, existing.id, 'status_changed', {
+            from: 'blocked',
+            to: 'todo',
+          });
+        }
+      }
+      return answered;
+    });
+  }
+
+  async function answerQuestion(key: string, input: AnswerQuestionInput): Promise<IssueQuestion> {
+    const parsed = answerQuestionRequestSchema.safeParse(input);
+    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
+    const existing = await findIssueByKey(db, key);
+    return answerOpenQuestion(
+      existing.id,
+      null,
+      parsed.data.answerMd,
+      input.answeredByKind ?? 'user',
+    );
+  }
+
+  async function answerQuestionById(
+    issueId: number,
+    questionId: number,
+    input: AnswerQuestionInput,
+  ): Promise<IssueQuestion> {
+    const parsed = answerQuestionRequestSchema.safeParse(input);
+    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
+    return answerOpenQuestion(
+      issueId,
+      questionId,
+      parsed.data.answerMd,
+      input.answeredByKind ?? 'user',
+    );
+  }
+
+  async function listQuestions(issueId: number): Promise<IssueQuestion[]> {
+    await findIssueById(db, issueId);
+    return loadQuestions(db, issueId);
+  }
+
   return {
     createIssue,
     listIssues,
@@ -536,5 +720,9 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     addComment,
     claimIssue,
     completeIssue,
+    askQuestion,
+    answerQuestion,
+    answerQuestionById,
+    listQuestions,
   };
 }

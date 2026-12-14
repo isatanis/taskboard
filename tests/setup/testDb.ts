@@ -39,6 +39,7 @@ export async function truncateAll(db: Db): Promise<void> {
     'issue_pull_requests',
     'comments',
     'activities',
+    'issue_questions',
   ];
   await db.execute(
     sql.raw(

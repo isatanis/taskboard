@@ -10,6 +10,7 @@ import type {
   Comment,
   Activity,
   IssueContext,
+  IssueQuestion,
 } from '../services/issues.js';
 import type { PullRequestsService, PullRequest } from '../services/pullRequests.js';
 import {
@@ -17,7 +18,9 @@ import {
   issueDetailResponseSchema,
   issueListItemResponseSchema,
   issueContextResponseSchema,
+  issueQuestionResponseSchema,
   mcpAddCommentInputSchema,
+  mcpAskQuestionInputSchema,
   mcpClaimIssueInputSchema,
   mcpCompleteIssueInputSchema,
   mcpCreateIssueInputSchema,
@@ -38,6 +41,7 @@ import {
   type IssueContextResponse,
   type IssueDetailResponse,
   type IssueListItemResponse,
+  type IssueQuestionResponse,
   type ProjectResponse,
   type PullRequestResponse,
   type RepositoryResponse,
@@ -138,6 +142,22 @@ function toCommentOutput(c: Comment): CommentResponse {
   };
 }
 
+function toQuestionOutput(q: IssueQuestion): IssueQuestionResponse {
+  return {
+    id: q.id,
+    issueId: q.issueId,
+    authorKind: q.authorKind,
+    questionMd: q.questionMd,
+    options: [...q.options],
+    recommendedDefaultMd: q.recommendedDefaultMd,
+    answerMd: q.answerMd,
+    answeredByKind: q.answeredByKind,
+    status: q.status,
+    createdAt: q.createdAt.toISOString(),
+    updatedAt: q.updatedAt.toISOString(),
+  };
+}
+
 function toActivityOutput(a: Activity): IssueDetailResponse['timeline'][number] {
   return {
     kind: 'activity',
@@ -203,6 +223,10 @@ function toIssueContextOutput(ctx: IssueContext): IssueContextResponse {
       url: pr.url,
       branch: pr.branch,
     })),
+    pendingQuestion: ctx.pendingQuestion ? toQuestionOutput(ctx.pendingQuestion) : null,
+    lastAnsweredQuestion: ctx.lastAnsweredQuestion
+      ? toQuestionOutput(ctx.lastAnsweredQuestion)
+      : null,
     recentComments: ctx.recentComments.map(toCommentOutput),
     instruction: ctx.instruction,
   };
@@ -248,6 +272,27 @@ function renderIssueContextPrompt(ctx: IssueContext): string {
   for (const pr of ctx.pullRequests) {
     lines.push(`- [${pr.state}] ${pr.url}${pr.branch ? ` branch: ${pr.branch}` : ''}`);
   }
+  lines.push('', 'Pending question:');
+  if (ctx.pendingQuestion) {
+    lines.push(`Q: ${ctx.pendingQuestion.questionMd}`);
+    for (const option of ctx.pendingQuestion.options) {
+      lines.push(`- Option: ${option}`);
+    }
+    if (ctx.pendingQuestion.recommendedDefaultMd) {
+      lines.push(`Recommended default: ${ctx.pendingQuestion.recommendedDefaultMd}`);
+    }
+  } else {
+    lines.push('- (none)');
+  }
+  lines.push('', 'Last answered question:');
+  if (ctx.lastAnsweredQuestion) {
+    lines.push(`Q: ${ctx.lastAnsweredQuestion.questionMd}`);
+    lines.push(
+      `A (${ctx.lastAnsweredQuestion.answeredByKind ?? 'user'}): ${ctx.lastAnsweredQuestion.answerMd ?? ''}`,
+    );
+  } else {
+    lines.push('- (none)');
+  }
   lines.push('', 'Recent comments:');
   if (ctx.recentComments.length === 0) {
     lines.push('- (none)');
@@ -260,7 +305,7 @@ function renderIssueContextPrompt(ctx: IssueContext): string {
 }
 
 /**
- * Registers all 14 MCP tools plus the `work_on_issue` prompt on a fresh
+ * Registers all 15 MCP tools plus the `work_on_issue` prompt on a fresh
  * server instance. Every handler parses through its snake_case zod schema
  * (the SDK validates tool inputs and surfaces failures as `isError`
  * results), translates to the camelCase service inputs, and returns the
@@ -519,6 +564,28 @@ export function registerTools(server: McpServer, services: McpServices): void {
   );
 
   server.registerTool(
+    'ask_question',
+    {
+      title: 'Ask a structured question',
+      description: 'Ask the human a structured question on an issue: records an open question (options + recommended default) and moves the issue to `blocked`. Use only when truly blocked; answer comes back via get_issue_context.',
+      inputSchema: mcpAskQuestionInputSchema,
+      outputSchema: issueQuestionResponseSchema,
+    },
+    async (args) => {
+      try {
+        const question = await services.issues.askQuestion(args.issue_key, {
+          questionMd: args.question_md,
+          options: args.options,
+          recommendedDefaultMd: args.recommended_default_md,
+        });
+        return toolSuccess(toQuestionOutput(question));
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  server.registerTool(
     'complete_issue',
     {
       title: 'Complete issue',
@@ -564,7 +631,7 @@ export function registerTools(server: McpServer, services: McpServices): void {
     'get_issue_context',
     {
       title: 'Get issue context',
-      description: 'Everything needed to work on an issue by key: issue, repositories (with folder hints), pull requests, recent comments, and the instruction block.',
+      description: 'Everything needed to work on an issue by key: issue, repositories (with folder hints), pull requests, pending/last-answered structured question, recent comments, and the instruction block.',
       inputSchema: mcpGetIssueContextInputSchema,
       outputSchema: issueContextResponseSchema,
     },

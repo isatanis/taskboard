@@ -245,6 +245,37 @@ export const completeIssueRequestSchema = z.object({
   pullRequestUrls: z.array(z.string().trim().min(1)).optional(),
 });
 
+// Blocked-question schemas (Phase 2, TB-11). An agent asks a structured
+// question (blocking the issue); the human answers it from the issue page.
+// At most one question per issue is `open` at a time (enforced in the
+// service + a partial unique index).
+
+export const questionStatusSchema = z.enum(['open', 'answered']);
+
+export const askQuestionRequestSchema = z.object({
+  questionMd: z.string().trim().min(1, 'Question is required'),
+  options: z.array(z.string().trim().min(1)).optional(),
+  recommendedDefaultMd: z.string().trim().min(1).nullable().optional(),
+});
+
+export const answerQuestionRequestSchema = z.object({
+  answerMd: z.string().trim().min(1, 'Answer is required'),
+});
+
+export const issueQuestionResponseSchema = z.object({
+  id: z.number(),
+  issueId: z.number(),
+  authorKind: authorKindSchema,
+  questionMd: z.string(),
+  options: z.array(z.string()),
+  recommendedDefaultMd: z.string().nullable(),
+  answerMd: z.string().nullable(),
+  answeredByKind: authorKindSchema.nullable(),
+  status: questionStatusSchema,
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
 // Pull-request link schemas (Task 2.5). Manual URL linking is the only
 // REST entry point; `repositoryId` is optional because a GitHub PR URL
 // resolves its repository by `github_full_name` when registered.
@@ -328,6 +359,10 @@ export type IssueResponse = z.infer<typeof issueResponseSchema>;
 export type CommentResponse = z.infer<typeof commentResponseSchema>;
 export type ActivityResponse = z.infer<typeof activityResponseSchema>;
 export type PullRequestResponse = z.infer<typeof pullRequestResponseSchema>;
+export type QuestionStatus = z.infer<typeof questionStatusSchema>;
+export type AskQuestionRequest = z.infer<typeof askQuestionRequestSchema>;
+export type AnswerQuestionRequest = z.infer<typeof answerQuestionRequestSchema>;
+export type IssueQuestionResponse = z.infer<typeof issueQuestionResponseSchema>;
 export type TimelineItem = z.infer<typeof timelineItemSchema>;
 export type IssueListItemResponse = z.infer<typeof issueListItemResponseSchema>;
 export type IssueDetailResponse = z.infer<typeof issueDetailResponseSchema>;
@@ -420,6 +455,13 @@ export const mcpCompleteIssueInputSchema = z.object({
   pull_request_urls: z.array(z.string().trim().min(1)).optional(),
 });
 
+export const mcpAskQuestionInputSchema = z.object({
+  issue_key: z.string().trim().min(1, 'Issue key is required'),
+  question_md: z.string().trim().min(1, 'Question is required'),
+  options: z.array(z.string().trim().min(1)).optional(),
+  recommended_default_md: z.string().trim().min(1).nullable().optional(),
+});
+
 export const mcpLinkPullRequestInputSchema = z.object({
   issue_key: z.string().trim().min(1, 'Issue key is required'),
   url: z.string().trim().min(1, 'URL is required'),
@@ -454,6 +496,8 @@ export const issueContextResponseSchema = z.object({
       branch: z.string().nullable(),
     }),
   ),
+  pendingQuestion: issueQuestionResponseSchema.nullable(),
+  lastAnsweredQuestion: issueQuestionResponseSchema.nullable(),
   recentComments: z.array(commentResponseSchema),
   instruction: z.string(),
 });

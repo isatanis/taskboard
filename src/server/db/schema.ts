@@ -49,6 +49,11 @@ export const authorKindEnum = pgEnum('author_kind', [
   'github',
 ]);
 
+export const questionStatusEnum = pgEnum('question_status', [
+  'open',
+  'answered',
+]);
+
 export const activityKindEnum = pgEnum('activity_kind', [
   'created',
   'status_changed',
@@ -207,6 +212,30 @@ export const comments = pgTable('comments', {
   bodyMd: text('body_md').notNull(),
   ...timestamps,
 });
+
+export const issueQuestions = pgTable(
+  'issue_questions',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    issueId: integer('issue_id')
+      .notNull()
+      .references(() => issues.id, { onDelete: 'cascade' }),
+    authorKind: authorKindEnum('author_kind').notNull(),
+    questionMd: text('question_md').notNull(),
+    options: text('options').array().notNull().default(sql`'{}'::text[]`),
+    recommendedDefaultMd: text('recommended_default_md'),
+    answerMd: text('answer_md'),
+    answeredByKind: authorKindEnum('answered_by_kind'),
+    status: questionStatusEnum('status').notNull().default('open'),
+    ...timestamps,
+  },
+  (table) => [
+    // At most one open question per issue; answered history is unlimited.
+    uniqueIndex('issue_questions_open_unique')
+      .on(table.issueId)
+      .where(sql`${table.status} = 'open'`),
+  ],
+);
 
 export const activities = pgTable('activities', {
   id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
