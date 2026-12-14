@@ -1,0 +1,150 @@
+/**
+ * Runner configuration, parsed once from the environment.
+ *
+ * The runner is a standalone program outside `src/server`: it has its own
+ * `RUNNER_*` variables so a shell used for the server never accidentally
+ * configures (or leaks credentials into) agent runs. Error messages name
+ * the variable but never echo secret values.
+ */
+
+export interface RunnerConfig {
+  /** Taskboard origin, e.g. `http://localhost:8787` (no trailing slash). */
+  baseUrl: string;
+  /** Dedicated per-machine MCP API token (`tb_…`). Never logged. */
+  apiToken: string;
+  /** Agent command template; see `spawner.ts` for placeholders. */
+  agentCommand: string;
+  pollIntervalMs: number;
+  maxConcurrent: number;
+  runTimeoutMs: number;
+  /** Base folder for the slug fallback when a repository has no folder hint. */
+  workspaceRoot?: string;
+  /** Consecutive failed attempts tolerated before the runner stops retrying. */
+  maxRetries: number;
+  retryBackoffMs: number;
+  retryMaxBackoffMs: number;
+  /** Grace between SIGTERM and SIGKILL when a run times out. */
+  killGraceMs: number;
+}
+
+export class RunnerConfigError extends Error {
+  readonly code = 'RUNNER_CONFIG_ERROR';
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'RunnerConfigError';
+  }
+}
+
+export const RUNNER_DEFAULTS = {
+  baseUrl: 'http://localhost:8787',
+  pollIntervalMs: 30_000,
+  maxConcurrent: 1,
+  runTimeoutMs: 30 * 60_000,
+  maxRetries: 3,
+  retryBackoffMs: 60_000,
+  retryMaxBackoffMs: 15 * 60_000,
+  killGraceMs: 5_000,
+} as const;
+
+function clean(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+}
+
+function intEnv(
+  env: Record<string, string | undefined>,
+  name: string,
+  fallback: number,
+  bounds: { min: number; max?: number },
+): number {
+  const raw = clean(env[name]);
+  if (raw === undefined) return fallback;
+  if (!/^\d+$/.test(raw)) {
+    throw new RunnerConfigError(`${name} must be a non-negative integer (got "${raw}")`);
+  }
+  const value = Number(raw);
+  if (value < bounds.min) {
+    throw new RunnerConfigError(`${name} must be at least ${bounds.min} (got ${value})`);
+  }
+  if (bounds.max !== undefined && value > bounds.max) {
+    throw new RunnerConfigError(`${name} must be at most ${bounds.max} (got ${value})`);
+  }
+  return value;
+}
+
+function normalizeBaseUrl(raw: string): string {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new RunnerConfigError(`RUNNER_BASE_URL is not a valid URL: "${raw}"`);
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new RunnerConfigError(`RUNNER_BASE_URL must use http(s), got "${url.protocol}"`);
+  }
+  if (url.username || url.password) {
+    // Credentials in a URL would end up in logs and child-process argv.
+    throw new RunnerConfigError('RUNNER_BASE_URL must not contain credentials');
+  }
+  const path = url.pathname.replace(/\/+$/, '');
+  // A base URL may carry a path prefix (reverse-proxied installs), but the
+  // MCP endpoint itself is appended by the client as `${baseUrl}/mcp`.
+  return `${url.origin}${path === '/' ? '' : path}`;
+}
+
+export function parseRunnerConfig(
+  env: Record<string, string | undefined>,
+): RunnerConfig {
+  const apiToken = clean(env.RUNNER_API_TOKEN);
+  if (apiToken === undefined) {
+    throw new RunnerConfigError(
+      'RUNNER_API_TOKEN is required: create a dedicated API token for this runner (Settings -> MCP tokens) and set it in the runner environment only',
+    );
+  }
+  if (!apiToken.startsWith('tb_')) {
+    // Deliberately do not echo the value: it may be a real secret.
+    throw new RunnerConfigError(
+      'RUNNER_API_TOKEN must be a Taskboard API token (starts with "tb_")',
+    );
+  }
+
+  const agentCommand = clean(env.RUNNER_AGENT_COMMAND);
+  if (agentCommand === undefined) {
+    throw new RunnerConfigError(
+      'RUNNER_AGENT_COMMAND is required: set the agent command template, e.g. \'claude -p "{prompt}"\' or a wrapper script path',
+    );
+  }
+
+  return {
+    baseUrl: normalizeBaseUrl(clean(env.RUNNER_BASE_URL) ?? RUNNER_DEFAULTS.baseUrl),
+    apiToken,
+    agentCommand,
+    pollIntervalMs: intEnv(env, 'RUNNER_POLL_INTERVAL_MS', RUNNER_DEFAULTS.pollIntervalMs, {
+      min: 1_000,
+    }),
+    maxConcurrent: intEnv(env, 'RUNNER_MAX_CONCURRENT', RUNNER_DEFAULTS.maxConcurrent, {
+      min: 1,
+      max: 16,
+    }),
+    runTimeoutMs: intEnv(env, 'RUNNER_RUN_TIMEOUT_MS', RUNNER_DEFAULTS.runTimeoutMs, {
+      min: 1_000,
+    }),
+    workspaceRoot: clean(env.RUNNER_WORKSPACE_ROOT),
+    maxRetries: intEnv(env, 'RUNNER_MAX_RETRIES', RUNNER_DEFAULTS.maxRetries, { min: 1 }),
+    retryBackoffMs: intEnv(
+      env,
+      'RUNNER_RETRY_BACKOFF_MS',
+      RUNNER_DEFAULTS.retryBackoffMs,
+      { min: 0 },
+    ),
+    retryMaxBackoffMs: intEnv(
+      env,
+      'RUNNER_RETRY_MAX_BACKOFF_MS',
+      RUNNER_DEFAULTS.retryMaxBackoffMs,
+      { min: 0 },
+    ),
+    killGraceMs: intEnv(env, 'RUNNER_KILL_GRACE_MS', RUNNER_DEFAULTS.killGraceMs, { min: 0 }),
+  };
+}

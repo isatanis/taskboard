@@ -1,0 +1,177 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { buildChildEnv } from '../../runner/src/runner.js';
+import {
+  NodeAgentSpawner,
+  parseCommandTemplate,
+  type SpawnRequest,
+} from '../../runner/src/spawner.js';
+
+const subs = { prompt: 'PROMPT', issueKey: 'IS-1', folder: '/work/app' };
+
+describe('parseCommandTemplate', () => {
+  it('splits plain templates and substitutes placeholders', () => {
+    expect(parseCommandTemplate('agent run {issue_key} in {folder}', subs)).toEqual([
+      'agent',
+      'run',
+      'IS-1',
+      'in',
+      '/work/app',
+    ]);
+  });
+
+  it('keeps a quoted {prompt} as a single argv token, spaces and shell syntax included', () => {
+    const prompt = 'fix $(whoami) `ticks` "quotes" ; rm -rf /';
+    expect(
+      parseCommandTemplate('claude -p "{prompt}"', { ...subs, prompt }),
+    ).toEqual(['claude', '-p', prompt]);
+  });
+
+  it('substitutes placeholders inside a token (--prompt={prompt})', () => {
+    expect(parseCommandTemplate('agent --prompt={prompt}', subs)).toEqual([
+      'agent',
+      '--prompt=PROMPT',
+    ]);
+  });
+
+  it('does not re-scan substituted values for placeholders', () => {
+    expect(
+      parseCommandTemplate('agent {prompt}', { ...subs, prompt: 'x {folder} y' }),
+    ).toEqual(['agent', 'x {folder} y']);
+  });
+
+  it('honors single quotes and backslash escapes', () => {
+    expect(parseCommandTemplate(String.raw`agent 'a b' "c\"d" e\ f`, subs)).toEqual([
+      'agent',
+      'a b',
+      'c"d',
+      'e f',
+    ]);
+  });
+
+  it('leaves unknown placeholders untouched', () => {
+    expect(parseCommandTemplate('agent {nope}', subs)).toEqual(['agent', '{nope}']);
+  });
+
+  it('rejects empty templates and unterminated quotes', () => {
+    expect(() => parseCommandTemplate('   ', subs)).toThrow(/empty/);
+    expect(() => parseCommandTemplate('agent "oops', subs)).toThrow(/unterminated/);
+    expect(() => parseCommandTemplate("agent 'oops", subs)).toThrow(/unterminated/);
+  });
+});
+
+describe('NodeAgentSpawner (real child processes)', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(() => {
+    for (const dir of tempDirs.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function makeTempDir(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'tb-runner-test-'));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  function request(overrides: Partial<SpawnRequest>): SpawnRequest {
+    return {
+      commandTemplate: 'node -e "process.exit(0)"',
+      prompt: 'the prompt',
+      issueKey: 'IS-1',
+      folder: '/unused',
+      cwd: process.cwd(),
+      env: buildChildEnv(process.env),
+      timeoutMs: 10_000,
+      killGraceMs: 100,
+      ...overrides,
+    };
+  }
+
+  it('delivers prompt via argv and stdin, runs in the repo folder, and reports exit 0', async () => {
+    const dir = makeTempDir();
+    const script = join(dir, 'fake-agent.mjs');
+    writeFileSync(
+      script,
+      [
+        'let stdin = "";',
+        'process.stdin.setEncoding("utf8");',
+        'process.stdin.on("data", (c) => { stdin += c; });',
+        'process.stdin.on("end", () => {',
+        '  console.log(JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), stdin }));',
+        '});',
+        '',
+      ].join('\n'),
+    );
+    const prompt = 'Issue IS-7: something $(dangerous) "quoted" and {issue_key} literal';
+    const spawner = new NodeAgentSpawner();
+    const outcome = await spawner.spawn(
+      request({
+        commandTemplate: `node ${script} {prompt} {issue_key} --folder={folder}`,
+        prompt,
+        issueKey: 'IS-7',
+        folder: dir,
+        cwd: dir,
+      }),
+    );
+
+    expect(outcome.error).toBeUndefined();
+    expect(outcome.timedOut).toBe(false);
+    expect(outcome.exitCode).toBe(0);
+    const reported = JSON.parse(outcome.stdoutTail) as {
+      argv: string[];
+      cwd: string;
+      stdin: string;
+    };
+    // The prompt arrives as ONE argv element (no shell splitting) with its
+    // literal "{issue_key}" text intact; the standalone placeholder is
+    // substituted.
+    expect(reported.argv).toEqual([prompt, 'IS-7', `--folder=${dir}`]);
+    expect(reported.stdin).toBe(prompt);
+    // macOS resolves /var -> /private/var for a child's getcwd().
+    expect(reported.cwd).toBe(realpathSync(dir));
+  });
+
+  it('reports non-zero exits with stderr tail', async () => {
+    const dir = makeTempDir();
+    const script = join(dir, 'crash.mjs');
+    writeFileSync(script, 'console.error("kaboom"); process.exit(3);\n');
+    const outcome = await new NodeAgentSpawner().spawn(
+      request({ commandTemplate: `node ${script}`, cwd: dir }),
+    );
+    expect(outcome.exitCode).toBe(3);
+    expect(outcome.stderrTail).toContain('kaboom');
+    expect(outcome.timedOut).toBe(false);
+  });
+
+  it('kills a run that exceeds its timeout and marks it timed out', async () => {
+    const dir = makeTempDir();
+    const script = join(dir, 'sleep.mjs');
+    writeFileSync(script, 'setTimeout(() => {}, 30_000);\n');
+    const started = Date.now();
+    const outcome = await new NodeAgentSpawner().spawn(
+      request({
+        commandTemplate: `node ${script}`,
+        cwd: dir,
+        prompt: '',
+        timeoutMs: 150,
+        killGraceMs: 100,
+      }),
+    );
+    expect(outcome.timedOut).toBe(true);
+    expect(outcome.exitCode).not.toBe(0);
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it('reports a missing executable as a spawn error outcome instead of throwing', async () => {
+    const outcome = await new NodeAgentSpawner().spawn(
+      request({ commandTemplate: 'tb-runner-no-such-binary-xyz {prompt}' }),
+    );
+    expect(outcome.exitCode).toBeNull();
+    expect(outcome.error).toBeTruthy();
+    expect(outcome.timedOut).toBe(false);
+  });
+});
