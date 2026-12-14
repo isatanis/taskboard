@@ -86,6 +86,7 @@ async function seedToken(): Promise<void> {
 
 const EXPECTED_TOOLS = [
   'add_comment',
+  'ask_question',
   'claim_issue',
   'complete_issue',
   'create_issue',
@@ -110,7 +111,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
     await seedToken();
   });
 
-  it('tools/list returns exactly the 14 tool names', async () => {
+  it('tools/list returns exactly the 15 tool names', async () => {
     const { res, body } = await rpc('tools/list');
     expect(res.status).toBe(200);
     expect(body.error).toBeUndefined();
@@ -214,6 +215,34 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
     const claimedAgain = await callTool('claim_issue', { issue_key: 'IS-1' });
     expect(claimedAgain.isError).toBe(true);
     expect(claimedAgain.text).toContain('cannot be claimed');
+
+    // ask_question records an open question and blocks the issue; a second
+    // ask while one is open fails.
+    const asked = await callTool('ask_question', {
+      issue_key: 'IS-1',
+      question_md: 'Ship it?',
+      options: ['Yes', 'No'],
+      recommended_default_md: 'Yes',
+    });
+    expect(asked.isError).toBe(false);
+    expect(asked.structured).toMatchObject({
+      status: 'open',
+      authorKind: 'agent',
+      questionMd: 'Ship it?',
+    });
+    const askedAgain = await callTool('ask_question', {
+      issue_key: 'IS-1',
+      question_md: 'Again?',
+    });
+    expect(askedAgain.isError).toBe(true);
+    expect(askedAgain.text).toContain('already has an open question');
+    const blockedCtx = await callTool('get_issue_context', { issue_key: 'IS-1' });
+    expect(blockedCtx.isError).toBe(false);
+    expect(blockedCtx.structured.pendingQuestion).toMatchObject({
+      questionMd: 'Ship it?',
+      status: 'open',
+    });
+    expect(blockedCtx.structured.issue).toMatchObject({ status: 'blocked' });
 
     // add_comment (authorKind is always 'agent' over MCP)
     const comment = await callTool('add_comment', {

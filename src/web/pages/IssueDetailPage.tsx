@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import type {
   IssueDetailResponse,
+  IssueQuestionResponse,
   IssueStatus,
   PullRequestResponse,
   RepositoryResponse,
@@ -54,6 +55,17 @@ export default function IssueDetailPage() {
   const [commentBusy, setCommentBusy] = useState(false);
   const [commentError, setCommentError] = useState<string | null>(null);
 
+  const [questions, setQuestions] = useState<IssueQuestionResponse[]>([]);
+  const [questionsError, setQuestionsError] = useState<string | null>(null);
+  const [answerBody, setAnswerBody] = useState('');
+  const [answerBusy, setAnswerBusy] = useState(false);
+  const [answerError, setAnswerError] = useState<string | null>(null);
+
+  const loadQuestions = useCallback(async (issueId: number) => {
+    const rows = await api<IssueQuestionResponse[]>(`/api/v1/issues/${String(issueId)}/questions`);
+    setQuestions(rows);
+  }, []);
+
   const refetch = useCallback(async () => {
     if (keyParam === undefined) return;
     const fresh = await api<IssueDetailResponse>(
@@ -91,6 +103,18 @@ export default function IssueDetailPage() {
       cancelled = true;
     };
   }, []);
+
+  const issueId = issue?.id;
+  useEffect(() => {
+    if (issueId === undefined) return;
+    let cancelled = false;
+    loadQuestions(issueId).catch((err: unknown) => {
+      if (!cancelled) setQuestionsError(errorMessage(err));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [issueId, loadQuestions]);
 
   const linkedIdsKey = issue?.repositories.map((repository) => repository.id).join(',') ?? '';
   useEffect(() => {
@@ -183,6 +207,28 @@ export default function IssueDetailPage() {
     }
   }
 
+  async function onAnswerQuestion(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (issue === null) return;
+    const pending = questions.find((q) => q.status === 'open');
+    if (!pending) return;
+    setAnswerBusy(true);
+    setAnswerError(null);
+    try {
+      await api(
+        `/api/v1/issues/${String(issue.id)}/questions/${String(pending.id)}/answer`,
+        jsonInit('POST', { answerMd: answerBody.trim() }),
+      );
+      setAnswerBody('');
+      await refetch();
+      await loadQuestions(issue.id);
+    } catch (err) {
+      setAnswerError(errorMessage(err));
+    } finally {
+      setAnswerBusy(false);
+    }
+  }
+
   if (loading) {
     return (
       <main className="page">
@@ -206,6 +252,8 @@ export default function IssueDetailPage() {
     );
   }
 
+  const pendingQuestion = questions.find((q) => q.status === 'open') ?? null;
+  const answeredQuestions = questions.filter((q) => q.status === 'answered');
   const hasDescription = issue.descriptionMd.trim() !== '';
   const hasAcceptance =
     issue.acceptanceCriteriaMd !== null && issue.acceptanceCriteriaMd.trim() !== '';
@@ -264,6 +312,69 @@ export default function IssueDetailPage() {
           })}
         </div>
       </section>
+
+      {(questions.length > 0 || questionsError !== null) && (
+        <section className="detail-section" aria-labelledby="issue-question-title">
+          <h2 id="issue-question-title">Agent question</h2>
+          {questionsError !== null && (
+            <p className="inline-error" role="alert">
+              {questionsError}
+            </p>
+          )}
+          {pendingQuestion !== null && (
+            <div className="question-card">
+              <Markdown>{pendingQuestion.questionMd}</Markdown>
+              {pendingQuestion.options.length > 0 && (
+                <div className="question-options" aria-label="Suggested answers">
+                  {pendingQuestion.options.map((option) => (
+                    <button
+                      key={option}
+                      type="button"
+                      className="question-option-button"
+                      onClick={() => setAnswerBody(option)}
+                    >
+                      {option}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {pendingQuestion.recommendedDefaultMd !== null && (
+                <p className="question-recommended">
+                  Agent's recommended default: {pendingQuestion.recommendedDefaultMd}
+                </p>
+              )}
+              {answerError !== null && (
+                <p className="inline-error" role="alert">
+                  {answerError}
+                </p>
+              )}
+              <form className="auth-form" onSubmit={onAnswerQuestion}>
+                <div className="field">
+                  <label htmlFor="issue-answer-body">Your answer</label>
+                  <textarea
+                    id="issue-answer-body"
+                    rows={3}
+                    placeholder="Answer the agent's question…"
+                    value={answerBody}
+                    onChange={(event) => setAnswerBody(event.target.value)}
+                    required
+                  />
+                </div>
+                <button type="submit" className="primary-button" disabled={answerBusy}>
+                  {answerBusy ? 'Answering…' : 'Answer question'}
+                </button>
+              </form>
+            </div>
+          )}
+          {answeredQuestions.map((question) => (
+            <div key={question.id} className="question-card question-answered">
+              <Markdown>{question.questionMd}</Markdown>
+              <p className="question-recommended">Answer:</p>
+              <Markdown>{question.answerMd ?? ''}</Markdown>
+            </div>
+          ))}
+        </section>
+      )}
 
       {(hasDescription || hasAcceptance) && (
         <>

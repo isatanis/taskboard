@@ -69,7 +69,7 @@ Claude Code (`.mcp.json`):
 
 ## Tools
 
-`src/server/mcp/tools.ts` registers these 14 tools, plus the `work_on_issue` prompt. Names below are the MCP identifiers.
+`src/server/mcp/tools.ts` registers these 15 tools, plus the `work_on_issue` prompt. Names below are the MCP identifiers.
 
 | Name | Kind | Purpose |
 |---|---|---|
@@ -84,6 +84,7 @@ Claude Code (`.mcp.json`):
 | `update_issue` | Tool | Patch an issue by key. Only fields you send change. |
 | `add_comment` | Tool | Add a Markdown comment. Comments created through MCP are attributed to the agent. |
 | `claim_issue` | Tool | Atomically claim a `backlog`/`todo` issue: status becomes `in_progress` and the assignee becomes the agent. Claiming an already-claimed, `blocked`, or terminal issue fails. |
+| `ask_question` | Tool | Ask the human a structured question: records an open question (`options`, `recommended_default_md`) and moves the issue to `blocked`. |
 | `complete_issue` | Tool | Post `summary` as an agent comment and link any `pull_request_urls`. Does not change status; a merged pull request applies `onPrMerged`. |
 | `link_pull_request` | Tool | Link a pull request URL to an issue. GitHub URLs resolve the repository by `owner/name` unless you pass `repository_id`. |
 | `get_issue_context` | Tool | Issue, repositories (with folder hints), pull requests, recent comments, and the instruction block. |
@@ -91,7 +92,7 @@ Claude Code (`.mcp.json`):
 
 `complete_issue` leaves status alone on purpose. Moving an issue to `review` or `done` when a pull request merges is the project's `onPrMerged` rule, applied by the webhook. See [GitHub integration](github-integration.md).
 
-An agent that cannot proceed without a human decision posts a comment starting with `Question:` (question, options, recommended default, why it cannot proceed), sets the status to `blocked` with `update_issue`, and ends its run. Answer with a normal comment and move the issue back to `todo`; the agent resumes from the recent comments in `get_issue_context`. Low-risk ambiguity should not block: proceed with a reasonable default and note the assumption in a comment.
+An agent that cannot proceed without a human decision calls `ask_question` (question, options, recommended default, why it cannot proceed): the question is recorded as open, the issue moves to `blocked`, and the agent ends its run. Answer it from the issue page (or `POST /api/v1/issues/:id/questions/:questionId/answer`); answering returns the issue to `todo`. On resume the agent reads `pendingQuestion`/`lastAnsweredQuestion` from `get_issue_context`. Low-risk ambiguity should not block: proceed with a reasonable default and note the assumption in a comment.
 
 ## See also
 

@@ -919,6 +919,45 @@ a.chip, .pr-chip {
   margin-top: 16px;
 }
 
+.question-card {
+  border: 1px solid var(--line);
+  border-top: 4px solid var(--status-blocked);
+  background: var(--sheet);
+  padding: 16px 18px;
+  margin-bottom: 16px;
+}
+
+.question-answered {
+  border-top-color: var(--status-done);
+}
+
+.question-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.question-option-button {
+  font: inherit;
+  font-size: 14px;
+  padding: 6px 12px;
+  border: 1px solid var(--edge);
+  background: var(--paper);
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.question-option-button:hover {
+  background: var(--wash);
+}
+
+.question-recommended {
+  color: var(--muted);
+  font-size: 14px;
+  margin-top: 12px;
+}
+
 .timeline {
   list-style: none;
   margin: 0 0 22px 5px;

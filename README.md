@@ -47,7 +47,7 @@ One honest limitation: there is no realtime push (websocket/SSE) yet. Agent upda
 - **Issues.** A list and a detail page, plus a board on wide screens (at least 1024px) that links to the list on narrower ones. Descriptions and comments are Markdown. The detail page includes a comment and activity timeline. Statuses are `backlog`, `todo`, `in_progress`, `blocked`, `review`, `done`, and `cancelled`.
 - **Repositories.** Register repositories and link them to projects and to issues.
 - **GitHub pull requests.** A webhook links pull requests whose branch, title, or body mentions an issue key. Each project's `onPrMerged` rule is `none`, `review`, or `done` (default `review`).
-- **MCP.** A remote MCP endpoint at `POST /mcp` so agents can list, create, claim, comment on, and complete issues. Fourteen tools and a `work_on_issue` prompt are registered.
+- **MCP.** A remote MCP endpoint at `POST /mcp` so agents can list, create, claim, comment on, and complete issues. Fifteen tools and a `work_on_issue` prompt are registered.
 - **Self-hosted.** One Node process serves the API, the MCP endpoint, and the built SPA. PostgreSQL is the database. Docker Compose runs the app and Postgres together.
 
 ## Quick start

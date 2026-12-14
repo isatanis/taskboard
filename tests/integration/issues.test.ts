@@ -602,6 +602,95 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
     await expect(service.claimIssue('IS-2')).rejects.toMatchObject({ status: 409 });
   });
 
+  it('askQuestion blocks with one open question; answer via REST returns issue to todo; context exposes pending/answered', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const created = await createIssueOk(session, { projectId: project.id, title: 'Needs decision' });
+    const service = createIssuesService(testDb);
+    await service.claimIssue('IS-1');
+
+    const question = await service.askQuestion('IS-1', {
+      questionMd: 'Which database?',
+      options: ['Postgres', 'SQLite'],
+      recommendedDefaultMd: 'Postgres',
+    });
+    expect(question).toMatchObject({
+      status: 'open',
+      authorKind: 'agent',
+      questionMd: 'Which database?',
+      recommendedDefaultMd: 'Postgres',
+      answerMd: null,
+    });
+    expect(question.options).toEqual(['Postgres', 'SQLite']);
+
+    const blocked = await service.getIssueByKey('IS-1');
+    expect(blocked.status).toBe('blocked');
+    const transitions = blocked.timeline.filter(
+      (t) => t.kind === 'activity' && t.activity.kind === 'status_changed',
+    );
+    expect(
+      transitions.some(
+        (t) =>
+          t.kind === 'activity' &&
+          (t.activity.payload as { from?: string; to?: string }).from === 'in_progress' &&
+          (t.activity.payload as { from?: string; to?: string }).to === 'blocked',
+      ),
+    ).toBe(true);
+
+    // One open question at a time.
+    await expect(service.askQuestion('IS-1', { questionMd: 'Again?' })).rejects.toMatchObject({
+      status: 409,
+    });
+
+    const ctxOpen = await service.getIssueContext('IS-1');
+    expect(ctxOpen.pendingQuestion?.id).toBe(question.id);
+    expect(ctxOpen.lastAnsweredQuestion).toBeNull();
+
+    // REST list (human session)
+    const listRes = await app.request(`/api/v1/issues/${String(created.id)}/questions`, {
+      headers: { cookie: session.cookie },
+    });
+    expect(listRes.status).toBe(200);
+    const listed = (await listRes.json()) as Array<{ id: number; status: string }>;
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).toMatchObject({ id: question.id, status: 'open' });
+
+    // REST answer (human session) → answered + issue back to todo
+    const answerRes = await app.request(
+      `/api/v1/issues/${String(created.id)}/questions/${String(question.id)}/answer`,
+      {
+        method: 'POST',
+        headers: authHeaders(session),
+        body: JSON.stringify({ answerMd: 'Postgres' }),
+      },
+    );
+    expect(answerRes.status).toBe(200);
+    expect(await answerRes.json()).toMatchObject({
+      id: question.id,
+      status: 'answered',
+      answerMd: 'Postgres',
+      answeredByKind: 'user',
+    });
+    expect((await service.getIssueByKey('IS-1')).status).toBe('todo');
+
+    const ctxAnswered = await service.getIssueContext('IS-1');
+    expect(ctxAnswered.pendingQuestion).toBeNull();
+    expect(ctxAnswered.lastAnsweredQuestion?.answerMd).toBe('Postgres');
+
+    // No open question left to answer.
+    await expect(service.answerQuestion('IS-1', { answerMd: 'late' })).rejects.toMatchObject({
+      status: 404,
+    });
+
+    // Terminal issues cannot ask; unknown issue cannot list.
+    const terminal = await createIssueOk(session, { projectId: project.id, title: 'Terminal' });
+    await service.updateIssue(terminal.id, { status: 'done' });
+    await expect(service.askQuestion('IS-2', { questionMd: 'Too late?' })).rejects.toMatchObject({
+      status: 409,
+    });
+    await expect(service.listQuestions(999999)).rejects.toMatchObject({ status: 404 });
+  });
+
   it('getIssueContext returns pinned shape: issue subset, repo/PR subsets, last-10 comments ascending, instruction', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);
