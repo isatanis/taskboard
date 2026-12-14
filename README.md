@@ -4,6 +4,43 @@ Self-hosted issue tracker with a remote MCP server for AI agents.
 
 Taskboard keeps projects, issues, and repositories on infrastructure you run. Issues get sequential keys such as `IS-12`. A GitHub App can link pull requests that mention those keys. Agents connect over HTTP with a personal API token and use the same issue services as the web app.
 
+## Why Taskboard?
+
+AI agents already write code; what they usually lack is a shared, visible queue. Taskboard is that queue:
+
+- You file an issue once, with its repositories and acceptance criteria attached.
+- An agent connects over MCP, claims the issue, and works in your repositories. Its progress lands back on the same issue — status changes and comments attributed to the agent — instead of staying buried in a chat window.
+- When the agent's pull request merges, the GitHub webhook applies your project's `onPrMerged` rule and moves the issue for you.
+
+Humans and agents read and write the same records through the same services, and everything lives in your own PostgreSQL. There is no separate tracker the agent cannot see, and no SaaS seat to buy for a bot.
+
+## Screenshots
+
+The board — one column per status (`backlog` → `todo` → `in_progress` → `review` → `done`). The black `AGENT` badge marks an issue an agent has claimed. Drag a card to another column to change its status.
+
+![Taskboard kanban board with backlog, to do, in progress, review, and done columns](docs/screenshots/board.png)
+
+The issues list, with project, status, and "assigned to agent" filters. Each row shows the issue key, status, and priority at a glance.
+
+![Taskboard issues list filtered by project, with status and priority pills](docs/screenshots/issues.png)
+
+An issue an agent is working on. The status changer lists every status with the current one highlighted (`In progress · Current`); the `AGENT` badge sits next to the issue key.
+
+![Issue detail page showing the status changer with In progress marked as current](docs/screenshots/issue-detail.png)
+
+The timeline is where the back-and-forth happens: a human comment, the recorded status change from the claim, and the agent's first comment laying out its plan. Agent comments are attributed to the agent, human comments to you.
+
+![Issue timeline with a user comment, a status-change entry, and an agent comment](docs/screenshots/issue-timeline.png)
+
+## Following an agent's work
+
+- **`claim_issue`** moves an issue to `in_progress` and sets the agent as assignee — that is what puts the `AGENT` badge on the board and the list.
+- **Comments** the agent posts over MCP appear in the issue timeline, attributed to the agent. If the agent needs your input, it asks there; you answer in the same thread.
+- **`complete_issue`** posts the agent's summary as a comment and links its pull requests. It deliberately does not move the status: the merge webhook owns that step and applies the project's `onPrMerged` target (`review` or `done`).
+- You can move any issue yourself at any time — drag the card on the board, or use the status changer on the detail page.
+
+One honest limitation: there is no realtime push (websocket/SSE) yet. Agent updates are written to the shared database immediately, but an open browser picks them up on the next navigation or refresh rather than the moment they happen.
+
 ## Features
 
 - **Projects and sequential keys.** Each project has an immutable `keyPrefix` (2–5 uppercase letters). Issue keys come from that project's counter.
