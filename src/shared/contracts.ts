@@ -185,6 +185,7 @@ export const issueStatusSchema = z.enum([
   'backlog',
   'todo',
   'in_progress',
+  'blocked',
   'review',
   'done',
   'cancelled',

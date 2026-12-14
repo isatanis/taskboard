@@ -9,6 +9,7 @@ export const BOARD_STATUSES: IssueStatus[] = [
   'backlog',
   'todo',
   'in_progress',
+  'blocked',
   'review',
   'done',
 ];

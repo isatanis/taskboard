@@ -52,7 +52,7 @@ Identity primary keys, timestamps, and cascade deletes are defined in `src/serve
 - **`sessions`** — session token hash, expiry, and last-used time. The cookie value is not stored.
 - **`api_tokens`** — name, token hash, created time, last-used time, and `revokedAt`. Plaintext is not stored.
 - **`projects`** — name, slug, Markdown description, unique `keyPrefix` (2–5 uppercase letters), `issueCounter`, and `onPrMerged` (`none`, `review`, or `done`; default `review`).
-- **`issues`** — belong to a project. `key` is unique per project (for example `IS-12`). Markdown description, optional acceptance criteria, status (`backlog`, `todo`, `in_progress`, `review`, `done`, `cancelled`), priority (`urgent`, `high`, `medium`, `low`, `none`), labels, and assignee kind (`unassigned`, `user`, `agent`).
+- **`issues`** — belong to a project. `key` is unique per project (for example `IS-12`). Markdown description, optional acceptance criteria, status (`backlog`, `todo`, `in_progress`, `blocked`, `review`, `done`, `cancelled`), priority (`urgent`, `high`, `medium`, `low`, `none`), labels, and assignee kind (`unassigned`, `user`, `agent`).
 - **`repositories`** — name, slug, optional git URL and folder hint, default branch, Markdown description, and optional GitHub repository id, full name, and installation id.
 - **`project_repositories`** and **`issue_repositories`** — join tables linking repositories to projects and to issues.
 - **`pull_requests`** — belong to a repository. Number, title, URL, state (`open`, `merged`, `closed`), branch, and author login.

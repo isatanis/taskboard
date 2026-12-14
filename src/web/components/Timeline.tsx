@@ -17,6 +17,7 @@ const ISSUE_STATUSES: readonly string[] = [
   'backlog',
   'todo',
   'in_progress',
+  'blocked',
   'review',
   'done',
   'cancelled',

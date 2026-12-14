@@ -15,6 +15,7 @@ export const issueStatusEnum = pgEnum('issue_status', [
   'backlog',
   'todo',
   'in_progress',
+  'blocked',
   'review',
   'done',
   'cancelled',
