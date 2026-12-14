@@ -43,8 +43,6 @@ change explicitly calls for one.
 - `tests/unit/` — infrastructure-free tests; `tests/integration/` — HTTP /
   service tests against a real Postgres (`tests/setup/testDb.ts`).
 - `migrations/` — Drizzle-generated SQL + meta snapshots. Committed.
-- `docs/superpowers/specs|plans/` — historical design records. Treat as an
-  archive, not living documentation.
 
 ## Commands
 
@@ -209,5 +207,3 @@ These are load-bearing; relaxing any of them is a behavior change, not a refacto
   bodies, or store/return plaintext secrets.
 - Don't put Zod schemas in route/service files or import server code into
   the web bundle.
-- Don't treat `docs/superpowers/` plans/specs as current truth — the code
-  and `README.md` win.
