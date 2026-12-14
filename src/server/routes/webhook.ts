@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 import type { AuthEnv } from '../auth/middleware.js';
 import { issues, repositories } from '../db/schema.js';
 import { verifyGithubSignature } from '../github/client.js';
-import { extractIssueKeys, parseIssueKeyFromBranch } from '../lib/prLink.js';
+import { classifyPrIssueKeys } from '../lib/prLink.js';
 import { createProjectsService } from '../services/projects.js';
 import { createPullRequestsService } from '../services/pullRequests.js';
 import type { PrState } from '../../shared/contracts.js';
@@ -144,16 +144,13 @@ export function createWebhookRoutes(
     const prefixes = (await createProjectsService(db).listProjects()).map(
       (project) => project.keyPrefix,
     );
-    const branchKey = branch
-      ? parseIssueKeyFromBranch(branch, prefixes)
-      : null;
-    const candidates = [
-      ...new Set(
-        [branchKey, ...extractIssueKeys(`${title ?? ''}\n${body ?? ''}`, prefixes)].filter(
-          (key): key is string => key !== null,
-        ),
-      ),
-    ];
+    // Linking and merge-transition are distinct (TB-10): every branch/title/
+    // body key links for visibility, but only the branch key and explicit
+    // closing references are passed as transition-eligible on merge.
+    const { linkedKeys: candidates, transitionKeys } = classifyPrIssueKeys(
+      { branch, title, body },
+      prefixes,
+    );
 
     const prService = createPullRequestsService(db);
     const prInput = {
@@ -182,7 +179,7 @@ export function createWebhookRoutes(
     // between the upsert above and applying the rule still recovers —
     // gating on the previous state would lose the merge rule forever.
     if (state === 'merged') {
-      await prService.applyPullRequestMerged(pr.id);
+      await prService.applyPullRequestMerged(pr.id, transitionKeys);
     }
 
     return c.json({ ok: true });

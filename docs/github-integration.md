@@ -37,6 +37,20 @@ Handled actions are `opened`, `reopened`, `synchronize`, and `closed`. On `close
 
 Each candidate that matches an existing issue is linked to the pull request. Unknown keys are skipped.
 
+### Linking vs. transitioning on merge (TB-10)
+
+Linking and the `onPrMerged` status transition are distinct. Every key above links the pull request to the issue for visibility (a `pr_linked` activity), but only some mentions are eligible to move the issue when the pull request merges:
+
+| Mention | Links? | Transitions on merge? |
+|---|---|---|
+| Branch prefix (`IS-15-fix-auth`) | Yes | Yes |
+| Closing reference in title/body — a closing keyword (`close`/`closes`/`closed`/`fix`/`fixes`/`fixed`/`resolve`/`resolves`/`resolved`, case-insensitive) immediately followed by the key, e.g. `Fixes IS-15`. A comma/`and` list after one keyword (`Fixes IS-15, IS-16`) closes every key in the list. | Yes | Yes |
+| Plain title/body mention (e.g. a follow-up filed as `IS-16`, or `See IS-15`) | Yes | No — status is unchanged and no `pr_merged` activity is recorded |
+
+So naming follow-up issues in a pull request body is safe: they show as linked, but merging does not move them. The issue a pull request implements should be named in the branch prefix or with a closing reference.
+
+Eligibility is recomputed from each delivery's payload (`classifyPrIssueKeys` in `src/server/lib/prLink.ts`, enforced in the pull-request service's `applyPullRequestMerged`): a redelivered `closed`/`merged` webhook re-derives the same transition set from its branch/title/body. Manually linking a pull request to an issue (REST/MCP) is an intentional association — calling the merge rule without a transition set applies it to every explicitly linked issue.
+
 ## `onPrMerged`
 
 Each project has an `onPrMerged` setting:
@@ -47,7 +61,7 @@ Each project has an `onPrMerged` setting:
 | `review` | Status becomes `review`. This is the default for a new project. |
 | `done` | Status becomes `done`. |
 
-The rule runs only when the stored pull request state is `merged`. When there is no target (the setting is `none`, or the issue is already `done` or `cancelled`), the issue is left untouched and no `pr_merged` activity is recorded. When a target exists and the issue is already at it (for example already `review` with setting `review`), status is unchanged but the merge is still recorded once.
+The rule runs only when the stored pull request state is `merged`, and only for transition-eligible issues (branch key or closing references — see "Linking vs. transitioning on merge" above). Plain title/body mentions stay linked but are left untouched, with no `pr_merged` activity. When there is no target (the setting is `none`, or the issue is already `done` or `cancelled`), the issue is left untouched and no `pr_merged` activity is recorded. When a target exists and the issue is already at it (for example already `review` with setting `review`), status is unchanged but the merge is still recorded once.
 
 Applying a merge is idempotent per issue and pull request. A second delivery for the same pair does not change status again and does not insert another `pr_merged` activity. That covers a redelivery after a crash between saving the pull request and applying the rule.
 
@@ -57,7 +71,7 @@ Applying a merge is idempotent per issue and pull request. A second delivery for
 
 After the app is installed and the repository is registered:
 
-- A signed `pull_request` delivery that Taskboard handles returns `200` and `{"ok":true}`. A pull request whose branch, title, or body mentions an issue key shows up on that issue.
+- A signed `pull_request` delivery that Taskboard handles returns `200` and `{"ok":true}`. A pull request whose branch, title, or body mentions an issue key shows up on that issue. On merge, only the branch-key issue and explicit closing references (`Fixes IS-15`, `Closes IS-15`, …) transition per `onPrMerged`; a key merely mentioned in the title/body (e.g. as a follow-up) is linked but its status does not change.
 - An unsigned delivery, or one signed with a different secret, returns `401` before the body is parsed as JSON.
 - GitHub's ping event is not `pull_request`. A signed ping is acknowledged with `204`, not `200`.
 

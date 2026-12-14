@@ -59,7 +59,15 @@ export interface PullRequestsService {
   ): Promise<PullRequest>;
   linkPullRequest(issueKey: string, pr: LinkPullRequestInput): Promise<PullRequest>;
   upsertGithubPullRequest(pr: UpsertGithubPullRequestInput): Promise<PullRequest>;
-  applyPullRequestMerged(pullRequestId: number): Promise<void>;
+  /**
+   * Apply the `onPrMerged` rule for a merged PR. When `transitionIssueKeys`
+   * is given, only linked issues with those keys transition (the webhook
+   * passes the branch key + closing references; plain mentions stay linked
+   * but untouched). When omitted, every explicitly linked issue transitions
+   * (manual links are intentional associations). Linked issues outside the
+   * set get no status change and no `pr_merged` activity.
+   */
+  applyPullRequestMerged(pullRequestId: number, transitionIssueKeys?: string[]): Promise<void>;
 }
 
 type IssueRow = typeof issues.$inferSelect;
@@ -373,7 +381,14 @@ export function createPullRequestsService(
     });
   }
 
-  async function applyPullRequestMerged(pullRequestId: number): Promise<void> {
+  async function applyPullRequestMerged(
+    pullRequestId: number,
+    transitionIssueKeys?: string[],
+  ): Promise<void> {
+    const transitionKeySet =
+      transitionIssueKeys === undefined
+        ? null
+        : new Set(transitionIssueKeys.map((key) => normalizeKey(key)));
     await db.transaction(async (tx) => {
       const [pr] = await tx
         .select()
@@ -391,6 +406,9 @@ export function createPullRequestsService(
         .orderBy(asc(issues.id));
 
       for (const { issue, onPrMerged } of linked) {
+        if (transitionKeySet !== null && !transitionKeySet.has(issue.key.toUpperCase())) {
+          continue;
+        }
         // Idempotent per (issue, pullRequestId): a prior application (e.g.
         // a redelivered webhook after a crash between upsert and apply)
         // already recorded `pr_merged` for this PR — skip it.
