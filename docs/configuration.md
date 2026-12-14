@@ -1,0 +1,58 @@
+# Configuration
+
+The server reads environment variables once at startup through the Zod schema in `src/server/env.ts`. `DATABASE_URL` and `SESSION_SECRET` are required. If either is missing, the process exits during env parsing and does not listen.
+
+Empty strings for the optional GitHub variables count as unset (`optionalEnvString` trims and treats `""` as absent). An empty GitHub integration does not stop boot.
+
+Compose-only variables are **not** read by the server. `docker-compose.yml` uses them to start Postgres and to build `DATABASE_URL` for the app container.
+
+## Server variables
+
+These are the only variables `parseEnv` reads. Other names in the environment are not copied onto the parsed config, and they do not fail startup.
+
+| Variable | Required? | Default | Used by | Notes |
+|---|---|---|---|---|
+| `DATABASE_URL` | Yes | None | Server | Postgres connection string. Outside Compose, set it yourself (see `.env.example`). **Do not set it in Compose or Coolify.** Compose sets it to `postgres://<POSTGRES_USER>:<POSTGRES_PASSWORD>@db:5432/<POSTGRES_DB>`. |
+| `SESSION_SECRET` | Yes | None | Server (required at startup) | Non-empty secret. The server refuses to start without it. Generate one, for example `openssl rand -hex 32`. |
+| `PORT` | No | `8787` | Server | TCP port the HTTP server listens on. The image also defaults `PORT` to `8787` and exposes that port. |
+| `GITHUB_APP_ID` | No | Unset | Server | GitHub App id. Empty or whitespace counts as unset. Both this and `GITHUB_APP_PRIVATE_KEY` must be set or the GitHub client stays unconfigured. |
+| `GITHUB_APP_PRIVATE_KEY` | No | Unset | Server | PEM private key. A real multi-line PEM works. A one-line value with newlines escaped as the two characters `\` and `n` also works; the client turns those into newlines. Empty counts as unset. |
+| `GITHUB_WEBHOOK_SECRET` | No | Unset | Server | HMAC secret for `POST /webhooks/github`. Empty counts as unset. When unset, every delivery is rejected with `401` before the body is parsed as JSON. |
+
+`GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` configure the Octokit app client (installation listing and pull-request lookups). `GITHUB_WEBHOOK_SECRET` is independent: it only verifies webhook signatures. Enabling the integration means setting all three. See [GitHub integration](github-integration.md).
+
+## Compose-only variables
+
+`docker-compose.yml` reads these from the project `.env` (or from the Coolify environment). The Node process never sees `POSTGRES_USER`, `POSTGRES_PASSWORD`, or `POSTGRES_DB` unless you also put them in `DATABASE_URL` yourself.
+
+| Variable | Required? | Default | Used by | Notes |
+|---|---|---|---|---|
+| `POSTGRES_USER` | No | `taskboard` | Compose `db` service and the interpolated `DATABASE_URL` | Postgres role name. |
+| `POSTGRES_PASSWORD` | Yes, for a real deploy | Empty in `.env.example` (`POSTGRES_PASSWORD:-` in Compose) | Compose `db` service and the interpolated `DATABASE_URL` | See the warning below. On a fresh volume the official Postgres image refuses to initialize without a password, so the `db` service exits and never becomes healthy, and the app (which waits for db health) never starts. |
+| `POSTGRES_DB` | No | `taskboard` | Compose `db` service and the interpolated `DATABASE_URL` | Database name created on first init of the `pgdata` volume. |
+
+### `POSTGRES_PASSWORD` must be URL-safe
+
+Use only `A-Za-z0-9` and `- . _ ~`.
+
+Do not use `# ? % @ : /` (or other characters that are reserved in URLs). Compose interpolates `POSTGRES_PASSWORD` **raw** into:
+
+```text
+postgres://${POSTGRES_USER:-taskboard}:${POSTGRES_PASSWORD:-}@db:5432/${POSTGRES_DB:-taskboard}
+```
+
+Postgres itself receives the raw password from `POSTGRES_PASSWORD`. If the password contains `#`, `?`, `%`, `@`, `:`, or `/`, the URL the app uses is truncated or misparsed while Postgres expects the original password. The usual symptom is an authentication failure on first deploy that does not mention the URL.
+
+When you set `DATABASE_URL` yourself (no Compose), percent-encode any reserved characters in the password. That path is not the Compose interpolation above.
+
+## What not to set where
+
+- **Compose and Coolify:** set `SESSION_SECRET`, `POSTGRES_PASSWORD`, and optionally `POSTGRES_USER`, `POSTGRES_DB`, `PORT`, and the `GITHUB_*` variables. Do not set `DATABASE_URL`. Do not commit a `.env` file. Coolify steps: [Deployment](deployment.md).
+- **Local server outside Compose:** set `DATABASE_URL` and `SESSION_SECRET`. `POSTGRES_*` are unused.
+- **Tests:** `TEST_DATABASE_URL` is read by the test setup, not by `parseEnv`. It is not an app setting. See [Development](development.md).
+
+## See also
+
+- [Getting started](getting-started.md)
+- [Deployment](deployment.md)
+- [GitHub integration](github-integration.md)

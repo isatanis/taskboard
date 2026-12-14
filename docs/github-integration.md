@@ -1,0 +1,68 @@
+# GitHub integration
+
+GitHub support is optional. With `GITHUB_APP_ID` or `GITHUB_APP_PRIVATE_KEY` unset, the app client is a stub: boot still succeeds, installation listing reports `configured: false`, and API calls that need GitHub return a not-configured error. Empty strings count as unset. The webhook is separate: with `GITHUB_WEBHOOK_SECRET` unset, `POST /webhooks/github` rejects every delivery with `401`.
+
+Set all three variables to turn the integration on. The private key may be a PEM with newlines escaped as the two characters `\` and `n`; the client turns those into real newlines. A multi-line PEM also works.
+
+## GitHub App setup
+
+Do this only when you want pull-request linking. The private key and webhook secret belong in the host environment (Coolify env, or a local `.env` that is not committed), never in the repo.
+
+1. On GitHub: **Settings → Developer settings → GitHub Apps → New GitHub App**. Set the homepage URL to `https://<domain>`.
+2. **Webhook.** URL: `https://<domain>/webhooks/github`. Secret: the same value as `GITHUB_WEBHOOK_SECRET`. Subscribe to the **Pull requests** (`pull_request`) event only.
+3. **Permissions (minimal).** Repository permissions → **Metadata: Read** (GitHub requires this) and **Pull requests: Read**. Nothing else.
+4. Generate a private key (the `.pem` download). Set `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, and `GITHUB_WEBHOOK_SECRET` in the environment.
+5. Install the app on the account or organization and choose the repositories Taskboard should see. After the app is configured, **Settings → GitHub App** in Taskboard lists those installations. Register the repositories Taskboard should attach to issues (a webhook only links a pull request when the GitHub repository id matches a registered repository).
+
+Deploy-time ordering (domain, TLS, then the app) is in [Deployment](deployment.md). Variable definitions are in [Configuration](configuration.md).
+
+## What a delivery does
+
+`POST /webhooks/github` is outside session and CSRF auth. Authenticity is the HMAC-SHA256 signature in `x-hub-signature-256` over the **raw** body, checked before any JSON parse.
+
+- Unsigned, missing, or wrong secret: `401` and `{"error":"Invalid signature"}`. This includes the case where `GITHUB_WEBHOOK_SECRET` is unset. The handler does not parse JSON first.
+- Body larger than 5 MiB: `413` before the signature check.
+- Signed, but not a `pull_request` event, or a `pull_request` action other than `opened`, `reopened`, `synchronize`, or `closed`: `204` with no body.
+- Signed `pull_request` for a repository that is not registered (no row with that GitHub repository id): `204`.
+- Signed, handled delivery that Taskboard accepts: `200` and `{"ok":true}`.
+
+Handled actions are `opened`, `reopened`, `synchronize`, and `closed`. On `closed`, a pull request with `merged: true` is stored as `merged`; otherwise it is `closed`.
+
+## How issue keys are found
+
+`src/server/lib/prLink.ts` reads keys from the pull request branch, title, and body. Prefixes are the `keyPrefix` values of projects that exist at delivery time.
+
+- **Branch.** The branch name must start with `<prefix>-<number>`, optionally followed by a hyphen and more text. `IS-15-fix-auth` yields `IS-15` when `IS` is a project prefix. A branch that merely contains a key later in the name does not match this rule.
+- **Title and body.** A key matches as a whole word: prefix, hyphen, digits, bounded by word boundaries (`IS-15` inside a sentence counts). Matching is case-insensitive; stored keys are uppercase.
+
+Each candidate that matches an existing issue is linked to the pull request. Unknown keys are skipped.
+
+## `onPrMerged`
+
+Each project has an `onPrMerged` setting:
+
+| Value | When a linked pull request is merged |
+|---|---|
+| `none` | Status does not change. |
+| `review` | Status becomes `review`. This is the default for a new project. |
+| `done` | Status becomes `done`. |
+
+The rule runs only when the stored pull request state is `merged`. When there is no target (the setting is `none`, or the issue is already `done` or `cancelled`), the issue is left untouched and no `pr_merged` activity is recorded. When a target exists and the issue is already at it (for example already `review` with setting `review`), status is unchanged but the merge is still recorded once.
+
+Applying a merge is idempotent per issue and pull request. A second delivery for the same pair does not change status again and does not insert another `pr_merged` activity. That covers a redelivery after a crash between saving the pull request and applying the rule.
+
+`complete_issue` on the MCP server does not set status. It posts a summary comment and can link pull request URLs. The webhook is what applies `onPrMerged`.
+
+## Test delivery
+
+After the app is installed and the repository is registered:
+
+- A signed `pull_request` delivery that Taskboard handles returns `200` and `{"ok":true}`. A pull request whose branch, title, or body mentions an issue key shows up on that issue.
+- An unsigned delivery, or one signed with a different secret, returns `401` before the body is parsed as JSON.
+- GitHub's ping event is not `pull_request`. A signed ping is acknowledged with `204`, not `200`.
+
+## See also
+
+- [Deployment](deployment.md)
+- [Configuration](configuration.md)
+- [MCP](mcp.md)
