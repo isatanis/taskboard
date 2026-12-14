@@ -29,13 +29,46 @@ function openQuickCreate(): void {
   window.dispatchEvent(new CustomEvent(QUICK_CREATE_EVENT));
 }
 
-const NAV_ITEMS: { to: string; label: string; mobileLabel?: string }[] = [
-  { to: '/issues', label: 'Issues' },
-  { to: '/board', label: 'Board' },
-  { to: '/projects', label: 'Projects', mobileLabel: 'Proj.' },
-  { to: '/repositories', label: 'Repositories', mobileLabel: 'Repos' },
-  { to: '/settings', label: 'Settings' },
+const NAV_ITEMS = [
+  { to: '/issues', label: 'Issues', icon: 'M3 5h2m4 0h12M3 12h2m4 0h12M3 19h2m4 0h12' },
+  { to: '/board', label: 'Board', icon: 'M3 4h6v16H3zM15 4h6v10h-6z' },
+  { to: '/projects', label: 'Projects', icon: 'M2 5h8l2 3h10v12H2zM2 11h20' },
+  {
+    to: '/repositories',
+    label: 'Repositories',
+    mobileLabel: 'Repos',
+    icon: 'M5 19V3h15v14H7a2 2 0 0 0 0 4h13M9 7h7m-7 4h4',
+  },
+  {
+    to: '/settings',
+    label: 'Settings',
+    icon: 'M3 7h4m5 0h9M3 17h9m5 0h4M7 4h5v6H7zM12 14h5v6h-5z',
+  },
 ];
+
+function NavigationLinks({ mobile = false }: { mobile?: boolean }) {
+  return NAV_ITEMS.map((item) => (
+    <NavLink
+      key={item.to}
+      to={item.to}
+      aria-label={item.label}
+      className={({ isActive }) => (isActive ? 'nav-link active' : 'nav-link')}
+    >
+      <svg
+        aria-hidden="true"
+        width="20"
+        height="20"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.8"
+      >
+        <path d={item.icon} />
+      </svg>
+      <span>{mobile ? item.mobileLabel ?? item.label : item.label}</span>
+    </NavLink>
+  ));
+}
 
 /** `/login` probes setup-state once so an unconfigured app lands on `/setup`. */
 function LoginRoute() {
@@ -149,15 +182,7 @@ function Layout({ email, children }: { email: string; children: ReactNode }) {
           Taskboard
         </NavLink>
         <nav className="topnav" aria-label="Primary">
-          {NAV_ITEMS.map((item) => (
-            <NavLink
-              key={item.to}
-              to={item.to}
-              className={({ isActive }) => (isActive ? 'nav-link active' : 'nav-link')}
-            >
-              {item.label}
-            </NavLink>
-          ))}
+          <NavigationLinks />
         </nav>
         <div className="topbar-actions">
           <button
@@ -166,7 +191,9 @@ function Layout({ email, children }: { email: string; children: ReactNode }) {
             aria-label="Quick create (Cmd+K)"
             onClick={openQuickCreate}
           >
-            +
+            <span aria-hidden="true">+</span>
+            <span className="quick-create-label">New issue</span>
+            <kbd>⌘ K</kbd>
           </button>
           <span className="user-email">{email}</span>
           <button type="button" className="logout" onClick={logout}>
@@ -180,23 +207,14 @@ function Layout({ email, children }: { email: string; children: ReactNode }) {
       <QuickCreate />
 
       <nav className="bottombar" aria-label="Quick navigation">
-        {NAV_ITEMS.map((item) => (
-          <NavLink
-            key={item.to}
-            to={item.to}
-            aria-label={item.label}
-            className={({ isActive }) => (isActive ? 'nav-link active' : 'nav-link')}
-          >
-            <span className="nav-label">{item.mobileLabel ?? item.label}</span>
-          </NavLink>
-        ))}
+        <NavigationLinks mobile />
         <button
           type="button"
           className="quick-create"
           aria-label="Quick create (Cmd+K)"
           onClick={openQuickCreate}
         >
-          +
+          <span aria-hidden="true">+</span>
         </button>
       </nav>
     </div>

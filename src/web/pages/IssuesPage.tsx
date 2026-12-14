@@ -73,7 +73,10 @@ export default function IssuesPage() {
 
   return (
     <main className="page">
-      <h1>Issues</h1>
+      <h1>
+        Issues
+        {!loading && !error && <span className="record-count">{issues.length}</span>}
+      </h1>
 
       <section className="filters" aria-label="Filters">
         <div className="project-chips" role="group" aria-label="Filter by project">
@@ -127,7 +130,7 @@ export default function IssuesPage() {
             </select>
           </div>
 
-          <label className="toggle-label" htmlFor="issues-agent-only">
+          <label className="toggle-label" htmlFor="issues-agent-only" lang="tr">
             <input
               id="issues-agent-only"
               type="checkbox"
@@ -167,6 +170,12 @@ export default function IssuesPage() {
 
       {issues.length > 0 && (
         <div className="issue-list">
+          <div className="ledger-columns" aria-hidden="true">
+            <span>Key</span>
+            <span>Issue / Repository</span>
+            <span>Status</span>
+            <span>Priority</span>
+          </div>
           {issues.map((issue) => (
             <IssueCard key={issue.id} issue={issue} />
           ))}

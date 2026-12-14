@@ -40,7 +40,7 @@ export default function BoardColumn({
 }: BoardColumnProps) {
   return (
     <section
-      className={`board-column${isDropTarget ? ' drop-target' : ''}`}
+      className={`board-column board-column--${status}${isDropTarget ? ' drop-target' : ''}`}
       aria-label={statusLabel(status)}
       onDragOver={(event) => onDragOverColumn(status, event)}
       onDragLeave={() => onDragLeaveColumn(status)}

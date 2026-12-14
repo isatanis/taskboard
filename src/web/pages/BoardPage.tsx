@@ -178,7 +178,10 @@ export default function BoardPage() {
 
   return (
     <main className="page board-page">
-      <h1>Board</h1>
+      <h1>
+        Board
+        {!loading && !error && <span className="record-count">{visibleIssues.length}</span>}
+      </h1>
 
       <section className="filters" aria-label="Filters">
         <div className="project-chips" role="group" aria-label="Filter by project">
