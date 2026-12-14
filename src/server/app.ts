@@ -12,6 +12,7 @@ import type { Db } from './db/client.js';
 import { createGitHubAppClient, type GitHubAppClient } from './github/client.js';
 import { createAuthEntryRoutes, createSessionAuthRoutes } from './routes/auth.js';
 import { createGithubRoutes } from './routes/github.js';
+import { createInsightsRoutes } from './routes/insights.js';
 import { createIssuesRoutes } from './routes/issues.js';
 import { createProjectsRoutes } from './routes/projects.js';
 import { createRepositoriesRoutes } from './routes/repositories.js';
@@ -89,6 +90,7 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
   app.route('/api/v1/projects', createProjectsRoutes());
   app.route('/api/v1/repositories', createRepositoriesRoutes());
   app.route('/api/v1/issues', createIssuesRoutes(githubClient));
+  app.route('/api/v1/insights', createInsightsRoutes());
   app.route('/api/v1/github', createGithubRoutes(githubClient));
 
   // Authenticated by HMAC signature, not session/CSRF: mounted outside

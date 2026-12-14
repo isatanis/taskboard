@@ -410,6 +410,16 @@ export function createPullRequestsService(
         if (target === null) continue;
         if (issue.status !== target) {
           await tx.update(issues).set({ status: target }).where(eq(issues.id, issue.id));
+          // Record the transition like every other status change (same
+          // {from,to} payload): Insights derives time-in-status and lead
+          // time from status_changed activities, and this merge-driven
+          // move previously left no trace, silently stretching the prior
+          // status interval. The pr_merged payload below is unchanged.
+          await tx.insert(activities).values({
+            issueId: issue.id,
+            kind: 'status_changed',
+            payload: { from: issue.status, to: target },
+          });
         }
         await tx.insert(activities).values({
           issueId: issue.id,

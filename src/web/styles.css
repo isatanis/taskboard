@@ -1370,6 +1370,152 @@ code {
   }
 }
 
+/* Insights (TB-5): CSS bars and ledger rows, no chart library */
+.insights-controls {
+  margin-bottom: 22px;
+}
+
+.insights-note {
+  color: var(--muted);
+  font-size: 14px;
+  margin: 12px 0 0;
+}
+
+.insights-subheading {
+  font: 600 12px/1.4 var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.055em;
+  margin: 26px 0 4px;
+}
+
+.insights-subheading:first-child {
+  margin-top: 0;
+}
+
+.insights-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  margin: 0 0 10px;
+  font: 600 12px/1.4 var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.055em;
+}
+
+.insights-legend-swatch {
+  display: inline-block;
+  width: 16px;
+  height: 10px;
+  margin-right: 6px;
+  vertical-align: baseline;
+}
+
+.insights-flow-row {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: 12px;
+  align-items: center;
+  padding: 9px 0;
+  border-top: 1px dashed var(--line);
+}
+
+.insights-flow-label {
+  font: 600 13px/1.3 var(--mono);
+  color: var(--muted);
+}
+
+.insights-bar-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 19px;
+}
+
+.insights-bar {
+  display: block;
+  flex: none;
+  height: 12px;
+  min-width: 0;
+}
+
+.insights-bar--created {
+  background: var(--status-todo);
+}
+
+.insights-bar--completed {
+  background: var(--status-done);
+}
+
+.insights-bar-value {
+  font: 500 13px/1.3 var(--mono);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.insights-stat-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 11px 0;
+  border-top: 1px solid var(--line);
+}
+
+.insights-stat-label {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.insights-stat-value {
+  font: 600 15px/1.3 var(--mono);
+}
+
+.insights-row--highlight {
+  background: var(--wash);
+  box-shadow: inset 3px 0 var(--accent);
+  padding-inline: 10px;
+}
+
+.insights-tag {
+  display: inline-block;
+  border: 1px solid var(--accent);
+  color: var(--accent-dark);
+  font: 600 11px/1.45 var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  padding: 2px 6px;
+  white-space: nowrap;
+}
+
+.insights-stuck-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 13px 4px;
+  border-top: 1px solid var(--line);
+  color: inherit;
+  text-decoration: none;
+}
+
+.insights-stuck-item:hover, .insights-stuck-item:focus-visible {
+  background: var(--sheet);
+  box-shadow: inset 3px 0 var(--accent);
+}
+
+.insights-stuck-title {
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.insights-stuck-age {
+  font: 500 13px/1.3 var(--mono);
+  color: var(--muted);
+}
+
 @media (forced-colors: active) {
   .field select {
     appearance: auto;
