@@ -173,7 +173,7 @@ export function createWebhookRoutes(
         .where(eq(issues.key, key))
         .limit(1);
       if (!issue) continue;
-      await prService.linkPullRequest(key, prInput);
+      await prService.linkPullRequest(key, { ...prInput, actorKind: 'github' });
     }
 
     // Apply on EVERY merged delivery: `applyPullRequestMerged` is

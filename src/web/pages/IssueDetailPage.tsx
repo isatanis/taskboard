@@ -11,6 +11,7 @@ import type {
   UpdateIssueRequest,
 } from '../../shared/contracts.js';
 import { api, ApiError } from '../api/client.js';
+import { dispatchInboxChanged } from '../lib/inboxEvents.js';
 import IssueForm from '../components/IssueForm.js';
 import Markdown from '../components/Markdown.js';
 import PrChips from '../components/PrChips.js';
@@ -109,6 +110,24 @@ export default function IssueDetailPage() {
       cancelled = true;
     };
   }, [refetch]);
+
+  // Opening an issue marks its inbox items read (TB-2). This is an explicit
+  // owner-UI action against the inbox endpoint — never folded into the
+  // issue fetch itself, which MCP agents share. Fire-and-forget: a failed
+  // mark only leaves the badge stale until the next navigation refetch.
+  const markedReadForKey = useRef<string | null>(null);
+  const issueKey = issue?.key ?? null;
+  useEffect(() => {
+    if (issueKey === null || markedReadForKey.current === issueKey) return;
+    markedReadForKey.current = issueKey;
+    api(`/api/v1/inbox/issue/${encodeURIComponent(issueKey)}/read`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+      .then(() => dispatchInboxChanged())
+      .catch(() => undefined);
+  }, [issueKey]);
 
   useEffect(() => {
     let cancelled = false;

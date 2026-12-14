@@ -182,6 +182,7 @@ function toActivityOutput(a: Activity): IssueDetailResponse['timeline'][number] 
       id: a.id,
       issueId: a.issueId,
       kind: a.kind,
+      actorKind: a.actorKind,
       payload: a.payload as Record<string, unknown>,
       createdAt: a.createdAt.toISOString(),
       updatedAt: a.updatedAt.toISOString(),
@@ -564,6 +565,7 @@ export function registerTools(
             assigneeKind: args.assignee_kind,
             repositoryIds: args.repository_ids,
             parentId,
+            actorKind: 'agent',
           },
           actor,
         );
@@ -649,6 +651,7 @@ export function registerTools(
             labels: args.labels,
             assigneeKind: args.assignee_kind,
             parentId,
+            actorKind: 'agent',
           },
           actor,
         );
@@ -781,6 +784,7 @@ export function registerTools(
         const pr = await services.pullRequests.linkPullRequestByUrl(args.issue_key, {
           url: args.url,
           repositoryId: args.repository_id,
+          actorKind: 'agent',
         });
         return toolSuccess(toPullRequestOutput(pr));
       } catch (err) {

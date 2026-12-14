@@ -84,6 +84,8 @@ function activitySummary(activity: ActivityResponse): string {
       if (automationId !== null) return `Automation #${automationId} applied`;
       return 'Automation applied';
     }
+    case 'agent_completed':
+      return 'Agent reported completion';
     default: {
       const parts: string[] = [];
       for (const [key, value] of Object.entries(payload)) {

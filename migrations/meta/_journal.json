@@ -43,6 +43,13 @@
       "when": 1797290830207,
       "tag": "0005_boring_shriek",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797291174578,
+      "tag": "0006_brainy_hobgoblin",
+      "breakpoints": true
     }
   ]
 }

@@ -206,6 +206,7 @@ export const activityKindSchema = z.enum([
   'pr_linked',
   'pr_merged',
   'automation_applied',
+  'agent_completed',
 ]);
 
 const positiveIntSchema = (label: string) =>
@@ -332,6 +333,7 @@ export const activityResponseSchema = z.object({
   id: z.number(),
   issueId: z.number(),
   kind: activityKindSchema,
+  actorKind: authorKindSchema.nullable(),
   payload: z.record(z.string(), z.unknown()),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -810,3 +812,65 @@ export type InsightsDurationStats = z.infer<typeof insightsDurationStatsSchema>;
 export type InsightsTimeInStatus = z.infer<typeof insightsTimeInStatusSchema>;
 export type InsightsStuckIssue = z.infer<typeof insightsStuckIssueSchema>;
 export type InsightsResponse = z.infer<typeof insightsResponseSchema>;
+// Inbox schemas (TB-2). Items are derived server-side from existing
+// comments/activities (see `src/server/services/inbox.ts`); these schemas
+// only describe the derived wire shape plus the read/snooze mutations the
+// web UI drives. `sourceKind`+`sourceId` identify the originating
+// comment/activity row — the join key into `inbox_states`.
+export const inboxSourceKindSchema = z.enum(['comment', 'activity']);
+
+export const inboxEventKindSchema = z.enum([
+  'agent_comment',
+  'agent_completion',
+  'agent_claimed',
+  'agent_status_changed',
+  'pr_linked',
+  'pr_merged',
+  'issue_created',
+]);
+
+export const inboxGroupSchema = z.enum(['needs_review', 'other']);
+
+export const snoozePresetSchema = z.enum(['tomorrow', 'next_week']);
+
+export const inboxItemResponseSchema = z.object({
+  sourceKind: inboxSourceKindSchema,
+  sourceId: z.number(),
+  kind: inboxEventKindSchema,
+  group: inboxGroupSchema,
+  issue: z.object({
+    id: z.number(),
+    key: z.string(),
+    title: z.string(),
+    status: issueStatusSchema,
+  }),
+  snippet: z.string().nullable(),
+  pullRequestUrl: z.string().nullable(),
+  fromStatus: issueStatusSchema.nullable(),
+  toStatus: issueStatusSchema.nullable(),
+  read: z.boolean(),
+  readAt: z.string().nullable(),
+  snoozedUntil: z.string().nullable(),
+  createdAt: z.string(),
+});
+
+export const inboxUnreadCountResponseSchema = z.object({
+  unreadCount: z.number().int().nonnegative(),
+});
+
+export const snoozeInboxItemRequestSchema = z.object({
+  preset: snoozePresetSchema,
+});
+
+export const inboxActionResponseSchema = z.object({
+  updated: z.number().int().nonnegative(),
+});
+
+export type InboxSourceKind = z.infer<typeof inboxSourceKindSchema>;
+export type InboxEventKind = z.infer<typeof inboxEventKindSchema>;
+export type InboxGroup = z.infer<typeof inboxGroupSchema>;
+export type SnoozePreset = z.infer<typeof snoozePresetSchema>;
+export type InboxItemResponse = z.infer<typeof inboxItemResponseSchema>;
+export type InboxUnreadCountResponse = z.infer<typeof inboxUnreadCountResponseSchema>;
+export type SnoozeInboxItemRequest = z.infer<typeof snoozeInboxItemRequestSchema>;
+export type InboxActionResponse = z.infer<typeof inboxActionResponseSchema>;
