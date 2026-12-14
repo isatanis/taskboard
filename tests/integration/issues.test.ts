@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
-import { eq, asc } from 'drizzle-orm';
+import { eq, asc, sql } from 'drizzle-orm';
 import { setupTestDb, truncateAll, testDb, closeTestDb } from '../setup/testDb.js';
 import { createApp } from '../../src/server/app.js';
 import {
@@ -713,6 +713,71 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
     expect(rejected[0].status === 'rejected' && rejected[0].reason).toMatchObject({
       status: 409,
     });
+  });
+
+  it('claim lease: claim stamps heartbeat, heartbeat advances it, stale claim is reclaimable, leaving in_progress clears it', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const created = await createIssueOk(session, { projectId: project.id, title: 'Lease me' });
+    const t0 = new Date('2026-01-01T00:00:00.000Z');
+    let current = t0;
+    const service = createIssuesService(testDb, { now: () => current });
+
+    const claimed = await service.claimIssue('IS-1');
+    expect(claimed.claimedAt?.toISOString()).toBe(t0.toISOString());
+    expect(claimed.heartbeatAt?.toISOString()).toBe(t0.toISOString());
+
+    current = new Date(t0.getTime() + 5 * 60_000);
+    const beat = await service.heartbeatIssue('IS-1');
+    expect(beat.heartbeatAt?.toISOString()).toBe(current.toISOString());
+    expect(beat.claimedAt?.toISOString()).toBe(t0.toISOString());
+
+    // Fresh claim (5 min into a 15 min lease) still fails.
+    await expect(service.claimIssue('IS-1')).rejects.toMatchObject({ status: 409 });
+
+    // Stale: advance the clock 16 minutes past the last heartbeat, reclaim.
+    current = new Date(t0.getTime() + 21 * 60_000);
+    const reclaimed = await service.claimIssue('IS-1');
+    expect(reclaimed.status).toBe('in_progress');
+    expect(reclaimed.heartbeatAt?.toISOString()).toBe(current.toISOString());
+    const payloads = reclaimed.timeline
+      .filter((t) => t.kind === 'activity' && t.activity.kind === 'status_changed')
+      .map((t) => (t.kind === 'activity' ? t.activity.payload : {}));
+    expect(payloads).toContainEqual({ from: 'in_progress', to: 'in_progress', reclaimed: true });
+
+    // Leaving in_progress clears the lease.
+    const review = await service.updateIssue(created.id, { status: 'review' });
+    expect(review.claimedAt).toBeNull();
+    expect(review.heartbeatAt).toBeNull();
+
+    // Heartbeat outside in_progress is 409; unknown key is 404.
+    await expect(service.heartbeatIssue('IS-1')).rejects.toMatchObject({ status: 409 });
+    await expect(service.heartbeatIssue('IS-999')).rejects.toMatchObject({ status: 404 });
+
+    // Manual move into in_progress stamps the lease.
+    const manual = await service.updateIssue(created.id, { status: 'in_progress' });
+    expect(manual.heartbeatAt?.toISOString()).toBe(current.toISOString());
+
+    // Legacy row: heartbeat null, stale by updated_at fallback → reclaimable.
+    // Raw SQL because the ORM update would refresh updated_at via $onUpdateFn.
+    await testDb.execute(
+      sql`update issues set heartbeat_at = null, updated_at = '2025-12-31T23:00:00.000Z' where id = ${created.id}`,
+    );
+    const legacy = await service.claimIssue('IS-1');
+    expect(legacy.status).toBe('in_progress');
+    expect(legacy.heartbeatAt?.toISOString()).toBe(current.toISOString());
+
+    // Asking a question moves to blocked and clears the lease; answering keeps it clear.
+    await service.askQuestion('IS-1', { questionMd: 'Block?' });
+    const blockedDetail = await service.getIssueByKey('IS-1');
+    expect(blockedDetail.status).toBe('blocked');
+    expect(blockedDetail.claimedAt).toBeNull();
+    expect(blockedDetail.heartbeatAt).toBeNull();
+    await service.answerQuestion('IS-1', { answerMd: 'Yes' });
+    const answeredDetail = await service.getIssueByKey('IS-1');
+    expect(answeredDetail.status).toBe('todo');
+    expect(answeredDetail.claimedAt).toBeNull();
+    expect(answeredDetail.heartbeatAt).toBeNull();
   });
 
   it('getIssueContext returns pinned shape: issue subset, repo/PR subsets, last-10 comments ascending, instruction', async () => {

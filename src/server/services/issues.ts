@@ -83,7 +83,11 @@ export interface AnswerQuestionInput {
 
 export interface IssuesServiceDeps {
   githubClient?: Pick<GitHubAppClient, 'getPullRequest'>;
+  now?: () => Date;
 }
+
+/** A claim without a heartbeat for this long can be reclaimed by another agent. */
+export const STALE_CLAIM_MS = 15 * 60 * 1000;
 
 export type Issue = typeof issues.$inferSelect;
 export type Comment = typeof comments.$inferSelect;
@@ -144,6 +148,7 @@ export interface IssuesService {
     actor?: AgentTokenActor,
   ): Promise<Comment>;
   claimIssue(key: string, actor?: AgentTokenActor): Promise<IssueDetail>;
+  heartbeatIssue(key: string): Promise<IssueDetail>;
   completeIssue(
     key: string,
     input: CompleteIssueInput,
@@ -302,6 +307,8 @@ function escapeLike(term: string): string {
 }
 
 export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesService {
+  const now = deps?.now ?? (() => new Date());
+
   async function createIssue(
     input: CreateIssueInput,
     actor?: AgentTokenActor,
@@ -448,7 +455,19 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       if (data.acceptanceCriteriaMd !== undefined) {
         updates.acceptanceCriteriaMd = data.acceptanceCriteriaMd;
       }
-      if (data.status !== undefined) updates.status = data.status;
+      if (data.status !== undefined) {
+        updates.status = data.status;
+        // Keep the claim lease in step with manual status moves: entering
+        // in_progress stamps it (like claimIssue), leaving clears it.
+        if (data.status === 'in_progress' && existing.status !== 'in_progress') {
+          const stamp = now();
+          updates.claimedAt = stamp;
+          updates.heartbeatAt = stamp;
+        } else if (data.status !== 'in_progress' && existing.status === 'in_progress') {
+          updates.claimedAt = null;
+          updates.heartbeatAt = null;
+        }
+      }
       if (data.priority !== undefined) updates.priority = data.priority;
       if (data.labels !== undefined) updates.labels = data.labels;
       if (data.assigneeKind !== undefined) updates.assigneeKind = data.assigneeKind;
@@ -544,16 +563,32 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         throw new ApiError(404, `Issue ${normalized || key} not found`);
       }
       // The claim itself is the guard: only a backlog/todo row transitions,
+      // or an in_progress row whose heartbeat went stale (lease reclaim),
       // so a second/concurrent claim updates zero rows and fails with 409
       // instead of silently re-claiming (possibly terminal) work. A
       // read-then-update check would race between concurrent claims.
+      // Legacy in_progress rows have no heartbeat yet; their updated_at is
+      // the last sign of life.
+      const stamp = now();
+      const staleBefore = new Date(stamp.getTime() - STALE_CLAIM_MS);
       const [updated] = await tx
         .update(issues)
-        .set({ status: 'in_progress', assigneeKind: 'agent' })
+        .set({
+          status: 'in_progress',
+          assigneeKind: 'agent',
+          claimedAt: stamp,
+          heartbeatAt: stamp,
+        })
         .where(
           and(
             eq(issues.id, existing.id),
-            inArray(issues.status, ['backlog', 'todo']),
+            or(
+              inArray(issues.status, ['backlog', 'todo']),
+              and(
+                eq(issues.status, 'in_progress'),
+                sql`coalesce(${issues.heartbeatAt}, ${issues.updatedAt}) < ${staleBefore}`,
+              ),
+            ),
           ),
         )
         .returning();
@@ -566,9 +601,32 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       await insertActivity(tx, existing.id, 'status_changed', {
         from: existing.status,
         to: 'in_progress',
+        ...(existing.status === 'in_progress' ? { reclaimed: true } : {}),
         ...agentTokenAttribution(actor),
       });
       return updated;
+    });
+
+    return toDetail(db, row);
+  }
+
+  async function heartbeatIssue(key: string): Promise<IssueDetail> {
+    const normalized = normalizeKey(key);
+    const row = await db.transaction(async (tx) => {
+      const [updated] = await tx
+        .update(issues)
+        .set({ heartbeatAt: now() })
+        .where(
+          and(eq(issues.key, normalized), eq(issues.status, 'in_progress')),
+        )
+        .returning();
+      if (updated) return updated;
+      // Distinguish unknown key (404) from a claim that is not live (409).
+      const existing = await findIssueByKey(tx, normalized);
+      throw new ApiError(
+        409,
+        `Issue ${normalized} cannot be heartbeated from status ${existing.status}`,
+      );
     });
 
     return toDetail(db, row);
@@ -661,7 +719,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       if (existing.status !== 'blocked') {
         await tx
           .update(issues)
-          .set({ status: 'blocked' })
+          .set({ status: 'blocked', claimedAt: null, heartbeatAt: null })
           .where(eq(issues.id, existing.id))
           .returning();
         await insertActivity(tx, existing.id, 'status_changed', {
@@ -705,7 +763,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         // or record a blocked -> todo change that never happened.
         const [reopened] = await tx
           .update(issues)
-          .set({ status: 'todo' })
+          .set({ status: 'todo', claimedAt: null, heartbeatAt: null })
           .where(and(eq(issues.id, existing.id), eq(issues.status, 'blocked')))
           .returning();
         if (reopened) {
@@ -760,6 +818,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     setIssueRepositories,
     addComment,
     claimIssue,
+    heartbeatIssue,
     completeIssue,
     askQuestion,
     answerQuestion,

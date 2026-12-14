@@ -29,6 +29,7 @@ import {
   mcpCreateProjectInputSchema,
   mcpGetIssueContextInputSchema,
   mcpGetIssueInputSchema,
+  mcpHeartbeatIssueInputSchema,
   mcpLinkPullRequestInputSchema,
   mcpListIssuesInputSchema,
   mcpListProjectsInputSchema,
@@ -186,6 +187,8 @@ function toIssueListItemOutput(item: IssueListItem): IssueListItemResponse {
     priority: item.priority,
     labels: item.labels,
     assigneeKind: item.assigneeKind,
+    claimedAt: item.claimedAt?.toISOString() ?? null,
+    heartbeatAt: item.heartbeatAt?.toISOString() ?? null,
     createdAt: item.createdAt.toISOString(),
     updatedAt: item.updatedAt.toISOString(),
     repositories: item.repositories.map(toRepositoryOutput),
@@ -307,7 +310,7 @@ function renderIssueContextPrompt(ctx: IssueContext): string {
 }
 
 /**
- * Registers all 15 MCP tools plus the `work_on_issue` prompt on a fresh
+ * Registers all 16 MCP tools plus the `work_on_issue` prompt on a fresh
  * server instance. Every handler parses through its snake_case zod schema
  * (the SDK validates tool inputs and surfaces failures as `isError`
  * results), translates to the camelCase service inputs, and returns the
@@ -572,13 +575,31 @@ export function registerTools(
     'claim_issue',
     {
       title: 'Claim issue',
-      description: 'Claim an issue by key: status becomes `in_progress` and the assignee becomes the agent. Only a `backlog`/`todo` issue can be claimed; claiming an already-claimed, `blocked`, `review`, or terminal issue fails.',
+      description: 'Claim an issue by key: status becomes `in_progress` and the assignee becomes the agent. Only a `backlog`/`todo` issue, or an `in_progress` issue whose claim heartbeat is stale (older than 15 minutes), can be claimed. Heartbeat periodically with heartbeat_issue so your claim is not reclaimed.',
       inputSchema: mcpClaimIssueInputSchema,
       outputSchema: issueDetailResponseSchema,
     },
     async (args) => {
       try {
         const issue = await services.issues.claimIssue(args.issue_key, actor);
+        return toolSuccess(toIssueDetailOutput(issue));
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'heartbeat_issue',
+    {
+      title: 'Heartbeat claim',
+      description: 'Extend the claim lease on an in-progress issue by recording a heartbeat. Call periodically during long work so another agent does not reclaim the issue as stale.',
+      inputSchema: mcpHeartbeatIssueInputSchema,
+      outputSchema: issueDetailResponseSchema,
+    },
+    async (args) => {
+      try {
+        const issue = await services.issues.heartbeatIssue(args.issue_key);
         return toolSuccess(toIssueDetailOutput(issue));
       } catch (err) {
         return toolFailure(err);

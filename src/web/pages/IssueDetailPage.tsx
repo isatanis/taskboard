@@ -253,6 +253,10 @@ export default function IssueDetailPage() {
   }
 
   const pendingQuestion = questions.find((q) => q.status === 'open') ?? null;
+  // Same fallback as the server reclaim predicate: legacy rows have no heartbeat.
+  const claimSeenAt = issue.heartbeatAt ?? issue.updatedAt;
+  const isStaleClaim =
+    issue.status === 'in_progress' && Date.now() - new Date(claimSeenAt).getTime() > 15 * 60 * 1000;
   const answeredQuestions = questions.filter((q) => q.status === 'answered');
   const hasDescription = issue.descriptionMd.trim() !== '';
   const hasAcceptance =
@@ -268,6 +272,7 @@ export default function IssueDetailPage() {
         <div className="issue-card-top">
           <span className="issue-key">{issue.key}</span>
           {issue.assigneeKind === 'agent' && <span className="agent-badge">Agent</span>}
+          {isStaleClaim && <span className="agent-badge">Stale claim</span>}
         </div>
         <h1>{issue.title}</h1>
         <div className="issue-card-meta">

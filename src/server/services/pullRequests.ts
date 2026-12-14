@@ -439,7 +439,10 @@ export function createPullRequestsService(
         // consumers can see the merge.
         const target = targetStatusOnPrMerged(issue.status, onPrMerged);
         if (target !== null && issue.status !== target) {
-          await tx.update(issues).set({ status: target }).where(eq(issues.id, issue.id));
+          await tx
+            .update(issues)
+            .set({ status: target, claimedAt: null, heartbeatAt: null })
+            .where(eq(issues.id, issue.id));
           // Record the transition like every other status change (same
           // {from,to} payload): Insights derives time-in-status and lead
           // time from status_changed activities, and this merge-driven
