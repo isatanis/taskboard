@@ -295,6 +295,8 @@ export const issueResponseSchema = z.object({
   priority: prioritySchema,
   labels: z.array(z.string()),
   assigneeKind: assigneeKindSchema,
+  claimedAt: z.string().nullable(),
+  heartbeatAt: z.string().nullable(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -446,6 +448,10 @@ export const mcpAddCommentInputSchema = z.object({
 });
 
 export const mcpClaimIssueInputSchema = z.object({
+  issue_key: z.string().trim().min(1, 'Issue key is required'),
+});
+
+export const mcpHeartbeatIssueInputSchema = z.object({
   issue_key: z.string().trim().min(1, 'Issue key is required'),
 });
 

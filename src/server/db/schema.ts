@@ -150,6 +150,8 @@ export const issues = pgTable(
     priority: priorityEnum('priority').notNull().default('none'),
     labels: text('labels').array().notNull().default(sql`'{}'::text[]`),
     assigneeKind: assigneeKindEnum('assignee_kind').notNull().default('unassigned'),
+    claimedAt: timestamp('claimed_at', { withTimezone: true }),
+    heartbeatAt: timestamp('heartbeat_at', { withTimezone: true }),
     ...timestamps,
   },
   (table) => [unique('issues_project_id_key_unique').on(table.projectId, table.key)],

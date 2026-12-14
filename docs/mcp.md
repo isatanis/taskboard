@@ -69,7 +69,7 @@ Claude Code (`.mcp.json`):
 
 ## Tools
 
-`src/server/mcp/tools.ts` registers these 15 tools, plus the `work_on_issue` prompt. Names below are the MCP identifiers.
+`src/server/mcp/tools.ts` registers these 16 tools, plus the `work_on_issue` prompt. Names below are the MCP identifiers.
 
 | Name | Kind | Purpose |
 |---|---|---|
@@ -83,7 +83,8 @@ Claude Code (`.mcp.json`):
 | `get_issue` | Tool | Get one issue by key (for example `IS-1`), including repositories, pull requests, and the timeline. |
 | `update_issue` | Tool | Patch an issue by key. Only fields you send change. |
 | `add_comment` | Tool | Add a Markdown comment. Comments created through MCP are attributed to the agent. |
-| `claim_issue` | Tool | Atomically claim a `backlog`/`todo` issue: status becomes `in_progress` and the assignee becomes the agent. Claiming an already-claimed, `blocked`, or terminal issue fails. |
+| `claim_issue` | Tool | Atomically claim a `backlog`/`todo` issue: status becomes `in_progress` and the assignee becomes the agent. Claiming a fresh `in_progress`, `blocked`, or terminal issue fails; an `in_progress` claim whose heartbeat is stale (older than 15 minutes) can be reclaimed. |
+| `heartbeat_issue` | Tool | Extend the claim lease on an `in_progress` issue by recording a heartbeat. Call periodically during long work. |
 | `ask_question` | Tool | Ask the human a structured question: records an open question (`options`, `recommended_default_md`) and moves the issue to `blocked`. |
 | `complete_issue` | Tool | Post `summary` as an agent comment and link any `pull_request_urls`. Does not change status; a merged pull request applies `onPrMerged`. |
 | `link_pull_request` | Tool | Link a pull request URL to an issue. GitHub URLs resolve the repository by `owner/name` unless you pass `repository_id`. |

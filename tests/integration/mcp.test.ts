@@ -93,6 +93,7 @@ const EXPECTED_TOOLS = [
   'create_project',
   'get_issue',
   'get_issue_context',
+  'heartbeat_issue',
   'link_pull_request',
   'list_issues',
   'list_projects',
@@ -111,7 +112,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
     await seedToken();
   });
 
-  it('tools/list returns exactly the 15 tool names', async () => {
+  it('tools/list returns exactly the 16 tool names', async () => {
     const { res, body } = await rpc('tools/list');
     expect(res.status).toBe(200);
     expect(body.error).toBeUndefined();
@@ -215,6 +216,16 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
     const claimedAgain = await callTool('claim_issue', { issue_key: 'IS-1' });
     expect(claimedAgain.isError).toBe(true);
     expect(claimedAgain.text).toContain('cannot be claimed');
+
+    // heartbeat_issue extends the claim lease while in_progress
+    const heartbeat = await callTool('heartbeat_issue', { issue_key: 'IS-1' });
+    expect(heartbeat.isError).toBe(false);
+    expect(heartbeat.structured).toMatchObject({
+      status: 'in_progress',
+      assigneeKind: 'agent',
+    });
+    expect(typeof heartbeat.structured.heartbeatAt).toBe('string');
+    expect(typeof heartbeat.structured.claimedAt).toBe('string');
 
     // ask_question records an open question and blocks the issue; a second
     // ask while one is open fails.

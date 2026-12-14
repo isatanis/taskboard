@@ -53,8 +53,9 @@ function activitySummary(activity: ActivityResponse): string {
     case 'status_changed': {
       const from = statusText(payload.from);
       const to = statusText(payload.to);
-      if (from !== null && to !== null) return `Status changed from ${from} to ${to}`;
-      if (to !== null) return `Status changed to ${to}`;
+      const suffix = payload.reclaimed === true ? ' (stale claim reclaimed)' : '';
+      if (from !== null && to !== null) return `Status changed from ${from} to ${to}${suffix}`;
+      if (to !== null) return `Status changed to ${to}${suffix}`;
       return 'Status changed';
     }
     case 'repo_linked': {

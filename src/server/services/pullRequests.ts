@@ -405,7 +405,10 @@ export function createPullRequestsService(
         const target = targetStatusOnPrMerged(issue.status, onPrMerged);
         if (target === null) continue;
         if (issue.status !== target) {
-          await tx.update(issues).set({ status: target }).where(eq(issues.id, issue.id));
+          await tx
+            .update(issues)
+            .set({ status: target, claimedAt: null, heartbeatAt: null })
+            .where(eq(issues.id, issue.id));
         }
         await tx.insert(activities).values({
           issueId: issue.id,
