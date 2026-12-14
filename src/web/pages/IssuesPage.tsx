@@ -130,14 +130,14 @@ export default function IssuesPage() {
             </select>
           </div>
 
-          <label className="toggle-label" htmlFor="issues-agent-only" lang="tr">
+          <label className="toggle-label" htmlFor="issues-agent-only">
             <input
               id="issues-agent-only"
               type="checkbox"
               checked={agentOnly}
               onChange={(event) => setAgentOnly(event.target.checked)}
             />
-            Agent&apos;ta olanlar
+            Assigned to agent
           </label>
         </div>
       </section>
