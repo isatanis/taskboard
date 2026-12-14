@@ -5,8 +5,9 @@ file the single source of truth: `CLAUDE.md`, `GEMINI.md`, and
 `.github/muse-instructions.md` are thin shims that point here — update
 guidance here, not in the shims, and do not copy it into them.
 
-For end-user setup (MCP client config, Coolify deployment runbook) see
-`README.md`; this file covers how to work on the codebase.
+For end-user setup see `README.md` and `docs/` (`getting-started`,
+`configuration`, `deployment`, `mcp`, `github-integration`, `architecture`,
+`development`). This file covers how to work on the codebase.
 
 ## Project overview
 
@@ -43,6 +44,12 @@ change explicitly calls for one.
 - `tests/unit/` — infrastructure-free tests; `tests/integration/` — HTTP /
   service tests against a real Postgres (`tests/setup/testDb.ts`).
 - `migrations/` — Drizzle-generated SQL + meta snapshots. Committed.
+- `docs/` — living documentation: `getting-started.md`, `configuration.md`,
+  `deployment.md`, `mcp.md`, `github-integration.md`, `architecture.md`,
+  `development.md`.
+- `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`, and `.github/` templates
+  (`PULL_REQUEST_TEMPLATE.md`, `ISSUE_TEMPLATE/`) — contribution, security
+  reporting, license, and GitHub issue/PR templates.
 
 ## Commands
 
@@ -182,6 +189,38 @@ These are load-bearing; relaxing any of them is a behavior change, not a refacto
   practical. A passing suite you didn't actually run against the test DB
   is not evidence.
 
+## Documentation (pre-PR gate)
+
+Living docs are `README.md`, `docs/*.md`, `CONTRIBUTING.md`, and `SECURITY.md`.
+Detail lives in exactly one place (the canonical page for that topic); other
+files link to it. Never duplicate a runbook in both `README.md` and `docs/`.
+
+Before opening a PR, check the mapping below and update the listed docs **in
+the same PR** when the change matches a row. Verify every command, flag, tool
+name, env var, and relative link against the code in that same change — stale
+docs are a bug. Every new `docs/*.md` file must be linked from the README
+Documentation index and cross-linked from the most relevant sibling page, or
+it is an orphan. Relative links must resolve (`docs/*.md` linking root files
+use `../`). All docs are in English. When behavior moves between surfaces,
+update every affected page in the same PR.
+
+| If the change… | Update |
+|---|---|
+| Adds or changes an env var (`src/server/env.ts`, `.env.example`, Compose) | `docs/configuration.md`, and `docs/deployment.md` if Compose or Coolify behavior changes |
+| Changes MCP tools, the `work_on_issue` prompt, token creation, or MCP auth | `docs/mcp.md`, and the README MCP summary if the quick start changes |
+| Changes the GitHub App, webhook, PR linking, or `onPrMerged` | `docs/github-integration.md`, and the deployment GitHub steps |
+| Changes deployment, Docker, Compose, ports, `/healthz`, or migrations-on-boot | `docs/deployment.md`, and the README Quick start if the command or output changes |
+| Changes setup, first-run, or local-dev commands or ports | `docs/getting-started.md`, and `docs/development.md` if it is contributor-facing |
+| Ships a user-visible feature or changes the project/issue model | README Features, plus the relevant `docs/` deep dive |
+| Changes architecture boundaries, layering, or the security model | `docs/architecture.md` (and this file if the agent rule itself changes) |
+| Changes the test, migration, or dev workflow | `docs/development.md`, and the Commands section here if that section is canonical |
+| Changes contribution or security-reporting guidance | `CONTRIBUTING.md` and/or `SECURITY.md` |
+
+If no user-visible or developer-visible behavior changed (internal refactor, or
+a bugfix with no interface change): make no doc edit, but the PR description
+must contain an explicit `Docs updated: none — <one-line reason>` line. A
+suffix of `none` without a reason is not acceptable.
+
 ## Git & pull requests
 
 - Work from a dedicated branch off `main` (this repo uses git worktrees in
@@ -190,13 +229,18 @@ These are load-bearing; relaxing any of them is a behavior change, not a refacto
   summary (e.g. `fix: serialize setup with advisory lock …`).
 - Mention the issue key (e.g. `IS-15`) in the branch, title, or body when
   the change is for a Taskboard issue — that is also what links the PR back.
-- Include migrations with schema changes, `.env.example` updates with new
-  env vars, and `README.md` updates when MCP-client or deployment behavior
-  changes, all in the same PR.
+- Include migrations with schema changes and `.env.example` updates with new
+  env vars in the same PR. Update living docs in the same PR when the change
+  matches [Documentation (pre-PR gate)](#documentation-pre-pr-gate) — migrations,
+  `.env.example`, and the mapped docs ship together.
 - Never commit `.env`, MCP client configs containing a `tb_…` token,
   secrets, `node_modules/`, or `dist/` (all gitignored — keep it that way).
 - In the PR description, state what changed and paste the actual
   typecheck/test output you observed, including the test database being set.
+  Include a `Docs updated:` line that lists the docs files changed, or
+  `Docs updated: none — <one-line reason>` when no user-visible or
+  developer-visible behavior changed. A bare `none` without a reason is not
+  acceptable.
 
 ## Quick don'ts
 
@@ -207,3 +251,7 @@ These are load-bearing; relaxing any of them is a behavior change, not a refacto
   bodies, or store/return plaintext secrets.
 - Don't put Zod schemas in route/service files or import server code into
   the web bundle.
+- Don't open a PR with a user-visible change and stale docs (see
+  Documentation pre-PR gate).
+- Don't duplicate the same runbook in `README.md` and `docs/` — one canonical
+  page, link from the other.

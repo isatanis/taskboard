@@ -1,0 +1,98 @@
+# MCP
+
+Taskboard exposes a remote MCP server over HTTP at `https://<host>/mcp`. Clients authenticate with `Authorization: Bearer tb_…` using an API token for your account. The route is stateless: each request builds a new MCP server and transport (`sessionIdGenerator` is unset). There is no MCP session cookie.
+
+Send MCP JSON-RPC to `POST /mcp` with that bearer header. A missing, unknown, or revoked token is `401` before any tool runs. Tool failures from the issue services come back as an MCP result with `isError: true` and the error message, not as an HTTP 500. Input that fails schema validation is also an `isError` result.
+
+## 1. Create an API token
+
+Create one in the UI under **Settings → MCP tokens**. The page shows the plaintext token once, at creation, and tells you not to commit it.
+
+You can also create one through the API with a logged-in session:
+
+- `POST /api/v1/settings/api-tokens` with JSON body `{ "name": "<token name>" }`
+- Send the session cookie (`tb_session`) from your logged-in browser session, plus the `tb_csrf` cookie value in the `x-csrf-token` header (required for `/api/v1/*` mutations)
+
+```bash
+curl -X POST https://<host>/api/v1/settings/api-tokens \
+  -H 'Content-Type: application/json' \
+  -H 'x-csrf-token: <tb_csrf cookie value>' \
+  -b 'tb_session=<session cookie value>' \
+  -d '{"name":"Cursor on my laptop"}'
+```
+
+A successful request returns `201` with `{ "id", "name", "token" }`. The plaintext `token` (prefixed `tb_`) is shown **once** — copy it immediately. Only its hash is stored server-side, so it cannot be retrieved again later. List responses include metadata only (no plaintext).
+
+Session and CSRF cookies are `Secure`. Against plain `http://localhost`, a non-browser client has to copy them out of `Set-Cookie` and send them on this request. See [Deployment](deployment.md#verify-after-deploy).
+
+## 2. Configure your MCP client
+
+Replace `<host>` with your Taskboard host and `tb_…` with the token from step 1.
+
+Cursor (`mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "taskboard": {
+      "url": "https://<host>/mcp",
+      "headers": {
+        "Authorization": "Bearer tb_…"
+      }
+    }
+  }
+}
+```
+
+Claude Code (`.mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "taskboard": {
+      "type": "http",
+      "url": "https://<host>/mcp",
+      "headers": {
+        "Authorization": "Bearer tb_…"
+      }
+    }
+  }
+}
+```
+
+> **Warning: config files hold your plaintext token.** Both `mcp.json` and `.mcp.json` contain the raw `tb_…` token in the `Authorization` header. Never commit these files (or a project-local copy of them) to git — keep them local only and make sure they are excluded from version control. Anyone with the file has full MCP access as you; if a token leaks, revoke it under **Settings → MCP tokens** and create a new one.
+
+## 3. Work on an issue from your client
+
+- **`work_on_issue` prompt:** invoke the `work_on_issue` prompt with an `issue_key` argument (for example `IS-1`). It loads the issue context and presents it as a ready-to-work message: the issue, its repositories (with folder hints), linked pull requests, recent comments, and the instruction block.
+- **`get_issue_context` tool:** call the `get_issue_context` tool with `{ "issue_key": "IS-1" }` to fetch the same context programmatically and include it in your workflow.
+
+## Tools
+
+`src/server/mcp/tools.ts` registers these 14 tools, plus the `work_on_issue` prompt. Names below are the MCP identifiers.
+
+| Name | Kind | Purpose |
+|---|---|---|
+| `list_projects` | Tool | List every project. |
+| `create_project` | Tool | Create a project. `key_prefix` is 2–5 uppercase letters and stays immutable. |
+| `list_repositories` | Tool | List registered repositories. |
+| `register_repository` | Tool | Register a repository. Repositories imported from GitHub also appear in the list. |
+| `update_repository` | Tool | Patch a repository by id. Only fields you send change. |
+| `create_issue` | Tool | Create an issue in the project named by `project_key` (the project's key prefix). |
+| `list_issues` | Tool | List issues. Optional filters: project key, status, repository, assignee kind, search text. |
+| `get_issue` | Tool | Get one issue by key (for example `IS-1`), including repositories, pull requests, and the timeline. |
+| `update_issue` | Tool | Patch an issue by key. Only fields you send change. |
+| `add_comment` | Tool | Add a Markdown comment. Comments created through MCP are attributed to the agent. |
+| `claim_issue` | Tool | Claim an issue: status becomes `in_progress` and the assignee becomes the agent. |
+| `complete_issue` | Tool | Post `summary` as an agent comment and link any `pull_request_urls`. Does not change status; a merged pull request applies `onPrMerged`. |
+| `link_pull_request` | Tool | Link a pull request URL to an issue. GitHub URLs resolve the repository by `owner/name` unless you pass `repository_id`. |
+| `get_issue_context` | Tool | Issue, repositories (with folder hints), pull requests, recent comments, and the instruction block. |
+| `work_on_issue` | Prompt | Same context as `get_issue_context`, rendered as one user message. Argument: `issue_key`. |
+
+`complete_issue` leaves status alone on purpose. Moving an issue to `review` or `done` when a pull request merges is the project's `onPrMerged` rule, applied by the webhook. See [GitHub integration](github-integration.md).
+
+## See also
+
+- [Getting started](getting-started.md)
+- [Deployment](deployment.md)
+- [GitHub integration](github-integration.md)
