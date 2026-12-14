@@ -3,8 +3,6 @@ import {
   classifyPrIssueKeys,
   extractClosingIssueKeys,
   extractIssueKeys,
-  extractClosingIssueKeys,
-  classifyPrIssueKeys,
   parseIssueKeyFromBranch,
   slugifyBranchTitle,
   branchNameForIssue,

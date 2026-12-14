@@ -512,24 +512,11 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
     expect(merged[0].payload).toEqual({ pullRequestId: pr.id, url: pr.url });
   });
 
-  it('applyPullRequestMerged with transition keys only transitions listed issues, leaving other linked issues untouched (TB-10)', async () => {
   it('applyPullRequestMerged under onPrMerged=none records pr_merged once without moving status; redelivery idempotent (TB-12)', async () => {
     const session = await setupSession();
     const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
     const issuesService = createIssuesService(testDb);
     const prs = createPullRequestsService(testDb);
-    const project = await createProjectOk(session);
-    const transitioned = await createIssueOk(session, {
-      projectId: project.id,
-      title: 'Branch issue',
-    });
-    const mentioned = await createIssueOk(session, {
-      projectId: project.id,
-      title: 'Body-only mention',
-    });
-    await issuesService.updateIssue(transitioned.id, { status: 'in_progress' });
-
-    const pr = await prs.linkPullRequest(transitioned.key, {
     const project = await createProjectOk(session, { onPrMerged: 'none' });
     const issue = await createIssueOk(session, { projectId: project.id, title: 'None rule merge' });
     await issuesService.updateIssue(issue.id, { status: 'in_progress' });
@@ -583,31 +570,6 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
     expect(samePr.id).toBe(pr.id);
     expect(await linkRows()).toHaveLength(2);
 
-    await prs.applyPullRequestMerged(pr.id, [transitioned.key]);
-
-    const [transitionedRow] = await testDb
-      .select()
-      .from(issues)
-      .where(eq(issues.id, transitioned.id));
-    const [mentionedRow] = await testDb
-      .select()
-      .from(issues)
-      .where(eq(issues.id, mentioned.id));
-    expect(transitionedRow.status).toBe('review');
-    expect(mentionedRow.status).toBe('backlog');
-    expect(await prMergedRows(transitioned.id)).toHaveLength(1);
-    expect(await prMergedRows(mentioned.id)).toHaveLength(0);
-
-    // A later unfiltered call (explicit manual links) still applies to the
-    // mentioned issue, proving the filter — not the link — held it back.
-    await prs.applyPullRequestMerged(pr.id);
-    const [mentionedAfter] = await testDb
-      .select()
-      .from(issues)
-      .where(eq(issues.id, mentioned.id));
-    expect(mentionedAfter.status).toBe('review');
-    expect(await prMergedRows(mentioned.id)).toHaveLength(1);
-    expect(await prMergedRows(transitioned.id)).toHaveLength(1);
     // The webhook passes only the branch/closing keys as transition-eligible;
     // the plain mention stays linked but gets no pr_merged and no move.
     await prs.applyPullRequestMerged(pr.id, [branchIssue.key]);
