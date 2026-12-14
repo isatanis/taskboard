@@ -44,7 +44,7 @@ One honest limitation: there is no realtime push (websocket/SSE) yet. Agent upda
 ## Features
 
 - **Projects and sequential keys.** Each project has an immutable `keyPrefix` (2–5 uppercase letters). Issue keys come from that project's counter.
-- **Issues.** A list and a detail page, plus a board on wide screens (at least 1024px) that links to the list on narrower ones. Descriptions and comments are Markdown. The detail page includes a comment and activity timeline. Statuses are `backlog`, `todo`, `in_progress`, `blocked`, `review`, `done`, and `cancelled`.
+- **Issues.** A list and a detail page, plus a board on wide screens (at least 1024px) that links to the list on narrower ones. Descriptions and comments are Markdown. The detail page includes a comment and activity timeline. Statuses are `backlog`, `todo`, `in_progress`, `blocked`, `review`, `done`, and `cancelled`. Issues can have single-level sub-issues (create or attach from the detail page, or with MCP `parent_key`): sub-issues are normal issues with their own keys, the parent shows `n/m done` progress, and the parent moves to `done` automatically once every sub-issue is `done` or `cancelled`. Deleting a parent deletes its sub-issues too.
 - **Repositories.** Register repositories and link them to projects and to issues.
 - **GitHub pull requests.** A webhook links pull requests whose branch, title, or body mentions an issue key. Each project's `onPrMerged` rule is `none`, `review`, or `done` (default `review`).
 - **MCP.** A remote MCP endpoint at `POST /mcp` so agents can list, create, claim, comment on, and complete issues. Sixteen tools and a `work_on_issue` prompt are registered.

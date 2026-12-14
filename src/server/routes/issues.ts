@@ -161,6 +161,24 @@ export function createIssuesRoutes(
     }
   });
 
+  routes.delete('/:id', requireSession, async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) return error(c, 404, 'Not found');
+
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+
+    try {
+      // Deleting a parent cascades to its sub-issues via the parent_id FK.
+      await createIssuesService(db).deleteIssue(id);
+      return c.body(null, 204);
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
   routes.put('/:id/repositories', requireSession, async (c) => {
     const id = Number(c.req.param('id'));
     if (!Number.isInteger(id) || id <= 0) return error(c, 404, 'Not found');

@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import type {
   IssueDetailResponse,
   IssueQuestionResponse,
+  IssueListItemResponse,
   IssueStatus,
+  Priority,
   PullRequestResponse,
   RepositoryResponse,
   UpdateIssueRequest,
@@ -13,7 +15,7 @@ import IssueForm from '../components/IssueForm.js';
 import Markdown from '../components/Markdown.js';
 import PrChips from '../components/PrChips.js';
 import RepoChips from '../components/RepoChips.js';
-import PriorityPill from '../components/PriorityPill.js';
+import PriorityPill, { PRIORITIES, priorityLabel } from '../components/PriorityPill.js';
 import StatusPill, { ISSUE_STATUSES, statusLabel } from '../components/StatusPill.js';
 import Timeline from '../components/Timeline.js';
 
@@ -31,6 +33,7 @@ function jsonInit(method: string, body: unknown): RequestInit {
 
 export default function IssueDetailPage() {
   const { key: keyParam } = useParams();
+  const navigate = useNavigate();
   const [issue, setIssue] = useState<IssueDetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -65,6 +68,23 @@ export default function IssueDetailPage() {
     const rows = await api<IssueQuestionResponse[]>(`/api/v1/issues/${String(issueId)}/questions`);
     setQuestions(rows);
   }, []);
+  // Sub-issues (TB-3): create form defaults from the parent, attach picker,
+  // detach/delete actions.
+  const [subTitle, setSubTitle] = useState('');
+  const [subPriority, setSubPriority] = useState<Priority>('none');
+  const [subLabelsText, setSubLabelsText] = useState('');
+  const [subRepositoryIds, setSubRepositoryIds] = useState<number[]>([]);
+  const [subBusy, setSubBusy] = useState(false);
+  const [subError, setSubError] = useState<string | null>(null);
+  const [attachCandidates, setAttachCandidates] = useState<IssueListItemResponse[]>([]);
+  const [attachIssueId, setAttachIssueId] = useState('');
+  const [attachBusy, setAttachBusy] = useState(false);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const [detachBusyId, setDetachBusyId] = useState<number | null>(null);
+  const [detachError, setDetachError] = useState<string | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const subFormIssueRef = useRef<number | null>(null);
 
   const refetch = useCallback(async () => {
     if (keyParam === undefined) return;
@@ -115,6 +135,41 @@ export default function IssueDetailPage() {
       cancelled = true;
     };
   }, [issueId, loadQuestions]);
+  // Seed the "add sub-issue" defaults (parent priority/labels/repositories)
+  // once when a new issue loads; later refetches keep the user's edits.
+  useEffect(() => {
+    if (issue === null || subFormIssueRef.current === issue.id) return;
+    subFormIssueRef.current = issue.id;
+    setSubPriority(issue.priority);
+    setSubLabelsText(issue.labels.join(', '));
+    setSubRepositoryIds(issue.repositories.map((r) => r.id));
+  }, [issue]);
+
+  // Attach candidates: top-level issues in this project with no subs of
+  // their own (anything else would nest deeper than one level).
+  useEffect(() => {
+    if (issue === null || issue.parentId !== null) return;
+    let cancelled = false;
+    api<IssueListItemResponse[]>(`/api/v1/issues?projectId=${String(issue.projectId)}`)
+      .then((rows) => {
+        if (!cancelled) {
+          setAttachCandidates(
+            rows.filter(
+              (row) =>
+                row.id !== issue.id &&
+                row.parentId === null &&
+                row.subIssueCounts.total === 0,
+            ),
+          );
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setAttachCandidates([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [issue?.id, issue?.parentId, issue?.projectId, issue?.subIssues.length]);
 
   const linkedIdsKey = issue?.repositories.map((repository) => repository.id).join(',') ?? '';
   useEffect(() => {
@@ -229,6 +284,90 @@ export default function IssueDetailPage() {
     }
   }
 
+  async function onCreateSubIssue(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (issue === null) return;
+    setSubBusy(true);
+    setSubError(null);
+    try {
+      await api<IssueDetailResponse>(
+        '/api/v1/issues',
+        jsonInit('POST', {
+          projectId: issue.projectId,
+          parentId: issue.id,
+          title: subTitle.trim(),
+          priority: subPriority,
+          labels: subLabelsText
+            .split(',')
+            .map((label) => label.trim())
+            .filter((label) => label !== ''),
+          repositoryIds: subRepositoryIds,
+        }),
+      );
+      setSubTitle('');
+      await refetch();
+    } catch (err) {
+      setSubError(errorMessage(err));
+    } finally {
+      setSubBusy(false);
+    }
+  }
+
+  async function onAttachExisting(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (issue === null || attachIssueId === '') return;
+    setAttachBusy(true);
+    setAttachError(null);
+    try {
+      await api<IssueDetailResponse>(
+        `/api/v1/issues/${attachIssueId}`,
+        jsonInit('PATCH', { parentId: issue.id }),
+      );
+      setAttachIssueId('');
+      await refetch();
+    } catch (err) {
+      setAttachError(errorMessage(err));
+    } finally {
+      setAttachBusy(false);
+    }
+  }
+
+  async function onDetach(subIssueId: number) {
+    if (detachBusyId !== null) return;
+    setDetachBusyId(subIssueId);
+    setDetachError(null);
+    try {
+      await api<IssueDetailResponse>(
+        `/api/v1/issues/${String(subIssueId)}`,
+        jsonInit('PATCH', { parentId: null }),
+      );
+      await refetch();
+    } catch (err) {
+      setDetachError(errorMessage(err));
+    } finally {
+      setDetachBusyId(null);
+    }
+  }
+
+  async function onDeleteIssue() {
+    if (issue === null) return;
+    const subCount = issue.subIssues.length;
+    const message =
+      subCount > 0
+        ? `Delete ${issue.key} and its ${subCount} sub-issue${subCount === 1 ? '' : 's'}? The sub-issues will be deleted too. This cannot be undone.`
+        : `Delete ${issue.key}? This cannot be undone.`;
+    if (!window.confirm(message)) return;
+    setDeleteBusy(true);
+    setDeleteError(null);
+    try {
+      await api(`/api/v1/issues/${String(issue.id)}`, { method: 'DELETE' });
+      await navigate('/issues');
+    } catch (err) {
+      setDeleteError(errorMessage(err));
+      setDeleteBusy(false);
+    }
+  }
+
   if (loading) {
     return (
       <main className="page">
@@ -278,6 +417,15 @@ export default function IssueDetailPage() {
         <div className="issue-card-meta">
           <StatusPill status={issue.status} />
           <PriorityPill priority={issue.priority} />
+          {issue.subIssueCounts.total > 0 && (
+            <span className="sub-progress">
+              {issue.subIssueCounts.done + issue.subIssueCounts.cancelled}/
+              {issue.subIssueCounts.total} done
+            </span>
+          )}
+          {issue.parentKey !== null && (
+            <span className="sub-progress">Sub-issue of {issue.parentKey}</span>
+          )}
         </div>
         {issue.labels.length > 0 && (
           <ul className="chip-row" aria-label="Labels">
@@ -378,6 +526,180 @@ export default function IssueDetailPage() {
               <Markdown>{question.answerMd ?? ''}</Markdown>
             </div>
           ))}
+        </section>
+      )}
+
+      {issue.parentId !== null && issue.parentKey !== null && (
+        <section className="detail-section" aria-labelledby="issue-parent-title">
+          <h2 id="issue-parent-title">Parent issue</h2>
+          <p className="state-message">
+            This is a sub-issue of{' '}
+            <Link to={`/issues/${encodeURIComponent(issue.parentKey)}`}>{issue.parentKey}</Link>.
+          </p>
+          {detachError !== null && (
+            <p className="inline-error" role="alert">
+              {detachError}
+            </p>
+          )}
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={detachBusyId !== null}
+            onClick={() => void onDetach(issue.id)}
+          >
+            {detachBusyId === issue.id ? 'Detaching…' : 'Detach from parent'}
+          </button>
+        </section>
+      )}
+
+      {issue.parentId === null && (
+        <section className="detail-section" aria-labelledby="issue-subs-title">
+          <h2 id="issue-subs-title">Sub-issues</h2>
+          {issue.subIssueCounts.total > 0 ? (
+            <p className="sub-progress-line" aria-label="Sub-issue progress">
+              {issue.subIssueCounts.done + issue.subIssueCounts.cancelled}/
+              {issue.subIssueCounts.total} done
+              {issue.subIssueCounts.cancelled > 0 &&
+                ` (${String(issue.subIssueCounts.cancelled)} cancelled)`}
+            </p>
+          ) : (
+            <p className="state-message">No sub-issues yet.</p>
+          )}
+          {detachError !== null && (
+            <p className="inline-error" role="alert">
+              {detachError}
+            </p>
+          )}
+          {issue.subIssues.length > 0 && (
+            <ul className="sub-issue-list">
+              {issue.subIssues.map((sub) => (
+                <li key={sub.id} className="sub-issue-row">
+                  <Link
+                    className="sub-issue-link"
+                    to={`/issues/${encodeURIComponent(sub.key)}`}
+                  >
+                    <span className="issue-key">{sub.key}</span>
+                    <span className="sub-issue-marker" aria-hidden="true">
+                      ↳
+                    </span>
+                    <span>{sub.title}</span>
+                  </Link>
+                  <StatusPill status={sub.status} />
+                  <button
+                    type="button"
+                    className="secondary-button sub-issue-detach"
+                    disabled={detachBusyId !== null}
+                    onClick={() => void onDetach(sub.id)}
+                  >
+                    {detachBusyId === sub.id ? 'Detaching…' : 'Detach'}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {subError !== null && (
+            <p className="inline-error" role="alert">
+              {subError}
+            </p>
+          )}
+          <form className="auth-form" onSubmit={onCreateSubIssue}>
+            <div className="field">
+              <label htmlFor="sub-issue-title">Add sub-issue</label>
+              <input
+                id="sub-issue-title"
+                type="text"
+                value={subTitle}
+                onChange={(event) => setSubTitle(event.target.value)}
+                placeholder="Sub-issue title"
+                required
+              />
+            </div>
+            <div className="field-row">
+              <div className="field">
+                <label htmlFor="sub-issue-priority">Priority</label>
+                <select
+                  id="sub-issue-priority"
+                  value={subPriority}
+                  onChange={(event) => setSubPriority(event.target.value as Priority)}
+                >
+                  {PRIORITIES.map((option) => (
+                    <option key={option} value={option}>
+                      {priorityLabel(option)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="sub-issue-labels">Labels</label>
+                <input
+                  id="sub-issue-labels"
+                  type="text"
+                  value={subLabelsText}
+                  placeholder="bug, backend"
+                  onChange={(event) => setSubLabelsText(event.target.value)}
+                />
+              </div>
+            </div>
+            {repositories.length > 0 && (
+              <div className="repo-check-list" aria-label="Sub-issue repositories">
+                {repositories.map((repository) => (
+                  <label
+                    key={repository.id}
+                    className="repo-check"
+                    htmlFor={`sub-repo-${String(repository.id)}`}
+                  >
+                    <input
+                      id={`sub-repo-${String(repository.id)}`}
+                      type="checkbox"
+                      checked={subRepositoryIds.includes(repository.id)}
+                      onChange={(event) =>
+                        setSubRepositoryIds((current) =>
+                          event.target.checked
+                            ? [...current, repository.id]
+                            : current.filter((id) => id !== repository.id),
+                        )
+                      }
+                    />
+                    <span>{repository.name}</span>
+                  </label>
+                ))}
+              </div>
+            )}
+            <button type="submit" className="primary-button" disabled={subBusy}>
+              {subBusy ? 'Adding…' : 'Add sub-issue'}
+            </button>
+          </form>
+
+          {attachError !== null && (
+            <p className="inline-error" role="alert">
+              {attachError}
+            </p>
+          )}
+          <form className="chip-row + auth-form" onSubmit={onAttachExisting}>
+            <div className="field">
+              <label htmlFor="attach-existing-sub">Attach existing issue</label>
+              <select
+                id="attach-existing-sub"
+                value={attachIssueId}
+                onChange={(event) => setAttachIssueId(event.target.value)}
+                required
+              >
+                <option value="">Select a top-level issue…</option>
+                {attachCandidates.map((candidate) => (
+                  <option key={candidate.id} value={candidate.id}>
+                    {candidate.key}: {candidate.title}
+                  </option>
+                ))}
+              </select>
+              <span className="field-hint">
+                Top-level issues in this project without sub-issues of their own.
+              </span>
+            </div>
+            <button type="submit" className="secondary-button" disabled={attachBusy}>
+              {attachBusy ? 'Attaching…' : 'Attach as sub-issue'}
+            </button>
+          </form>
         </section>
       )}
 
@@ -490,6 +812,28 @@ export default function IssueDetailPage() {
       <section className="detail-section" aria-labelledby="issue-edit-title">
         <h2 id="issue-edit-title">Details</h2>
         <IssueForm issue={issue} onSave={saveIssue} />
+      </section>
+
+      <section className="detail-section" aria-labelledby="issue-delete-title">
+        <h2 id="issue-delete-title">Delete</h2>
+        {deleteError !== null && (
+          <p className="inline-error" role="alert">
+            {deleteError}
+          </p>
+        )}
+        <p className="state-message">
+          {issue.subIssues.length > 0
+            ? `Deleting this issue also deletes its ${String(issue.subIssues.length)} sub-issue${issue.subIssues.length === 1 ? '' : 's'}. This cannot be undone.`
+            : 'Deleting this issue cannot be undone.'}
+        </p>
+        <button
+          type="button"
+          className="secondary-button delete-issue-button"
+          disabled={deleteBusy}
+          onClick={() => void onDeleteIssue()}
+        >
+          {deleteBusy ? 'Deleting…' : 'Delete issue'}
+        </button>
       </section>
 
       <section className="detail-section" aria-labelledby="issue-timeline-title">

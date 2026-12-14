@@ -219,6 +219,8 @@ export const createIssueRequestSchema = z.object({
   labels: z.array(z.string()).optional(),
   assigneeKind: assigneeKindSchema.optional(),
   repositoryIds: repositoryIdsSchema,
+  // TB-3 single-level sub-issues: omitted/null creates a top-level issue.
+  parentId: positiveIntSchema('Parent id').nullable().optional(),
 });
 
 export const updateIssueRequestSchema = z.object({
@@ -229,6 +231,9 @@ export const updateIssueRequestSchema = z.object({
   priority: prioritySchema.optional(),
   labels: z.array(z.string()).optional(),
   assigneeKind: assigneeKindSchema.optional(),
+  // TB-3: a number attaches the issue as a sub-issue of that parent;
+  // null detaches it back to top-level. Absent leaves parent unchanged.
+  parentId: positiveIntSchema('Parent id').nullable().optional(),
 });
 
 export const setIssueRepositoriesRequestSchema = z.object({
@@ -284,6 +289,15 @@ export const linkPullRequestByUrlRequestSchema = z.object({
   repositoryId: positiveIntSchema('Repository id').optional(),
 });
 
+// Sub-issue progress (TB-3): `done`/`cancelled` count direct sub-issues in
+// those states; `total` is the direct sub-issue count. Terminal progress is
+// `done + cancelled` because the parent rollup treats both as finished.
+export const subIssueCountsSchema = z.object({
+  total: z.number().int().nonnegative(),
+  done: z.number().int().nonnegative(),
+  cancelled: z.number().int().nonnegative(),
+});
+
 export const issueResponseSchema = z.object({
   id: z.number(),
   projectId: z.number(),
@@ -297,6 +311,9 @@ export const issueResponseSchema = z.object({
   assigneeKind: assigneeKindSchema,
   claimedAt: z.string().nullable(),
   heartbeatAt: z.string().nullable(),
+  parentId: z.number().nullable(),
+  parentKey: z.string().nullable(),
+  subIssueCounts: subIssueCountsSchema,
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -344,6 +361,8 @@ export const issueListItemResponseSchema = issueResponseSchema.extend({
 
 export const issueDetailResponseSchema = issueListItemResponseSchema.extend({
   timeline: z.array(timelineItemSchema),
+  // Direct sub-issues (TB-3), ordered by id; empty for a sub-issue itself.
+  subIssues: z.array(issueListItemResponseSchema),
 });
 
 export type IssueStatus = z.infer<typeof issueStatusSchema>;
@@ -368,6 +387,7 @@ export type IssueQuestionResponse = z.infer<typeof issueQuestionResponseSchema>;
 export type TimelineItem = z.infer<typeof timelineItemSchema>;
 export type IssueListItemResponse = z.infer<typeof issueListItemResponseSchema>;
 export type IssueDetailResponse = z.infer<typeof issueDetailResponseSchema>;
+export type SubIssueCounts = z.infer<typeof subIssueCountsSchema>;
 
 // MCP tool schemas (Task 3.2). Tool inputs are the snake_case agent-facing
 // layer from the plan's Service Contracts table; handlers in
@@ -410,7 +430,9 @@ export const mcpUpdateRepositoryInputSchema = z.object({
 });
 
 export const mcpCreateIssueInputSchema = z.object({
-  project_key: z.string().trim().min(1, 'Project key is required'),
+  // Optional only because `parent_key` supplies the project (the sub inherits
+  // it); the tool handler rejects a call carrying neither.
+  project_key: z.string().trim().min(1, 'Project key is required').optional(),
   title: z.string().trim().min(1, 'Title is required'),
   description_md: z.string().optional(),
   acceptance_criteria_md: z.string().nullable().optional(),
@@ -418,6 +440,8 @@ export const mcpCreateIssueInputSchema = z.object({
   labels: z.array(z.string()).optional(),
   assignee_kind: assigneeKindSchema.optional(),
   repository_ids: repositoryIdsSchema,
+  // TB-3: create as a sub-issue of this parent issue key (e.g. `IS-1`).
+  parent_key: z.string().trim().min(1, 'Parent key is required').optional(),
 });
 
 export const mcpListIssuesInputSchema = z.object({
@@ -441,6 +465,8 @@ export const mcpUpdateIssueInputSchema = z.object({
   priority: prioritySchema.optional(),
   labels: z.array(z.string()).optional(),
   assignee_kind: assigneeKindSchema.optional(),
+  // TB-3: a parent key attaches this issue as a sub-issue; null detaches it.
+  parent_key: z.string().trim().min(1, 'Parent key is required').nullable().optional(),
 });
 
 export const mcpAddCommentInputSchema = z.object({
@@ -479,6 +505,13 @@ export const mcpGetIssueContextInputSchema = z.object({
   issue_key: z.string().trim().min(1, 'Issue key is required'),
 });
 
+// Compact issue reference used for parent/sibling/sub-issue context (TB-3).
+export const issueContextSummarySchema = z.object({
+  key: z.string(),
+  title: z.string(),
+  status: issueStatusSchema,
+});
+
 export const issueContextResponseSchema = z.object({
   issue: z.object({
     key: z.string(),
@@ -488,6 +521,13 @@ export const issueContextResponseSchema = z.object({
     status: issueStatusSchema,
     priority: prioritySchema,
   }),
+  // TB-3: the parent when this issue is a sub-issue, else null.
+  parent: issueContextSummarySchema.nullable(),
+  // TB-3: other sub-issues of the same parent (empty for a top-level issue).
+  siblings: z.array(issueContextSummarySchema),
+  // TB-3: direct sub-issues when this issue is a parent (empty for a sub).
+  subIssues: z.array(issueContextSummarySchema),
+  subIssueCounts: subIssueCountsSchema,
   repositories: z.array(
     z.object({
       name: z.string(),
@@ -510,6 +550,7 @@ export const issueContextResponseSchema = z.object({
 });
 
 export type IssueContextResponse = z.infer<typeof issueContextResponseSchema>;
+export type IssueContextSummary = z.infer<typeof issueContextSummarySchema>;
 
 // GitHub picker schemas (Task 4.2). The list endpoint returns the client's
 // normalized installation repositories verbatim; the import endpoint takes

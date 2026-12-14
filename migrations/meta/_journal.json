@@ -29,6 +29,13 @@
       "when": 1797286397448,
       "tag": "0003_chief_callisto",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797290482570,
+      "tag": "0004_sturdy_redwing",
+      "breakpoints": true
     }
   ]
 }

@@ -64,7 +64,7 @@ Claude Code (`.mcp.json`):
 
 ## 3. Work on an issue from your client
 
-- **`work_on_issue` prompt:** invoke the `work_on_issue` prompt with an `issue_key` argument (for example `IS-1`). It loads the issue context and presents it as a ready-to-work message: the issue, its repositories (with folder hints), linked pull requests, recent comments, and the instruction block.
+- **`work_on_issue` prompt:** invoke the `work_on_issue` prompt with an `issue_key` argument (for example `IS-1`). It loads the issue context and presents it as a ready-to-work message: the issue, its repositories (with folder hints), linked pull requests, recent comments, and the instruction block — plus parent/sibling or sub-issue progress when the issue is part of a sub-issue tree.
 - **`get_issue_context` tool:** call the `get_issue_context` tool with `{ "issue_key": "IS-1" }` to fetch the same context programmatically and include it in your workflow.
 
 ## Tools
@@ -78,17 +78,17 @@ Claude Code (`.mcp.json`):
 | `list_repositories` | Tool | List registered repositories. |
 | `register_repository` | Tool | Register a repository. Repositories imported from GitHub also appear in the list. |
 | `update_repository` | Tool | Patch a repository by id. Only fields you send change. |
-| `create_issue` | Tool | Create an issue in the project named by `project_key` (the project's key prefix). |
+| `create_issue` | Tool | Create an issue in the project named by `project_key` (the project's key prefix), or as a sub-issue with `parent_key` (the sub inherits the parent's project; `project_key` is then optional). |
 | `list_issues` | Tool | List issues. Optional filters: project key, status, repository, assignee kind, search text. |
 | `get_issue` | Tool | Get one issue by key (for example `IS-1`), including repositories, pull requests, and the timeline. |
-| `update_issue` | Tool | Patch an issue by key. Only fields you send change. |
+| `update_issue` | Tool | Patch an issue by key. Only fields you send change. Send `parent_key` to attach the issue as a sub-issue of that parent, or `parent_key: null` to detach it. |
 | `add_comment` | Tool | Add a Markdown comment. Comments created through MCP are attributed to the agent. |
 | `claim_issue` | Tool | Atomically claim a `backlog`/`todo` issue: status becomes `in_progress` and the assignee becomes the agent. Claiming a fresh `in_progress`, `blocked`, or terminal issue fails; an `in_progress` claim whose heartbeat is stale (older than 15 minutes) can be reclaimed. |
 | `heartbeat_issue` | Tool | Extend the claim lease on an `in_progress` issue by recording a heartbeat. Call periodically during long work. |
 | `ask_question` | Tool | Ask the human a structured question: records an open question (`options`, `recommended_default_md`) and moves the issue to `blocked`. |
 | `complete_issue` | Tool | Post `summary` as an agent comment and link any `pull_request_urls`. Does not change status; a merged pull request applies `onPrMerged`. |
 | `link_pull_request` | Tool | Link a pull request URL to an issue. GitHub URLs resolve the repository by `owner/name` unless you pass `repository_id`. |
-| `get_issue_context` | Tool | Issue, repositories (with folder hints), pull requests, pending/last-answered structured question, recent comments, and the instruction block. |
+| `get_issue_context` | Tool | Issue, repositories (with folder hints), pull requests, pending/last-answered structured question, recent comments, and the instruction block. For a sub-issue it also includes `parent` and `siblings`; for a parent it includes `subIssues` and `subIssueCounts` progress. |
 | `work_on_issue` | Prompt | Same context as `get_issue_context`, rendered as one user message. Argument: `issue_key`. |
 
 `complete_issue` leaves status alone on purpose. Moving an issue to `review` or `done` when a pull request merges is the project's `onPrMerged` rule, applied by the webhook. See [GitHub integration](github-integration.md).
@@ -96,6 +96,8 @@ Claude Code (`.mcp.json`):
 An agent that cannot proceed without a human decision calls `ask_question` (question, options, recommended default, why it cannot proceed): the question is recorded as open, the issue moves to `blocked`, and the agent ends its run. Answer it from the issue page (or `POST /api/v1/issues/:id/questions/:questionId/answer`); answering returns the issue to `todo`. On resume the agent reads `pendingQuestion`/`lastAnsweredQuestion` from `get_issue_context`. Low-risk ambiguity should not block: proceed with a reasonable default and note the assumption in a comment.
 
 If you run the [agent runner](runner.md), you do not move the issue yourself: the runner polls `blocked` issues assigned to an agent and, only after a new user comment appears, resumes the issue with a fresh agent session seeded by `get_issue_context`. Without a new comment it never re-spawns.
+
+Sub-issues are single-level: creating or attaching a sub-issue under a sub-issue (or attaching a parent that already has sub-issues) fails with a clear error. When every sub-issue of a parent reaches `done` or `cancelled` — by REST, MCP, or a merged pull request — the parent moves to `done` automatically with a system activity entry. Manually completing a parent does not close its open sub-issues. Claiming and completing a sub-issue work exactly like a top-level issue.
 
 ## See also
 
