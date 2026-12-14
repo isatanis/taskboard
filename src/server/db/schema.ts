@@ -70,7 +70,10 @@ export const activityKindEnum = pgEnum('activity_kind', [
   'pr_linked',
   'pr_merged',
   'automation_applied',
+  'agent_completed',
 ]);
+
+export const inboxSourceKindEnum = pgEnum('inbox_source_kind', ['comment', 'activity']);
 
 const timestamps = {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -263,6 +266,11 @@ export const activities = pgTable('activities', {
     .notNull()
     .references(() => issues.id, { onDelete: 'cascade' }),
   kind: activityKindEnum('kind').notNull(),
+  // Who caused the activity (user/agent/github), so the personal inbox can
+  // derive "owner did not cause this" without polluting the payload shapes
+  // the timeline already exposes. Null only on rows written before this
+  // column existed.
+  actorKind: authorKindEnum('actor_kind'),
   payload: jsonb('payload').notNull().default(sql`'{}'::jsonb`),
   ...timestamps,
 });
@@ -283,3 +291,21 @@ export const automations = pgTable('automations', {
   actions: jsonb('actions').$type<AutomationAction[]>().notNull(),
   ...timestamps,
 });
+// Personal inbox read/snooze state, keyed by the source event it describes
+// (a comment or an activity row). Event content itself is never copied
+// here — inbox items are derived from comments/activities at read time.
+// There is deliberately no foreign key: one rowid namespace cannot
+// reference two tables, and orphaned state (source deleted via issue
+// cascade) is invisible because derivation starts from the source rows.
+export const inboxStates = pgTable(
+  'inbox_states',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    sourceKind: inboxSourceKindEnum('source_kind').notNull(),
+    sourceId: integer('source_id').notNull(),
+    readAt: timestamp('read_at', { withTimezone: true }),
+    snoozedUntil: timestamp('snoozed_until', { withTimezone: true }),
+    ...timestamps,
+  },
+  (table) => [unique('inbox_states_source_unique').on(table.sourceKind, table.sourceId)],
+);

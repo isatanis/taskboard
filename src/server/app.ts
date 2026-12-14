@@ -14,6 +14,7 @@ import { createAuthEntryRoutes, createSessionAuthRoutes } from './routes/auth.js
 import { createAutomationsRoutes } from './routes/automations.js';
 import { createGithubRoutes } from './routes/github.js';
 import { createInsightsRoutes } from './routes/insights.js';
+import { createInboxRoutes } from './routes/inbox.js';
 import { createIssuesRoutes } from './routes/issues.js';
 import { createProjectsRoutes } from './routes/projects.js';
 import { createRepositoriesRoutes } from './routes/repositories.js';
@@ -93,6 +94,7 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
   app.route('/api/v1/issues', createIssuesRoutes(githubClient));
   app.route('/api/v1/insights', createInsightsRoutes());
   app.route('/api/v1/automations', createAutomationsRoutes());
+  app.route('/api/v1/inbox', createInboxRoutes());
   app.route('/api/v1/github', createGithubRoutes(githubClient));
 
   // Authenticated by HMAC signature, not session/CSRF: mounted outside

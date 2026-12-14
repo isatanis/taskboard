@@ -17,6 +17,7 @@ import { maybeCompleteParent } from '../lib/subIssues.js';
 import {
   linkPullRequestByUrlRequestSchema,
   prStateSchema,
+  type AuthorKind,
   type IssueStatus,
   type OnPrMerged,
   type PrState,
@@ -25,6 +26,9 @@ import {
 export interface LinkPullRequestByUrlInput {
   url: string;
   repositoryId?: number;
+  // Service-only attribution for the `pr_linked` activity (MCP 'agent',
+  // REST 'user'); the GitHub webhook uses `linkPullRequest` with 'github'.
+  actorKind?: AuthorKind;
 }
 
 export interface LinkPullRequestInput {
@@ -35,6 +39,7 @@ export interface LinkPullRequestInput {
   state: PrState;
   branch?: string | null;
   authorLogin?: string | null;
+  actorKind?: AuthorKind;
 }
 
 export interface UpsertGithubPullRequestInput {
@@ -244,7 +249,8 @@ async function linkIssueToPr(
   executor: Executor,
   issueId: number,
   pr: PullRequestRow,
-  actor?: AgentTokenActor,
+  actor: AgentTokenActor | undefined,
+  actorKind: AuthorKind,
 ): Promise<void> {
   const [link] = await executor
     .insert(issuePullRequests)
@@ -255,6 +261,7 @@ async function linkIssueToPr(
     await executor.insert(activities).values({
       issueId,
       kind: 'pr_linked',
+      actorKind,
       payload: { pullRequestId: pr.id, url: pr.url, ...agentTokenAttribution(actor) },
     });
   }
@@ -299,6 +306,8 @@ export function createPullRequestsService(
     const parsed = linkPullRequestByUrlRequestSchema.safeParse(input);
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
     const { url, repositoryId } = parsed.data;
+    // Raw input, not `parsed.data`: the request schema strips `actorKind`.
+    const actorKind: AuthorKind = input.actorKind ?? (actor !== undefined ? 'agent' : 'user');
     try {
       new URL(url);
     } catch {
@@ -318,7 +327,7 @@ export function createPullRequestsService(
         branch: null,
         authorLogin: null,
       });
-      await linkIssueToPr(tx, issue.id, pr, actor);
+      await linkIssueToPr(tx, issue.id, pr, actor, actorKind);
       return { pr, githubFullName: resolved.githubFullName };
     });
 
@@ -332,6 +341,7 @@ export function createPullRequestsService(
     const parsed = linkPullRequestSchema.safeParse(prInput);
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
     const data = parsed.data;
+    const actorKind: AuthorKind = prInput.actorKind ?? 'user';
 
     return db.transaction(async (tx) => {
       const issue = await findIssueByKey(tx, issueKey);
@@ -345,7 +355,7 @@ export function createPullRequestsService(
         branch: data.branch ?? null,
         authorLogin: data.authorLogin ?? null,
       });
-      await linkIssueToPr(tx, issue.id, pr);
+      await linkIssueToPr(tx, issue.id, pr, undefined, actorKind);
       return pr;
     });
   }
@@ -457,6 +467,7 @@ export function createPullRequestsService(
         await tx.insert(activities).values({
           issueId: issue.id,
           kind: 'pr_merged',
+          actorKind: 'github',
           payload: { pullRequestId: pr.id, url: pr.url },
         });
         appliedIssueIds.push(issue.id);

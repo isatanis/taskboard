@@ -119,7 +119,7 @@ export function createIssuesRoutes(
     if (!db) return error(c, 500, 'Internal server error');
 
     try {
-      const issue = await createIssuesService(db).createIssue(parsed.data);
+      const issue = await createIssuesService(db).createIssue({ ...parsed.data, actorKind: 'user' });
       return c.json(issue, 201);
     } catch (err) {
       const response = apiErrorResponse(c, err);
@@ -152,7 +152,7 @@ export function createIssuesRoutes(
     if (!db) return error(c, 500, 'Internal server error');
 
     try {
-      const issue = await createIssuesService(db).updateIssue(id, parsed.data);
+      const issue = await createIssuesService(db).updateIssue(id, { ...parsed.data, actorKind: 'user' });
       return c.json(issue);
     } catch (err) {
       const response = apiErrorResponse(c, err);
@@ -248,6 +248,7 @@ export function createIssuesRoutes(
         {
           url: parsed.data.url,
           repositoryId: parsed.data.repositoryId,
+          actorKind: 'user',
         },
       );
       return c.json(pr, 201);

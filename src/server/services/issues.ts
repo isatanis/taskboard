@@ -48,6 +48,10 @@ export interface CreateIssueInput {
   assigneeKind?: AssigneeKind;
   repositoryIds?: number[];
   parentId?: number | null;
+  // Service-only (not part of `createIssueRequestSchema`): who is creating
+  // the issue. MCP passes 'agent'; the REST route passes 'user'. Recorded
+  // on the `created` activity so the inbox can derive agent-created issues.
+  actorKind?: AuthorKind;
 }
 
 export interface ListIssuesFilters {
@@ -68,11 +72,20 @@ export interface UpdateIssuePatch {
   assigneeKind?: AssigneeKind;
   // TB-3: number attaches as a sub-issue of that parent; null detaches.
   parentId?: number | null;
+  // Service-only (stripped by `updateIssueRequestSchema`): who is applying
+  // the patch, recorded on any `status_changed` activity. MCP passes
+  // 'agent'; REST defaults to 'user'.
+  actorKind?: AuthorKind;
 }
 
 export interface AddCommentInput {
   authorKind: AuthorKind;
   bodyMd: string;
+  // Service-only: marks the comment as an agent completion report (only
+  // `completeIssue` sets this). Recorded as an `agent_completed` activity
+  // pointing at the comment so the inbox can tell completions apart from
+  // plain agent comments when deriving items.
+  completion?: boolean;
 }
 
 export interface CompleteIssueInput {
@@ -227,8 +240,9 @@ async function insertActivity(
   issueId: number,
   kind: ActivityKind,
   payload: Record<string, unknown>,
+  actorKind: AuthorKind | null = null,
 ): Promise<void> {
-  await executor.insert(activities).values({ issueId, kind, payload });
+  await executor.insert(activities).values({ issueId, kind, actorKind, payload });
 }
 
 async function loadRelations(executor: Executor, row: IssueRow): Promise<IssueRelations> {
@@ -444,6 +458,9 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
     const data = parsed.data;
     const parentId = data.parentId ?? null;
+    // Read off the raw input: the request schema strips `actorKind`, and an
+    // omitted actor means the default REST/user path.
+    const actorKind: AuthorKind = input.actorKind ?? (actor !== undefined ? 'agent' : 'user');
 
     const row = await db.transaction(async (tx) => {
       // Parent validation runs before the counter moves so a rejected
@@ -488,12 +505,12 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         })
         .returning();
 
-      await insertActivity(tx, inserted.id, 'created', agentTokenAttribution(actor));
+      await insertActivity(tx, inserted.id, 'created', agentTokenAttribution(actor), actorKind);
       if (repositoryIds.length > 0) {
         await tx
           .insert(issueRepositories)
           .values(repositoryIds.map((repositoryId) => ({ issueId: inserted.id, repositoryId })));
-        await insertActivity(tx, inserted.id, 'repo_linked', { repositoryIds });
+        await insertActivity(tx, inserted.id, 'repo_linked', { repositoryIds }, actorKind);
       }
       return inserted;
     });
@@ -608,6 +625,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     const parsed = updateIssueRequestSchema.safeParse(patch);
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
     const data = parsed.data;
+    const actorKind: AuthorKind = patch.actorKind ?? (actor !== undefined ? 'agent' : 'user');
 
     let beforeStatus: IssueStatus | undefined;
     let beforeAssigneeKind: AssigneeKind | undefined;
@@ -651,11 +669,17 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       }
 
       if (data.status !== undefined && data.status !== existing.status) {
-        await insertActivity(tx, id, 'status_changed', {
-          from: existing.status,
-          to: data.status,
-          ...agentTokenAttribution(actor),
-        });
+        await insertActivity(
+          tx,
+          id,
+          'status_changed',
+          {
+            from: existing.status,
+            to: data.status,
+            ...agentTokenAttribution(actor),
+          },
+          actorKind,
+        );
       }
       // Rollup (TB-3): check both the old and new parent so a terminal
       // transition, an attach, and a detach that leaves only terminal subs
@@ -701,7 +725,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           .insert(issueRepositories)
           .values(ids.map((repositoryId) => ({ issueId, repositoryId })));
       }
-      await insertActivity(tx, issueId, 'repo_linked', { repositoryIds: ids });
+      await insertActivity(tx, issueId, 'repo_linked', { repositoryIds: ids }, 'user');
       return existing;
     });
 
@@ -732,6 +756,13 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           bodyMd: parsed.data.bodyMd,
         })
         .returning();
+      if (input.completion) {
+        // Same transaction as the comment, so a completion report can never
+        // land half-marked: the inbox derives agent-completion items from
+        // this activity and plain agent-comment items from comments that
+        // have no such activity.
+        await insertActivity(tx, issueId, 'agent_completed', { commentId: row.id }, 'agent');
+      }
       return row;
     });
 
@@ -803,12 +834,18 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           `Issue ${normalized} cannot be claimed from status ${existing.status}`,
         );
       }
-      await insertActivity(tx, existing.id, 'status_changed', {
-        from: existing.status,
-        to: 'in_progress',
-        ...(existing.status === 'in_progress' ? { reclaimed: true } : {}),
-        ...agentTokenAttribution(actor),
-      });
+      await insertActivity(
+        tx,
+        existing.id,
+        'status_changed',
+        {
+          from: existing.status,
+          to: 'in_progress',
+          ...(existing.status === 'in_progress' ? { reclaimed: true } : {}),
+          ...agentTokenAttribution(actor),
+        },
+        'agent',
+      );
       return updated;
     });
 
@@ -876,7 +913,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         ) => {
           linkPullRequestByUrl: (
             issueKey: string,
-            linkInput: { url: string; repositoryId?: number },
+            linkInput: { url: string; repositoryId?: number; actorKind?: AuthorKind },
             actor?: AgentTokenActor,
           ) => Promise<unknown>;
         };
@@ -885,13 +922,13 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         githubClient: deps?.githubClient,
       });
       for (const url of urls) {
-        await prService.linkPullRequestByUrl(normalized, { url }, actor);
+        await prService.linkPullRequestByUrl(normalized, { url, actorKind: 'agent' }, actor);
       }
     }
 
     await addComment(
       existing.id,
-      { authorKind: 'agent', bodyMd: parsed.data.summary },
+      { authorKind: 'agent', bodyMd: parsed.data.summary, completion: true },
       actor,
     );
 
