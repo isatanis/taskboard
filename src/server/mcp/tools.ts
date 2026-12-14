@@ -631,7 +631,7 @@ export function registerTools(server: McpServer, services: McpServices): void {
     'get_issue_context',
     {
       title: 'Get issue context',
-      description: 'Everything needed to work on an issue by key: issue, repositories (with folder hints), pull requests, recent comments, and the instruction block.',
+      description: 'Everything needed to work on an issue by key: issue, repositories (with folder hints), pull requests, pending/last-answered structured question, recent comments, and the instruction block.',
       inputSchema: mcpGetIssueContextInputSchema,
       outputSchema: issueContextResponseSchema,
     },

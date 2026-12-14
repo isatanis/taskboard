@@ -659,15 +659,20 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         throw new ApiError(404, `Issue ${existing.key} has no open question`);
       }
       if (existing.status === 'blocked') {
-        await tx
+        // Status predicate guards the transition: if a concurrent update
+        // already moved the issue out of blocked, don't revert it to todo
+        // or record a blocked -> todo change that never happened.
+        const [reopened] = await tx
           .update(issues)
           .set({ status: 'todo' })
-          .where(eq(issues.id, existing.id))
+          .where(and(eq(issues.id, existing.id), eq(issues.status, 'blocked')))
           .returning();
-        await insertActivity(tx, existing.id, 'status_changed', {
-          from: 'blocked',
-          to: 'todo',
-        });
+        if (reopened) {
+          await insertActivity(tx, existing.id, 'status_changed', {
+            from: 'blocked',
+            to: 'todo',
+          });
+        }
       }
       return answered;
     });

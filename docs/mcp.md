@@ -87,7 +87,7 @@ Claude Code (`.mcp.json`):
 | `ask_question` | Tool | Ask the human a structured question: records an open question (`options`, `recommended_default_md`) and moves the issue to `blocked`. |
 | `complete_issue` | Tool | Post `summary` as an agent comment and link any `pull_request_urls`. Does not change status; a merged pull request applies `onPrMerged`. |
 | `link_pull_request` | Tool | Link a pull request URL to an issue. GitHub URLs resolve the repository by `owner/name` unless you pass `repository_id`. |
-| `get_issue_context` | Tool | Issue, repositories (with folder hints), pull requests, recent comments, and the instruction block. |
+| `get_issue_context` | Tool | Issue, repositories (with folder hints), pull requests, pending/last-answered structured question, recent comments, and the instruction block. |
 | `work_on_issue` | Prompt | Same context as `get_issue_context`, rendered as one user message. Argument: `issue_key`. |
 
 `complete_issue` leaves status alone on purpose. Moving an issue to `review` or `done` when a pull request merges is the project's `onPrMerged` rule, applied by the webhook. See [GitHub integration](github-integration.md).

@@ -646,6 +646,12 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
     expect(ctxOpen.pendingQuestion?.id).toBe(question.id);
     expect(ctxOpen.lastAnsweredQuestion).toBeNull();
 
+    // Answering with a foreign question id changes nothing.
+    await expect(
+      service.answerQuestionById(created.id, 999999, { answerMd: 'bogus' }),
+    ).rejects.toMatchObject({ status: 404 });
+    expect((await service.getIssueContext('IS-1')).pendingQuestion?.id).toBe(question.id);
+
     // REST list (human session)
     const listRes = await app.request(`/api/v1/issues/${String(created.id)}/questions`, {
       headers: { cookie: session.cookie },
@@ -672,6 +678,11 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
       answeredByKind: 'user',
     });
     expect((await service.getIssueByKey('IS-1')).status).toBe('todo');
+    const actRows = await activityRows(created.id);
+    const payloads = actRows
+      .filter((a) => a.kind === 'status_changed')
+      .map((a) => a.payload);
+    expect(payloads).toContainEqual({ from: 'blocked', to: 'todo' });
 
     const ctxAnswered = await service.getIssueContext('IS-1');
     expect(ctxAnswered.pendingQuestion).toBeNull();
@@ -689,6 +700,19 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
       status: 409,
     });
     await expect(service.listQuestions(999999)).rejects.toMatchObject({ status: 404 });
+
+    // Concurrent asks: exactly one wins, the other gets 409.
+    await createIssueOk(session, { projectId: project.id, title: 'Concurrent asks' });
+    const settled = await Promise.allSettled([
+      service.askQuestion('IS-3', { questionMd: 'First?' }),
+      service.askQuestion('IS-3', { questionMd: 'Second?' }),
+    ]);
+    expect(settled.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    const rejected = settled.filter((r) => r.status === 'rejected');
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0].status === 'rejected' && rejected[0].reason).toMatchObject({
+      status: 409,
+    });
   });
 
   it('getIssueContext returns pinned shape: issue subset, repo/PR subsets, last-10 comments ascending, instruction', async () => {
