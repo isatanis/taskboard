@@ -441,6 +441,7 @@ export function registerTools(server: McpServer, services: McpServices): void {
           acceptanceCriteriaMd: args.acceptance_criteria_md,
           priority: args.priority,
           labels: args.labels,
+          assigneeKind: args.assignee_kind,
           repositoryIds: args.repository_ids,
         });
         return toolSuccess(toIssueDetailOutput(issue));
