@@ -148,6 +148,23 @@ describe('classifyWorkOverviewItem', () => {
     expect(waiting?.attentionKind).toBeNull();
   });
 
+  it('never classifies a submitted review order as awaiting owner acceptance (Fix D I6)', () => {
+    const order = facts().order!;
+    const result = classifyWorkOverviewItem(
+      facts({
+        order: { ...order, state: 'submitted', kind: 'review' },
+        issue: { ...facts().issue, status: 'review' },
+        delivery: {
+          id: 9,
+          checks: [{ criterionId: 'c1', result: 'pass' as const, evidence: 'ok' }],
+          artifacts: [{ role: 'verdict', kind: 'report' as const, value: '{}' }],
+        },
+        manualBlockedReasons: [],
+      }),
+    );
+    expect(result).toBeNull();
+  });
+
   it('classifies a live run as running and eligible queued work as ready', () => {
     const order = facts().order!;
     const running = classifyWorkOverviewItem(

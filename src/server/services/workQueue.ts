@@ -267,6 +267,13 @@ async function peekCandidates(
     // even a candidate for its own review order, however its profile
     // would otherwise match.
     sql`not exists (select 1 from "review_requests" "rr" where "rr"."review_order_id" = ${workOrders.id} and ("rr"."implementer_agent_id" = ${agent.id} or "rr"."implementer_token_id" = ${agent.tokenId}))`,
+    // Reviewable-source gate (Fix D I6b): a review order is a
+    // candidate only while its binding is still pending AND the
+    // source order is still submitted on an issue still in review.
+    // A queued review whose source was accepted/cancelled/superseded
+    // (or whose request was cancelled/decided) is stale history,
+    // never acquirable work.
+    sql`not exists (select 1 from "review_requests" "rr" inner join "work_orders" "so" on "so"."id" = "rr"."source_order_id" inner join "issues" "si" on "si"."id" = "rr"."source_issue_id" where "rr"."review_order_id" = ${workOrders.id} and ("rr"."state"::text <> 'pending' or "so"."state"::text <> 'submitted' or "si"."status"::text <> 'review'))`,
   ];
   if (resolvedProjectId !== undefined) conditions.push(eq(projects.id, resolvedProjectId));
   if (input.issueKey !== undefined) conditions.push(eq(issues.key, input.issueKey));
@@ -553,10 +560,36 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                     .select({
                       implementerAgentId: reviewRequests.implementerAgentId,
                       implementerTokenId: reviewRequests.implementerTokenId,
+                      state: reviewRequests.state,
+                      sourceOrderId: reviewRequests.sourceOrderId,
+                      sourceIssueId: reviewRequests.sourceIssueId,
                     })
                     .from(reviewRequests)
                     .where(eq(reviewRequests.reviewOrderId, namedOrder.id))
                     .limit(1);
+                  if (namedReview) {
+                    const [namedSourceOrder] = await tx
+                      .select({ state: workOrders.state })
+                      .from(workOrders)
+                      .where(eq(workOrders.id, namedReview.sourceOrderId))
+                      .limit(1);
+                    const [namedSourceIssue] = await tx
+                      .select({ status: issues.status })
+                      .from(issues)
+                      .where(eq(issues.id, namedReview.sourceIssueId))
+                      .limit(1);
+                    if (
+                      namedReview.state !== 'pending' ||
+                      namedSourceOrder?.state !== 'submitted' ||
+                      namedSourceIssue?.status !== 'review'
+                    ) {
+                      throw new ApiError(
+                        409,
+                        `Issue ${input.issueKey} is an independent review whose source is no longer awaiting review (source order ${namedSourceOrder?.state ?? 'missing'}, request ${namedReview.state}); the review is stale and is never acquired`,
+                        'NOT_ELIGIBLE',
+                      );
+                    }
+                  }
                   const namedAgentRow = await tx
                     .select({ tokenId: agents.tokenId })
                     .from(agents)
@@ -800,17 +833,41 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                 .select({
                   implementerAgentId: reviewRequests.implementerAgentId,
                   implementerTokenId: reviewRequests.implementerTokenId,
+                  state: reviewRequests.state,
+                  sourceOrderId: reviewRequests.sourceOrderId,
+                  sourceIssueId: reviewRequests.sourceIssueId,
                 })
                 .from(reviewRequests)
                 .where(eq(reviewRequests.reviewOrderId, order.id))
                 .limit(1);
+              // Reviewable-source gate rechecked under the project
+              // lock (Fix D I6b): the peek is only a hint, and a
+              // source that left submitted/review (accepted,
+              // cancelled or superseded) — or a request no longer
+              // pending — makes this review stale, never acquirable.
+              let sourceReviewable = false;
+              if (reviewBinding && reviewBinding.state === 'pending') {
+                const [sourceOrderRow] = await tx
+                  .select({ state: workOrders.state })
+                  .from(workOrders)
+                  .where(eq(workOrders.id, reviewBinding.sourceOrderId))
+                  .limit(1);
+                const [sourceIssueRow] = await tx
+                  .select({ status: issues.status })
+                  .from(issues)
+                  .where(eq(issues.id, reviewBinding.sourceIssueId))
+                  .limit(1);
+                sourceReviewable =
+                  sourceOrderRow?.state === 'submitted' && sourceIssueRow?.status === 'review';
+              }
               if (
                 !reviewBinding ||
+                !sourceReviewable ||
                 reviewBinding.implementerAgentId === agent.id ||
                 reviewBinding.implementerTokenId === agent.tokenId
               ) {
                 failCandidate(
-                  `Agent ${agent.id} is the implementer of the delivery under review in ${issue.key} (or the order has no independent review binding); self-review is forbidden — a different registered agent must review it`,
+                  `Agent ${agent.id} is the implementer of the delivery under review in ${issue.key} (or the order has no independent review binding, or its source is no longer awaiting review); self-review is forbidden and stale reviews are never acquired — a different registered agent must review a still-submitted source`,
                 );
               }
             }
@@ -1037,12 +1094,36 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                   .select({
                     implementerAgentId: reviewRequests.implementerAgentId,
                     implementerTokenId: reviewRequests.implementerTokenId,
+                    state: reviewRequests.state,
+                    sourceOrderId: reviewRequests.sourceOrderId,
+                    sourceIssueId: reviewRequests.sourceIssueId,
                   })
                   .from(reviewRequests)
                   .where(eq(reviewRequests.reviewOrderId, order.id))
                   .limit(1);
+                // Stale-review drift (Fix D I6b): a replayed lease
+                // whose source left submitted/review, or whose
+                // request is no longer pending, is stale — the
+                // prompt is never re-served for a dead review.
+                let replaySourceReviewable = false;
+                if (replayBinding && replayBinding.state === 'pending') {
+                  const [replaySourceOrder] = await tx
+                    .select({ state: workOrders.state })
+                    .from(workOrders)
+                    .where(eq(workOrders.id, replayBinding.sourceOrderId))
+                    .limit(1);
+                  const [replaySourceIssue] = await tx
+                    .select({ status: issues.status })
+                    .from(issues)
+                    .where(eq(issues.id, replayBinding.sourceIssueId))
+                    .limit(1);
+                  replaySourceReviewable =
+                    replaySourceOrder?.state === 'submitted' &&
+                    replaySourceIssue?.status === 'review';
+                }
                 replaySelfReview =
                   !replayBinding ||
+                  !replaySourceReviewable ||
                   replayBinding.implementerAgentId === lockedAgent.id ||
                   replayBinding.implementerTokenId === lockedAgent.tokenId;
               }

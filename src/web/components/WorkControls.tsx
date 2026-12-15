@@ -10,6 +10,7 @@ import type {
 } from '../../shared/contracts.js';
 import { api, ApiError } from '../api/client.js';
 import { dispatchInboxChanged } from '../lib/inboxEvents.js';
+import { registeredReviewProfiles, reviewRequestSelection } from '../lib/reviewRequest.js';
 import Markdown from './Markdown.js';
 
 function errorMessage(err: unknown): string {
@@ -301,6 +302,9 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
   // Registered exact profiles (7A), shown as the choices approval can name.
   const [agents, setAgents] = useState<WorkAgentResponse[]>([]);
 
+  // Explicit strict profile for an owner-requested review when the
+  // source scope carries no exact/inherit policy (Fix D I10).
+  const [reviewProfileId, setReviewProfileId] = useState('');
   const [approveForm, setApproveForm] = useState<SnapshotFormState | null>(null);
   const [reviseOpen, setReviseOpen] = useState(false);
   const [reviseForm, setReviseForm] = useState<SnapshotFormState | null>(null);
@@ -452,6 +456,18 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
 
   function requestIndependentReview() {
     if (view === null || view.delivery === null) return;
+    // Exact/inherit sources reuse their tuple server-side (send no
+    // policy); allowed/none sources need the owner's explicit strict
+    // profile choice, or the request is honestly unavailable (I10).
+    const selection = reviewRequestSelection({
+      sourceModelPolicy: view.currentOrder?.snapshot.modelPolicy,
+      profiles: registeredReviewProfiles(agents),
+      selectedProfileId: reviewProfileId,
+    });
+    if (selection.kind === 'unavailable') {
+      setActionError(selection.reason);
+      return;
+    }
     if (
       !window.confirm(
         `Request an independent review of delivery #${String(view.delivery.id)} for ${view.issue.key}? This creates a distinct review issue for a different agent; the verdict never accepts the delivery by itself.`,
@@ -463,6 +479,7 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
     void act(() =>
       api(`/api/v1/work/deliveries/${String(deliveryId)}/review-requests`, jsonInit('POST', {
         requestId: newRequestId(),
+        ...(selection.kind === 'explicit' ? { modelPolicy: selection.modelPolicy } : {}),
       })),
     );
   }
@@ -843,6 +860,16 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
 
   const order = view.currentOrder;
   const actions = new Set(view.availableActions);
+  const reviewProfiles = registeredReviewProfiles(agents);
+  const reviewSelection = reviewRequestSelection({
+    sourceModelPolicy: order?.snapshot.modelPolicy,
+    profiles: reviewProfiles,
+    selectedProfileId: reviewProfileId,
+  });
+  const effectiveReviewProfileId =
+    reviewProfiles.some((p) => p.profileId === reviewProfileId)
+      ? reviewProfileId
+      : (reviewProfiles[0]?.profileId ?? '');
   const approvalLabel =
     order === null
       ? view.project.executionMode === 'legacy'
@@ -1059,14 +1086,47 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
           )}
           <div className="work-actions">
             {actions.has('request_review') && view.delivery !== null && (
-              <button
-                type="button"
-                className="secondary-button"
-                disabled={busy}
-                onClick={requestIndependentReview}
-              >
-                Request independent review
-              </button>
+              <>
+                {reviewSelection.kind === 'server-derived' && (
+                  <p className="field-hint">
+                    This delivery&apos;s approved scope already carries a strict profile; the
+                    review reuses that exact profile (selected by the server — no choice needed).
+                  </p>
+                )}
+                {reviewSelection.kind === 'explicit' && (
+                  <div className="field">
+                    <label htmlFor="work-review-profile">Review model profile (strict)</label>
+                    <select
+                      id="work-review-profile"
+                      value={effectiveReviewProfileId}
+                      onChange={(e) => setReviewProfileId(e.target.value)}
+                    >
+                      {reviewProfiles.map((profile) => (
+                        <option key={profile.profileId} value={profile.profileId}>
+                          {profile.profileId} — {profile.provider}/{profile.model}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="field-hint">
+                      The source scope has no exact profile to reuse, so the review runs under
+                      this explicit strict profile; it is never lowered to an allowed list.
+                    </span>
+                  </div>
+                )}
+                {reviewSelection.kind === 'unavailable' && (
+                  <p className="inline-error" role="alert">
+                    {reviewSelection.reason}
+                  </p>
+                )}
+                <button
+                  type="button"
+                  className="secondary-button"
+                  disabled={busy || reviewSelection.kind === 'unavailable'}
+                  onClick={requestIndependentReview}
+                >
+                  Request independent review
+                </button>
+              </>
             )}
             {actions.has('cancel_review') && (
               <button

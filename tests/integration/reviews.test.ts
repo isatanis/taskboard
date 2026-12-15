@@ -24,6 +24,8 @@ import { createDeliveriesService } from '../../src/server/services/deliveries.js
 import { createIssuesService } from '../../src/server/services/issues.js';
 import { createReconcileDeliveryService } from '../../src/server/services/reconcileDelivery.js';
 import { createReviewsService } from '../../src/server/services/reviews.js';
+import { createRunsService } from '../../src/server/services/runs.js';
+import { createWorkOverviewService } from '../../src/server/services/workOverview.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
 import { createWorkQueueService } from '../../src/server/services/workQueue.js';
 import { ApiError } from '../../src/server/lib/errors.js';
@@ -1278,5 +1280,264 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
       409,
     );
     expect(reviseErr.message).toMatch(/verdict|review/i);
+  });
+
+  // Fix D I5: an explicit policy must never substitute a different
+  // profile for a source whose snapshot already carries a resolvable
+  // exact/inherit tuple — equal is accepted, different is 409.
+  it('I5: explicit policy differing from the source exact tuple is refused; the equal tuple is accepted', async () => {
+    const s = await setup({ requiresIndependentReview: false });
+    const submitted = await s.submitWork();
+    const reviews = createReviewsService(testDb);
+
+    const explicitB = {
+      mode: 'exact' as const,
+      profileId: 'profile-B',
+      provider: 'anthropic',
+      model: 'claude-x-2026-01-01',
+      reasoningEffort: 'high',
+      pricingSupported: true,
+    };
+    const err = await expectApiError(
+      reviews.requestReview(submitted.deliveryId, ownerKey, randomUUID(), {
+        modelPolicy: explicitB,
+      }),
+      409,
+    );
+    expect(err.message).toMatch(/never substituted|same exact|must equal|source/i);
+    expect(await testDb.select().from(reviewRequestsTable)).toHaveLength(0);
+
+    const created = await reviews.requestReview(submitted.deliveryId, ownerKey, randomUUID(), {
+      modelPolicy: EXACT_A,
+    });
+    expect(created.state).toBe('pending');
+    const reviewOrder = await orderRow(created.reviewOrderId!);
+    expect(reviewOrder.snapshot.modelPolicy).toMatchObject({
+      mode: 'exact',
+      profileId: 'profile-A',
+      provider: 'openai',
+      model: 'gpt-5.2-2026-01-01',
+    });
+  });
+
+  // Fix D I9: cancelling a review withdraws only OPEN questions and
+  // ends waiting_answer runs too; answered Q&A history is preserved.
+  it('I9: cancelReview preserves answered questions, withdraws open ones, and ends a waiting_answer run', async () => {
+    const s = await setup({ requiresIndependentReview: false });
+    await s.submitWork();
+    const reviews = createReviewsService(testDb);
+    const [firstDelivery] = await testDb
+      .select({ id: deliveriesTable.id })
+      .from(deliveriesTable)
+      .where(eq(deliveriesTable.orderId, s.order.id));
+    const created = await reviews.requestReview(firstDelivery!.id, ownerKey, randomUUID(), {});
+    const reviewIssue = await issueRow(created.reviewIssueId);
+    const runsSvc = createRunsService(testDb);
+    const issuesSvc = createIssuesService(testDb);
+
+    const acq1 = await s.queue.acquire(s.reviewer.owner, {
+      agentId: s.reviewer.agent.id,
+      issueKey: reviewIssue.key,
+      requestId: randomUUID(),
+    });
+    expect(acq1.work).not.toBeNull();
+    const q1 = await runsSvc.ask(
+      s.reviewer.owner,
+      { runId: acq1.work!.runId, requestId: randomUUID() },
+      { questionMd: 'Which revision?', handoffMd: 'Checking the head.' },
+    );
+    await issuesSvc.answerQuestionById(reviewIssue.id, q1.id, { answerMd: 'The submitted head.' });
+
+    const acq2 = await s.queue.acquire(s.reviewer.owner, {
+      agentId: s.reviewer.agent.id,
+      issueKey: reviewIssue.key,
+      requestId: randomUUID(),
+    });
+    expect(acq2.work).not.toBeNull();
+    expect(acq2.work!.runId).not.toBe(acq1.work!.runId);
+    const q2 = await runsSvc.ask(
+      s.reviewer.owner,
+      { runId: acq2.work!.runId, requestId: randomUUID() },
+      { questionMd: 'Second question?', handoffMd: 'Still checking.' },
+    );
+
+    await reviews.cancelReview(created.id, ownerKey, randomUUID());
+
+    const questions = await testDb
+      .select()
+      .from(issueQuestions)
+      .where(eq(issueQuestions.issueId, reviewIssue.id))
+      .orderBy(asc(issueQuestions.id));
+    expect(questions).toHaveLength(2);
+    expect(questions[0]).toMatchObject({ id: q1.id, status: 'answered' });
+    expect(questions[0]!.answerMd).toBe('The submitted head.');
+    expect(questions[1]).toMatchObject({ id: q2.id, status: 'withdrawn' });
+
+    const [run2] = await testDb
+      .select()
+      .from(agentRuns)
+      .where(eq(agentRuns.id, acq2.work!.runId));
+    expect(run2!.state).toBe('cancelled');
+  });
+
+  // Fix D I6 (pending): cancelling the source terminally dispositions
+  // a pending review — request cancelled, review order cancelled,
+  // review issue cancelled, review_invalidated fact recorded — and
+  // the queued review can no longer be acquired.
+  it('I6: cancelling the source cancels a pending review and blocks its acquisition', async () => {
+    const s = await setup({ requiresIndependentReview: false });
+    const submitted = await s.submitWork();
+    const reviews = createReviewsService(testDb);
+    const created = await reviews.requestReview(submitted.deliveryId, ownerKey, randomUUID(), {});
+    const reviewIssue = await issueRow(created.reviewIssueId);
+
+    await createWorkOrdersService(testDb).cancel(s.order.id, ownerKey, randomUUID());
+
+    const row = await reviewRow(created.id);
+    expect(row.state).toBe('cancelled');
+    expect((await orderRow(created.reviewOrderId!)).state).toBe('cancelled');
+    expect((await issueRow(created.reviewIssueId)).status).toBe('cancelled');
+    const invalidated = await testDb
+      .select()
+      .from(workEvents)
+      .where(
+        and(eq(workEvents.orderId, created.reviewOrderId!), eq(workEvents.kind, 'review_invalidated')),
+      );
+    expect(invalidated).toHaveLength(1);
+
+    await expectApiError(
+      s.queue.acquire(s.reviewer.owner, {
+        agentId: s.reviewer.agent.id,
+        issueKey: reviewIssue.key,
+        requestId: randomUUID(),
+      }),
+      409,
+    );
+    const poll = await s.queue.acquire(s.reviewer.owner, {
+      agentId: s.reviewer.agent.id,
+      requestId: randomUUID(),
+    });
+    expect(poll.work).toBeNull();
+  });
+
+  // Fix D I6 (b): acquisition refuses a review order whose source is
+  // no longer reviewable even when the review order itself is still
+  // queued (defense in depth, independent of disposal hooks).
+  it('I6: a queued review whose source left submitted/review is never acquirable', async () => {
+    const s = await setup({ requiresIndependentReview: false });
+    const submitted = await s.submitWork();
+    const reviews = createReviewsService(testDb);
+    const created = await reviews.requestReview(submitted.deliveryId, ownerKey, randomUUID(), {});
+    const reviewIssue = await issueRow(created.reviewIssueId);
+
+    // Simulate a source terminal transition that bypassed lifecycle
+    // hooks: source order cancelled + issue cancelled directly.
+    await testDb
+      .update(workOrdersTable)
+      .set({ state: 'cancelled', endedAt: new Date() })
+      .where(eq(workOrdersTable.id, s.order.id));
+    await testDb
+      .update(issuesTable)
+      .set({ status: 'cancelled' })
+      .where(eq(issuesTable.id, s.issue.id));
+
+    await expectApiError(
+      s.queue.acquire(s.reviewer.owner, {
+        agentId: s.reviewer.agent.id,
+        issueKey: reviewIssue.key,
+        requestId: randomUUID(),
+      }),
+      409,
+    );
+    const poll = await s.queue.acquire(s.reviewer.owner, {
+      agentId: s.reviewer.agent.id,
+      requestId: randomUUID(),
+    });
+    expect(poll.work).toBeNull();
+    const runs = await testDb
+      .select()
+      .from(agentRuns)
+      .where(eq(agentRuns.orderId, created.reviewOrderId!));
+    expect(runs).toHaveLength(0);
+  });
+
+  // Fix D I6 (decided): a passing verdict keeps its fact, is not an
+  // awaiting-owner overview item, and the review order ends
+  // (superseded) when the source is manually accepted.
+  it('I6: decided pass is excluded from owner-review overview and ends when the source is accepted', async () => {
+    const s = await setup({ requiresHumanReview: true, requiresIndependentReview: true });
+    const submitted = await s.submitWork();
+    await deliverMerge(s.repo, s.issue.key, HEAD_A);
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+    await submitVerdict({
+      reviewerOwner: s.reviewer.owner,
+      reviewerAgentId: s.reviewer.agent.id,
+      reviewKey: reviewIssue.key,
+      verdict: 'pass',
+    });
+    expect((await reviewRow(row!.id)).state).toBe('decided');
+
+    // Decided review delivery: not an awaiting-owner overview item.
+    const overview = await createWorkOverviewService(testDb).getOverview();
+    const allItems = Object.values(overview.sections).flatMap((page) => page.items);
+    expect(allItems.some((item) => item.issueId === row!.reviewIssueId)).toBe(false);
+
+    const accepted = await createReconcileDeliveryService(testDb).acceptDelivery({
+      orderId: s.order.id,
+      ownerKey,
+      requestId: randomUUID(),
+      expectedDeliveryId: submitted.deliveryId,
+    });
+    expect(accepted.orderState).toBe('accepted');
+
+    // Verdict fact retained and queryable; review order ended.
+    const decided = await reviewRow(row!.id);
+    expect(decided.state).toBe('decided');
+    expect(decided.verdict).toBe('pass');
+    expect(decided.reviewerAgentId).toBe(s.reviewer.agent.id);
+    expect((await orderRow(row!.reviewOrderId!)).state).toBe('superseded');
+    const overviewAfter = await createWorkOverviewService(testDb).getOverview();
+    const itemsAfter = Object.values(overviewAfter.sections).flatMap((page) => page.items);
+    expect(itemsAfter.some((item) => item.issueId === row!.reviewIssueId)).toBe(false);
+    const decidedEvents = await testDb
+      .select()
+      .from(workEvents)
+      .where(and(eq(workEvents.orderId, row!.reviewOrderId!), eq(workEvents.kind, 'review_decided')));
+    expect(decidedEvents).toHaveLength(1);
+  });
+
+  // Fix D I6 (decided + revise): revising the source supersedes it and
+  // ends the decided review order while retaining the verdict fact.
+  it('I6: revising the source ends a decided changes_requested review order, verdict retained', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    const submitted = await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+    await submitVerdict({
+      reviewerOwner: s.reviewer.owner,
+      reviewerAgentId: s.reviewer.agent.id,
+      reviewKey: reviewIssue.key,
+      verdict: 'changes_requested',
+      findings: [{ criterionId: 'c1', path: 'src/fix.ts', message: 'Broken' }],
+    });
+
+    await createWorkOrdersService(testDb).revise(
+      s.order.id,
+      ownerKey,
+      randomUUID(),
+      {
+        feedbackMd: 'Address the review finding.',
+        expectedScopeVersion: s.issue.scopeVersion,
+        expectedDeliveryId: submitted.deliveryId,
+        snapshot: { ...s.snapshot, objective: 'Ship the fix (revision 2)' },
+        kind: 'implement',
+      },
+    );
+
+    const decided = await reviewRow(row!.id);
+    expect(decided.state).toBe('decided');
+    expect(decided.verdict).toBe('changes_requested');
+    expect((await orderRow(row!.reviewOrderId!)).state).toBe('superseded');
   });
 });

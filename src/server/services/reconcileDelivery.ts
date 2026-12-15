@@ -25,7 +25,11 @@ import {
   createAutomationsService,
   type AutomationsService,
 } from './automations.js';
-import { lockWorkOrderContext, type LockedOrderContext } from './workOrders.js';
+import {
+  disposeReviewsForSourceOrderTx,
+  lockWorkOrderContext,
+  type LockedOrderContext,
+} from './workOrders.js';
 import {
   hasEligibleReviewer,
   INDEPENDENT_REVIEW_STALE,
@@ -533,6 +537,12 @@ export function createReconcileDeliveryService(
         fromState: 'submitted',
         toState: 'accepted',
       });
+      await disposeReviewsForSourceOrderTx(tx, {
+        sourceOrderId: ctx.order.id,
+        at,
+        actorKind: 'system',
+        reason: 'source_accepted',
+      });
       acceptedIssueId = ctx.issue.id;
       return {
         ...evaluation.outcome,
@@ -802,6 +812,12 @@ export function createReconcileDeliveryService(
           reason: 'manual',
           fromState: 'submitted',
           toState: 'accepted',
+        });
+        await disposeReviewsForSourceOrderTx(tx, {
+          sourceOrderId: ctx.order.id,
+          at,
+          actorKind: 'user',
+          reason: 'source_accepted',
         });
         acceptedIssueId = ctx.issue.id;
         return {

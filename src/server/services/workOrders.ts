@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, notInArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, notInArray, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import {
   activities,
@@ -10,6 +10,7 @@ import {
   issueQuestions,
   projects,
   repositories,
+  reviewRequests,
   workOrders,
 } from '../db/schema.js';
 import { countSubIssues } from '../lib/subIssues.js';
@@ -161,6 +162,189 @@ export async function lockWorkOrderContext(
   const [project] = await executor.select().from(projects).where(eq(projects.id, issuePeek.projectId)).limit(1);
   if (!project) throw new ApiError(404, `Project ${issuePeek.projectId} not found`);
   return { issue, order, project };
+}
+
+/**
+ * End any live run and retire any OPEN question for an order's issue
+ * (Fix D I9 — the one shared termination semantics, also used to end
+ * review orders on cancellation/disposal): a `waiting_answer` run is
+ * already terminal-shaped (it finished at the ask, `finishedAt` set)
+ * but not ended, so it is cancelled too, preserving that original
+ * finish instant via COALESCE instead of rewriting history. Answered
+ * questions are history and are never withdrawn here.
+ */
+export async function endLiveWorkTx(
+  tx: Executor,
+  order: Pick<WorkOrder, 'id' | 'issueId'>,
+  at: Date,
+  actorKind: 'user' | 'agent' | 'system' = 'user',
+  reason = 'ended_by_human',
+): Promise<void> {
+  const liveRuns = await tx
+    .select({ id: agentRuns.id, state: agentRuns.state })
+    .from(agentRuns)
+    .where(
+      and(
+        eq(agentRuns.orderId, order.id),
+        inArray(agentRuns.state, ['running', 'waiting_answer']),
+      ),
+    );
+  await tx
+    .update(agentRuns)
+    .set({
+      state: 'cancelled',
+      finishedAt: sql`coalesce(${agentRuns.finishedAt}, ${at})`,
+    })
+    .where(
+      and(
+        eq(agentRuns.orderId, order.id),
+        inArray(agentRuns.state, ['running', 'waiting_answer']),
+      ),
+    );
+  for (const run of liveRuns) {
+    await insertWorkEvent(tx, {
+      issueId: order.issueId,
+      orderId: order.id,
+      runId: run.id,
+      kind: 'run_cancelled',
+      at,
+      actorKind,
+      reason,
+      fromState: run.state,
+      toState: 'cancelled',
+    });
+  }
+  await tx
+    .update(issueQuestions)
+    .set({ status: 'withdrawn' })
+    .where(and(eq(issueQuestions.issueId, order.issueId), eq(issueQuestions.status, 'open')));
+}
+
+/**
+ * Terminally disposition every review bound to a source order whose
+ * lifecycle just ended (Fix D I6), inside the caller's transaction
+ * under the same project lock that performed the source transition.
+ * Housed here (not in reviews.ts) because every hook point is a
+ * work-order lifecycle transition and reviews.ts already depends on
+ * this module — the reverse import would cycle.
+ *
+ * - `pending` reviews are cancelled: live review work ends with the
+ *   shared open-only semantics, the review order is cancelled
+ *   (superseded if it somehow already submitted), the request row
+ *   becomes `cancelled`, a `review_invalidated` fact is recorded
+ *   against the review issue/order, and the review issue is cancelled.
+ * - `decided` reviews keep their verdict fact (`review_requests` row
+ *   and `review_decided` event untouched, queryable forever); only
+ *   the review order ends as historical (`superseded` when submitted,
+ *   otherwise `cancelled`) and the review issue completes (`done`).
+ *
+ * Idempotent: already-cancelled requests and already-ended decided
+ * orders are skipped, so a second call under the same transition is
+ * a no-op. Lock order after the caller's project→source issue→order
+ * chain: review issue → review order → request row — the same order
+ * the verdict-recording path takes via the run context.
+ */
+export async function disposeReviewsForSourceOrderTx(
+  tx: Executor,
+  args: {
+    sourceOrderId: number;
+    at: Date;
+    actorKind: 'user' | 'system';
+    reason: 'source_accepted' | 'source_cancelled' | 'source_superseded';
+  },
+): Promise<void> {
+  const rows = await tx
+    .select()
+    .from(reviewRequests)
+    .where(eq(reviewRequests.sourceOrderId, args.sourceOrderId))
+    .orderBy(asc(reviewRequests.id));
+  const actor = args.actorKind === 'user' ? { kind: 'user' as const } : { kind: null };
+  for (const peekRow of rows) {
+    if (peekRow.state !== 'pending' && peekRow.state !== 'decided') continue;
+    const reviewIssue = await lockIssueRow(tx, peekRow.reviewIssueId);
+    let reviewOrder: WorkOrder | null = null;
+    if (peekRow.reviewOrderId !== null) {
+      const [locked] = await tx
+        .select()
+        .from(workOrders)
+        .where(eq(workOrders.id, peekRow.reviewOrderId))
+        .for('update')
+        .limit(1);
+      reviewOrder = locked ?? null;
+    }
+    const [row] = await tx
+      .select()
+      .from(reviewRequests)
+      .where(eq(reviewRequests.id, peekRow.id))
+      .for('update')
+      .limit(1);
+    if (!row || (row.state !== 'pending' && row.state !== 'decided')) continue;
+    const orderEnded =
+      reviewOrder !== null && (ENDED_STATES as readonly string[]).includes(reviewOrder.state);
+    if (row.state === 'decided' && orderEnded) continue;
+
+    if (reviewOrder !== null && !orderEnded) {
+      await endLiveWorkTx(
+        tx,
+        { id: reviewOrder.id, issueId: reviewOrder.issueId },
+        args.at,
+        args.actorKind,
+        args.reason,
+      );
+      const endState = reviewOrder.state === 'submitted' ? 'superseded' : 'cancelled';
+      await tx
+        .update(workOrders)
+        .set({ state: endState, endedAt: args.at, retryAt: null, holdReason: null })
+        .where(eq(workOrders.id, reviewOrder.id));
+      await insertWorkEvent(tx, {
+        issueId: reviewOrder.issueId,
+        orderId: reviewOrder.id,
+        kind: endState === 'superseded' ? 'order_superseded' : 'order_cancelled',
+        at: args.at,
+        actorKind: args.actorKind,
+        reason: args.reason,
+        fromState: reviewOrder.state,
+        toState: endState,
+      });
+    }
+
+    const issueTerminal = reviewIssue.status === 'done' || reviewIssue.status === 'cancelled';
+    if (row.state === 'pending') {
+      await tx
+        .update(reviewRequests)
+        .set({ state: 'cancelled' })
+        .where(eq(reviewRequests.id, row.id));
+      await insertWorkEvent(tx, {
+        issueId: row.reviewIssueId,
+        orderId: row.reviewOrderId,
+        kind: 'review_invalidated',
+        at: args.at,
+        actorKind: args.actorKind,
+        reason: args.reason,
+        fromState: 'pending',
+        toState: 'cancelled',
+      });
+      if (!issueTerminal) {
+        await transitionIssue(tx, reviewIssue, {
+          actor,
+          cause: 'work_order',
+          toStatus: 'cancelled',
+          at: args.at,
+          statusPayloadExtra: { reviewRequestId: row.id, reviewInvalidated: true },
+        });
+      }
+    } else if (!issueTerminal) {
+      // Decided: the request row/verdict stay exactly as recorded;
+      // only the review issue completes as history.
+      await transitionIssue(tx, reviewIssue, {
+        actor,
+        cause: 'work_order',
+        toStatus: 'done',
+        at: args.at,
+        statusPayloadExtra: { reviewRequestId: row.id, reviewEnded: true },
+      });
+    }
+  }
 }
 
 /**
@@ -484,58 +668,13 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
 
   const lockOrderContext = lockWorkOrderContext;
 
-  /**
-   * End any live run and retire any open question for this order's issue.
-   * A `waiting_answer` run is already terminal-shaped (it finished at
-   * the ask, `finishedAt` set) but not ended: ending the work cancels
-   * it too (5C-f), preserving that original finish instant via
-   * COALESCE instead of rewriting history. Questions withdraw exactly
-   * as before.
-   */
   async function endLiveWork(
     tx: Executor,
     order: WorkOrder,
     at: Date,
     actorKind: 'user' | 'agent' | 'system' = 'user',
   ): Promise<void> {
-    const liveRuns = await tx
-      .select({ id: agentRuns.id, state: agentRuns.state })
-      .from(agentRuns)
-      .where(
-        and(
-          eq(agentRuns.orderId, order.id),
-          inArray(agentRuns.state, ['running', 'waiting_answer']),
-        ),
-      );
-    await tx
-      .update(agentRuns)
-      .set({
-        state: 'cancelled',
-        finishedAt: sql`coalesce(${agentRuns.finishedAt}, ${at})`,
-      })
-      .where(
-        and(
-          eq(agentRuns.orderId, order.id),
-          inArray(agentRuns.state, ['running', 'waiting_answer']),
-        ),
-      );
-    for (const run of liveRuns) {
-      await insertWorkEvent(tx, {
-        issueId: order.issueId,
-        orderId: order.id,
-        runId: run.id,
-        kind: 'run_cancelled',
-        at,
-        actorKind,
-        reason: 'ended_by_human',
-        fromState: run.state,
-        toState: 'cancelled',
-      });
-    }
-    await tx
-      .update(issueQuestions)
-      .set({ status: 'withdrawn' })
-      .where(and(eq(issueQuestions.issueId, order.issueId), eq(issueQuestions.status, 'open')));
+    await endLiveWorkTx(tx, order, at, actorKind);
   }
 
   /**
@@ -890,6 +1029,12 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           statusPayloadExtra: { workOrderId: orderId, managedCancel: true },
         });
         await recordFactIfNoop(tx, issue.id, issue.status, { workOrderId: orderId, managedCancel: true }, result.changed);
+        await disposeReviewsForSourceOrderTx(tx, {
+          sourceOrderId: orderId,
+          at,
+          actorKind: 'user',
+          reason: 'source_cancelled',
+        });
         await insertWorkEvent(tx, {
           issueId: issue.id,
           orderId,
@@ -997,6 +1142,12 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           statusPayloadExtra: { workOrderId: orderId, managedSupersede: true },
         });
         await recordFactIfNoop(tx, issue.id, issue.status, { workOrderId: orderId, managedSupersede: true }, result.changed);
+        await disposeReviewsForSourceOrderTx(tx, {
+          sourceOrderId: orderId,
+          at,
+          actorKind: 'user',
+          reason: 'source_superseded',
+        });
         await insertWorkEvent(tx, {
           issueId: issue.id,
           orderId,
@@ -1188,6 +1339,12 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           at,
           { supersedesOrderId: orderId },
         );
+        await disposeReviewsForSourceOrderTx(tx, {
+          sourceOrderId: orderId,
+          at,
+          actorKind: 'user',
+          reason: 'source_superseded',
+        });
         await insertWorkEvent(tx, {
           issueId: issue.id,
           orderId,
