@@ -26,7 +26,7 @@ import {
 import { ApiError } from '../lib/errors.js';
 import { buildInstructionBlock, buildManagedPreviewInstructions } from '../lib/instructions.js';
 import { insertIssueQuestionRow } from '../lib/questions.js';
-import { lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
+import { loadDirectLinkNeighborIds, lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { bumpContext } from './workContext.js';
 import {
   findLiveWorkOrderForIssue,
@@ -1043,6 +1043,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       let bumpIds: number[] = [];
       const familyQueryParents = new Set<number>();
       let childBumpIds: number[] = [];
+      let neighborBumpIds: number[] = [];
       if (managed) {
         // Priority is rendered in every managed prompt header and
         // stays editable under a live order (5C-a), so a real priority
@@ -1094,6 +1095,13 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
             .from(issues)
             .where(eq(issues.parentId, id));
           childBumpIds = childRows.map((row) => row.id);
+          // Link-neighbor adjacency for titles (gate I-2): direct
+          // link endpoints render this issue's title in their
+          // dependency facts. Status-driven neighbor bumps are
+          // owned by `transitionIssue`, so this set stays empty on
+          // combined title+status patches — exactly once either way,
+          // deduped below against the self/family/child sets.
+          neighborBumpIds = await loadDirectLinkNeighborIds(tx, id);
         }
       }
 
@@ -1131,6 +1139,12 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       for (const childId of [...new Set(childBumpIds)].sort((a, b) => a - b)) {
         if (bumpedOnce.has(childId)) continue;
         await bumpContext(tx, childId);
+        bumpedOnce.add(childId);
+      }
+      for (const neighborId of [...new Set(neighborBumpIds)].sort((a, b) => a - b)) {
+        if (bumpedOnce.has(neighborId)) continue;
+        await bumpContext(tx, neighborId);
+        bumpedOnce.add(neighborId);
       }
 
       // Status/assignment (and the lease stamps that ride with them) go
@@ -1891,6 +1905,17 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       // Deleting a sub-issue changes its surviving parent's sub-issue
       // list and every remaining sibling's sibling list (5B family
       // adjacency, review fix); bump before the cascade removes the row.
+      // Link-neighbor survivors (gate I-2): every link row naming an
+      // affected issue (including a deleted parent's sub-issues)
+      // cascades away, removing a rendered dependency fact from the
+      // surviving endpoint — bump each survivor exactly once in this
+      // transaction, deduped against the family set above.
+      const bumpedOnce = new Set<number>();
+      const bumpOnce = async (survivorId: number): Promise<void> => {
+        if (bumpedOnce.has(survivorId)) return;
+        bumpedOnce.add(survivorId);
+        await bumpContext(tx, survivorId);
+      };
       if (existing.parentId !== null) {
         const siblingRows = await tx
           .select({ id: issues.id })
@@ -1905,8 +1930,23 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           (a, b) => a - b,
         );
         for (const familyId of familyIds) {
-          await bumpContext(tx, familyId);
+          await bumpOnce(familyId);
         }
+      }
+      const affectedSet = new Set(affectedIds);
+      const neighborRows = await tx
+        .select({ sourceId: issueLinks.sourceId, targetId: issueLinks.targetId })
+        .from(issueLinks)
+        .where(
+          or(inArray(issueLinks.sourceId, affectedIds), inArray(issueLinks.targetId, affectedIds)),
+        );
+      const survivorIds = new Set<number>();
+      for (const row of neighborRows) {
+        if (!affectedSet.has(row.sourceId)) survivorIds.add(row.sourceId);
+        if (!affectedSet.has(row.targetId)) survivorIds.add(row.targetId);
+      }
+      for (const survivorId of [...survivorIds].sort((a, b) => a - b)) {
+        await bumpOnce(survivorId);
       }
       await tx.delete(issues).where(eq(issues.id, id));
     });

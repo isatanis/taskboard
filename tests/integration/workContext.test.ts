@@ -1187,4 +1187,241 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
       }
     }
   });
+  // Phase 5 gate fixes (I-1/I-2): PR rendered-field bumps and
+  // link-neighbor bumps, exact-+1 style.
+
+  it('(gate I-1) PR branch-only and url-only changes at the same state bump linked managed issues; title-only does not', async () => {
+    const repo = await seedRepo('repo');
+    const { project, issue } = await approvedIssue({ repoId: repo.id });
+    const { agent, owner } = await seedAgent([project.id], [repo.id]);
+    void agent;
+    const work = await acquireNext(owner, agent.id, issue.key);
+    const prs = createPullRequestsService(testDb);
+    const queue = createWorkQueueService(testDb, { now });
+
+    await prs.linkPullRequest(issue.key, {
+      repositoryId: repo.id,
+      number: 7,
+      title: 'Fix it',
+      url: 'https://github.com/owner/repo/pull/7',
+      state: 'open',
+      branch: `${issue.key}-fix`,
+      authorLogin: 'dev',
+    });
+    const v1 = (await issueRow(issue.id)).contextVersion;
+
+    // Branch-only change at the same state: rendered in the prompt.
+    await prs.upsertGithubPullRequest({
+      repositoryId: repo.id,
+      number: 7,
+      title: 'Fix it',
+      url: 'https://github.com/owner/repo/pull/7',
+      state: 'open',
+      branch: `${issue.key}-renamed`,
+      authorLogin: 'dev',
+    });
+    expect((await issueRow(issue.id)).contextVersion).toBe(v1 + 1);
+    const afterBranch = await queue.getWorkContext(owner, work.runId, v1);
+    if ('unchanged' in afterBranch) throw new Error('answered unchanged after PR branch change');
+    expect(afterBranch.prompt).toContain(`branch: ${issue.key}-renamed`);
+
+    // URL-only change at the same state: also rendered.
+    await prs.upsertGithubPullRequest({
+      repositoryId: repo.id,
+      number: 7,
+      title: 'Fix it',
+      url: 'https://github.com/owner/repo-renamed/pull/7',
+      state: 'open',
+      branch: `${issue.key}-renamed`,
+      authorLogin: 'dev',
+    });
+    expect((await issueRow(issue.id)).contextVersion).toBe(v1 + 2);
+    const afterUrl = await queue.getWorkContext(owner, work.runId, v1 + 1);
+    if ('unchanged' in afterUrl) throw new Error('answered unchanged after PR url change');
+    expect(afterUrl.prompt).toContain('https://github.com/owner/repo-renamed/pull/7');
+
+    // Title-only enrichment at the same state/url/branch: not rendered
+    // in the managed prompt, still no bump (5B boundary preserved).
+    await prs.upsertGithubPullRequest({
+      repositoryId: repo.id,
+      number: 7,
+      title: 'Fix it harder',
+      url: 'https://github.com/owner/repo-renamed/pull/7',
+      state: 'open',
+      branch: `${issue.key}-renamed`,
+      authorLogin: 'dev',
+    });
+    expect((await issueRow(issue.id)).contextVersion).toBe(v1 + 2);
+  });
+
+  it('(gate I-1) merged mention-only managed issue bumps exactly +1 with no pr_merged activity and no status change', async () => {
+    const repo = await seedRepo('repo');
+    const project = await seedProject('managed');
+    const issuesSvc = createIssuesService(testDb, { now });
+    const eligible = await issuesSvc.createIssue({ projectId: project.id, title: 'Eligible', repositoryIds: [repo.id] });
+    const mention = await issuesSvc.createIssue({ projectId: project.id, title: 'Mention only', repositoryIds: [repo.id] });
+    const legacyProject = await seedProject('legacy', 'LG');
+    const legacyMention = await issuesSvc.createIssue({ projectId: legacyProject.id, title: 'Legacy mention', repositoryIds: [repo.id] });
+    const prs = createPullRequestsService(testDb);
+
+    const pr = await prs.linkPullRequest(eligible.key, {
+      repositoryId: repo.id,
+      number: 9,
+      title: 'Merged fix',
+      url: 'https://github.com/owner/repo/pull/9',
+      state: 'merged',
+      branch: `${eligible.key}-fix`,
+      authorLogin: 'dev',
+    });
+    await prs.linkPullRequest(mention.key, {
+      repositoryId: repo.id,
+      number: 9,
+      title: 'Merged fix',
+      url: 'https://github.com/owner/repo/pull/9',
+      state: 'merged',
+      branch: `${eligible.key}-fix`,
+      authorLogin: 'dev',
+    });
+    await prs.linkPullRequest(legacyMention.key, {
+      repositoryId: repo.id,
+      number: 9,
+      title: 'Merged fix',
+      url: 'https://github.com/owner/repo/pull/9',
+      state: 'merged',
+      branch: `${eligible.key}-fix`,
+      authorLogin: 'dev',
+    });
+
+    const vEligible = (await issueRow(eligible.id)).contextVersion;
+    const vMention = (await issueRow(mention.id)).contextVersion;
+
+    await prs.applyPullRequestMerged(pr.id, [eligible.key]);
+
+    // Eligible: exactly +1 (single bump for the whole application),
+    // pr_merged recorded, managed status untouched by the webhook.
+    expect((await issueRow(eligible.id)).contextVersion).toBe(vEligible + 1);
+    const eligibleActs = await testDb.select().from(activities).where(eq(activities.issueId, eligible.id));
+    expect(eligibleActs.filter((a) => a.kind === 'pr_merged')).toHaveLength(1);
+    expect((await issueRow(eligible.id)).status).toBe('backlog');
+
+    // Mention-only managed: bumped +1 for the rendered state change,
+    // but NO pr_merged activity and NO status change (1E semantics).
+    const mentionRow = await issueRow(mention.id);
+    expect(mentionRow.contextVersion).toBe(vMention + 1);
+    expect(mentionRow.status).toBe('backlog');
+    const mentionActs = await testDb.select().from(activities).where(eq(activities.issueId, mention.id));
+    expect(mentionActs.filter((a) => a.kind === 'pr_merged')).toEqual([]);
+
+    // Legacy mention-only stays inert.
+    expect((await issueRow(legacyMention.id)).contextVersion).toBe(1);
+  });
+
+  it('(gate I-2) neighbor title edit bumps link endpoints exactly once (family ∩ neighbor deduped)', async () => {
+    const project = await seedProject('managed');
+    const issuesSvc = createIssuesService(testDb, { now });
+    const user = await seedUser(`approver-${randomUUID()}@example.com`);
+    const linksSvc = createIssueLinksService(testDb, { now });
+
+    // Isolated pair (no family adjacency): X's title renders in Y's
+    // dependency facts, so Y must advance when X is retitled.
+    const x = await issuesSvc.createIssue({ projectId: project.id, title: 'Issue X' });
+    const y = await issuesSvc.createIssue({ projectId: project.id, title: 'Issue Y' });
+    await linksSvc.createLink(x.id, `user:${user.id}`, randomUUID(), {
+      otherIssueId: y.id,
+      relation: 'related_to',
+    });
+    const vX0 = (await issueRow(x.id)).contextVersion;
+    const vY0 = (await issueRow(y.id)).contextVersion;
+    await issuesSvc.updateIssue(x.id, { title: 'Issue X renamed' });
+    expect((await issueRow(x.id)).contextVersion).toBe(vX0 + 1);
+    expect((await issueRow(y.id)).contextVersion).toBe(vY0 + 1);
+
+    // Sibling ∩ neighbor overlap: A-B are siblings AND related, so a
+    // title edit reaches B through both sets — still exactly +1.
+    // (No approval here: title edits under a live order are refused,
+    // and this pin is about version adjacency, not a live prompt.)
+    const parent = await issuesSvc.createIssue({ projectId: project.id, title: 'Parent P' });
+    const a = await issuesSvc.createIssue({ projectId: project.id, title: 'Child A', parentId: parent.id });
+    const b = await issuesSvc.createIssue({ projectId: project.id, title: 'Child B', parentId: parent.id });
+    await linksSvc.createLink(a.id, `user:${user.id}`, randomUUID(), {
+      otherIssueId: b.id,
+      relation: 'related_to',
+    });
+    const before = {
+      p: (await issueRow(parent.id)).contextVersion,
+      a: (await issueRow(a.id)).contextVersion,
+      b: (await issueRow(b.id)).contextVersion,
+    };
+    await issuesSvc.updateIssue(a.id, { title: 'Child A renamed' });
+    expect((await issueRow(a.id)).contextVersion).toBe(before.a + 1);
+    expect((await issueRow(b.id)).contextVersion).toBe(before.b + 1);
+    expect((await issueRow(parent.id)).contextVersion).toBe(before.p + 1);
+  });
+
+  it('(gate I-2) neighbor status edit bumps the other endpoint via the transition writer', async () => {
+    const project = await seedProject('managed');
+    const issuesSvc = createIssuesService(testDb, { now });
+    const x = await issuesSvc.createIssue({ projectId: project.id, title: 'Issue X' });
+    const y = await issuesSvc.createIssue({ projectId: project.id, title: 'Issue Y' });
+    const user = await seedUser(`approver-${randomUUID()}@example.com`);
+    await createWorkOrdersService(testDb, { now }).approve(
+      x.id,
+      (await issueRow(x.id)).scopeVersion,
+      researchSnapshot(),
+      `user:${user.id}`,
+      randomUUID(),
+    );
+    const { agent, owner } = await seedAgent([project.id]);
+    const workX = await acquireNext(owner, agent.id, x.key);
+    await createIssueLinksService(testDb, { now }).createLink(x.id, `user:${user.id}`, randomUUID(), {
+      otherIssueId: y.id,
+      relation: 'related_to',
+    });
+    const vX = (await issueRow(x.id)).contextVersion;
+    const vY = (await issueRow(y.id)).contextVersion;
+
+    await issuesSvc.updateIssue(y.id, { status: 'todo' });
+    expect((await issueRow(y.id)).contextVersion).toBe(vY + 1);
+    expect((await issueRow(x.id)).contextVersion).toBe(vX + 1);
+
+    // The live run on X can no longer answer unchanged, and the
+    // refresh shows Y's new status in its dependency facts.
+    const refreshed = await createWorkQueueService(testDb, { now }).getWorkContext(owner, workX.runId, vX);
+    if ('unchanged' in refreshed) throw new Error('neighbor answered unchanged after status edit');
+    expect(refreshed.dependencies).toContainEqual(
+      expect.objectContaining({ otherKey: y.key, otherStatus: 'todo' }),
+    );
+  });
+
+  it('(gate I-2) deleting an issue bumps surviving link endpoints atomically as links cascade away', async () => {
+    const project = await seedProject('managed');
+    const issuesSvc = createIssuesService(testDb, { now });
+    const user = await seedUser(`approver-${randomUUID()}@example.com`);
+    const linksSvc = createIssueLinksService(testDb, { now });
+
+    const a = await issuesSvc.createIssue({ projectId: project.id, title: 'To delete' });
+    const b = await issuesSvc.createIssue({ projectId: project.id, title: 'Survivor' });
+    await linksSvc.createLink(a.id, `user:${user.id}`, randomUUID(), {
+      otherIssueId: b.id,
+      relation: 'related_to',
+    });
+    const vB = (await issueRow(b.id)).contextVersion;
+    await issuesSvc.deleteIssue(a.id);
+    expect((await issueRow(b.id)).contextVersion).toBe(vB + 1);
+    expect((await issueRow(b.id)).title).toBe('Survivor');
+
+    // Parent delete cascades a sub's related_to row too: the outside
+    // survivor still bumps exactly once.
+    const parent = await issuesSvc.createIssue({ projectId: project.id, title: 'Parent to delete' });
+    const child = await issuesSvc.createIssue({ projectId: project.id, title: 'Child of deleted', parentId: parent.id });
+    const outside = await issuesSvc.createIssue({ projectId: project.id, title: 'Outside survivor' });
+    await linksSvc.createLink(child.id, `user:${user.id}`, randomUUID(), {
+      otherIssueId: outside.id,
+      relation: 'related_to',
+    });
+    const vOutside = (await issueRow(outside.id)).contextVersion;
+    await issuesSvc.deleteIssue(parent.id);
+    expect((await issueRow(outside.id)).contextVersion).toBe(vOutside + 1);
+  });
+
 });

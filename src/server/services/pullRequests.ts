@@ -510,6 +510,14 @@ export function createPullRequestsService(
       // working.
       if (existing.state === 'merged' && data.state !== 'merged') return existing;
       const stateChanged = existing.state !== data.state;
+      // Prompt-rendered PR fields (gate I-1): the managed prompt line
+      // is `PR [<state>] <url> branch: <branch>`, so any change to
+      // state, url, or branch is context-visible. Title and author
+      // are not rendered and never bump (5B boundary preserved).
+      const renderedChanged =
+        stateChanged ||
+        existing.url !== data.url ||
+        existing.branch !== (data.branch ?? null);
       const [updated] = await tx
         .update(pullRequests)
         .set({
@@ -521,14 +529,15 @@ export function createPullRequestsService(
         })
         .where(eq(pullRequests.id, existing.id))
         .returning();
-      // PR state is context-visible (5B): a state-only change advances
-      // every linked managed issue's contextVersion in this transaction
-      // (project locks ascending — the PR row lock already held here is
-      // the same first lock `applyPullRequestMerged` takes). Title-only
-      // enrichment at the same state does not move context, and a move
-      // to `merged` is bumped exactly once by the merge application
-      // below instead of twice.
-      if (stateChanged && data.state !== 'merged') {
+      // PR rendered fields are context-visible (5B, gate I-1): any
+      // rendered change advances every linked managed issue's
+      // contextVersion in this transaction (project locks ascending —
+      // the PR row lock already held here is the same first lock
+      // `applyPullRequestMerged` takes). A move to `merged` is NOT
+      // bumped here: the merge application below owns that single
+      // bump for eligible AND mention-only issues alike, so the pair
+      // stays exactly +1 per issue per webhook application.
+      if (renderedChanged && data.state !== 'merged') {
         const linked = await tx
           .select({ issueId: issuePullRequests.issueId, projectId: issues.projectId })
           .from(issuePullRequests)
@@ -603,6 +612,17 @@ export function createPullRequestsService(
         // work to review.
         const managed = projectRow !== undefined && projectRow.executionMode !== 'legacy';
         if (transitionKeySet !== null && !transitionKeySet.has(issue.key.toUpperCase())) {
+          // Mention-only link (gate I-1): the merged state is a
+          // rendered fact in this issue's managed context, so its
+          // version advances exactly once for this application —
+          // WITHOUT a `pr_merged` activity or any status change
+          // (1E activity semantics unchanged; the helper no-ops for
+          // legacy issues). Eligible issues bump through their own
+          // path below, never both: one linked row per issue here.
+          // Mention-only rows carry no `pr_merged` marker by design,
+          // so a redelivered application re-advances the version —
+          // a version-only effect with no activity/status consequence.
+          await bumpContext(tx, issue.id);
           continue;
         }
         // Idempotent per (issue, pullRequestId): a prior application (e.g.

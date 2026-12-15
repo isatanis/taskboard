@@ -5,6 +5,7 @@ import { setupTestDb, testDb, truncateAll, closeTestDb } from '../setup/testDb.j
 import { createApp } from '../../src/server/app.js';
 import {
   activities,
+  agentRuns,
   apiTokens,
   issueLinks,
   issueRepositories,
@@ -383,4 +384,62 @@ describe.skipIf(!url)('follow-ups (5C)', () => {
     expect(mismatch?.result?.isError).toBe(true);
     expect(mismatch?.result?._meta?.errorCode).toBe('REQUEST_MISMATCH');
   });
+  it('(gate M-1) follow-up capture refuses a planning-container source endpoint', async () => {
+    const project = await seedProject();
+    const issuesSvc = createIssuesService(testDb, { now });
+    const parent = await issuesSvc.createIssue({ projectId: project.id, title: 'Container source' });
+    await issuesSvc.createIssue({ projectId: project.id, title: 'Child', parentId: parent.id });
+    const { agent, owner, token } = await seedAgent(project.id, [], 1);
+
+    // Seed a running order+run directly: approval refuses containers,
+    // so only a hand-built row can present this shape — exactly the
+    // defense-in-depth case the container assert exists for.
+    const [order] = await testDb
+      .insert(workOrders)
+      .values({
+        issueId: parent.id,
+        state: 'running',
+        kind: 'research',
+        scopeVersion: (await issueRow(parent.id)).scopeVersion,
+        snapshot: {
+          objective: 'Investigate',
+          description: '',
+          criteria: [{ id: 'c1', text: 'Report written' }],
+          allowedRepositoryIds: [],
+          requiredCapabilities: [],
+          requiredArtifactRoles: [{ role: 'report', kind: 'report' }],
+          requiresHumanReview: true,
+          maxAttempts: 3,
+          initialBaseCommits: [],
+        },
+      })
+      .returning();
+    const [run] = await testDb
+      .insert(agentRuns)
+      .values({
+        orderId: order.id,
+        issueId: parent.id,
+        agentId: agent.id,
+        ownerTokenId: token.id,
+        attempt: 1,
+        state: 'running',
+        expiresAt: new Date(BASE_MS + 15 * 60_000),
+        agentDisplayName: 'Runner',
+      })
+      .returning();
+
+    const err = await createRunsService(testDb, { now })
+      .createFollowup(owner, { runId: run.id, requestId: randomUUID() }, {
+        title: 'From a container',
+        descriptionMd: 'Should be refused',
+      })
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(409);
+    expect((err as ApiError).message).toContain('planning container');
+    expect(
+      await testDb.select().from(issuesTable).where(eq(issuesTable.title, 'From a container')),
+    ).toEqual([]);
+  });
+
 });

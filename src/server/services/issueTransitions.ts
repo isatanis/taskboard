@@ -1,6 +1,6 @@
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, or, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
-import { activities, issues, issueQuestions, projects } from '../db/schema.js';
+import { activities, issues, issueLinks, issueQuestions, projects } from '../db/schema.js';
 import { agentTokenAttribution, type AgentTokenActor } from '../lib/attribution.js';
 import { ApiError } from '../lib/errors.js';
 import type { AssigneeKind, AuthorKind, IssueStatus } from '../../shared/contracts.js';
@@ -142,6 +142,32 @@ export async function bumpContext(
     .where(eq(issues.id, issueId))
     .returning({ contextVersion: issues.contextVersion });
   return updated?.contextVersion ?? row.contextVersion + 1;
+}
+
+
+/**
+ * Direct link-neighbor ids of an issue (gate I-2): endpoints of every
+ * `issue_links` row naming it, in either direction and of every kind
+ * (`blocks`, `related_to` incl. follow-up links, `duplicate_of`),
+ * sorted ascending and excluding the issue itself. Links are
+ * same-project by construction, so callers already holding the
+ * project lock bump these atomically with it.
+ */
+export async function loadDirectLinkNeighborIds(
+  executor: TransitionExecutor,
+  issueId: number,
+): Promise<number[]> {
+  const rows = await executor
+    .select({ sourceId: issueLinks.sourceId, targetId: issueLinks.targetId })
+    .from(issueLinks)
+    .where(or(eq(issueLinks.sourceId, issueId), eq(issueLinks.targetId, issueId)));
+  const ids = new Set<number>();
+  for (const row of rows) {
+    ids.add(row.sourceId);
+    ids.add(row.targetId);
+  }
+  ids.delete(issueId);
+  return [...ids].sort((a, b) => a - b);
 }
 
 /** Lock several project rows in ascending id order (deterministic order). */
@@ -325,6 +351,13 @@ export async function transitionIssue(
       .from(issues)
       .where(eq(issues.parentId, before.id));
     for (const child of childRows) familyIds.add(child.id);
+    // Link-neighbor adjacency (gate I-2): direct endpoints of every
+    // link kind render this issue's status in their dependency
+    // facts, so they advance in the same deduped set — a neighbor
+    // that is also parent/sibling/child still bumps exactly once.
+    for (const neighborId of await loadDirectLinkNeighborIds(executor, before.id)) {
+      familyIds.add(neighborId);
+    }
     familyIds.delete(before.id);
     for (const familyId of [...familyIds].sort((a, b) => a - b)) {
       await bumpContext(executor, familyId);

@@ -283,7 +283,7 @@ export async function holdDependentsAfterPredecessorReopen(
   }
 }
 
-async function assertNotContainer(
+export async function assertNotContainer(
   executor: Executor,
   issue: IssueRow,
 ): Promise<void> {

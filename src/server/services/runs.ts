@@ -13,6 +13,7 @@ import {
   type AutomationsService,
 } from './automations.js';
 import { insertIssueTx } from './issues.js';
+import { assertNotContainer } from './issueLinks.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import {
   askRunQuestionRequestSchema,
@@ -792,6 +793,12 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
           return { resultRef: `run_expired:${ctx.run.id}`, value: { expired: true as const } };
         }
 
+        // Defense in depth (gate M-1): link endpoints are never
+        // planning containers (5A) — a live run cannot normally sit
+        // on one (approval refuses parents), but the follow-up
+        // `related_to` edge asserts it under the same lock anyway.
+        await assertNotContainer(tx, ctx.issue);
+
         // Repositories default to the approved scope and can never
         // extend it: an explicit id outside the snapshot is refused
         // before any issue exists.
@@ -821,6 +828,7 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
           actor,
           'agent',
         );
+        await assertNotContainer(tx, followup);
         // `related_to` is stored with sorted ids (5A canonical form).
         const [sourceId, targetId] =
           ctx.issue.id < followup.id
