@@ -114,6 +114,7 @@ const EXPECTED_TOOLS = [
   'update_automation',
   'update_issue',
   'update_repository',
+  'wait_for_work',
 ];
 
 describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue prompt', () => {
@@ -125,7 +126,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
     await seedToken();
   });
 
-  it('tools/list returns exactly the 29 tool names', async () => {
+  it('tools/list returns exactly the 30 tool names', async () => {
     const { res, body } = await rpc('tools/list');
     expect(res.status).toBe(200);
     expect(body.error).toBeUndefined();

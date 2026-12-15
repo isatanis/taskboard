@@ -61,6 +61,8 @@ import {
   mcpReportProgressInputSchema,
   mcpSubmitWorkInputSchema,
   mcpStartWorkInputSchema,
+  mcpWaitForWorkInputSchema,
+  waitForWorkResponseSchema,
   mcpUpdateIssueInputSchema,
   mcpUpdateRepositoryInputSchema,
   progressRunResponseSchema,
@@ -466,6 +468,7 @@ export function registerTools(
   server: McpServer,
   services: McpServices,
   token: McpToken,
+  options?: { waitForWorkEnabled?: boolean },
 ): void {
   const actor: AgentTokenActor = { tokenId: token.id, tokenName: token.name };
   // Managed run ownership is derived from this request's bearer token
@@ -505,6 +508,11 @@ export function registerTools(
             'structured_questions',
             'conditional_release',
             'managed_v2',
+            // Wake hints (7D) are opt-in and default off: advertised
+            // only when this server enabled wait_for_work, so an
+            // upgraded runner falls back to polling against a server
+            // that never enabled it.
+            ...(options?.waitForWorkEnabled ? ['wait_for_work'] : []),
           ],
           // Read at call time: registration of every tool below has
           // completed by the time any handler runs.
@@ -873,6 +881,30 @@ export function registerTools(
           requestId: args.request_id,
         });
         return toolSuccess(acquisition);
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  registerTool(
+    'wait_for_work',
+    {
+      title: 'Wait for a queue change hint',
+      description:
+        'Bounded wake hint for idle consumers: waits up to `timeout_ms` (server-capped at 15 seconds) until the per-project queue revision differs from `after_revision` or a retry becomes due, then returns only `{ revision, changed }`. This grants nothing — no ownership, no work, no eligibility — re-enter `claim_next_issue`/`start_work`, which decide authoritatively. One pending wait per agent; omit `after_revision` on the first call. Requires the server-side opt-in (`wait_for_work` feature); otherwise refuses with UNSUPPORTED_PROTOCOL and polling remains the fallback.',
+      inputSchema: mcpWaitForWorkInputSchema,
+      outputSchema: waitForWorkResponseSchema,
+    },
+    async (args) => {
+      try {
+        const hint = await services.workQueue.waitForWork(runOwner, {
+          agentId: args.agent_id,
+          projectKey: args.project_key,
+          afterRevision: args.after_revision,
+          timeoutMs: args.timeout_ms,
+        });
+        return toolSuccess(hint);
       } catch (err) {
         return toolFailure(err);
       }

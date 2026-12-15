@@ -34,12 +34,17 @@ import {
 import { loadDuplicateCanonical, loadUnmetPredecessors } from './issueLinks.js';
 import {
   acquireWorkRequestSchema,
+  waitForWorkRequestSchema,
+  WAIT_FOR_WORK_MAX_TIMEOUT_MS,
   type ManagedErrorCode,
   type Acquisition,
   type AcquireWorkRequest,
+  type WaitForWorkRequest,
+  type WaitForWorkResponse,
   type Work,
   type WorkContextResult,
 } from '../../shared/contracts.js';
+import type { AutomationsService } from './automations.js';
 
 export type AgentRow = typeof agents.$inferSelect;
 type RunRow = typeof agentRuns.$inferSelect;
@@ -53,6 +58,24 @@ const MAX_ACQUIRE_ATTEMPTS = 5;
 
 export interface WorkQueueServiceDeps {
   now?: () => Date;
+  /**
+   * Opt-in wake hints (7D): when false/absent, `wait_for_work`
+   * refuses cleanly with UNSUPPORTED_PROTOCOL and clients keep
+   * polling. Default off — the feature is advertised only when on.
+   */
+  waitEnabled?: boolean;
+  /** Server-side revision poll cadence while a wait is pending. */
+  waitPollIntervalMs?: number;
+  /** Post-commit `run_started` automation hook (7D); absent = no firing. */
+  automations?: Pick<AutomationsService, 'runForEvent'>;
+}
+
+/** Clamp a requested wait to the 15s transport cap (0 stays immediate). */
+export function capWaitTimeoutMs(timeoutMs: number | undefined): number {
+  if (timeoutMs === undefined || !Number.isFinite(timeoutMs)) {
+    return WAIT_FOR_WORK_MAX_TIMEOUT_MS;
+  }
+  return Math.min(WAIT_FOR_WORK_MAX_TIMEOUT_MS, Math.max(0, Math.floor(timeoutMs)));
 }
 
 export interface WorkQueueService {
@@ -72,6 +95,15 @@ export interface WorkQueueService {
     runId: number,
     sinceVersion?: number,
   ): Promise<WorkContextResult>;
+  /**
+   * Bounded wake hint (7D): wait (holding no transaction) until the
+   * queue revision of any visible project differs from
+   * `afterRevision`, a retry becomes due, or the capped timeout
+   * elapses. Returns only `{ revision, changed }` — no ownership, no
+   * work, no eligibility: callers re-enter `acquire`, which decides
+   * authoritatively under locks.
+   */
+  waitForWork(owner: RunOwner, input: WaitForWorkRequest): Promise<WaitForWorkResponse>;
 }
 
 /** Minimal executor surface shared by the Db and a transaction handle. */
@@ -242,8 +274,21 @@ async function peekCandidates(
     }));
 }
 
+/**
+ * One pending wait per idle runner (7D), keyed by token owner + agent.
+ * Module-level on purpose: MCP builds a fresh service per request, so
+ * an instance map could never see a second concurrent wait. This is a
+ * per-process guard for the single self-hosted server process; the
+ * runner's own loop is sequential, so the guard only ever refuses a
+ * genuinely duplicated waiter, never a well-behaved consumer.
+ */
+const pendingWaits = new Map<string, number>();
+
 export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): WorkQueueService {
   const now = deps?.now ?? (() => new Date());
+  const waitEnabled = deps?.waitEnabled ?? false;
+  const waitPollIntervalMs = Math.max(10, deps?.waitPollIntervalMs ?? 250);
+  const automationsHook = deps?.automations;
 
   async function acquire(owner: RunOwner, rawInput: AcquireWorkRequest): Promise<Acquisition> {
     const normalized = normalizeTokenOwner(owner);
@@ -275,6 +320,12 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
     const actor = normalized.tokenName
       ? { kind: 'agent' as const, token: { tokenId: normalized.tokenId, tokenName: normalized.tokenName } }
       : { kind: 'agent' as const };
+
+    // Captured inside the winning transaction for the one post-commit
+    // `run_started` automation hook (7D); a replay never reaches the
+    // executor, so the hook fires exactly once per acquired run.
+    let startedRunId: number | undefined;
+    let startedIssueId: number | undefined;
 
     for (let attemptIndex = 0; attemptIndex < MAX_ACQUIRE_ATTEMPTS; attemptIndex += 1) {
       // Reap expired leases (small batches) so capacity and candidate
@@ -668,6 +719,8 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
               fromState: order.state,
               toState: 'running',
             });
+            startedRunId = runRow.id;
+            startedIssueId = issue.id;
             const transition = await transitionIssue(tx, issue, {
               actor,
               cause: 'work_order',
@@ -843,7 +896,28 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
             });
           },
         );
-        return outcome.value;
+        const acquisition = outcome.value;
+        // Post-commit `run_started` hook (7D): best effort only — the
+        // acquisition already committed, a failing rule is logged and
+        // never fails the claim, and a replay never refires.
+        if (
+          !outcome.replayed &&
+          automationsHook &&
+          acquisition.work !== null &&
+          startedRunId !== undefined &&
+          startedIssueId !== undefined
+        ) {
+          try {
+            await automationsHook.runForEvent({
+              type: 'run_started',
+              issueId: startedIssueId,
+              runId: startedRunId,
+            });
+          } catch (err) {
+            console.error('Automation evaluation failed', err);
+          }
+        }
+        return acquisition;
       } catch (err) {
         if (err instanceof CapacityFull || err instanceof EmptyPoll) {
           return { work: null, retryAfterMs: EMPTY_ACQUISITION_RETRY_AFTER_MS };
@@ -938,7 +1012,111 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
     });
   }
 
-  return { acquire, getWorkContext };
+  async function waitForWork(
+    owner: RunOwner,
+    rawInput: WaitForWorkRequest,
+  ): Promise<WaitForWorkResponse> {
+    if (!waitEnabled) {
+      throw new ApiError(
+        409,
+        'wait_for_work is not enabled on this server; fall back to polling claim_next_issue',
+        'UNSUPPORTED_PROTOCOL',
+      );
+    }
+    const normalized = normalizeTokenOwner(owner);
+    const parsed = waitForWorkRequestSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      throw new ApiError(400, firstIssueMessage(parsed.error), 'INVALID_RESULT');
+    }
+    const input = parsed.data;
+    // Same agent/token usability gate as acquisition: the token owner
+    // derives from the bearer credential, never from the payload, and
+    // only this agent's visible (allowlisted, non-legacy) projects are
+    // ever compared or returned.
+    const agent = await loadAgentUsable(db, input.agentId, normalized);
+    let visibleIds = agent.allowedProjectIds;
+    if (input.projectKey !== undefined) {
+      const [project] = await db
+        .select({ id: projects.id })
+        .from(projects)
+        .where(eq(projects.keyPrefix, input.projectKey.toUpperCase()))
+        .limit(1);
+      if (!project) {
+        throw new ApiError(404, `Project ${input.projectKey.toUpperCase()} not found`, 'NOT_ELIGIBLE');
+      }
+      visibleIds = visibleIds.includes(project.id) ? [project.id] : [];
+    }
+    const pendingKey = `${normalized.ownerKey}:${agent.id}`;
+    if (pendingWaits.has(pendingKey)) {
+      throw new ApiError(
+        409,
+        `Agent ${agent.id} already has a pending wait_for_work; one pending wait per idle runner — wait for it to return before waiting again`,
+        'NOT_ELIGIBLE',
+      );
+    }
+    pendingWaits.set(pendingKey, Date.now());
+    try {
+      const afterRevision = input.afterRevision ?? {};
+      const timeoutMs = capWaitTimeoutMs(input.timeoutMs);
+      // Wall clock on purpose: the deadline and the due-retry crossing
+      // compare against DB timestamps written by the real clock, and
+      // no transaction is held across the poll loop — each snapshot
+      // is its own short read, so writers never block on a waiter.
+      const waitStart = new Date();
+      const deadlineMs = waitStart.getTime() + timeoutMs;
+      for (;;) {
+        const at = new Date();
+        const revision: Record<string, number> = {};
+        if (visibleIds.length > 0) {
+          const rows = await db
+            .select({ id: projects.id, queueRevision: projects.queueRevision })
+            .from(projects)
+            .where(
+              and(
+                inArray(projects.id, visibleIds),
+                sql`${projects.executionMode}::text <> 'legacy'`,
+              ),
+            );
+          for (const row of rows) revision[String(row.id)] = row.queueRevision;
+        }
+        const changedByRevision = Object.entries(revision).some(([projectId, rev]) => {
+          const after = afterRevision[projectId];
+          // A missing key means "never seen": any bumped revision is a
+          // change; an untouched 0 is not.
+          return after === undefined ? rev > 0 : rev !== after;
+        });
+        if (changedByRevision) return { revision, changed: true };
+        // Due retries re-evaluate even without a revision bump: a
+        // retry_wait instant that crosses into due during this wait
+        // is a hint to re-enter acquisition at that moment.
+        let retryDue = false;
+        if (visibleIds.length > 0) {
+          const [dueRow] = await db
+            .select({ value: sql<number>`count(*)::int` })
+            .from(workOrders)
+            .innerJoin(issues, eq(workOrders.issueId, issues.id))
+            .where(
+              and(
+                inArray(issues.projectId, visibleIds),
+                sql`${workOrders.state}::text = 'retry_wait'`,
+                sql`${workOrders.retryAt} > ${waitStart}`,
+                sql`${workOrders.retryAt} <= ${at}`,
+              ),
+            )
+            .limit(1);
+          retryDue = (dueRow?.value ?? 0) > 0;
+        }
+        if (retryDue) return { revision, changed: true };
+        const remainingMs = deadlineMs - at.getTime();
+        if (remainingMs <= 0) return { revision, changed: false };
+        await new Promise((resolve) => setTimeout(resolve, Math.min(waitPollIntervalMs, remainingMs)));
+      }
+    } finally {
+      pendingWaits.delete(pendingKey);
+    }
+  }
+
+  return { acquire, getWorkContext, waitForWork };
 }
 
 // Re-exported for callers that only import the queue factory.

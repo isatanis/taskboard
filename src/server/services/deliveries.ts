@@ -695,6 +695,26 @@ export function createDeliveriesService(
       }
     }
 
+    // Post-commit `work_submitted` hook (7D): a typed automation
+    // trigger for the same committed delivery, fired once alongside
+    // the status hook above. It is not another notification — the
+    // inbox still derives exactly one item from `agent_completed` —
+    // and a rule failure never fails the recorded submission.
+    if (!outcome.replayed && submittedIssueId !== undefined) {
+      try {
+        await automations.runForEvent(
+          {
+            type: 'work_submitted',
+            issueId: submittedIssueId,
+            deliveryId: outcome.value.deliveryId,
+          },
+          createAutomationRunContext(),
+        );
+      } catch (err) {
+        console.error('Automation evaluation failed', err);
+      }
+    }
+
     // Post-commit reconciliation (4B): re-read the committed submission
     // and evaluate it against verified merge facts, so a PR merged
     // before submission converges without waiting for another webhook.

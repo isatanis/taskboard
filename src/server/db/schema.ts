@@ -211,6 +211,13 @@ export const projects = pgTable('projects', {
   // default). No request schema accepts this as a patchable field (2A);
   // activation stays withheld until 4C.
   executionMode: executionModeEnum('execution_mode').notNull().default('legacy'),
+  // Monotonic per-project queue revision (7D): bumped inside
+  // readiness-changing mutations (the transition writer, approval,
+  // human retry, execution-mode switch, scheduling-link changes) so an
+  // idle `wait_for_work` consumer can be woken by a hint. It is a hint
+  // only — acquisition rechecks every eligibility condition under
+  // locks and never treats a revision as ownership or eligibility.
+  queueRevision: integer('queue_revision').notNull().default(0),
   ...timestamps,
 });
 

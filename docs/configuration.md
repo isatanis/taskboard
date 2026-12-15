@@ -18,6 +18,7 @@ These are the only variables `parseEnv` reads. Other names in the environment ar
 | `GITHUB_APP_ID` | No | Unset | Server | GitHub App id. Empty or whitespace counts as unset. Both this and `GITHUB_APP_PRIVATE_KEY` must be set or the GitHub client stays unconfigured. |
 | `GITHUB_APP_PRIVATE_KEY` | No | Unset | Server | PEM private key. A real multi-line PEM works. A one-line value with newlines escaped as the two characters `\` and `n` also works; the client turns those into newlines. Empty counts as unset. |
 | `GITHUB_WEBHOOK_SECRET` | No | Unset | Server | HMAC secret for `POST /webhooks/github`. Empty counts as unset. When unset, every delivery is rejected with `401` before the body is parsed as JSON. |
+| `TASKBOARD_WAIT_FOR_WORK_ENABLED` | No | Unset (off) | Server | Opt-in wake hints (7D). Only the exact value `true` enables the bounded `wait_for_work` long poll and its `wait_for_work` capability advertisement; empty/unset keeps the default polling-only behavior. See [Managed agents (MCP)](mcp.md) and [Agent runner](runner.md). |
 
 `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` configure the Octokit app client (installation listing and pull-request lookups). `GITHUB_WEBHOOK_SECRET` is independent: it only verifies webhook signatures. Enabling the integration means setting all three. See [GitHub integration](github-integration.md).
 

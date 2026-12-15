@@ -12,6 +12,9 @@ export const envSchema = z.object({
   GITHUB_APP_ID: optionalEnvString,
   GITHUB_APP_PRIVATE_KEY: optionalEnvString,
   GITHUB_WEBHOOK_SECRET: optionalEnvString,
+  // Opt-in wake hints (7D): exactly 'true' enables wait_for_work;
+  // anything else (including unset/empty) keeps polling-only default.
+  TASKBOARD_WAIT_FOR_WORK_ENABLED: optionalEnvString,
 });
 
 export type Env = z.infer<typeof envSchema>;

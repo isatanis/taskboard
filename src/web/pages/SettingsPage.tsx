@@ -53,6 +53,9 @@ const AUTOMATION_TRIGGER_TYPES: Array<{ value: AutomationTrigger['type']; label:
   { value: 'pr_merged', label: 'Pull request merged' },
   { value: 'agent_comment', label: 'Agent comment added' },
   { value: 'agent_claimed', label: 'Issue claimed by an agent' },
+  { value: 'run_started', label: 'Managed run started' },
+  { value: 'work_submitted', label: 'Managed work submitted' },
+  { value: 'question_opened', label: 'Managed question opened' },
 ];
 
 function automationTriggerLabel(trigger: AutomationTrigger): string {
@@ -67,6 +70,12 @@ function automationTriggerLabel(trigger: AutomationTrigger): string {
       return 'Agent comment added';
     case 'agent_claimed':
       return 'Issue claimed by an agent';
+    case 'run_started':
+      return 'Managed run started';
+    case 'work_submitted':
+      return 'Managed work submitted';
+    case 'question_opened':
+      return 'Managed question opened';
   }
 }
 

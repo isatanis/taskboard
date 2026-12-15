@@ -1396,6 +1396,40 @@ export const mcpClaimNextIssueInputSchema = z.object({
   request_id: z.uuid(),
 });
 
+// Wake hints (Phase 7, 7D): `wait_for_work` is a bounded long-poll hint,
+// never work itself. It returns only the per-project queue-revision map
+// plus `changed`; a changed hint merely tells an idle consumer to
+// re-enter the authoritative acquisition path, which still decides
+// eligibility under locks. `after_revision` is the map the caller last
+// saw, keyed by project id (string keys on the wire) — a per-project
+// map, never a cross-project maximum that would hide a bump in a
+// quieter project. `timeout_ms` is clamped server-side to 15 seconds.
+export const WAIT_FOR_WORK_MAX_TIMEOUT_MS = 15_000;
+
+export const waitQueueRevisionSchema = z.record(
+  z.string(),
+  z.number().int().nonnegative(),
+);
+
+export const mcpWaitForWorkInputSchema = z.object({
+  agent_id: positiveIntSchema('Agent id'),
+  project_key: z.string().trim().min(1, 'Project key is required').optional(),
+  after_revision: waitQueueRevisionSchema.optional(),
+  timeout_ms: z.number().int().nonnegative().optional(),
+});
+
+export const waitForWorkResponseSchema = z.object({
+  revision: waitQueueRevisionSchema,
+  changed: z.boolean(),
+});
+
+export const waitForWorkRequestSchema = z.object({
+  agentId: positiveIntSchema('Agent id'),
+  projectKey: z.string().trim().min(1, 'Project key is required').optional(),
+  afterRevision: waitQueueRevisionSchema.optional(),
+  timeoutMs: z.number().int().nonnegative().optional(),
+});
+
 export const mcpGetWorkContextInputSchema = z.object({
   run_id: positiveIntSchema('Run id'),
   since_version: positiveIntSchema('Since version').optional(),
@@ -1497,6 +1531,9 @@ export type FollowupResponse = z.infer<typeof followupResponseSchema>;
 export type McpSubmitWorkInput = z.infer<typeof mcpSubmitWorkInputSchema>;
 export type McpStartWorkInput = z.infer<typeof mcpStartWorkInputSchema>;
 export type McpClaimNextIssueInput = z.infer<typeof mcpClaimNextIssueInputSchema>;
+export type McpWaitForWorkInput = z.infer<typeof mcpWaitForWorkInputSchema>;
+export type WaitForWorkRequest = z.infer<typeof waitForWorkRequestSchema>;
+export type WaitForWorkResponse = z.infer<typeof waitForWorkResponseSchema>;
 export type McpGetWorkContextInput = z.infer<typeof mcpGetWorkContextInputSchema>;
 export type McpHeartbeatRunInput = z.infer<typeof mcpHeartbeatRunInputSchema>;
 export type McpReportProgressInput = z.infer<typeof mcpReportProgressInputSchema>;
@@ -1701,6 +1738,15 @@ export const automationTriggerSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('pr_merged') }),
   z.object({ type: z.literal('agent_comment') }),
   z.object({ type: z.literal('agent_claimed') }),
+  // Typed managed-run facts (Phase 7, 7D). These are additive trigger
+  // names for real run lifecycle facts — they do not redefine the
+  // historic `agent_claimed`/`agent_comment` triggers, and the
+  // `work_submitted` automation trigger is not the inbox
+  // `agent_completed` notification. Rules keep the managed action
+  // restrictions (labels/priority/system notes only on managed work).
+  z.object({ type: z.literal('run_started') }),
+  z.object({ type: z.literal('work_submitted') }),
+  z.object({ type: z.literal('question_opened') }),
 ]);
 
 // Absent or null fields impose no condition; present fields must all match.

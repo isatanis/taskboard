@@ -226,6 +226,28 @@ function resumeRefsFromWork(
 
 const LEASE_LOST_CODES = new Set(['STALE_RUN', 'NOT_OWNER', 'SCOPE_CHANGED', 'NOT_ELIGIBLE']);
 
+/** Wake-hint server cap (7D): a single wait never exceeds 15 seconds. */
+export const WAIT_FOR_WORK_MAX_TIMEOUT_MS = 15_000;
+/** Headroom kept between the server-side wait and the client deadline. */
+const WAIT_TRANSPORT_BUFFER_MS = 5_000;
+
+/**
+ * Effective wait timeout for one idle iteration: the 15s server cap,
+ * the remaining fallback budget, and — when the transport imposes a
+ * per-request deadline — that deadline minus a safety buffer. Zero
+ * means the transport cannot fit a wait and the caller must poll.
+ */
+export function effectiveWaitTimeoutMs(remainingMs: number, requestTimeoutMs: number): number {
+  let cap = Math.min(
+    WAIT_FOR_WORK_MAX_TIMEOUT_MS,
+    Math.max(0, Math.floor(remainingMs)),
+  );
+  if (requestTimeoutMs > 0) {
+    cap = Math.min(cap, requestTimeoutMs - WAIT_TRANSPORT_BUFFER_MS);
+  }
+  return Math.max(0, Math.floor(cap));
+}
+
 /** `retryAfterMs` plus bounded jitter (< 1s), never below the server ask. */
 export function boundedRetryDelay(retryAfterMs: number, random: () => number): number {
   const base =
@@ -377,6 +399,13 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
   const inFlight = new Map<number, Promise<EntryResult>>();
   const seenRunIds = new Set<number>();
   let capabilityVerified = false;
+  // Wake hints (7D) are optional: only advertised when the server
+  // enabled wait_for_work AND this client implements it. The stored
+  // revision map is monotonic per project (out-of-order hint
+  // responses never rewind it); a hint itself grants nothing — the
+  // claim that follows decides authoritatively.
+  let waitFeatureAdvertised = false;
+  const waitRevision: Record<string, number> = {};
   let stopped = false;
   let polling = false;
   let cycling = false;
@@ -438,6 +467,14 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
     if (missingFromCaps.length > 0) {
       return `get_capabilities does not report required managed tool(s): ${missingFromCaps.join(', ')}`;
     }
+    // Optional wake hints (7D): usable only when the server advertises
+    // the feature AND lists the tool AND this client implements it.
+    // Absence is cleanly incompatible — the supervisor keeps polling.
+    waitFeatureAdvertised =
+      capabilities.features.includes('wait_for_work') &&
+      capabilities.tools.includes('wait_for_work') &&
+      advertised.includes('wait_for_work') &&
+      typeof client.waitForWork === 'function';
     capabilityVerified = true;
     return null;
   }
@@ -1287,6 +1324,87 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
     }
   }
 
+  function waitUsable(): boolean {
+    return waitFeatureAdvertised && typeof client.waitForWork === 'function';
+  }
+
+  /**
+   * Idle wake-hint phase (7D): long-poll `wait_for_work` until a hint
+   * reports a change, an in-flight run settles (preserving the
+   * refill-on-finish behavior), stop() fires, the fallback deadline
+   * passes, or the hint path refuses — in which case the caller
+   * sleeps the remaining fallback and polling continues unchanged.
+   * Sequential by construction: one pending wait per idle runner.
+   * A changed hint never spawns anything by itself; the caller
+   * re-enters the authoritative claim loop.
+   */
+  async function waitForHint(
+    fallbackDeadlineMs: number,
+  ): Promise<'changed' | 'settled' | 'fallback' | 'refused' | 'stopped'> {
+    type WaitRace =
+      | { kind: 'hint'; v: { revision: Record<string, number>; changed: boolean } }
+      | { kind: 'error'; err: unknown }
+      | { kind: 'stop' }
+      | { kind: 'settled' };
+    while (!stopped && waitUsable()) {
+      const remainingMs = fallbackDeadlineMs - now();
+      if (remainingMs <= 0) return 'fallback';
+      const timeoutMs = effectiveWaitTimeoutMs(remainingMs, requestTimeoutMs);
+      if (timeoutMs <= 0) return 'refused';
+      let raced: WaitRace;
+      try {
+        const waitPromise = withRequestTimeout('wait_for_work', () =>
+          client.waitForWork!({
+            agentId: agentId!,
+            ...(projectKey !== undefined ? { projectKey } : {}),
+            afterRevision: { ...waitRevision },
+            timeoutMs,
+          }),
+        );
+        const racers: Array<Promise<WaitRace>> = [
+          waitPromise.then(
+            (v): WaitRace => ({ kind: 'hint', v }),
+            (err): WaitRace => ({ kind: 'error', err }),
+          ),
+          stopPromise.then((): WaitRace => ({ kind: 'stop' })),
+        ];
+        if (inFlight.size > 0) {
+          racers.push(
+            Promise.race([...inFlight.values()]).then((): WaitRace => ({ kind: 'settled' })),
+          );
+        }
+        raced = await Promise.race(racers);
+      } catch (err) {
+        raced = { kind: 'error', err };
+      }
+      if (raced.kind === 'stop') return 'stopped';
+      if (raced.kind === 'settled') return 'settled';
+      if (raced.kind === 'error') {
+        if (managedErrorCodeOf(raced.err) === 'UNSUPPORTED_PROTOCOL') {
+          waitFeatureAdvertised = false;
+          logger.warn(
+            'wait_for_work refused as unsupported by this server; falling back to periodic polling',
+          );
+        } else {
+          logger.error(
+            `wait_for_work failed (${errorTag(raced.err)}); falling back to the periodic claim`,
+          );
+        }
+        return 'refused';
+      }
+      // Monotonic merge: an out-of-order response never rewinds the
+      // stored map, so the next wait compares against the newest seen.
+      for (const [key, value] of Object.entries(raced.v.revision)) {
+        if (Number.isInteger(value) && value >= 0) {
+          waitRevision[key] = Math.max(waitRevision[key] ?? -1, value);
+        }
+      }
+      if (raced.v.changed) return 'changed';
+      // Unchanged timeout: wait again within the same fallback budget.
+    }
+    return stopped ? 'stopped' : 'refused';
+  }
+
   async function waitOrStop(ms: number): Promise<void> {
     if (ms <= 0) return;
     await Promise.race([sleep(ms), stopPromise]);
@@ -1346,11 +1464,32 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           launch(claim.work);
         }
         if (stopped) break;
+        if (fillWaitMs !== null) {
+          // Idle phase after an empty claim (7D): the fallback deadline
+          // is the server's retry-after plus jitter from that claim.
+          // When wake hints are advertised and fit this transport,
+          // long-poll until a hint/finish/deadline; otherwise sleep
+          // the remainder exactly as before. Either way the next
+          // claim is authoritative — periodic fallback is retained.
+          const fallbackDeadlineMs = now() + fillWaitMs;
+          let hintOutcome: Awaited<ReturnType<typeof waitForHint>> | null = null;
+          if (waitUsable() && effectiveWaitTimeoutMs(fillWaitMs, requestTimeoutMs) > 0) {
+            hintOutcome = await waitForHint(fallbackDeadlineMs);
+          }
+          if (!stopped && (hintOutcome === null || hintOutcome === 'refused')) {
+            const remainingMs = fallbackDeadlineMs - now();
+            if (remainingMs > 0) {
+              const waits: Array<Promise<unknown>> = [waitOrStop(remainingMs)];
+              if (inFlight.size > 0) waits.push(Promise.race([...inFlight.values()]));
+              await Promise.race(waits);
+            }
+          }
+          continue;
+        }
         const waits: Array<Promise<unknown>> = [];
         if (inFlight.size > 0) {
           waits.push(Promise.race([...inFlight.values()]));
         }
-        if (fillWaitMs !== null) waits.push(waitOrStop(fillWaitMs));
         if (waits.length === 0) waits.push(waitOrStop(config.pollIntervalMs));
         await Promise.race(waits);
       }

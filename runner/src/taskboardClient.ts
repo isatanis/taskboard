@@ -325,6 +325,18 @@ export interface ManagedTaskboardClient {
     projectKey?: string;
     requestId: string;
   }): Promise<ManagedAcquisitionPayload>;
+  /**
+   * Wake hint (7D), optional: older servers and test fakes may not
+   * implement it, and the supervisor falls back to periodic polling
+   * whenever the capability is absent. Returns only the revision map
+   * plus `changed` — never work or ownership.
+   */
+  waitForWork?(input: {
+    agentId: number;
+    projectKey?: string;
+    afterRevision: Record<string, number>;
+    timeoutMs: number;
+  }): Promise<{ revision: Record<string, number>; changed: boolean }>;
   getWorkContext(runId: number): Promise<ManagedWorkPayload>;
   heartbeatRun(
     runId: number,
@@ -691,6 +703,36 @@ export class HttpMcpClient implements TaskboardClient, ManagedTaskboardClient {
     }
     if (structured.work === null) return { work: null, retryAfterMs };
     return { work: validWorkPayload(structured.work, 'claim_next_issue'), retryAfterMs };
+  }
+
+  async waitForWork(input: {
+    agentId: number;
+    projectKey?: string;
+    afterRevision: Record<string, number>;
+    timeoutMs: number;
+  }): Promise<{ revision: Record<string, number>; changed: boolean }> {
+    const structured = await this.callTool('wait_for_work', {
+      agent_id: input.agentId,
+      ...(input.projectKey !== undefined ? { project_key: input.projectKey } : {}),
+      after_revision: input.afterRevision,
+      timeout_ms: input.timeoutMs,
+    });
+    const bad = (detail: string): TaskboardToolError =>
+      new TaskboardToolError(`Malformed wait_for_work response: ${detail}`);
+    const revision = structured.revision;
+    if (typeof revision !== 'object' || revision === null || Array.isArray(revision)) {
+      throw bad('revision must be an object map');
+    }
+    for (const [key, value] of Object.entries(revision as Record<string, unknown>)) {
+      if (!/^[1-9][0-9]*$/.test(key) || typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+        throw bad('revision entries must be project-id keys with nonnegative integer values');
+      }
+    }
+    if (typeof structured.changed !== 'boolean') throw bad('changed must be a boolean');
+    return {
+      revision: revision as Record<string, number>,
+      changed: structured.changed,
+    };
   }
 
   async getWorkContext(runId: number): Promise<ManagedWorkPayload> {

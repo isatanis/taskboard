@@ -29,7 +29,7 @@ import {
   buildRunnerWorkInstructions,
 } from '../lib/instructions.js';
 import { loadLatestGuidance } from './projects.js';
-import { lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
+import { bumpQueueRevision, lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import { insertWorkEvent } from './workEvents.js';
 import {
@@ -596,6 +596,16 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
         actorKind: 'user',
         toState: 'queued',
       });
+      // Wake hint (7D): a fresh queued order is readiness-changing
+      // even when approval lands on an issue already todo+agent (the
+      // transition writer then writes no status change to bump from).
+      // Callers hold the project lock; the helper no-ops for legacy.
+      const [ownerRow] = await tx
+        .select({ projectId: issues.projectId })
+        .from(issues)
+        .where(eq(issues.id, issueId))
+        .limit(1);
+      if (ownerRow) await bumpQueueRevision(tx, ownerRow.projectId);
       return inserted;
     } catch (err) {
       const code = (err as { code?: unknown; cause?: { code?: unknown } })?.code
@@ -951,6 +961,9 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           fromState: order.state,
           toState: 'queued',
         });
+        // Wake hint (7D): held/retry_wait -> queued is readiness-
+        // changing even when the issue was already todo+agent.
+        await bumpQueueRevision(tx, issue.projectId);
         return { resultRef: `work_order:${orderId}`, value: updated };
       },
       loadOrderByRef,

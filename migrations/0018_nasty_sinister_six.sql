@@ -1,0 +1,1 @@
+ALTER TABLE "projects" ADD COLUMN "queue_revision" integer DEFAULT 0 NOT NULL;

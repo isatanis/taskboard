@@ -84,7 +84,7 @@ Client examples, the tool list, and the `work_on_issue` prompt: [MCP](docs/mcp.m
 
 ## Agent runner
 
-Taskboard's MCP transport is stateless — the server cannot wake an agent when an issue becomes ready. The runner (`runner/`, a standalone program outside `src/server`) fills that gap on your own machine: it polls for issues that are `todo` and assigned to an agent, claims one, and spawns your agent CLI (Claude Code, Cursor, …) in the repository folder with the issue context as the prompt.
+Taskboard's MCP transport is stateless — the server cannot push-wake an agent when an issue becomes ready (managed runners may optionally long-poll the bounded `wait_for_work` hint when the server enables it; see [Agent runner](docs/runner.md)). The runner (`runner/`, a standalone program outside `src/server`) fills that gap on your own machine: it polls for issues that are `todo` and assigned to an agent, claims one, and spawns your agent CLI (Claude Code, Cursor, …) in the repository folder with the issue context as the prompt.
 
 **Control plane / execution plane:** Taskboard is the control plane and the only source of truth — it owns claims, status, and comments, and it never executes agent code. The runner is the execution plane and owns only process lifecycle: poll → claim → spawn → wait → record the outcome. It talks to Taskboard solely through the token-authenticated MCP endpoint, and imports nothing from `src/server/`.
 

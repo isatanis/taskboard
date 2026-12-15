@@ -146,6 +146,33 @@ export async function bumpContext(
 
 
 /**
+ * Advance one project's monotonic queue revision (7D wake hints).
+ * Called inside readiness-changing mutations so an idle
+ * `wait_for_work` waiter re-checks authoritatively. The revision is
+ * a hint only — it never grants eligibility — and legacy projects
+ * never move (their wait maps are empty by construction, and legacy
+ * automation transitions run without the project lock, so legacy
+ * rows must not take a project-row write here). The increment is
+ * atomic (`queue_revision + 1` in SQL); callers that already hold
+ * the project lock simply update the row they hold.
+ */
+export async function bumpQueueRevision(
+  executor: TransitionExecutor,
+  projectId: number,
+): Promise<void> {
+  const [row] = await executor
+    .select({ executionMode: projects.executionMode })
+    .from(projects)
+    .where(eq(projects.id, projectId))
+    .limit(1);
+  if (!row || row.executionMode === 'legacy') return;
+  await executor
+    .update(projects)
+    .set({ queueRevision: sql`${projects.queueRevision} + 1` })
+    .where(eq(projects.id, projectId));
+}
+
+/**
  * Direct link-neighbor ids of an issue (gate I-2): endpoints of every
  * `issue_links` row naming it, in either direction and of every kind
  * (`blocks`, `related_to` incl. follow-up links, `duplicate_of`),
@@ -362,6 +389,18 @@ export async function transitionIssue(
     for (const familyId of [...familyIds].sort((a, b) => a - b)) {
       await bumpContext(executor, familyId);
     }
+  }
+
+  // Wake-hint revision (7D): a status/assignee change is the central
+  // readiness-changing mutation (approval, acquisition, submission,
+  // answer, acceptance, manual moves, terminal outcomes all pass
+  // through here), so the project's queue revision advances in the
+  // same transaction. No-op transitions returned earlier and never
+  // reach this; readiness changes that do not move the issue
+  // (approval onto an already-todo issue, human retry of due work,
+  // mode switches, scheduling links) bump explicitly at their sites.
+  if (statusChanged || assigneeChanged) {
+    await bumpQueueRevision(executor, before.projectId);
   }
 
   return {

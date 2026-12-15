@@ -11,7 +11,7 @@ import {
   type IssueLinkKind,
   type IssueLinkRelation,
 } from '../../shared/contracts.js';
-import { lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
+import { bumpQueueRevision, lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { bumpContext } from './workContext.js';
 import { insertWorkEvent } from './workEvents.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
@@ -617,6 +617,11 @@ export function createIssueLinksService(db: Db, deps?: IssueLinksServiceDeps): I
         for (const endpointId of [source.id, target.id].sort((a, b) => a - b)) {
           await bumpContext(tx, endpointId);
         }
+        // Wake hint (7D): a scheduling edge changes dependent
+        // readiness without any issue transition.
+        if (canonical.kind === 'blocks' || canonical.kind === 'duplicate_of') {
+          await bumpQueueRevision(tx, peek.projectId);
+        }
 
         return {
           resultRef: `issue_link:${inserted.id}`,
@@ -732,6 +737,11 @@ export function createIssueLinksService(db: Db, deps?: IssueLinksServiceDeps): I
         }
         for (const endpointId of [source.id, target.id].sort((a, b) => a - b)) {
           await bumpContext(tx, endpointId);
+        }
+        // Wake hint (7D): removing a scheduling edge can make the
+        // dependent ready again without any issue transition.
+        if (linkPeek.kind === 'blocks' || linkPeek.kind === 'duplicate_of') {
+          await bumpQueueRevision(tx, projectPeek.projectId);
         }
         return {
           resultRef: `issue_link:${linkId}`,

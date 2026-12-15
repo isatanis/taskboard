@@ -22,6 +22,7 @@ import { registerTools, registerWorkOnIssuePrompt, type McpServices } from './to
  * attribution in activity payloads; the hash/plaintext never reach here.
  */
 export function createMcpServer(deps: AppDeps, tokenRecord: McpToken): McpServer {
+  const automations = createAutomationsService(deps.db);
   const services: McpServices = {
     projects: createProjectsService(deps.db),
     repositories: createRepositoriesService(deps.db),
@@ -29,13 +30,18 @@ export function createMcpServer(deps: AppDeps, tokenRecord: McpToken): McpServer
     pullRequests: createPullRequestsService(deps.db, {
       githubClient: deps.githubClient,
     }),
-    automations: createAutomationsService(deps.db),
-    runs: createRunsService(deps.db),
-    workQueue: createWorkQueueService(deps.db),
-    deliveries: createDeliveriesService(deps.db),
+    automations,
+    runs: createRunsService(deps.db, { automations }),
+    workQueue: createWorkQueueService(deps.db, {
+      waitEnabled: deps.waitForWorkEnabled ?? false,
+      automations,
+    }),
+    deliveries: createDeliveriesService(deps.db, { automations }),
   };
   const server = new McpServer({ name: 'taskboard', version: '0.1.0' });
-  registerTools(server, services, tokenRecord);
+  registerTools(server, services, tokenRecord, {
+    waitForWorkEnabled: deps.waitForWorkEnabled ?? false,
+  });
   registerWorkOnIssuePrompt(server, services);
   return server;
 }

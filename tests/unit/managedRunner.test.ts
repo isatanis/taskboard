@@ -5,6 +5,8 @@ import { dirname, join } from 'node:path';
 import { parseRunnerConfig, RunnerConfigError, type RunnerConfig } from '../../runner/src/config.js';
 import {
   createManagedRunner,
+  effectiveWaitTimeoutMs,
+  WAIT_FOR_WORK_MAX_TIMEOUT_MS,
   type ManagedRunnerDeps,
   type ManagedTaskboardClient,
   type ManagedWorkItem,
@@ -127,6 +129,8 @@ class FakeManagedClient implements ManagedTaskboardClient {
   releaseImpl: (() => Promise<{ orderState: string }>) | null = null;
   submitImpl: ((call: { runId: number; requestId: string; submission: CamelSubmission }, n: number) => Promise<unknown>) | null = null;
   followupImpl: ((call: { runId: number; requestId: string; title: string; descriptionMd?: string; repositoryIds?: number[] }) => Promise<unknown>) | null = null;
+  waitImpl: ((input: { agentId: number; projectKey?: string; afterRevision: Record<string, number>; timeoutMs: number }) => Promise<{ revision: Record<string, number>; changed: boolean }>) | null = null;
+  readonly waits: Array<{ agentId: number; projectKey?: string; afterRevision: Record<string, number>; timeoutMs: number }> = [];
 
   readonly claims: Array<{ agentId: number; projectKey?: string; requestId: string }> = [];
   readonly heartbeats: Array<{ runId: number; requestId: string }> = [];
@@ -159,6 +163,12 @@ class FakeManagedClient implements ManagedTaskboardClient {
     if (next instanceof Error) throw next;
     this.works.set(next.runId, next);
     return { work: next, retryAfterMs: 0 };
+  }
+  async waitForWork(input: { agentId: number; projectKey?: string; afterRevision: Record<string, number>; timeoutMs: number }) {
+    this.waits.push({ ...input, afterRevision: { ...input.afterRevision } });
+    if (this.waitImpl) return this.waitImpl(input);
+    await this.#clock.sleep(input.timeoutMs);
+    return { revision: { ...input.afterRevision }, changed: false };
   }
   async getWorkContext(runId: number): Promise<ManagedWorkItem> {
     if (this.getWorkContextImpl) return this.getWorkContextImpl(runId);
@@ -1417,5 +1427,290 @@ describe('managed runner follow-ups and resume refs (5C)', () => {
     });
     const ctx = await client.getWorkContext(42);
     expect(ctx.knownGoodCommits).toEqual(knownGood);
+  });
+});
+
+describe('wake hints (7D): wait_for_work idle loop', () => {
+  function enableWait(h: Harness): void {
+    h.client.advertisedTools.push('wait_for_work');
+    h.client.capabilities.features.push('wait_for_work');
+    h.client.capabilities.tools.push('wait_for_work');
+  }
+
+  it('effective wait timeout is capped at 15s and fits inside the request deadline', () => {
+    expect(WAIT_FOR_WORK_MAX_TIMEOUT_MS).toBe(15_000);
+    expect(effectiveWaitTimeoutMs(60_000, 30_000)).toBe(15_000);
+    expect(effectiveWaitTimeoutMs(10_000, 30_000)).toBe(10_000);
+    expect(effectiveWaitTimeoutMs(60_000, 10_000)).toBe(5_000);
+    expect(effectiveWaitTimeoutMs(60_000, 4_000)).toBe(0);
+    expect(effectiveWaitTimeoutMs(60_000, 0)).toBe(15_000);
+    expect(effectiveWaitTimeoutMs(0, 30_000)).toBe(0);
+  });
+
+  it('a changed hint wakes the idle runner into the authoritative claim path without ownership', async () => {
+    const h = harness();
+    enableWait(h);
+    let claimCalls = 0;
+    h.client.claimImpl = async () => {
+      claimCalls++;
+      if (claimCalls === 1) return { work: null, retryAfterMs: 30_000 };
+      const w = work(42, h.clock);
+      h.client.works.set(w.runId, w);
+      return { work: w, retryAfterMs: 0 };
+    };
+    let flipWait: ((v: { revision: Record<string, number>; changed: boolean }) => void) | undefined;
+    h.client.waitImpl = () => new Promise((res) => { flipWait = res; });
+    h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId ?? 0));
+    const runPromise = h.runner.run();
+    await flush(10);
+    await untilSpawnPending(h.spawner, 42).catch(() => undefined);
+    expect(h.client.claims).toHaveLength(1);
+    expect(h.client.waits).toHaveLength(1);
+    expect(h.client.waits[0]).toMatchObject({ agentId: 9, afterRevision: {}, timeoutMs: 15_000 });
+    expect(flipWait).toBeTypeOf('function');
+    flipWait!({ revision: { '3': 1 }, changed: true });
+    await flush(10);
+    for (let i = 0; i < 200 && !h.spawner.pendingFor(42); i++) await new Promise((r) => setTimeout(r, 0));
+    expect(h.spawner.pendingFor(42)).toBe(true);
+    expect(h.clock.nowMs).toBe(BASE);
+    expect(h.client.claims).toHaveLength(2);
+    h.runner.stop();
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    await runPromise;
+  });
+
+  it('duplicate hints never spawn a second process for the same run', async () => {
+    const h = harness({ config: { maxConcurrent: 2 } });
+    enableWait(h);
+    h.client.claimImpl = async () => {
+      const w = work(42, h.clock);
+      h.client.works.set(w.runId, w);
+      return { work: w, retryAfterMs: 0 };
+    };
+    let waitCalls = 0;
+    h.client.waitImpl = async () => {
+      waitCalls++;
+      if (waitCalls === 1) return { revision: { '3': 1 }, changed: true };
+      return new Promise(() => undefined);
+    };
+    h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId ?? 0));
+    const runPromise = h.runner.run();
+    for (let i = 0; i < 200 && !h.spawner.pendingFor(42); i++) await new Promise((r) => setTimeout(r, 0));
+    expect(h.spawner.pendingFor(42)).toBe(true);
+    for (let i = 0; i < 200 && waitCalls < 2; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(waitCalls).toBeGreaterThanOrEqual(2);
+    expect(h.spawner.requests.filter((r) => r.runId === 42)).toHaveLength(1);
+    expect(h.logs.join('\n')).toContain('duplicate');
+    h.runner.stop();
+    if (h.spawner.pendingFor(42)) h.spawner.resolveFor(42, { exitCode: 0 });
+    await runPromise;
+    expect(h.spawner.requests.filter((r) => r.runId === 42)).toHaveLength(1);
+  });
+
+  it('missed hints fall back to the periodic claim at the server retry deadline', async () => {
+    const h = harness();
+    enableWait(h);
+    h.client.claimImpl = async () => {
+      if (h.clock.nowMs < BASE + 30_000) return { work: null, retryAfterMs: 30_000 };
+      const w = work(42, h.clock);
+      h.client.works.set(w.runId, w);
+      return { work: w, retryAfterMs: 0 };
+    };
+    h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId ?? 0));
+    const runPromise = h.runner.run();
+    await flush(10);
+    expect(h.client.waits).toHaveLength(1);
+    await h.clock.advance(30_000);
+    await flush(6);
+    expect(h.client.waits.length).toBeGreaterThanOrEqual(2);
+    expect(h.spawner.requests.map((r) => r.runId)).toContain(42);
+    h.runner.stop();
+    if (h.spawner.pendingFor(42)) h.spawner.resolveFor(42, { exitCode: 0 });
+    await runPromise;
+  });
+
+  it('UNSUPPORTED_PROTOCOL from wait disables hints for the session and keeps polling', async () => {
+    const h = harness();
+    enableWait(h);
+    h.client.claimImpl = async () => {
+      if (h.clock.nowMs < BASE + 30_000) return { work: null, retryAfterMs: 30_000 };
+      const w = work(42, h.clock);
+      h.client.works.set(w.runId, w);
+      return { work: w, retryAfterMs: 0 };
+    };
+    h.client.waitImpl = async () => { throw coded('UNSUPPORTED_PROTOCOL', 'wait_for_work is disabled'); };
+    h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId ?? 0));
+    const runPromise = h.runner.run();
+    await flush(10);
+    await h.clock.advance(30_000);
+    await flush(6);
+    expect(h.client.waits).toHaveLength(1);
+    expect(h.spawner.requests.map((r) => r.runId)).toContain(42);
+    h.runner.stop();
+    if (h.spawner.pendingFor(42)) h.spawner.resolveFor(42, { exitCode: 0 });
+    await runPromise;
+  });
+
+  it('transport deadlines that cannot fit a wait reject the feature cleanly (poll fallback)', async () => {
+    const h = harness({ config: { managedRequestTimeoutMs: 4_000 } });
+    enableWait(h);
+    h.client.claimImpl = async () => {
+      if (h.clock.nowMs < BASE + 30_000) return { work: null, retryAfterMs: 30_000 };
+      const w = work(42, h.clock);
+      h.client.works.set(w.runId, w);
+      return { work: w, retryAfterMs: 0 };
+    };
+    h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId ?? 0));
+    const runPromise = h.runner.run();
+    await flush(10);
+    await h.clock.advance(30_000);
+    await flush(6);
+    expect(h.client.waits).toHaveLength(0);
+    expect(h.spawner.requests.map((r) => r.runId)).toContain(42);
+    h.runner.stop();
+    if (h.spawner.pendingFor(42)) h.spawner.resolveFor(42, { exitCode: 0 });
+    await runPromise;
+  });
+
+  it('without the wait_for_work feature the runner keeps the exact periodic poll (jittered fallback)', async () => {
+    const h = harness();
+    h.client.claimImpl = async () => {
+      if (h.clock.nowMs < BASE + 30_000) return { work: null, retryAfterMs: 30_000 };
+      const w = work(42, h.clock);
+      h.client.works.set(w.runId, w);
+      return { work: w, retryAfterMs: 0 };
+    };
+    h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId ?? 0));
+    const runPromise = h.runner.run();
+    await flush(10);
+    expect(h.client.waits).toHaveLength(0);
+    expect(h.clock.nowMs).toBe(BASE);
+    await h.clock.advance(29_999);
+    expect(h.spawner.requests).toHaveLength(0);
+    await h.clock.advance(1);
+    await flush(6);
+    expect(h.spawner.requests.map((r) => r.runId)).toContain(42);
+    h.runner.stop();
+    if (h.spawner.pendingFor(42)) h.spawner.resolveFor(42, { exitCode: 0 });
+    await runPromise;
+  });
+
+  function nearestRankP95(sorted: number[]): number {
+    return sorted[Math.max(0, Math.ceil(0.95 * sorted.length) - 1)]!;
+  }
+  function nearestRankP50(sorted: number[]): number {
+    return sorted[Math.max(0, Math.ceil(0.5 * sorted.length) - 1)]!;
+  }
+
+  it('measurement (fake workload): wait mode cuts ready-to-claim p50/p95 vs 30s polling', async () => {
+    const offsets = [3_000, 7_000, 11_000, 15_000, 19_000, 23_000, 27_000];
+    async function pollLatency(offsetMs: number): Promise<number> {
+      const h = harness();
+      const claimTimes: number[] = [];
+      h.client.claimImpl = async () => {
+        claimTimes.push(h.clock.nowMs);
+        if (h.clock.nowMs < BASE + offsetMs) return { work: null, retryAfterMs: 30_000 };
+        const w = work(42, h.clock);
+        h.client.works.set(w.runId, w);
+        return { work: w, retryAfterMs: 0 };
+      };
+      h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId ?? 0));
+      const runPromise = h.runner.run();
+      await flush(8);
+      await h.clock.advance(35_000);
+      await flush(6);
+      const hit = claimTimes.find((t) => t >= BASE + offsetMs);
+      h.runner.stop();
+      if (h.spawner.pendingFor(42)) h.spawner.resolveFor(42, { exitCode: 0 });
+      await runPromise;
+      expect(hit).toBeDefined();
+      return hit! - (BASE + offsetMs);
+    }
+    async function waitLatency(offsetMs: number): Promise<number> {
+      const h = harness();
+      enableWait(h);
+      const claimTimes: number[] = [];
+      h.client.claimImpl = async () => {
+        claimTimes.push(h.clock.nowMs);
+        if (h.clock.nowMs < BASE + offsetMs) return { work: null, retryAfterMs: 30_000 };
+        const w = work(42, h.clock);
+        h.client.works.set(w.runId, w);
+        return { work: w, retryAfterMs: 0 };
+      };
+      h.client.waitImpl = async () => {
+        await h.clock.sleep(Math.max(0, BASE + offsetMs - h.clock.nowMs));
+        return { revision: { '3': 1 }, changed: true };
+      };
+      h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId ?? 0));
+      const runPromise = h.runner.run();
+      await flush(8);
+      await h.clock.advance(35_000);
+      await flush(6);
+      const hit = claimTimes.find((t) => t >= BASE + offsetMs);
+      h.runner.stop();
+      if (h.spawner.pendingFor(42)) h.spawner.resolveFor(42, { exitCode: 0 });
+      await runPromise;
+      expect(hit).toBeDefined();
+      return hit! - (BASE + offsetMs);
+    }
+    const poll = (await Promise.all(offsets.map(pollLatency))).sort((a, b) => a - b);
+    const wait = (await Promise.all(offsets.map(waitLatency))).sort((a, b) => a - b);
+    expect(nearestRankP50(poll)).toBe(15_000);
+    expect(nearestRankP95(poll)).toBe(27_000);
+    expect(nearestRankP50(wait)).toBe(0);
+    expect(nearestRankP95(wait)).toBe(0);
+    expect(nearestRankP95(wait)).toBeLessThan(nearestRankP50(poll));
+  });
+
+  it('measurement (fake workload): idle calls/hour over a simulated 10 minutes', async () => {
+    async function idleCounts(withWait: boolean): Promise<{ claims: number; waits: number }> {
+      const h = harness();
+      if (withWait) enableWait(h);
+      h.client.claimImpl = async () => ({ work: null, retryAfterMs: 30_000 });
+      const runPromise = h.runner.run();
+      await flush(8);
+      await h.clock.advance(600_000);
+      h.runner.stop();
+      await runPromise;
+      return { claims: h.client.claims.length, waits: h.client.waits.length };
+    }
+    const poll = await idleCounts(false);
+    expect(poll.waits).toBe(0);
+    expect(poll.claims).toBeGreaterThanOrEqual(19);
+    expect(poll.claims).toBeLessThanOrEqual(22);
+    const hinted = await idleCounts(true);
+    expect(hinted.waits).toBeGreaterThanOrEqual(38);
+    expect(hinted.waits).toBeLessThanOrEqual(42);
+    expect(hinted.claims).toBeGreaterThanOrEqual(19);
+    expect(hinted.claims).toBeLessThanOrEqual(22);
+  });
+
+  it('HttpMcpClient.waitForWork sends snake_case and validates the revision map', async () => {
+    const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    const fetchFn = (async (_url: unknown, init: { body: string }) => {
+      const body = JSON.parse(init.body) as { params: { name: string; arguments: Record<string, unknown> } };
+      calls.push({ tool: body.params.name, args: body.params.arguments });
+      return new Response(JSON.stringify({
+        jsonrpc: '2.0', id: 1,
+        result: { structuredContent: { revision: { '3': 2 }, changed: true } },
+      }), { headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof fetch;
+    const client = new HttpMcpClient({ baseUrl: 'http://localhost:8787', token: 'tb_t', fetchFn });
+    const res = await client.waitForWork!({
+      agentId: 9, projectKey: 'EX', afterRevision: { '3': 1 }, timeoutMs: 15_000,
+    });
+    expect(res).toEqual({ revision: { '3': 2 }, changed: true });
+    expect(calls[0]).toEqual({
+      tool: 'wait_for_work',
+      args: { agent_id: 9, project_key: 'EX', after_revision: { '3': 1 }, timeout_ms: 15_000 },
+    });
+    const badFetch = (async () => new Response(JSON.stringify({
+      jsonrpc: '2.0', id: 1,
+      result: { structuredContent: { revision: [1, 2], changed: true } },
+    }), { headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch;
+    const badClient = new HttpMcpClient({ baseUrl: 'http://localhost:8787', token: 'tb_t', fetchFn: badFetch });
+    await expect(
+      badClient.waitForWork!({ agentId: 9, afterRevision: {}, timeoutMs: 1_000 }),
+    ).rejects.toBeInstanceOf(TaskboardToolError);
   });
 });

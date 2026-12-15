@@ -46,7 +46,16 @@ export type AutomationEvent =
   | { type: 'status_changed'; issueId: number; from: IssueStatus; to: IssueStatus }
   | { type: 'pr_merged'; issueId: number; pullRequestId: number }
   | { type: 'agent_comment'; issueId: number; commentId: number }
-  | { type: 'agent_claimed'; issueId: number };
+  | { type: 'agent_claimed'; issueId: number }
+  // Typed managed-run facts (7D), fired post-commit by their owning
+  // services with the immutable source id (run/delivery/question) as
+  // the idempotency scope. They never redefine the historic triggers
+  // above, and `work_submitted` is an automation trigger only — the
+  // inbox keeps deriving its single completion item from
+  // `agent_completed`, never from this event.
+  | { type: 'run_started'; issueId: number; runId: number }
+  | { type: 'work_submitted'; issueId: number; deliveryId: number }
+  | { type: 'question_opened'; issueId: number; questionId: number };
 
 /**
  * Shared state for one originating operation. `appliedAutomationIds` is
@@ -94,6 +103,43 @@ type IssueRow = typeof issues.$inferSelect;
 
 function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
   return errorObj.issues[0]?.message ?? 'Invalid request';
+}
+
+/**
+ * Immutable source identity for the 7D typed events, or null for the
+ * historic events (whose existing dedup/guard semantics are kept).
+ * Idempotency is scoped to (source event kind, source id, rule): the
+ * `automation_applied` marker records all three, so a replayed or
+ * restarted post-commit hook for the same source fact never refires.
+ */
+function sourceOf(event: AutomationEvent): { kind: string; id: number } | null {
+  if (event.type === 'run_started') return { kind: 'run_started', id: event.runId };
+  if (event.type === 'work_submitted') return { kind: 'work_submitted', id: event.deliveryId };
+  if (event.type === 'question_opened') return { kind: 'question_opened', id: event.questionId };
+  return null;
+}
+
+async function alreadyAppliedForSource(
+  executor: Pick<Db, 'select'>,
+  rule: Automation,
+  event: AutomationEvent,
+): Promise<boolean> {
+  const source = sourceOf(event);
+  if (!source) return false;
+  const [row] = await executor
+    .select({ id: activities.id })
+    .from(activities)
+    .where(
+      and(
+        eq(activities.issueId, event.issueId),
+        eq(activities.kind, 'automation_applied'),
+        sql`${activities.payload}->>'automationId' = ${String(rule.id)}`,
+        sql`${activities.payload}->>'sourceEvent' = ${source.kind}`,
+        sql`${activities.payload}->>'sourceId' = ${String(source.id)}`,
+      ),
+    )
+    .limit(1);
+  return row !== undefined;
 }
 
 function triggerMatches(rule: Automation, event: AutomationEvent): boolean {
@@ -363,6 +409,11 @@ export function createAutomationsService(
       await lockProjectRow(tx, peek.projectId);
       const locked = await lockIssueRow(tx, event.issueId);
       if (!conditionsMatch(rule.conditions ?? {}, locked)) return;
+      // 7D source idempotency, rechecked under the issue lock inside
+      // the effects transaction: a replayed/restarted hook for the
+      // same immutable source fact (run/delivery/question) + rule
+      // finds the recorded marker and applies nothing.
+      if (await alreadyAppliedForSource(tx, rule, event)) return;
 
       const skippedActionTypes: string[] = [];
       let appliedAny = false;
@@ -419,6 +470,11 @@ export function createAutomationsService(
         actionTypes: rule.actions.map((a) => a.type),
       };
       if (event.type === 'pr_merged') payload.pullRequestId = event.pullRequestId;
+      const source = sourceOf(event);
+      if (source) {
+        payload.sourceEvent = source.kind;
+        payload.sourceId = source.id;
+      }
       if (skippedActionTypes.length > 0) payload.skippedActionTypes = skippedActionTypes;
       await tx.insert(activities).values({
         issueId: locked.id,
@@ -475,6 +531,7 @@ export function createAutomationsService(
       if (ctx.appliedAutomationIds.has(rule.id)) continue;
       try {
         if (await alreadyAppliedForPr(rule, event)) continue;
+        if (await alreadyAppliedForSource(db, rule, event)) continue;
         const issue = await loadIssue(event.issueId);
         if (!issue) continue;
         if (!conditionsMatch(rule.conditions ?? {}, issue)) continue;
@@ -592,6 +649,11 @@ export function createAutomationsService(
           actionTypes: rule.actions.map((a) => a.type),
         };
         if (event.type === 'pr_merged') payload.pullRequestId = event.pullRequestId;
+      const source = sourceOf(event);
+      if (source) {
+        payload.sourceEvent = source.kind;
+        payload.sourceId = source.id;
+      }
         if (skippedActionTypes.length > 0) payload.skippedActionTypes = skippedActionTypes;
         await db.insert(activities).values({
           issueId: event.issueId,
