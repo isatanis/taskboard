@@ -107,7 +107,9 @@ function parseRef(ref: RunRef): RunRef {
 /**
  * Lock a run's project → issue → order → run chain (CONTRACT order; the
  * caller holds no other managed locks). The peeks only locate ids; every
- * decision is re-read under lock.
+ * decision is re-read under lock. These project-first paths must never
+ * take the agent lock — that is what keeps acquisition's documented
+ * agent-before-project exception (see workQueue.ts) deadlock-free.
  */
 export async function lockRunContext(executor: Executor, runId: number): Promise<LockedRunContext> {
   const [peek] = await executor
@@ -148,7 +150,7 @@ async function assertTokenLive(executor: Executor, tokenId: number): Promise<voi
     .where(eq(apiTokens.id, tokenId))
     .limit(1);
   if (!token || token.revokedAt !== null) {
-    throw new ApiError(403, 'Token has been revoked; run renewal is refused');
+    throw new ApiError(403, 'Token has been revoked; run operations are refused');
   }
 }
 
@@ -157,19 +159,21 @@ async function assertTokenLive(executor: Executor, tokenId: number): Promise<voi
  * must be the token that owns the run, the run must still be the
  * order's current running attempt at the approved scope. A stale owner
  * is refused (403) even against a terminal run; a terminal run's owner
- * is refused with a conflict (409). Clock expiry is decided by callers
- * because heartbeat/progress commit the expiry before refusing.
+ * is refused with a conflict (409). A revoked token does nothing at
+ * all — renewal, progress and release are all refused; lease expiry
+ * (acquisition reap / `expireDue`) is what frees its work. Clock expiry
+ * is decided by callers because heartbeat/progress must commit the
+ * expiry transition before refusing.
  */
 async function assertRunFence(
   executor: Executor,
   ctx: LockedRunContext,
   owner: NormalizedTokenOwner,
-  opts: { requireLiveToken: boolean },
 ): Promise<void> {
   if (ctx.run.ownerTokenId !== owner.tokenId) {
     throw new ApiError(403, `Run ${ctx.run.id} is owned by a different token`);
   }
-  if (opts.requireLiveToken) await assertTokenLive(executor, owner.tokenId);
+  await assertTokenLive(executor, owner.tokenId);
   if (ctx.order.state !== 'running' || ctx.run.state !== 'running') {
     throw new ApiError(
       409,
@@ -335,35 +339,74 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
   async function heartbeat(owner: RunOwner, ref: RunRef): Promise<HeartbeatRunResponse> {
     const parsedRef = parseRef(ref);
     const normalized = normalizeTokenOwner(owner);
-    // Direct transaction (not withReceipt): an expired-by-clock renewal
-    // must commit the expiry transition before refusing, which a
-    // rollback-on-throw receipt wrapper cannot do.
-    const outcome = await db.transaction(async (tx) => {
-      const ctx = await lockRunContext(tx, parsedRef.runId);
-      const at = now();
-      await assertRunFence(tx, ctx, normalized, { requireLiveToken: true });
-      if (isExpiredByClock(ctx.run, at)) {
-        await applyExpiry(tx, ctx, at);
-        return { expired: true as const };
-      }
-      const expiresAt = new Date(at.getTime() + RUN_LEASE_MS);
-      await tx
-        .update(agentRuns)
-        .set({ heartbeatAt: at, expiresAt })
-        .where(eq(agentRuns.id, ctx.run.id));
-      return {
-        expired: false as const,
-        expiresAt: expiresAt.toISOString(),
-        contextVersion: ctx.issue.contextVersion,
-      };
-    });
-    if (outcome.expired) {
+    // Receipt-wrapped so a retried request UUID returns the recorded
+    // deadline without re-extending. The expiry-commits-before-refusal
+    // path is preserved by returning an internal `expired` outcome from
+    // the transaction (committing the expiry + receipt) and throwing
+    // only after `withReceipt` returns; a replay of that UUID reads back
+    // the `run_expired:<id>` reference and refuses the same way, so the
+    // expiry is still counted exactly once.
+    type HeartbeatOutcome = HeartbeatRunResponse | { expired: true };
+    const outcome = await withReceipt<HeartbeatOutcome>(
+      db,
+      {
+        ownerKey: normalized.ownerKey,
+        operation: 'heartbeat_run',
+        requestId: parsedRef.requestId,
+        input: { runId: parsedRef.runId },
+      },
+      async (tx) => {
+        const ctx = await lockRunContext(tx, parsedRef.runId);
+        const at = now();
+        await assertRunFence(tx, ctx, normalized);
+        if (isExpiredByClock(ctx.run, at)) {
+          await applyExpiry(tx, ctx, at);
+          return { resultRef: `run_expired:${ctx.run.id}`, value: { expired: true as const } };
+        }
+        const expiresAt = new Date(at.getTime() + RUN_LEASE_MS);
+        await tx
+          .update(agentRuns)
+          .set({ heartbeatAt: at, expiresAt })
+          .where(eq(agentRuns.id, ctx.run.id));
+        return {
+          resultRef: `agent_run:${ctx.run.id}`,
+          value: {
+            expiresAt: expiresAt.toISOString(),
+            contextVersion: ctx.issue.contextVersion,
+          },
+        };
+      },
+      async (executor: ReceiptExecutor, resultRef: string) => {
+        if (resultRef.startsWith('run_expired:')) return { expired: true as const };
+        const match = /^agent_run:([1-9][0-9]*)$/.exec(resultRef);
+        if (!match) throw new ApiError(409, `Recorded result "${resultRef}" is not a run reference`);
+        const [run] = await executor
+          .select({ expiresAt: agentRuns.expiresAt, issueId: agentRuns.issueId })
+          .from(agentRuns)
+          .where(eq(agentRuns.id, Number(match[1])))
+          .limit(1);
+        if (!run || run.expiresAt === null) {
+          throw new ApiError(409, 'Recorded run no longer exists');
+        }
+        const [issue] = await executor
+          .select({ contextVersion: issues.contextVersion })
+          .from(issues)
+          .where(eq(issues.id, run.issueId))
+          .limit(1);
+        if (!issue) throw new ApiError(409, 'Recorded run no longer exists');
+        return {
+          expiresAt: run.expiresAt.toISOString(),
+          contextVersion: issue.contextVersion,
+        };
+      },
+    );
+    if ('expired' in outcome.value) {
       throw new ApiError(
         409,
         `Run ${parsedRef.runId} expired at its deadline; the lease can no longer be renewed`,
       );
     }
-    return { expiresAt: outcome.expiresAt, contextVersion: outcome.contextVersion };
+    return outcome.value;
   }
 
   async function progress(
@@ -375,33 +418,65 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
     const parsedSummary = reportProgressRequestSchema.safeParse({ summary });
     if (!parsedSummary.success) throw new ApiError(400, firstIssueMessage(parsedSummary.error));
     const normalized = normalizeTokenOwner(owner);
-    const outcome = await db.transaction(async (tx) => {
-      const ctx = await lockRunContext(tx, parsedRef.runId);
-      const at = now();
-      await assertRunFence(tx, ctx, normalized, { requireLiveToken: true });
-      if (isExpiredByClock(ctx.run, at)) {
-        await applyExpiry(tx, ctx, at);
-        return { expired: true as const };
-      }
-      await tx
-        .update(agentRuns)
-        .set({ progressMd: parsedSummary.data.summary, heartbeatAt: at })
-        .where(eq(agentRuns.id, ctx.run.id));
-      // Progress is context-visible; heartbeat alone never advances it.
-      const contextVersion = ctx.issue.contextVersion + 1;
-      await tx
-        .update(issues)
-        .set({ contextVersion })
-        .where(eq(issues.id, ctx.issue.id));
-      return { expired: false as const, contextVersion };
-    });
-    if (outcome.expired) {
+    // Receipt-wrapped like heartbeat: a retried UUID replays the
+    // recorded result without bumping `contextVersion` a second time,
+    // while the past-deadline path still commits the expiry (recorded
+    // as `run_expired:<id>`) before the caller-facing refusal.
+    type ProgressOutcome = ProgressRunResponse | { expired: true };
+    const outcome = await withReceipt<ProgressOutcome>(
+      db,
+      {
+        ownerKey: normalized.ownerKey,
+        operation: 'report_progress',
+        requestId: parsedRef.requestId,
+        input: { runId: parsedRef.runId, summary: parsedSummary.data.summary },
+      },
+      async (tx) => {
+        const ctx = await lockRunContext(tx, parsedRef.runId);
+        const at = now();
+        await assertRunFence(tx, ctx, normalized);
+        if (isExpiredByClock(ctx.run, at)) {
+          await applyExpiry(tx, ctx, at);
+          return { resultRef: `run_expired:${ctx.run.id}`, value: { expired: true as const } };
+        }
+        await tx
+          .update(agentRuns)
+          .set({ progressMd: parsedSummary.data.summary, heartbeatAt: at })
+          .where(eq(agentRuns.id, ctx.run.id));
+        // Progress is context-visible; heartbeat alone never advances it.
+        const contextVersion = ctx.issue.contextVersion + 1;
+        await tx
+          .update(issues)
+          .set({ contextVersion })
+          .where(eq(issues.id, ctx.issue.id));
+        return { resultRef: `agent_run:${ctx.run.id}`, value: { contextVersion } };
+      },
+      async (executor: ReceiptExecutor, resultRef: string) => {
+        if (resultRef.startsWith('run_expired:')) return { expired: true as const };
+        const match = /^agent_run:([1-9][0-9]*)$/.exec(resultRef);
+        if (!match) throw new ApiError(409, `Recorded result "${resultRef}" is not a run reference`);
+        const [run] = await executor
+          .select({ issueId: agentRuns.issueId })
+          .from(agentRuns)
+          .where(eq(agentRuns.id, Number(match[1])))
+          .limit(1);
+        if (!run) throw new ApiError(409, 'Recorded run no longer exists');
+        const [issue] = await executor
+          .select({ contextVersion: issues.contextVersion })
+          .from(issues)
+          .where(eq(issues.id, run.issueId))
+          .limit(1);
+        if (!issue) throw new ApiError(409, 'Recorded run no longer exists');
+        return { contextVersion: issue.contextVersion };
+      },
+    );
+    if ('expired' in outcome.value) {
       throw new ApiError(
         409,
         `Run ${parsedRef.runId} expired at its deadline; progress can no longer be recorded`,
       );
     }
-    return { contextVersion: outcome.contextVersion };
+    return outcome.value;
   }
 
   async function release(
@@ -418,6 +493,15 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
       ? { kind: 'agent' as const, token: { tokenId: normalized.tokenId, tokenName: normalized.tokenName } }
       : { kind: 'agent' as const };
 
+    // Server-side clamp: `invalid_result` and `workspace_uncertain` are
+    // nonretryable failures regardless of the caller's `retryable`
+    // flag (same pattern as `voluntary` below) — the caller can report
+    // what happened, never whether the work may be retried. The receipt
+    // digest still pins the caller's raw input.
+    const effectiveRetryable =
+      parsed.data.retryable &&
+      parsed.data.reason !== 'invalid_result' &&
+      parsed.data.reason !== 'workspace_uncertain';
     const outcome = await withReceipt<ReleaseRunResponse>(
       db,
       {
@@ -429,9 +513,9 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
       async (tx) => {
         const ctx = await lockRunContext(tx, parsedRef.runId);
         const at = now();
-        // Release does not require a live token (revocation blocks
-        // renewal, not giving work back), but fencing is identical.
-        await assertRunFence(tx, ctx, normalized, { requireLiveToken: false });
+        // A revoked token does nothing: release also requires a live
+        // token (lease expiry frees the work instead).
+        await assertRunFence(tx, ctx, normalized);
         if (isExpiredByClock(ctx.run, at)) {
           // Expiry wins at/past the deadline: the attempt ends as expired
           // exactly once and the receipt records that outcome.
@@ -463,14 +547,14 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
           .where(eq(agentRuns.id, ctx.run.id));
         const updated = await applyTerminalOutcome(tx, ctx, at, {
           failureCount: ctx.order.consecutiveFailures + 1,
-          retryable: parsed.data.retryable,
+          retryable: effectiveRetryable,
           holdReason: parsed.data.reason,
           actor,
           payloadExtra: {
             managedRelease: true,
             runId: ctx.run.id,
             reason: parsed.data.reason,
-            retryable: parsed.data.retryable,
+            retryable: effectiveRetryable,
           },
         });
         return { resultRef: `agent_run:${ctx.run.id}`, value: { orderState: updated.state } };

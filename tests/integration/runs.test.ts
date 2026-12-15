@@ -184,6 +184,79 @@ describe.skipIf(!url)('agent runs: leases, fencing, release and expiry (2C)', ()
     expect((await runRow(work.runId)).state).toBe('running');
   });
 
+  it('progress honors its request-id receipt: a retried UUID does not double-bump contextVersion', async () => {
+    const { owner, work, issue } = await acquiredRun();
+    const runsSvc = createRunsService(testDb, { now });
+    const requestId = randomUUID();
+
+    const first = await runsSvc.progress(owner, { runId: work.runId, requestId }, 'checkpoint');
+    expect(first.contextVersion).toBe(2);
+    const replay = await runsSvc.progress(owner, { runId: work.runId, requestId }, 'checkpoint');
+    expect(replay.contextVersion).toBe(2);
+    expect((await issueRow(issue.id)).contextVersion).toBe(2);
+    expect((await runRow(work.runId)).progressMd).toBe('checkpoint');
+    const receipts = await testDb
+      .select()
+      .from(workReceipts)
+      .where(eq(workReceipts.requestId, requestId));
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0].operation).toBe('report_progress');
+
+    // Same UUID, different summary: digest conflict, no effects.
+    await expectApiError(
+      runsSvc.progress(owner, { runId: work.runId, requestId }, 'different text'),
+      409,
+    );
+    expect((await issueRow(issue.id)).contextVersion).toBe(2);
+    expect((await runRow(work.runId)).progressMd).toBe('checkpoint');
+  });
+
+  it('heartbeat honors its request-id receipt: a retried UUID returns the recorded deadline without re-extending', async () => {
+    const { owner, work } = await acquiredRun();
+    const runsSvc = createRunsService(testDb, { now });
+    const requestId = randomUUID();
+
+    const first = await runsSvc.heartbeat(owner, { runId: work.runId, requestId });
+    advance(5 * 60_000);
+    const replay = await runsSvc.heartbeat(owner, { runId: work.runId, requestId });
+    expect(replay.expiresAt).toBe(first.expiresAt);
+    expect((await runRow(work.runId)).expiresAt).toEqual(new Date(first.expiresAt));
+    const receipts = await testDb
+      .select()
+      .from(workReceipts)
+      .where(eq(workReceipts.requestId, requestId));
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0].operation).toBe('heartbeat_run');
+
+    // A fresh UUID renews from the current clock as usual.
+    const renewed = await runsSvc.heartbeat(owner, {
+      runId: work.runId,
+      requestId: randomUUID(),
+    });
+    expect(renewed.expiresAt).toBe(new Date(nowMs + LEASE_MS).toISOString());
+  });
+
+  it('progress at the deadline still commits expiry before refusing, and its receipt replays the refusal exactly once', async () => {
+    const { owner, work, order } = await acquiredRun();
+    const runsSvc = createRunsService(testDb, { now });
+    const requestId = randomUUID();
+    advance(LEASE_MS); // exactly at the deadline: expiry wins
+
+    await expectApiError(runsSvc.progress(owner, { runId: work.runId, requestId }, 'too late'), 409);
+    expect((await runRow(work.runId)).state).toBe('expired');
+    expect((await orderRow(order.id)).consecutiveFailures).toBe(1);
+    expect((await orderRow(order.id)).state).toBe('retry_wait');
+
+    // Retrying the same logical progress cannot count the expiry twice.
+    await expectApiError(runsSvc.progress(owner, { runId: work.runId, requestId }, 'too late'), 409);
+    expect((await orderRow(order.id)).consecutiveFailures).toBe(1);
+    const receipts = await testDb
+      .select()
+      .from(workReceipts)
+      .where(eq(workReceipts.requestId, requestId));
+    expect(receipts).toHaveLength(1);
+  });
+
   it('fences stale owners: another token cannot heartbeat, progress or release', async () => {
     const { owner, work } = await acquiredRun();
     const strangerToken = await seedToken('stranger');
@@ -234,9 +307,24 @@ describe.skipIf(!url)('agent runs: leases, fencing, release and expiry (2C)', ()
       runsSvc.progress(first.owner, { runId: first.work.runId, requestId: randomUUID() }, 'late'),
       403,
     );
+    // A revoked token does nothing at all: release is refused too. The
+    // work is freed by lease expiry reconciliation instead.
+    await expectApiError(
+      runsSvc.release(first.owner, { runId: first.work.runId, requestId: randomUUID() }, 'crash', true),
+      403,
+    );
     const afterRow = await runRow(first.work.runId);
     expect(afterRow.expiresAt).toEqual(beforeRow.expiresAt);
     expect(afterRow.state).toBe('running');
+    expect((await orderRow(first.order.id)).state).toBe('running');
+    expect((await orderRow(first.order.id)).consecutiveFailures).toBe(0);
+
+    // Lease expiry (not the revoked token) frees the work exactly once.
+    advance(LEASE_MS + 60_000);
+    expect(await runsSvc.expireDue(first.project.id, 25)).toBe(1);
+    expect((await runRow(first.work.runId)).state).toBe('expired');
+    expect((await orderRow(first.order.id)).state).toBe('retry_wait');
+    expect((await orderRow(first.order.id)).consecutiveFailures).toBe(1);
   });
 
   it('voluntary release holds work without counting a failure; same-UUID replay is free, new-UUID duplicate conflicts', async () => {
@@ -352,6 +440,40 @@ describe.skipIf(!url)('agent runs: leases, fencing, release and expiry (2C)', ()
     expect(held.holdReason).toBe('invalid_result');
     expect(held.consecutiveFailures).toBe(1);
     expect((await issueRow(first.issue.id)).status).toBe('blocked');
+  });
+
+  it('clamps retryable server-side: invalid_result and workspace_uncertain are held even when the caller asks to retry', async () => {
+    const runsSvc = createRunsService(testDb, { now });
+
+    const invalid = await acquiredRun({ keyPrefix: 'CI' });
+    const outInvalid = await runsSvc.release(
+      invalid.owner,
+      { runId: invalid.work.runId, requestId: randomUUID() },
+      'invalid_result',
+      true,
+    );
+    expect(outInvalid.orderState).toBe('held');
+    const invalidOrder = await orderRow(invalid.order.id);
+    expect(invalidOrder.state).toBe('held');
+    expect(invalidOrder.holdReason).toBe('invalid_result');
+    expect(invalidOrder.retryAt).toBeNull();
+    expect(invalidOrder.consecutiveFailures).toBe(1);
+    expect((await issueRow(invalid.issue.id)).status).toBe('blocked');
+
+    const workspace = await acquiredRun({ keyPrefix: 'CW' });
+    const outWorkspace = await runsSvc.release(
+      workspace.owner,
+      { runId: workspace.work.runId, requestId: randomUUID() },
+      'workspace_uncertain',
+      true,
+    );
+    expect(outWorkspace.orderState).toBe('held');
+    const workspaceOrder = await orderRow(workspace.order.id);
+    expect(workspaceOrder.state).toBe('held');
+    expect(workspaceOrder.holdReason).toBe('workspace_uncertain');
+    expect(workspaceOrder.retryAt).toBeNull();
+    expect((await runRow(workspace.work.runId)).failureCode).toBe('workspace_uncertain');
+    expect((await issueRow(workspace.issue.id)).status).toBe('blocked');
   });
 
   it('expireDue reaps in bounded batches, counts each expiry once, and 404s unknown projects', async () => {

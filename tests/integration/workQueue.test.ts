@@ -5,6 +5,7 @@ import { setupTestDb, testDb, truncateAll, closeTestDb } from '../setup/testDb.j
 import {
   activities,
   agentRuns,
+  agents,
   apiTokens,
   issues as issuesTable,
   projects,
@@ -438,6 +439,82 @@ describe.skipIf(!url)('work queue acquisition (2C)', () => {
     const err = await expectApiError(queue.acquire(owner, { agentId: agent.id, requestId }), 409);
     expect(err.message).toContain('STALE_RUN');
     expect(await testDb.select().from(agentRuns).where(eq(agentRuns.orderId, order.id))).toHaveLength(1);
+  });
+
+  it('acquisition replay re-runs the full gate: paused, de-scoped and disabled agents receive no prompt', async () => {
+    const { project, order } = await approvedIssue({ title: 'Gate replay' });
+    const { agent, owner } = await seedAgent({ projectIds: [project.id] });
+    const queue = createWorkQueueService(testDb, { now });
+    const requestId = randomUUID();
+
+    const first = await queue.acquire(owner, { agentId: agent.id, requestId });
+    expect(first.work).not.toBeNull();
+    const replayOk = await queue.acquire(owner, { agentId: agent.id, requestId });
+    expect(replayOk.work!.runId).toBe(first.work!.runId);
+
+    // Paused mid-flight blocks replay (admission gate re-run), lease untouched.
+    await testDb.update(projects).set({ executionMode: 'paused' }).where(eq(projects.id, project.id));
+    const pausedErr = await expectApiError(queue.acquire(owner, { agentId: agent.id, requestId }), 409);
+    expect(pausedErr.message).toContain('STALE_RUN');
+    await testDb.update(projects).set({ executionMode: 'managed' }).where(eq(projects.id, project.id));
+    expect((await queue.acquire(owner, { agentId: agent.id, requestId })).work!.runId).toBe(first.work!.runId);
+
+    // De-scoped (project allowlist emptied) mid-flight blocks replay.
+    await testDb.update(agents).set({ allowedProjectIds: [] }).where(eq(agents.id, agent.id));
+    const descopeErr = await expectApiError(queue.acquire(owner, { agentId: agent.id, requestId }), 409);
+    expect(descopeErr.message).toContain('STALE_RUN');
+    await testDb.update(agents).set({ allowedProjectIds: [project.id] }).where(eq(agents.id, agent.id));
+    expect((await queue.acquire(owner, { agentId: agent.id, requestId })).work!.runId).toBe(first.work!.runId);
+
+    // Disabled mid-flight blocks replay.
+    await testDb.update(agents).set({ enabled: false }).where(eq(agents.id, agent.id));
+    await expectApiError(queue.acquire(owner, { agentId: agent.id, requestId }), 403);
+    await testDb.update(agents).set({ enabled: true }).where(eq(agents.id, agent.id));
+    expect((await queue.acquire(owner, { agentId: agent.id, requestId })).work!.runId).toBe(first.work!.runId);
+
+    // The lease itself was never disturbed by the refused replays.
+    const runs = await testDb.select().from(agentRuns).where(eq(agentRuns.orderId, order.id));
+    expect(runs).toHaveLength(1);
+    expect(runs[0].state).toBe('running');
+  });
+
+  it('acquisition replay respects capability and repository scope removal', async () => {
+    const repo = await seedRepo();
+    const { project } = await approvedIssue({
+      title: 'Scoped replay',
+      repoId: repo.id,
+      snapshot: implementSnapshot(repo.id, { requiredCapabilities: ['gpu'] }),
+    });
+    const { agent, owner } = await seedAgent({
+      projectIds: [project.id],
+      repoIds: [repo.id],
+      capabilities: ['gpu'],
+    });
+    const queue = createWorkQueueService(testDb, { now });
+    const requestId = randomUUID();
+
+    const first = await queue.acquire(owner, { agentId: agent.id, requestId });
+    expect(first.work).not.toBeNull();
+    expect((await queue.acquire(owner, { agentId: agent.id, requestId })).work!.runId).toBe(
+      first.work!.runId,
+    );
+
+    // Capability removed mid-flight: replay is gated out.
+    await testDb.update(agents).set({ capabilityLabels: [] }).where(eq(agents.id, agent.id));
+    const capErr = await expectApiError(queue.acquire(owner, { agentId: agent.id, requestId }), 409);
+    expect(capErr.message).toContain('STALE_RUN');
+    await testDb.update(agents).set({ capabilityLabels: ['gpu'] }).where(eq(agents.id, agent.id));
+    expect((await queue.acquire(owner, { agentId: agent.id, requestId })).work!.runId).toBe(
+      first.work!.runId,
+    );
+
+    // Repository scope removed mid-flight: replay is gated out.
+    await testDb.update(agents).set({ allowedRepositoryIds: [] }).where(eq(agents.id, agent.id));
+    const repoErr = await expectApiError(queue.acquire(owner, { agentId: agent.id, requestId }), 409);
+    expect(repoErr.message).toContain('STALE_RUN');
+    const runs = await testDb.select().from(agentRuns);
+    expect(runs).toHaveLength(1);
+    expect(runs[0].state).toBe('running');
   });
 
   it('empty polls create no receipt; the same request id may later find real work', async () => {

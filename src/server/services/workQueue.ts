@@ -355,11 +355,23 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
             }
             const hint = hints[0];
 
-            // Agent lock first: capacity is counted across projects
-            // under this lock, and serialized acquirers of this agent
-            // queue here before taking any project lock. Exactly one
-            // project lock follows; a lost race aborts (LostRace) and
-            // the outer loop reselects in a fresh transaction.
+            // Lock-hierarchy exception (controller decision): the
+            // CONTRACT order is project row first, then agent — but
+            // capacity spans projects, so acquisition takes the agent
+            // lock BEFORE its single project lock. This stays
+            // deadlock-free only because no project-first path
+            // (workOrders, runs heartbeat/progress/release/expireDue,
+            // issue transitions) ever acquires the agent lock:
+            // same-agent acquirers serialize here before any project
+            // lock, cross-agent acquirers serialize on the project
+            // lock, and project-first holders always finish without
+            // waiting on this lock. Exactly one project lock follows;
+            // a lost race aborts (LostRace) and the outer loop
+            // reselects in a fresh transaction. INVARIANT for 3A
+            // adapters: never take the agent lock while holding a
+            // project lock, and never take a second project lock
+            // after the agent lock — either reintroduces inversion.
+            // (Capacity is counted across projects under this lock.)
             const [lockedAgent] = await tx
               .select()
               .from(agents)
@@ -563,10 +575,19 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
               value: { work, retryAfterMs: 0 } satisfies Acquisition,
             };
           },
-          async (executor: ReceiptExecutor, resultRef: string) => {
-            // Replay path: verify identity, then reconstruct only while
-            // the recorded lease is still current. A historical receipt
-            // never authorizes a fresh spawn.
+          async (_executor: ReceiptExecutor, resultRef: string) => {
+            // Replay path: re-run the FULL acquisition gate under lock
+            // before reconstructing any prompt. Identity failures
+            // (disabled agent, revoked/mismatched token) refuse 403;
+            // eligibility drift since the original acquisition — paused
+            // or legacy mode, project/repository de-scope, lost
+            // capability, scope drift, expired or transferred lease —
+            // refuses STALE_RUN. A de-scoped or revoked-mid-flight agent
+            // replaying its UUID must never receive the prompt. The gate
+            // runs in its own transaction (agent lock first, then the
+            // single project lock — the same documented hierarchy
+            // exception as acquisition) because `withReceipt` may invoke
+            // this loader with a plain executor on the race-loser path.
             const match = /^agent_run:([1-9][0-9]*)$/.exec(resultRef);
             const stale = () =>
               new ApiError(
@@ -574,51 +595,84 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                 `STALE_RUN: recorded acquisition ${resultRef} is no longer a current lease`,
               );
             if (!match) throw stale();
-            const [run] = await executor
-              .select()
-              .from(agentRuns)
-              .where(eq(agentRuns.id, Number(match[1])))
-              .limit(1);
-            if (!run) throw stale();
-            if (run.ownerTokenId !== normalized.tokenId || run.agentId !== input.agentId) {
-              throw stale();
-            }
-            const [token] = await executor
-              .select({ revokedAt: apiTokens.revokedAt })
-              .from(apiTokens)
-              .where(eq(apiTokens.id, normalized.tokenId))
-              .limit(1);
-            if (!token || token.revokedAt !== null) {
-              throw new ApiError(403, 'Token has been revoked; recorded acquisition cannot be replayed');
-            }
-            const [order] = await executor
-              .select()
-              .from(workOrders)
-              .where(eq(workOrders.id, run.orderId))
-              .limit(1);
-            const [issue] = await executor
-              .select()
-              .from(issues)
-              .where(eq(issues.id, run.issueId))
-              .limit(1);
-            if (!order || !issue) throw stale();
-            const [project] = await executor
-              .select({ executionMode: projects.executionMode })
-              .from(projects)
-              .where(eq(projects.id, issue.projectId))
-              .limit(1);
-            if (
-              !project ||
-              project.executionMode === 'legacy' ||
-              run.state !== 'running' ||
-              order.state !== 'running' ||
-              order.scopeVersion !== issue.scopeVersion ||
-              isExpiredByClock(run, now())
-            ) {
-              throw stale();
-            }
-            const work = await buildWork(executor, run, order, issue);
-            return { work, retryAfterMs: 0 } satisfies Acquisition;
+            return db.transaction(async (tx) => {
+              const [peek] = await tx
+                .select({
+                  orderId: agentRuns.orderId,
+                  issueId: agentRuns.issueId,
+                  agentId: agentRuns.agentId,
+                  ownerTokenId: agentRuns.ownerTokenId,
+                })
+                .from(agentRuns)
+                .where(eq(agentRuns.id, Number(match[1])))
+                .limit(1);
+              if (!peek) throw stale();
+              if (peek.ownerTokenId !== normalized.tokenId || peek.agentId !== input.agentId) {
+                throw stale();
+              }
+              const [lockedAgent] = await tx
+                .select()
+                .from(agents)
+                .where(eq(agents.id, peek.agentId))
+                .for('update')
+                .limit(1);
+              if (!lockedAgent) throw stale();
+              await assertAgentUsable(tx, lockedAgent, normalized);
+              const [issuePeek] = await tx
+                .select({ projectId: issues.projectId })
+                .from(issues)
+                .where(eq(issues.id, peek.issueId))
+                .limit(1);
+              if (!issuePeek) throw stale();
+              await lockProjectRow(tx, issuePeek.projectId);
+              const issue = await lockIssueRow(tx, peek.issueId);
+              const [order] = await tx
+                .select()
+                .from(workOrders)
+                .where(eq(workOrders.id, peek.orderId))
+                .for('update')
+                .limit(1);
+              const [run] = await tx
+                .select()
+                .from(agentRuns)
+                .where(eq(agentRuns.id, Number(match[1])))
+                .for('update')
+                .limit(1);
+              const [project] = await tx
+                .select()
+                .from(projects)
+                .where(eq(projects.id, issuePeek.projectId))
+                .limit(1);
+              if (!order || !run || !project) throw stale();
+              const at = now();
+              const snapshot = order.snapshot;
+              const allowedRepoIds = snapshot.allowedRepositoryIds ?? [];
+              let reposExist = true;
+              if (allowedRepoIds.length > 0) {
+                const repoRows = await tx
+                  .select({ id: repositories.id })
+                  .from(repositories)
+                  .where(inArray(repositories.id, allowedRepoIds));
+                reposExist = repoRows.length === new Set(allowedRepoIds).size;
+              }
+              if (
+                project.executionMode !== 'managed' ||
+                !lockedAgent.allowedProjectIds.includes(project.id) ||
+                run.state !== 'running' ||
+                order.state !== 'running' ||
+                order.scopeVersion !== issue.scopeVersion ||
+                isExpiredByClock(run, at) ||
+                !allowedRepoIds.every((id) => lockedAgent.allowedRepositoryIds.includes(id)) ||
+                !reposExist ||
+                !(snapshot.requiredCapabilities ?? []).every((c) =>
+                  lockedAgent.capabilityLabels.includes(c),
+                )
+              ) {
+                throw stale();
+              }
+              const work = await buildWork(tx, run, order, issue);
+              return { work, retryAfterMs: 0 } satisfies Acquisition;
+            });
           },
         );
         return outcome.value;
