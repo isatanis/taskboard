@@ -28,6 +28,7 @@ import { buildInstructionBlock, buildManagedPreviewInstructions } from '../lib/i
 import { insertIssueQuestionRow } from '../lib/questions.js';
 import { loadDirectLinkNeighborIds, lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { bumpContext } from './workContext.js';
+import { insertWorkEvent } from './workEvents.js';
 import {
   findLiveWorkOrderForIssue,
   hasDependencyLink,
@@ -1167,6 +1168,25 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       // the same project-locked transaction, so acceptance can never
       // race ahead of the hold.
       if (beforeStatus === 'done' && current.status !== 'done') {
+        // Immutable reopen fact (6B): starts the accepted cycle's
+        // seven-day reopen window and, with the new cycle it enables,
+        // the next work cycle. Recorded only on an actual move out of
+        // done, in this same transaction.
+        const [lastAccepted] = await tx
+          .select({ id: workOrders.id })
+          .from(workOrders)
+          .where(and(eq(workOrders.issueId, id), eq(workOrders.state, 'accepted')))
+          .orderBy(desc(workOrders.acceptedAt), desc(workOrders.id))
+          .limit(1);
+        await insertWorkEvent(tx, {
+          issueId: id,
+          orderId: lastAccepted?.id ?? null,
+          kind: 'issue_reopened',
+          at: now(),
+          actorKind,
+          fromState: 'done',
+          toState: current.status,
+        });
         await holdDependentsAfterPredecessorReopen(
           tx,
           { id: existing.id, key: existing.key },
@@ -1709,6 +1729,17 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         runId: run.id,
         managedAnswer: true,
       },
+    });
+    await insertWorkEvent(tx, {
+      issueId: existing.id,
+      orderId: order.id,
+      runId: run.id,
+      questionId: answered.id,
+      kind: 'question_answered',
+      at,
+      actorKind: answeredByKind,
+      fromState: 'waiting_answer',
+      toState: 'queued',
     });
     return answered;
   }

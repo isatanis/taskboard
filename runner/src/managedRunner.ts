@@ -8,6 +8,7 @@ import {
   readOutcomeFile,
   type CamelFollowup,
   type CamelSubmission,
+  type CamelUsage,
 } from './outcome.js';
 import { withWorkspaceAppendix } from './prompt.js';
 import { consoleLogger, type RunnerLogger } from './runner.js';
@@ -58,6 +59,8 @@ export type ManagedSubmitFn = (input: {
   runId: number;
   requestId: string;
   submission: CamelSubmission;
+  /** Optional self-reported (unverified) usage from the child outcome (6B). */
+  usage?: CamelUsage;
 }) => Promise<unknown>;
 
 export interface ManagedRunnerDeps {
@@ -974,6 +977,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
             options: childOutcome.options,
             recommendedDefaultMd: childOutcome.recommendedDefaultMd,
             handoffMd: childOutcome.handoffMd,
+            ...(childOutcome.usage !== undefined ? { usage: childOutcome.usage } : {}),
           }),
         );
         applyDispatch(result, () => {
@@ -992,7 +996,8 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       const submitFn: ManagedSubmitFn | undefined =
         deps.submitWork ??
         (typeof client.submitWork === 'function'
-          ? (input) => client.submitWork(input.runId, input.requestId, input.submission)
+          ? (input) =>
+              client.submitWork(input.runId, input.requestId, input.submission, input.usage)
           : undefined);
       if (!submitFn) {
         logger.error(
@@ -1008,6 +1013,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           runId: childOutcome.runId,
           requestId,
           submission: childOutcome.submission,
+          ...(childOutcome.usage !== undefined ? { usage: childOutcome.usage } : {}),
         }),
       );
       applyDispatch(result, () => {

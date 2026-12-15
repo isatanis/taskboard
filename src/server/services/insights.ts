@@ -2,16 +2,22 @@ import { and, asc, eq, gte, inArray, lt, lte, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import {
   activities,
+  agentRuns,
   comments,
+  deliveries,
   issuePullRequests,
   issues,
+  issueQuestions,
   projects,
   pullRequests,
+  workEvents,
+  workOrders,
 } from '../db/schema.js';
 import type {
   InsightsRange,
   InsightsResponse,
   IssueStatus,
+  ManagedInsights,
   Priority,
 } from '../../shared/contracts.js';
 
@@ -71,6 +77,386 @@ export interface InsightsService {
   getInsights(range: InsightsRange, now?: Date): Promise<InsightsResponse>;
 }
 
+// ---------------------------------------------------------------------------
+// Managed outcome samples (6B).
+//
+// A work cycle is the initial approved order plus its revisions (orders
+// chained by supersession) up to acceptance or cancellation; a
+// re-opened accepted issue starts a new cycle with its next approval.
+// Every figure below is derived only from attempt/delivery facts —
+// run intervals and states, order timestamps, paired work events,
+// question rows — never from an issue's current assignee or its first
+// move to done (the legacy proxies above). Definitions:
+// - active time: sum of terminal run durations (finished-started);
+//   expired runs contribute the lease-bounded interval
+//   (min(finished, expiresAt)-started), flagged as estimated. Null
+//   while any attempt is still running.
+// - queue wait: initial approval -> first run start.
+// - answer wait: per answered question, question_opened ->
+//   question_answered when both events exist, else that question's
+//   createdAt -> answeredAt; summed over the cycle (null when no
+//   question was answered).
+// - review wait: delivery_submitted -> order_accepted on the
+//   accepted order (null unless accepted).
+// - first pass: accepted, exactly one attempt, it succeeded, no
+//   failed/expired attempt and no revision. A waiting_answer attempt
+//   counts as an attempt, so ask-then-succeed is not first pass.
+// - rework: the cycle contains a revision (more than one order).
+// - intervention: an owner answer, a manual retry, or a revision
+//   occurred (routine final acceptance alone does not count).
+// - reopen: a reopen event within seven days of acceptance; null
+//   until seven days of follow-up have elapsed in the window.
+// - cost: summed over ALL attempts only when every attempt is priced
+//   in a single currency; otherwise null (never estimated, never
+//   mixed across currencies).
+// Waits prefer paired work events and fall back to the persisted
+// timestamps of the same facts when a pair has no event row.
+// ---------------------------------------------------------------------------
+
+const SEVEN_DAYS_MS = 7 * DAY_MS;
+
+export interface ManagedRunFact {
+  id: number;
+  orderId: number;
+  state: string;
+  startedAtMs: number;
+  finishedAtMs: number | null;
+  expiresAtMs: number | null;
+  costMicros: number | null;
+  currency: string | null;
+  agentId: number;
+  agentDisplayName: string;
+  /** True when a delivery row names this run as its submitting attempt. */
+  hasDelivery?: boolean;
+}
+
+export interface ManagedOrderFact {
+  id: number;
+  issueId: number;
+  state: string;
+  approvedAtMs: number;
+  submittedAtMs: number | null;
+  acceptedAtMs: number | null;
+  endedAtMs: number | null;
+}
+
+export interface ManagedEventFact {
+  kind: string;
+  atMs: number;
+  orderId: number | null;
+  runId: number | null;
+  questionId: number | null;
+  supersedesOrderId: number | null;
+  actorKind: string;
+}
+
+export interface ManagedQuestionFact {
+  id: number;
+  runId: number | null;
+  createdAtMs: number;
+  answeredAtMs: number | null;
+  answeredByKind: string | null;
+  status: string;
+}
+
+export interface ManagedCycleFacts {
+  issueId: number;
+  orders: ManagedOrderFact[];
+  runs: ManagedRunFact[];
+  events: ManagedEventFact[];
+  questions: ManagedQuestionFact[];
+  reopenTimesMs: number[];
+}
+
+export interface ManagedCycleSample {
+  orderIds: number[];
+  acceptedAtMs: number | null;
+  cancelledAtMs: number | null;
+  /** Last order superseded with no successor: the chain has ended. */
+  endedBySupersession: boolean;
+  attemptCount: number;
+  successfulAttemptCount: number;
+  expiredRunCount: number;
+  hasFailureOrExpiry: boolean;
+  hasRevision: boolean;
+  hasOwnerAnswer: boolean;
+  hasManualRetry: boolean;
+  intervention: boolean;
+  firstPass: boolean;
+  reopenedWithinSevenDays: boolean | null;
+  activeMs: number | null;
+  /** Portion of activeMs from lease-bounded expired intervals. */
+  activeEstimatedMs: number;
+  queueWaitMs: number | null;
+  answerWaitMs: number | null;
+  reviewWaitMs: number | null;
+  costMicros: number | null;
+  costCurrency: string | null;
+  costCurrencies: string[];
+  pricedRunCount: number;
+  runCount: number;
+  deliveringAgentId: number | null;
+  deliveringAgentDisplayName: string | null;
+}
+
+function nonNegativeMs(value: number): number | null {
+  return value >= 0 ? value : null;
+}
+
+/** Summarize one work cycle from its persisted facts (see definitions above). */
+export function summarizeManagedCycle(
+  facts: ManagedCycleFacts,
+  windowEndMs: number,
+): ManagedCycleSample {
+  const orders = [...facts.orders].sort(
+    (a, b) => a.approvedAtMs - b.approvedAtMs || a.id - b.id,
+  );
+  const runs = facts.runs;
+  const events = facts.events;
+  const acceptedOrder =
+    orders.find((o) => o.acceptedAtMs !== null) ?? null;
+  const acceptedAtMs = acceptedOrder?.acceptedAtMs ?? null;
+  const lastOrder = orders[orders.length - 1] ?? null;
+  const cancelledAtMs =
+    lastOrder !== null && lastOrder.state === 'cancelled'
+      ? lastOrder.endedAtMs
+      : null;
+
+  const successfulAttemptCount = runs.filter((r) => r.state === 'succeeded').length;
+  const expiredRunCount = runs.filter((r) => r.state === 'expired').length;
+  const hasFailureOrExpiry = runs.some(
+    (r) => r.state === 'failed' || r.state === 'expired',
+  );
+  const hasRevision =
+    orders.length > 1 ||
+    events.some(
+      (e) => e.kind === 'order_approved' && e.supersedesOrderId !== null,
+    );
+  const hasOwnerAnswer =
+    facts.questions.some(
+      (q) => q.answeredByKind === 'user' && q.answeredAtMs !== null,
+    ) ||
+    events.some(
+      (e) => e.kind === 'question_answered' && e.actorKind === 'user',
+    );
+  const hasManualRetry = events.some((e) => e.kind === 'order_retried');
+  const intervention = hasOwnerAnswer || hasManualRetry || hasRevision;
+  const firstPass =
+    acceptedAtMs !== null &&
+    runs.length === 1 &&
+    successfulAttemptCount === 1 &&
+    !hasFailureOrExpiry &&
+    !hasRevision;
+
+  // Active time from terminal intervals only.
+  let activeMs: number | null = null;
+  let activeEstimatedMs = 0;
+  if (
+    runs.length > 0 &&
+    runs.every((r) => r.state !== 'running' && r.finishedAtMs !== null)
+  ) {
+    let total = 0;
+    let valid = true;
+    for (const run of runs) {
+      const finished = run.finishedAtMs!;
+      let duration: number;
+      if (run.state === 'expired') {
+        const boundedEnd =
+          run.expiresAtMs !== null ? Math.min(finished, run.expiresAtMs) : finished;
+        duration = boundedEnd - run.startedAtMs;
+        if (duration >= 0) activeEstimatedMs += duration;
+      } else {
+        duration = finished - run.startedAtMs;
+      }
+      if (duration < 0) {
+        valid = false;
+        break;
+      }
+      total += duration;
+    }
+    activeMs = valid ? total : null;
+    if (activeMs === null) activeEstimatedMs = 0;
+  }
+
+  // Queue wait: initial approval -> first run start.
+  let queueWaitMs: number | null = null;
+  if (runs.length > 0 && orders.length > 0) {
+    const firstRunStart = Math.min(...runs.map((r) => r.startedAtMs));
+    const approvalEvent = events.find(
+      (e) => e.kind === 'order_approved' && e.orderId === orders[0].id,
+    );
+    const base = approvalEvent?.atMs ?? orders[0].approvedAtMs;
+    const startEvent = events.find((e) => e.kind === 'run_started');
+    queueWaitMs = nonNegativeMs((startEvent?.atMs ?? firstRunStart) - base);
+  }
+
+  // Answer wait, per question: the paired-event interval when both
+  // events exist for that question, otherwise that question's
+  // persisted createdAt -> answeredAt timestamps. Mixed cycles sum
+  // each question by whichever facts it actually has.
+  let answerWaitMs: number | null = null;
+  const openedByQuestion = new Map<number, number>();
+  const answeredByQuestion = new Map<number, number>();
+  for (const e of events) {
+    if (e.questionId === null) continue;
+    if (e.kind === 'question_opened') openedByQuestion.set(e.questionId, e.atMs);
+    if (e.kind === 'question_answered') answeredByQuestion.set(e.questionId, e.atMs);
+  }
+  const answerWaits: number[] = [];
+  for (const question of facts.questions) {
+    const openedAt = openedByQuestion.get(question.id);
+    const answeredAt = answeredByQuestion.get(question.id);
+    if (openedAt !== undefined && answeredAt !== undefined) {
+      if (answeredAt >= openedAt) answerWaits.push(answeredAt - openedAt);
+    } else if (question.answeredAtMs !== null) {
+      const wait = question.answeredAtMs - question.createdAtMs;
+      if (wait >= 0) answerWaits.push(wait);
+    }
+  }
+  // Event pairs whose question row was not supplied still count.
+  const knownQuestionIds = new Set(facts.questions.map((q) => q.id));
+  for (const [questionId, answeredAt] of answeredByQuestion) {
+    if (knownQuestionIds.has(questionId)) continue;
+    const openedAt = openedByQuestion.get(questionId);
+    if (openedAt !== undefined && answeredAt >= openedAt) {
+      answerWaits.push(answeredAt - openedAt);
+    }
+  }
+  answerWaitMs =
+    answerWaits.length > 0
+      ? answerWaits.reduce((sum, v) => sum + v, 0)
+      : null;
+
+  // Review wait: submission -> acceptance on the accepted order.
+  let reviewWaitMs: number | null = null;
+  if (acceptedOrder !== null && acceptedAtMs !== null) {
+    const submittedEvent = events.find(
+      (e) => e.kind === 'delivery_submitted' && e.orderId === acceptedOrder.id,
+    );
+    const acceptedEvent = events.find(
+      (e) => e.kind === 'order_accepted' && e.orderId === acceptedOrder.id,
+    );
+    if (submittedEvent && acceptedEvent) {
+      reviewWaitMs = nonNegativeMs(acceptedEvent.atMs - submittedEvent.atMs);
+    } else if (acceptedOrder.submittedAtMs !== null) {
+      reviewWaitMs = nonNegativeMs(acceptedAtMs - acceptedOrder.submittedAtMs);
+    }
+  }
+
+  // Reopen within seven days, only with a full follow-up window.
+  let reopenedWithinSevenDays: boolean | null = null;
+  if (acceptedAtMs !== null && windowEndMs >= acceptedAtMs + SEVEN_DAYS_MS) {
+    reopenedWithinSevenDays = facts.reopenTimesMs.some(
+      (t) => t >= acceptedAtMs && t - acceptedAtMs <= SEVEN_DAYS_MS,
+    );
+  }
+
+  // Cost across all attempts, single currency only.
+  const pricedRuns = runs.filter(
+    (r) => r.costMicros !== null && r.currency !== null,
+  );
+  const costCurrencies = [...new Set(pricedRuns.map((r) => r.currency!))].sort();
+  const fullyPriced = runs.length > 0 && pricedRuns.length === runs.length;
+  const costMicros =
+    fullyPriced && costCurrencies.length === 1
+      ? pricedRuns.reduce((sum, r) => sum + r.costMicros!, 0)
+      : null;
+  const costCurrency = costMicros !== null ? costCurrencies[0] : null;
+
+  // Delivering attempt: the successful run that submitted a delivery
+  // (fallback: the accepted order's successful run) — never the
+  // issue's current assignee.
+  const byRecency = (a: ManagedRunFact, b: ManagedRunFact) =>
+    (b.finishedAtMs ?? 0) - (a.finishedAtMs ?? 0) || b.id - a.id;
+  const deliveringRun =
+    runs
+      .filter((r) => r.hasDelivery === true && r.state === 'succeeded')
+      .sort(byRecency)[0] ??
+    (acceptedOrder !== null
+      ? runs
+          .filter((r) => r.orderId === acceptedOrder.id && r.state === 'succeeded')
+          .sort(byRecency)[0] ?? null
+      : null);
+
+  return {
+    orderIds: orders.map((o) => o.id),
+    acceptedAtMs,
+    cancelledAtMs,
+    endedBySupersession: lastOrder !== null && lastOrder.state === 'superseded',
+    attemptCount: runs.length,
+    successfulAttemptCount,
+    expiredRunCount,
+    hasFailureOrExpiry,
+    hasRevision,
+    hasOwnerAnswer,
+    hasManualRetry,
+    intervention,
+    firstPass,
+    reopenedWithinSevenDays,
+    activeMs,
+    activeEstimatedMs,
+    queueWaitMs,
+    answerWaitMs,
+    reviewWaitMs,
+    costMicros,
+    costCurrency,
+    costCurrencies,
+    pricedRunCount: pricedRuns.length,
+    runCount: runs.length,
+    deliveringAgentId: deliveringRun?.agentId ?? null,
+    deliveringAgentDisplayName: deliveringRun?.agentDisplayName ?? null,
+  };
+}
+
+function managedRate(numerator: number, denominator: number) {
+  return {
+    numerator,
+    denominator,
+    rate: denominator === 0 ? null : numerator / denominator,
+  };
+}
+
+function durationStats(values: number[]) {
+  return {
+    averageMs: averageDurationMs(values),
+    medianMs: medianDurationMs(values),
+    sampleCount: values.length,
+  };
+}
+
+function emptyManagedInsights(): ManagedInsights {
+  return {
+    coverageStart: null,
+    acceptedCycles: 0,
+    partialHistoryAcceptedCycles: 0,
+    firstPass: managedRate(0, 0),
+    rework: managedRate(0, 0),
+    intervention: managedRate(0, 0),
+    reopen: managedRate(0, 0),
+    activeTime: { ...durationStats([]), estimatedExpiredRunCount: 0 },
+    queueWait: durationStats([]),
+    answerWait: durationStats([]),
+    reviewWait: durationStats([]),
+    costByCurrency: [],
+    costCoverage: {
+      acceptedCycles: 0,
+      fullyPricedAcceptedCycles: 0,
+      mixedCurrencyAcceptedCycles: 0,
+    },
+    cancelledCycles: 0,
+    runOutcomes: {
+      succeeded: 0,
+      waitingAnswer: 0,
+      failed: 0,
+      expired: 0,
+      cancelled: 0,
+      released: 0,
+    },
+    openCycles: 0,
+    byAgent: [],
+  };
+}
+
 interface StatusTransition {
   atMs: number;
   from: string | null;
@@ -81,6 +467,400 @@ function payloadString(payload: unknown, key: string): string | null {
   if (typeof payload !== 'object' || payload === null) return null;
   const value = (payload as Record<string, unknown>)[key];
   return typeof value === 'string' ? value : null;
+}
+
+/**
+ * Managed outcome block (6B): grouped reads over orders, runs, events,
+ * questions and deliveries of managed-family projects (managed +
+ * paused), aggregated in memory — no history query per issue. Outcomes
+ * are bucketed by acceptance time in the half-open window
+ * [rangeStart, windowEnd). Cycles approved before the first recorded
+ * work event are partial history: excluded from rate denominators and
+ * paired-event wait samples, but their persisted run intervals still
+ * count toward active time (and their priced attempts toward cost
+ * coverage when present).
+ */
+async function loadManagedInsights(
+  db: Db,
+  rangeStartMs: number | null,
+  windowEndMs: number,
+): Promise<ManagedInsights> {
+  const inWindow = (t: number) =>
+    t < windowEndMs && (rangeStartMs === null || t >= rangeStartMs);
+
+  const managedProjectRows = await db
+    .select({ id: projects.id })
+    .from(projects)
+    .where(inArray(projects.executionMode, ['managed', 'paused']));
+  const managedProjectIds = managedProjectRows.map((r) => r.id);
+  if (managedProjectIds.length === 0) return emptyManagedInsights();
+
+  const managedIssueRows = await db
+    .select({ id: issues.id })
+    .from(issues)
+    .where(inArray(issues.projectId, managedProjectIds));
+  const managedIssueIds = managedIssueRows.map((r) => r.id);
+  if (managedIssueIds.length === 0) return emptyManagedInsights();
+
+  const [orderRows, eventRows, questionRows] = await Promise.all([
+    db
+      .select({
+        id: workOrders.id,
+        issueId: workOrders.issueId,
+        state: workOrders.state,
+        approvedAt: workOrders.approvedAt,
+        submittedAt: workOrders.submittedAt,
+        acceptedAt: workOrders.acceptedAt,
+        endedAt: workOrders.endedAt,
+      })
+      .from(workOrders)
+      .where(inArray(workOrders.issueId, managedIssueIds))
+      .orderBy(asc(workOrders.issueId), asc(workOrders.approvedAt), asc(workOrders.id)),
+    db
+      .select({
+        issueId: workEvents.issueId,
+        orderId: workEvents.orderId,
+        runId: workEvents.runId,
+        questionId: workEvents.questionId,
+        supersedesOrderId: workEvents.supersedesOrderId,
+        kind: workEvents.kind,
+        at: workEvents.at,
+        actorKind: workEvents.actorKind,
+      })
+      .from(workEvents)
+      .where(inArray(workEvents.issueId, managedIssueIds))
+      .orderBy(asc(workEvents.at), asc(workEvents.id)),
+    db
+      .select({
+        id: issueQuestions.id,
+        issueId: issueQuestions.issueId,
+        runId: issueQuestions.runId,
+        createdAt: issueQuestions.createdAt,
+        answeredAt: issueQuestions.answeredAt,
+        answeredByKind: issueQuestions.answeredByKind,
+        status: issueQuestions.status,
+      })
+      .from(issueQuestions)
+      .where(
+        and(
+          inArray(issueQuestions.issueId, managedIssueIds),
+          sql`${issueQuestions.runId} is not null`,
+        ),
+      ),
+  ]);
+
+  const coverageStartMs =
+    eventRows.length > 0 ? eventRows[0].at.getTime() : null;
+  if (orderRows.length === 0) {
+    const empty = emptyManagedInsights();
+    return {
+      ...empty,
+      coverageStart:
+        coverageStartMs === null ? null : new Date(coverageStartMs).toISOString(),
+    };
+  }
+
+  const orderIds = orderRows.map((o) => o.id);
+  const [runRows, deliveryRows] = await Promise.all([
+    db
+      .select({
+        id: agentRuns.id,
+        orderId: agentRuns.orderId,
+        state: agentRuns.state,
+        startedAt: agentRuns.startedAt,
+        finishedAt: agentRuns.finishedAt,
+        expiresAt: agentRuns.expiresAt,
+        costMicros: agentRuns.usageCostMicros,
+        currency: agentRuns.usageCurrency,
+        agentId: agentRuns.agentId,
+        agentDisplayName: agentRuns.agentDisplayName,
+      })
+      .from(agentRuns)
+      .where(inArray(agentRuns.orderId, orderIds)),
+    db
+      .select({ orderId: deliveries.orderId, runId: deliveries.runId })
+      .from(deliveries)
+      .where(inArray(deliveries.orderId, orderIds)),
+  ]);
+  const deliveringRunIds = new Set(deliveryRows.map((d) => d.runId));
+
+  const ordersByIssue = new Map<number, ManagedOrderFact[]>();
+  for (const row of orderRows) {
+    const fact: ManagedOrderFact = {
+      id: row.id,
+      issueId: row.issueId,
+      state: row.state,
+      approvedAtMs: row.approvedAt.getTime(),
+      submittedAtMs: row.submittedAt?.getTime() ?? null,
+      acceptedAtMs: row.acceptedAt?.getTime() ?? null,
+      endedAtMs: row.endedAt?.getTime() ?? null,
+    };
+    const list = ordersByIssue.get(row.issueId) ?? [];
+    list.push(fact);
+    ordersByIssue.set(row.issueId, list);
+  }
+  const runsByOrder = new Map<number, ManagedRunFact[]>();
+  for (const row of runRows) {
+    const fact: ManagedRunFact = {
+      id: row.id,
+      orderId: row.orderId,
+      state: row.state,
+      startedAtMs: row.startedAt.getTime(),
+      finishedAtMs: row.finishedAt?.getTime() ?? null,
+      expiresAtMs: row.expiresAt?.getTime() ?? null,
+      costMicros: row.costMicros,
+      currency: row.currency,
+      agentId: row.agentId,
+      agentDisplayName: row.agentDisplayName,
+      hasDelivery: deliveringRunIds.has(row.id),
+    };
+    const list = runsByOrder.get(row.orderId) ?? [];
+    list.push(fact);
+    runsByOrder.set(row.orderId, list);
+  }
+  const eventsByIssue = new Map<number, ManagedEventFact[]>();
+  for (const row of eventRows) {
+    const fact: ManagedEventFact = {
+      kind: row.kind,
+      atMs: row.at.getTime(),
+      orderId: row.orderId,
+      runId: row.runId,
+      questionId: row.questionId,
+      supersedesOrderId: row.supersedesOrderId,
+      actorKind: row.actorKind,
+    };
+    const list = eventsByIssue.get(row.issueId) ?? [];
+    list.push(fact);
+    eventsByIssue.set(row.issueId, list);
+  }
+  const questionsByIssue = new Map<number, ManagedQuestionFact[]>();
+  for (const row of questionRows) {
+    const fact: ManagedQuestionFact = {
+      id: row.id,
+      runId: row.runId,
+      createdAtMs: row.createdAt.getTime(),
+      answeredAtMs: row.answeredAt?.getTime() ?? null,
+      answeredByKind: row.answeredByKind,
+      status: row.status,
+    };
+    const list = questionsByIssue.get(row.issueId) ?? [];
+    list.push(fact);
+    questionsByIssue.set(row.issueId, list);
+  }
+
+  interface CycleRecord {
+    sample: ReturnType<typeof summarizeManagedCycle>;
+    partial: boolean;
+  }
+  const cycles: CycleRecord[] = [];
+  for (const [issueId, issueOrders] of ordersByIssue) {
+    const sorted = [...issueOrders].sort(
+      (a, b) => a.approvedAtMs - b.approvedAtMs || a.id - b.id,
+    );
+    // Segmentation: a new cycle starts after an accepted or cancelled
+    // order; a superseded order chains its successor into the cycle.
+    const groups: ManagedOrderFact[][] = [];
+    for (const order of sorted) {
+      const prevGroup = groups[groups.length - 1];
+      const prev = prevGroup?.[prevGroup.length - 1];
+      if (!prev || prev.state === 'accepted' || prev.state === 'cancelled') {
+        groups.push([order]);
+      } else {
+        prevGroup.push(order);
+      }
+    }
+    const issueEvents = eventsByIssue.get(issueId) ?? [];
+    const issueQuestionsAll = questionsByIssue.get(issueId) ?? [];
+    groups.forEach((group, index) => {
+      const groupIds = new Set(group.map((o) => o.id));
+      const groupRuns = group.flatMap((o) => runsByOrder.get(o.id) ?? []);
+      const accepted = group.find((o) => o.acceptedAtMs !== null) ?? null;
+      const nextApprovedAt =
+        index + 1 < groups.length ? groups[index + 1][0].approvedAtMs : null;
+      const cycleEvents = issueEvents.filter((e) => {
+        if (e.orderId !== null && groupIds.has(e.orderId)) return true;
+        // Order-less reopen facts belong to the cycle they reopen.
+        return (
+          e.kind === 'issue_reopened' &&
+          accepted !== null &&
+          e.atMs >= (accepted.acceptedAtMs ?? 0) &&
+          (nextApprovedAt === null || e.atMs < nextApprovedAt)
+        );
+      });
+      const runIds = new Set(groupRuns.map((r) => r.id));
+      const sample = summarizeManagedCycle(
+        {
+          issueId,
+          orders: group,
+          runs: groupRuns,
+          events: cycleEvents,
+          questions: issueQuestionsAll.filter(
+            (q) => q.runId !== null && runIds.has(q.runId),
+          ),
+          reopenTimesMs: cycleEvents
+            .filter((e) => e.kind === 'issue_reopened')
+            .map((e) => e.atMs),
+        },
+        windowEndMs,
+      );
+      const firstApprovedAtMs = group[0].approvedAtMs;
+      cycles.push({
+        sample,
+        partial:
+          coverageStartMs === null || firstApprovedAtMs < coverageStartMs,
+      });
+    });
+  }
+
+  const acceptedInWindow = cycles.filter(
+    (c) =>
+      c.sample.acceptedAtMs !== null && inWindow(c.sample.acceptedAtMs),
+  );
+  const eligible = acceptedInWindow.filter((c) => !c.partial);
+
+  const reopenDenom = eligible.filter(
+    (c) => c.sample.reopenedWithinSevenDays !== null,
+  );
+  const eligibleSamples = eligible.map((c) => c.sample);
+  const activeSamples = acceptedInWindow
+    .map((c) => c.sample)
+    .filter((s) => s.activeMs !== null);
+  const waitSamples = (pick: (s: typeof eligibleSamples[number]) => number | null) =>
+    eligibleSamples.map(pick).filter((v): v is number => v !== null);
+
+  const runOutcomes = {
+    succeeded: 0,
+    waitingAnswer: 0,
+    failed: 0,
+    expired: 0,
+    cancelled: 0,
+    released: 0,
+  };
+  for (const row of runRows) {
+    if (row.finishedAt === null || !inWindow(row.finishedAt.getTime())) continue;
+    if (row.state === 'succeeded') runOutcomes.succeeded += 1;
+    else if (row.state === 'waiting_answer') runOutcomes.waitingAnswer += 1;
+    else if (row.state === 'failed') runOutcomes.failed += 1;
+    else if (row.state === 'expired') runOutcomes.expired += 1;
+    else if (row.state === 'cancelled') runOutcomes.cancelled += 1;
+    else if (row.state === 'released') runOutcomes.released += 1;
+  }
+
+  const costGroups = new Map<
+    string,
+    { cycles: number; totalCostMicros: number }
+  >();
+  let fullyPricedAcceptedCycles = 0;
+  let mixedCurrencyAcceptedCycles = 0;
+  for (const { sample } of acceptedInWindow) {
+    const fullyPriced =
+      sample.runCount > 0 && sample.pricedRunCount === sample.runCount;
+    if (fullyPriced && sample.costCurrencies.length > 1) {
+      mixedCurrencyAcceptedCycles += 1;
+    } else if (fullyPriced) {
+      fullyPricedAcceptedCycles += 1;
+    }
+    if (sample.costMicros !== null && sample.costCurrency !== null) {
+      const group = costGroups.get(sample.costCurrency) ?? {
+        cycles: 0,
+        totalCostMicros: 0,
+      };
+      group.cycles += 1;
+      group.totalCostMicros += sample.costMicros;
+      costGroups.set(sample.costCurrency, group);
+    }
+  }
+
+  const agentCounts = new Map<
+    number,
+    { agentDisplayName: string; acceptedCycles: number }
+  >();
+  for (const { sample } of acceptedInWindow) {
+    if (sample.deliveringAgentId === null) continue;
+    const existing = agentCounts.get(sample.deliveringAgentId);
+    if (existing) existing.acceptedCycles += 1;
+    else {
+      agentCounts.set(sample.deliveringAgentId, {
+        agentDisplayName: sample.deliveringAgentDisplayName ?? '',
+        acceptedCycles: 1,
+      });
+    }
+  }
+
+  return {
+    coverageStart:
+      coverageStartMs === null ? null : new Date(coverageStartMs).toISOString(),
+    acceptedCycles: acceptedInWindow.length,
+    partialHistoryAcceptedCycles: acceptedInWindow.filter((c) => c.partial).length,
+    firstPass: managedRate(
+      eligibleSamples.filter((s) => s.firstPass).length,
+      eligible.length,
+    ),
+    rework: managedRate(
+      eligibleSamples.filter((s) => s.hasRevision).length,
+      eligible.length,
+    ),
+    intervention: managedRate(
+      eligibleSamples.filter((s) => s.intervention).length,
+      eligible.length,
+    ),
+    reopen: managedRate(
+      reopenDenom.filter((c) => c.sample.reopenedWithinSevenDays === true).length,
+      reopenDenom.length,
+    ),
+    activeTime: {
+      ...durationStats(activeSamples.map((s) => s.activeMs!)),
+      estimatedExpiredRunCount: activeSamples.reduce(
+        (sum, s) => sum + s.expiredRunCount,
+        0,
+      ),
+    },
+    queueWait: durationStats(waitSamples((s) => s.queueWaitMs)),
+    answerWait: durationStats(waitSamples((s) => s.answerWaitMs)),
+    reviewWait: durationStats(waitSamples((s) => s.reviewWaitMs)),
+    costByCurrency: [...costGroups.entries()]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([currency, group]) => ({
+        currency,
+        acceptedCycles: group.cycles,
+        totalCostMicros: group.totalCostMicros,
+        costPerAcceptedCycleMicros: group.totalCostMicros / group.cycles,
+      })),
+    costCoverage: {
+      acceptedCycles: acceptedInWindow.length,
+      fullyPricedAcceptedCycles,
+      mixedCurrencyAcceptedCycles,
+    },
+    cancelledCycles: cycles.filter(
+      (c) =>
+        c.sample.cancelledAtMs !== null && inWindow(c.sample.cancelledAtMs),
+    ).length,
+    runOutcomes,
+    // Open = neither accepted nor cancelled, and not a superseded
+    // chain that ended with no successor order.
+    openCycles: cycles.filter(
+      (c) =>
+        c.sample.acceptedAtMs === null &&
+        c.sample.cancelledAtMs === null &&
+        !c.sample.endedBySupersession,
+    ).length,
+    byAgent: [...agentCounts.entries()]
+      .map(([agentId, v]) => ({
+        agentId,
+        agentDisplayName: v.agentDisplayName,
+        acceptedCycles: v.acceptedCycles,
+      }))
+      .sort(
+        (a, b) =>
+          b.acceptedCycles - a.acceptedCycles ||
+          (a.agentDisplayName < b.agentDisplayName
+            ? -1
+            : a.agentDisplayName > b.agentDisplayName
+              ? 1
+              : 0) ||
+          a.agentId - b.agentId,
+      ),
+  };
 }
 
 export function createInsightsService(db: Db): InsightsService {
@@ -358,6 +1138,8 @@ export function createInsightsService(db: Db): InsightsService {
         a.projectId - b.projectId,
     );
 
+    const managed = await loadManagedInsights(db, rangeStartMs, nowMs);
+
     return {
       range,
       rangeStart: rangeStartMs === null ? null : new Date(rangeStartMs).toISOString(),
@@ -366,6 +1148,7 @@ export function createInsightsService(db: Db): InsightsService {
       completedInRange,
       flow,
       leadTime: {
+        basis: 'legacy_proxy' as const,
         averageMs: averageDurationMs(leadDurations),
         medianMs: medianDurationMs(leadDurations),
         sampleCount: leadDurations.length,
@@ -379,16 +1162,21 @@ export function createInsightsService(db: Db): InsightsService {
       stuckOlderThan3d: stuck.length,
       stuckOlderThan7d: stuck.filter((issue) => issue.olderThan7d).length,
       prHandoff: {
+        basis: 'legacy_proxy' as const,
         averageMergedToDoneMs: averageDurationMs(prLatencies),
         sampleCount: prLatencies.length,
         openLinkedOlderThan7dCount: openPrRows[0]?.value ?? 0,
       },
       agentThroughput: {
+        // Legacy proxy (labelled): current-assignee + first-done
+        // counting, retained for continuity — not attempt facts.
+        basis: 'legacy_proxy' as const,
         completedInRange: agentCompletedInRange,
         averageClaimToCompletionMs: averageDurationMs(claimDurations),
         claimDurationSampleCount: claimDurations.length,
         agentCommentsInRange: agentCommentRows[0]?.value ?? 0,
       },
+      managed,
       byPriority: PRIORITIES.map((priority) => ({
         priority,
         count: priorityCounts.get(priority) ?? 0,

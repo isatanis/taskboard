@@ -370,6 +370,9 @@ export default function IssueDetailPage() {
       setAnswerBody('');
       await refetch();
       await loadQuestions(issue.id);
+      // Answering resolves the operator attention item (6A): refresh
+      // the shell badge and any inbox/work lists from the same fetch.
+      dispatchInboxChanged();
     } catch (err) {
       setAnswerError(errorMessage(err));
     } finally {

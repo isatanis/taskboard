@@ -25,6 +25,7 @@ import {
 import { loadLatestGuidance } from './projects.js';
 import { lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
+import { insertWorkEvent } from './workEvents.js';
 import {
   ownerKeySchema,
   workOrderSnapshotSchema,
@@ -275,7 +276,21 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
    * COALESCE instead of rewriting history. Questions withdraw exactly
    * as before.
    */
-  async function endLiveWork(tx: Executor, order: WorkOrder, at: Date): Promise<void> {
+  async function endLiveWork(
+    tx: Executor,
+    order: WorkOrder,
+    at: Date,
+    actorKind: 'user' | 'agent' | 'system' = 'user',
+  ): Promise<void> {
+    const liveRuns = await tx
+      .select({ id: agentRuns.id, state: agentRuns.state })
+      .from(agentRuns)
+      .where(
+        and(
+          eq(agentRuns.orderId, order.id),
+          inArray(agentRuns.state, ['running', 'waiting_answer']),
+        ),
+      );
     await tx
       .update(agentRuns)
       .set({
@@ -288,6 +303,19 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           inArray(agentRuns.state, ['running', 'waiting_answer']),
         ),
       );
+    for (const run of liveRuns) {
+      await insertWorkEvent(tx, {
+        issueId: order.issueId,
+        orderId: order.id,
+        runId: run.id,
+        kind: 'run_cancelled',
+        at,
+        actorKind,
+        reason: 'ended_by_human',
+        fromState: run.state,
+        toState: 'cancelled',
+      });
+    }
     await tx
       .update(issueQuestions)
       .set({ status: 'withdrawn' })
@@ -329,6 +357,7 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
     resolvedKind: WorkOrderKind,
     effectiveSnapshot: WorkOrderSnapshot,
     at: Date,
+    opts?: { supersedesOrderId?: number | null },
   ): Promise<WorkOrder> {
     try {
       const [inserted] = await tx
@@ -342,6 +371,15 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           approvedAt: at,
         })
         .returning();
+      await insertWorkEvent(tx, {
+        issueId,
+        orderId: inserted.id,
+        supersedesOrderId: opts?.supersedesOrderId ?? null,
+        kind: 'order_approved',
+        at,
+        actorKind: 'user',
+        toState: 'queued',
+      });
       return inserted;
     } catch (err) {
       const code = (err as { code?: unknown; cause?: { code?: unknown } })?.code
@@ -526,6 +564,16 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
             statusPayloadExtra: { workOrderId: orderId, managedStop: true },
           });
           await recordFactIfNoop(tx, issue.id, issue.status, { workOrderId: orderId, managedStop: true }, result.changed);
+          await insertWorkEvent(tx, {
+            issueId: issue.id,
+            orderId,
+            kind: 'order_held',
+            at,
+            actorKind: 'user',
+            reason: 'human_stop',
+            fromState: order.state,
+            toState: 'held',
+          });
           return { resultRef: `work_order:${orderId}`, value: updated };
         }
         return { resultRef: `work_order:${orderId}`, value: order };
@@ -560,6 +608,15 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           statusPayloadExtra: { workOrderId: orderId, managedCancel: true },
         });
         await recordFactIfNoop(tx, issue.id, issue.status, { workOrderId: orderId, managedCancel: true }, result.changed);
+        await insertWorkEvent(tx, {
+          issueId: issue.id,
+          orderId,
+          kind: 'order_cancelled',
+          at,
+          actorKind: 'user',
+          fromState: order.state,
+          toState: 'cancelled',
+        });
         return { resultRef: `work_order:${orderId}`, value: updated };
       },
       loadOrderByRef,
@@ -612,6 +669,16 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           statusPayloadExtra: { workOrderId: orderId, managedRetry: true },
         });
         await recordFactIfNoop(tx, issue.id, issue.status, { workOrderId: orderId, managedRetry: true }, result.changed);
+        await insertWorkEvent(tx, {
+          issueId: issue.id,
+          orderId,
+          kind: 'order_retried',
+          at,
+          actorKind: 'user',
+          reason: order.holdReason,
+          fromState: order.state,
+          toState: 'queued',
+        });
         return { resultRef: `work_order:${orderId}`, value: updated };
       },
       loadOrderByRef,
@@ -645,6 +712,15 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           statusPayloadExtra: { workOrderId: orderId, managedSupersede: true },
         });
         await recordFactIfNoop(tx, issue.id, issue.status, { workOrderId: orderId, managedSupersede: true }, result.changed);
+        await insertWorkEvent(tx, {
+          issueId: issue.id,
+          orderId,
+          kind: 'order_superseded',
+          at,
+          actorKind: 'user',
+          fromState: order.state,
+          toState: 'superseded',
+        });
         return { resultRef: `work_order:${orderId}`, value: updated };
       },
       loadOrderByRef,
@@ -786,7 +862,18 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           resolvedKind,
           effectiveSnapshot,
           at,
+          { supersedesOrderId: orderId },
         );
+        await insertWorkEvent(tx, {
+          issueId: issue.id,
+          orderId,
+          supersedesOrderId: replacement.id,
+          kind: 'order_superseded',
+          at,
+          actorKind: 'user',
+          fromState: order.state,
+          toState: 'superseded',
+        });
         const result = await transitionIssue(tx, issue, {
           actor: { kind: 'user' },
           cause: 'work_order',

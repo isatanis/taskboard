@@ -15,6 +15,11 @@ import {
 } from '../services/reconcileDelivery.js';
 import { createWorkOrdersService, type WorkOrder } from '../services/workOrders.js';
 import {
+  createWorkOverviewService,
+  WORK_OVERVIEW_SECTIONS,
+  WORK_OVERVIEW_SECTION_LIMIT,
+} from '../services/workOverview.js';
+import {
   createIssueLinksService,
   type IssueLinkView,
 } from '../services/issueLinks.js';
@@ -269,6 +274,42 @@ function projectOut(project: Project) {
  */
 export function createWorkRoutes(): Hono<AuthEnv> {
   const routes = new Hono<AuthEnv>();
+
+  // Operator overview (6A): one derived primary location per issue in
+  // bounded sections. Read-only — it never claims, accepts or expires
+  // work; every action lives behind the issue page's existing surfaces.
+  routes.get('/overview', requireSession, async (c) => {
+    const parseNonNegativeInt = (raw: string | undefined): number | null => {
+      if (raw === undefined) return 0;
+      if (!/^\d+$/.test(raw)) return null;
+      return Number(raw);
+    };
+    const limitRaw = c.req.query('limit');
+    let limit = WORK_OVERVIEW_SECTION_LIMIT;
+    if (limitRaw !== undefined) {
+      if (!/^\d+$/.test(limitRaw)) {
+        return error(c, 400, 'limit must be a non-negative integer');
+      }
+      limit = Math.min(WORK_OVERVIEW_SECTION_LIMIT, Math.max(1, Number(limitRaw)));
+    }
+    const offsets: Partial<Record<(typeof WORK_OVERVIEW_SECTIONS)[number], number>> = {};
+    for (const section of WORK_OVERVIEW_SECTIONS) {
+      const parsed = parseNonNegativeInt(c.req.query(`${section}Offset`));
+      if (parsed === null) {
+        return error(c, 400, `${section}Offset must be a non-negative integer`);
+      }
+      offsets[section] = parsed;
+    }
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      return c.json(await createWorkOverviewService(db).getOverview({ limit, offsets }));
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
 
   routes.post('/agents', requireSession, async (c) => {
     const parsed = registerAgentRequestSchema.safeParse(await parseJsonBody(c));

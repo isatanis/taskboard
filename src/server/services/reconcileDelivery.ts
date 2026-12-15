@@ -16,6 +16,7 @@ import {
 import { countSubIssues } from '../lib/subIssues.js';
 import { lockIssueRow, lockProjectRow } from './issueTransitions.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
+import { insertWorkEvent } from './workEvents.js';
 import { ApiError } from '../lib/errors.js';
 import { parsePullRequestNumber } from './pullRequests.js';
 import { transitionIssue } from './issueTransitions.js';
@@ -479,6 +480,17 @@ export function createReconcileDeliveryService(
         .update(workOrders)
         .set({ state: 'accepted', acceptedAt: at, endedAt: at, retryAt: null, holdReason: null })
         .where(eq(workOrders.id, ctx.order.id));
+      await insertWorkEvent(tx, {
+        issueId: ctx.issue.id,
+        orderId: ctx.order.id,
+        runId: delivery.runId,
+        kind: 'order_accepted',
+        at,
+        actorKind: 'system',
+        reason: 'auto',
+        fromState: 'submitted',
+        toState: 'accepted',
+      });
       acceptedIssueId = ctx.issue.id;
       return {
         ...evaluation.outcome,
@@ -703,6 +715,17 @@ export function createReconcileDeliveryService(
           .update(workOrders)
           .set({ state: 'accepted', acceptedAt: at, endedAt: at, retryAt: null, holdReason: null })
           .where(eq(workOrders.id, ctx.order.id));
+        await insertWorkEvent(tx, {
+          issueId: ctx.issue.id,
+          orderId: ctx.order.id,
+          runId: deliveryRow.runId,
+          kind: 'order_accepted',
+          at,
+          actorKind: 'user',
+          reason: 'manual',
+          fromState: 'submitted',
+          toState: 'accepted',
+        });
         acceptedIssueId = ctx.issue.id;
         return {
           resultRef: `work_order:${ctx.order.id}`,

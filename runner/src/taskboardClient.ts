@@ -1,4 +1,4 @@
-import type { CamelSubmission } from './outcome.js';
+import type { CamelSubmission, CamelUsage } from './outcome.js';
 
 /**
  * Minimal Taskboard MCP client used by the runner.
@@ -201,7 +201,25 @@ export function managedErrorCodeOf(err: unknown): string | undefined {
 // submission payload mirrors the outcome module's camelCase shape.
 // ---------------------------------------------------------------------------
 
-export type { CamelSubmission } from './outcome.js';
+export type { CamelSubmission, CamelUsage } from './outcome.js';
+
+/** Snake-case wire form of optional observed usage (6B). */
+function usageToWire(usage: CamelUsage | undefined): Record<string, unknown> | undefined {
+  if (usage === undefined) return undefined;
+  return {
+    ...(usage.provider !== undefined ? { provider: usage.provider } : {}),
+    ...(usage.model !== undefined ? { model: usage.model } : {}),
+    ...(usage.inputTokens !== undefined ? { input_tokens: usage.inputTokens } : {}),
+    ...(usage.outputTokens !== undefined ? { output_tokens: usage.outputTokens } : {}),
+    ...(usage.promptBytes !== undefined ? { prompt_bytes: usage.promptBytes } : {}),
+    ...(usage.durationMs !== undefined ? { duration_ms: usage.durationMs } : {}),
+    ...(usage.costMicros !== undefined ? { cost_micros: usage.costMicros } : {}),
+    ...(usage.currency !== undefined ? { currency: usage.currency } : {}),
+    ...(usage.measurementSource !== undefined
+      ? { measurement_source: usage.measurementSource }
+      : {}),
+  };
+}
 
 export interface ManagedSubmitPayload {
   deliveryId: number;
@@ -267,6 +285,7 @@ export interface ManagedAskQuestionInput {
   options?: string[];
   recommendedDefaultMd?: string | null;
   handoffMd: string;
+  usage?: CamelUsage;
 }
 
 /** The managed surface the 3C supervisor depends on. Tests inject fakes. */
@@ -293,6 +312,7 @@ export interface ManagedTaskboardClient {
     requestId: string,
     reason: ManagedReleaseReason,
     retryable: boolean,
+    usage?: CamelUsage,
   ): Promise<{ orderState: string }>;
   askRunQuestion(
     runId: number,
@@ -303,6 +323,7 @@ export interface ManagedTaskboardClient {
     runId: number,
     requestId: string,
     submission: CamelSubmission,
+    usage?: CamelUsage,
   ): Promise<ManagedSubmitPayload>;
   createFollowup(input: {
     runId: number;
@@ -648,12 +669,14 @@ export class HttpMcpClient implements TaskboardClient, ManagedTaskboardClient {
     requestId: string,
     reason: ManagedReleaseReason,
     retryable: boolean,
+    usage?: CamelUsage,
   ): Promise<{ orderState: string }> {
     const structured = await this.callTool('release_work', {
       run_id: runId,
       request_id: requestId,
       reason,
       retryable,
+      ...(usageToWire(usage) ? { usage: usageToWire(usage) } : {}),
     });
     if (typeof structured.orderState !== 'string' || structured.orderState === '') {
       throw new TaskboardToolError('Malformed release_work response');
@@ -676,7 +699,10 @@ export class HttpMcpClient implements TaskboardClient, ManagedTaskboardClient {
     if (input.recommendedDefaultMd !== undefined) {
       args.recommended_default_md = input.recommendedDefaultMd;
     }
-    const structured = await this.callTool('ask_question', args);
+    const structured = await this.callTool('ask_question', {
+      ...args,
+      ...(usageToWire(input.usage) ? { usage: usageToWire(input.usage) } : {}),
+    });
     if (typeof structured.id !== 'number') {
       throw new TaskboardToolError('Malformed ask_question response: missing question id');
     }
@@ -687,10 +713,12 @@ export class HttpMcpClient implements TaskboardClient, ManagedTaskboardClient {
     runId: number,
     requestId: string,
     submission: CamelSubmission,
+    usage?: CamelUsage,
   ): Promise<ManagedSubmitPayload> {
     const structured = await this.callTool('submit_work', {
       run_id: runId,
       request_id: requestId,
+      ...(usageToWire(usage) ? { usage: usageToWire(usage) } : {}),
       submission: {
         summary: submission.summary,
         checks: submission.checks.map((check) => ({

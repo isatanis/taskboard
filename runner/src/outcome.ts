@@ -76,6 +76,29 @@ export interface CamelFollowup {
 /** Bounded follow-up suggestions a child may attach to a valid outcome (5C). */
 export const MAX_FOLLOWUPS = 5;
 
+/**
+ * Optional observed usage a child may attach to a question/submission
+ * outcome (6B). SELF-REPORTED by the reporting agent/runner and
+ * UNVERIFIED: the server shape-validates it but cannot verify values
+ * against any provider or transport, and `measurementSource` is
+ * declarer-claimed. Every field is optional; unknown measurements are
+ * simply absent (stored null server-side) — the supervisor never
+ * estimates tokens or price, and usage never influences whether the
+ * outcome is accepted. A priced measurement (costMicros) must name
+ * its currency and claimed measurement source.
+ */
+export interface CamelUsage {
+  provider?: string;
+  model?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  promptBytes?: number;
+  durationMs?: number;
+  costMicros?: number;
+  currency?: string;
+  measurementSource?: 'provider_reported' | 'runner_observed';
+}
+
 export type ChildOutcome =
   | {
       type: 'question';
@@ -85,8 +108,15 @@ export type ChildOutcome =
       recommendedDefaultMd?: string | null;
       handoffMd: string;
       followups?: CamelFollowup[];
+      usage?: CamelUsage;
     }
-  | { type: 'submission'; runId: number; submission: CamelSubmission; followups?: CamelFollowup[] };
+  | {
+      type: 'submission';
+      runId: number;
+      submission: CamelSubmission;
+      followups?: CamelFollowup[];
+      usage?: CamelUsage;
+    };
 
 const CHECK_RESULTS = new Set(['pass', 'fail', 'unknown']);
 const ARTIFACT_KINDS = new Set(['pr', 'report', 'commit', 'test']);
@@ -209,6 +239,86 @@ function parseFollowups(value: unknown): CamelFollowup[] | undefined {
   });
 }
 
+const USAGE_SOURCES = new Set(['provider_reported', 'runner_observed']);
+
+/**
+ * Validates the optional bounded `usage` object (6B) with the same
+ * strictness as `followups`: a malformed measurement invalidates the
+ * outcome document rather than being silently dropped or, worse,
+ * stored as if observed. Absent usage stays absent (null upstream).
+ */
+function parseUsage(value: unknown): CamelUsage | undefined {
+  if (value === undefined) return undefined;
+  if (!isPlainObject(value)) {
+    throw malformed('usage must be an object');
+  }
+  requireKeys(
+    value,
+    [
+      'provider',
+      'model',
+      'input_tokens',
+      'output_tokens',
+      'prompt_bytes',
+      'duration_ms',
+      'cost_micros',
+      'currency',
+      'measurement_source',
+    ],
+    'usage',
+  );
+  const usage: CamelUsage = {};
+  const boundedString = (field: string, max: number): string | undefined => {
+    const raw = value[field];
+    if (raw === undefined) return undefined;
+    const text = nonEmptyString(raw, `usage.${field}`);
+    if (text.length > max) {
+      throw malformed(`usage.${field} exceeds ${max} characters`);
+    }
+    return text;
+  };
+  const provider = boundedString('provider', 64);
+  if (provider !== undefined) usage.provider = provider;
+  const model = boundedString('model', 128);
+  if (model !== undefined) usage.model = model;
+  const count = (field: string): number | undefined => {
+    const raw = value[field];
+    if (raw === undefined) return undefined;
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0) {
+      throw malformed(`usage.${field} must be a non-negative integer`);
+    }
+    return raw;
+  };
+  const inputTokens = count('input_tokens');
+  if (inputTokens !== undefined) usage.inputTokens = inputTokens;
+  const outputTokens = count('output_tokens');
+  if (outputTokens !== undefined) usage.outputTokens = outputTokens;
+  const promptBytes = count('prompt_bytes');
+  if (promptBytes !== undefined) usage.promptBytes = promptBytes;
+  const durationMs = count('duration_ms');
+  if (durationMs !== undefined) usage.durationMs = durationMs;
+  const costMicros = count('cost_micros');
+  if (costMicros !== undefined) usage.costMicros = costMicros;
+  if (value.currency !== undefined) {
+    const currency = nonEmptyString(value.currency, 'usage.currency');
+    if (!/^[A-Z]{3}$/.test(currency)) {
+      throw malformed('usage.currency must be a three-letter uppercase code');
+    }
+    usage.currency = currency;
+  }
+  if (value.measurement_source !== undefined) {
+    const source = nonEmptyString(value.measurement_source, 'usage.measurement_source');
+    if (!USAGE_SOURCES.has(source)) {
+      throw malformed('usage.measurement_source must be provider_reported or runner_observed');
+    }
+    usage.measurementSource = source as CamelUsage['measurementSource'];
+  }
+  if (usage.costMicros !== undefined && (usage.currency === undefined || usage.measurementSource === undefined)) {
+    throw malformed('usage.cost_micros requires currency and measurement_source');
+  }
+  return usage;
+}
+
 /**
  * Parses and strictly validates one outcome document for `expectedRunId`.
  * Throws {@link OutcomeError} for every invalid shape.
@@ -256,7 +366,7 @@ export function parseOutcomeText(text: string, expectedRunId: number): ChildOutc
   if (parsed.type === 'question') {
     requireKeys(
       parsed,
-      ['run_id', 'type', 'question_md', 'options', 'recommended_default_md', 'handoff_md', 'followups'],
+      ['run_id', 'type', 'question_md', 'options', 'recommended_default_md', 'handoff_md', 'followups', 'usage'],
       'question outcome',
     );
     const questionMd = nonEmptyString(parsed.question_md, 'question_md');
@@ -283,6 +393,7 @@ export function parseOutcomeText(text: string, expectedRunId: number): ChildOutc
       }
     }
     const followups = parseFollowups(parsed.followups);
+    const usage = parseUsage(parsed.usage);
     return {
       type: 'question',
       runId,
@@ -293,17 +404,20 @@ export function parseOutcomeText(text: string, expectedRunId: number): ChildOutc
         : {}),
       handoffMd,
       ...(followups !== undefined ? { followups } : {}),
+      ...(usage !== undefined ? { usage } : {}),
     };
   }
 
   if (parsed.type === 'submission') {
-    requireKeys(parsed, ['run_id', 'type', 'submission', 'followups'], 'submission outcome');
+    requireKeys(parsed, ['run_id', 'type', 'submission', 'followups', 'usage'], 'submission outcome');
     const followups = parseFollowups(parsed.followups);
+    const usage = parseUsage(parsed.usage);
     return {
       type: 'submission',
       runId,
       submission: parseSubmission(parsed.submission),
       ...(followups !== undefined ? { followups } : {}),
+      ...(usage !== undefined ? { usage } : {}),
     };
   }
 
@@ -505,6 +619,7 @@ export function buildOutcomeInstructions(input: {
     `A question document has the shape {"run_id":${input.runId},"type":"question","question_md":"...","options":["..."],"recommended_default_md":"...","handoff_md":"..."}.`,
     `A submission document has the shape {"run_id":${input.runId},"type":"submission","submission":{"summary":"...","checks":[{"criterion_id":"C1","result":"pass","evidence":"..."}],"artifacts":[{"role":"...","kind":"report","value":"..."}]}}.`,
     'Either document may carry an optional "followups" array (at most 5 entries, each {"title":"...","description_md":"...","repository_ids":[1]} with description_md and repository_ids optional) proposing unrelated defects found while working; the supervisor captures them as linked backlog issues before acting on the outcome, and a malformed followups array invalidates the whole document.',
+    'Either document may also carry an optional "usage" object reporting only measurements you actually observed — {"provider":"...","model":"...","input_tokens":1,"output_tokens":1,"prompt_bytes":1,"duration_ms":1,"cost_micros":1,"currency":"USD","measurement_source":"provider_reported"} with every field optional except that a priced measurement requires currency and measurement_source; usage is self-reported and unverified (the server validates its shape only and cannot check it against your provider), never estimate values you did not observe, and usage never affects whether the outcome is accepted.',
     'Write the document once, then exit. Anything else in that file — missing, malformed, or multiple documents — is treated as an invalid result.',
   ].join('\n');
 }
