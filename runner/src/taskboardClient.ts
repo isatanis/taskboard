@@ -40,6 +40,19 @@ export interface CapabilitiesPayload {
   tools: string[];
 }
 
+export interface QuestionPayload {
+  id: number;
+  issueId?: number;
+  questionMd: string;
+  options?: string[];
+  recommendedDefaultMd?: string | null;
+  answerMd?: string | null;
+  answeredByKind?: string | null;
+  answeredAt?: string | null;
+  status?: string;
+  [key: string]: unknown;
+}
+
 export interface IssueContextPayload {
   issue: {
     key: string;
@@ -51,6 +64,9 @@ export interface IssueContextPayload {
   };
   repositories: ContextRepositoryPayload[];
   pullRequests: Array<{ state: string; url: string; branch: string | null }>;
+  /** Open structured question, if any — the runner must not spawn while set. */
+  pendingQuestion?: QuestionPayload | null;
+  lastAnsweredQuestion?: QuestionPayload | null;
   recentComments: CommentPayload[];
   instruction: string;
   /**
@@ -62,10 +78,14 @@ export interface IssueContextPayload {
 }
 
 export interface IssueSummaryPayload {
+  id?: number;
   key: string;
   title: string;
   status: string;
   assigneeKind?: string;
+  priority?: string;
+  claimedAt?: string | null;
+  heartbeatAt?: string | null;
   [key: string]: unknown;
 }
 
@@ -80,6 +100,13 @@ export interface IssueDetailPayload extends IssueSummaryPayload {
 export interface UpdateIssuePatch {
   status?: string;
   assigneeKind?: string;
+  /**
+   * Conditional release: send the exact `claimedAt` stamp from the claim
+   * being released. The server applies the release to `todo` only when
+   * the claim is unchanged; the runner never falls back to an
+   * unconditional patch after a refusal.
+   */
+  ifClaimedAt?: string;
 }
 
 /** The surface the runner core depends on. Tests inject a fake with this shape. */
@@ -96,6 +123,14 @@ export interface TaskboardClient {
   getIssueContext(issueKey: string): Promise<IssueContextPayload>;
   getIssue(issueKey: string): Promise<IssueDetailPayload>;
   addComment(issueKey: string, bodyMd: string): Promise<CommentPayload>;
+  askQuestion(
+    issueKey: string,
+    input: {
+      questionMd: string;
+      options?: string[];
+      recommendedDefaultMd?: string | null;
+    },
+  ): Promise<QuestionPayload>;
   updateIssue(issueKey: string, patch: UpdateIssuePatch): Promise<IssueDetailPayload>;
 }
 
@@ -298,6 +333,26 @@ export class HttpMcpClient implements TaskboardClient {
     return structured as unknown as CommentPayload;
   }
 
+  async askQuestion(
+    issueKey: string,
+    input: {
+      questionMd: string;
+      options?: string[];
+      recommendedDefaultMd?: string | null;
+    },
+  ): Promise<QuestionPayload> {
+    const args: Record<string, unknown> = {
+      issue_key: issueKey,
+      question_md: input.questionMd,
+    };
+    if (input.options !== undefined) args.options = input.options;
+    if (input.recommendedDefaultMd !== undefined) {
+      args.recommended_default_md = input.recommendedDefaultMd;
+    }
+    const structured = await this.callTool('ask_question', args);
+    return structured as unknown as QuestionPayload;
+  }
+
   async updateIssue(
     issueKey: string,
     patch: UpdateIssuePatch,
@@ -305,6 +360,7 @@ export class HttpMcpClient implements TaskboardClient {
     const args: Record<string, unknown> = { issue_key: issueKey };
     if (patch.status !== undefined) args.status = patch.status;
     if (patch.assigneeKind !== undefined) args.assignee_kind = patch.assigneeKind;
+    if (patch.ifClaimedAt !== undefined) args.if_claimed_at = patch.ifClaimedAt;
     const structured = await this.callTool('update_issue', args);
     return structured as unknown as IssueDetailPayload;
   }

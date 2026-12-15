@@ -538,10 +538,48 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
     const caps = await callTool('get_capabilities', {});
     expect(caps.isError).toBe(false);
     expect(caps.structured.protocolVersion).toBe(1);
-    expect(caps.structured.features).toEqual(['server_prompt', 'structured_questions']);
+    expect(caps.structured.features).toEqual([
+      'server_prompt',
+      'structured_questions',
+      'conditional_release',
+    ]);
     // Same registry as tools/list: identical name sets, no second catalog.
     expect([...(caps.structured.tools as string[])].sort()).toEqual([...listedNames].sort());
     expect([...(caps.structured.tools as string[])].sort()).toEqual(EXPECTED_TOOLS);
+  });
+
+  it('update_issue if_claimed_at conditionally releases only the exact claim to todo', async () => {
+    const project = await createProjectsService(testDb).createProject({
+      name: 'Infra',
+      slug: 'infra',
+      keyPrefix: 'IS',
+    });
+    await createIssuesService(testDb).createIssue({
+      projectId: project.id,
+      title: 'Release conditionally',
+      assigneeKind: 'agent',
+    });
+    const claimed = await callTool('claim_issue', { issue_key: 'IS-1' });
+    expect(claimed.isError).toBe(false);
+    const stamp = claimed.structured.claimedAt as string;
+    expect(typeof stamp).toBe('string');
+
+    const wrong = await callTool('update_issue', {
+      issue_key: 'IS-1',
+      status: 'todo',
+      if_claimed_at: '2026-01-01T00:00:00.000Z',
+    });
+    expect(wrong.isError).toBe(true);
+    const still = await callTool('get_issue', { issue_key: 'IS-1' });
+    expect(still.structured.status).toBe('in_progress');
+
+    const released = await callTool('update_issue', {
+      issue_key: 'IS-1',
+      status: 'todo',
+      if_claimed_at: stamp,
+    });
+    expect(released.isError).toBe(false);
+    expect(released.structured).toMatchObject({ status: 'todo', claimedAt: null });
   });
 
   it('prompt, get_issue_context.prompt and structured fields agree (parent/sibling/answered question)', async () => {

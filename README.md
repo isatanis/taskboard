@@ -94,7 +94,7 @@ npm run runner -- --once  # one poll cycle (dry-run friendly with a fake agent c
 
 `RUNNER_AGENT_COMMAND` is an argv template executed without a shell. `{prompt}` (the server-rendered `get_issue_context` prompt, spawned verbatim — the runner does no local rendering), `{issue_key}`, and `{folder}` are substituted per token; the prompt also arrives on stdin. For shell features, point the template at a wrapper script. Examples, the outcome state machine, and troubleshooting: [Agent runner](docs/runner.md).
 
-On each cycle the runner first verifies the server's capabilities (`tools/list` discovery, then `get_capabilities`: protocol version 1 with the `server_prompt` and `structured_questions` features) and refuses to claim anything from a server that fails the check — **deploy/upgrade the Taskboard server before upgraded runners**. It then resumes `blocked` issues that have a new user comment (fresh agent session seeded by the server-rendered `prompt` from a fresh context fetch, used verbatim; no new comment, no respawn), then claims `todo`+agent issues while slots remain — a lost claim race is logged as a skip and never spawns. A clean exit ends the run (the agent reports completion itself via `complete_issue`); a crash or timeout posts a failure comment and releases the issue to `todo` with exponential backoff, stopping at the retry cap instead of looping a poison issue forever ([details](docs/runner.md#outcomes)).
+On each cycle the runner first verifies the server's capabilities (`tools/list` discovery, then `get_capabilities`: protocol version 1 with the `server_prompt` and `structured_questions` features) and refuses to claim anything from a server that fails the check — **deploy/upgrade the Taskboard server before upgraded runners**. It then polls only `todo`+agent issues (sorted by priority, then ascending id) and claims them atomically while slots remain — a lost claim race is logged as a skip and never spawns. Resuming a blocked issue works only through a structured question: the agent's `ask_question` blocks the issue, answering it returns the issue to `todo`, and the next claim spawns a fresh session with the answer in the server-rendered `prompt`. Ordinary comments never resume a blocked issue, and a free-form blocked issue needs an explicit move to `todo`. A clean exit ends the run (the agent reports completion itself via `complete_issue`); a crash or timeout posts a failure comment and conditionally releases the issue back to `todo` with exponential backoff (only while the claim is unchanged; otherwise it is left `in_progress` for owner review), stopping at the retry cap instead of looping a poison issue forever ([details](docs/runner.md#outcomes)).
 
 ### Environment variables
 
@@ -117,7 +117,7 @@ On each cycle the runner first verifies the server's capabilities (`tools/list` 
 - **No sandboxing (v1):** the runner and every agent it spawns run with your ordinary user permissions — same files, network, and credentials as your shell. Only queue `todo`+agent work you would hand to an agent session yourself.
 - Per-run timeout, bounded concurrency, and a retry cap with backoff bound each run and stop poison issues from looping ([outcomes](docs/runner.md#outcomes)).
 - The runner token is removed from agent child environments, prompts are passed as argv/stdin data (never through a shell), and logs never print the token.
-- Retry/blocked state is in memory only: restarting the runner resets failure counters, and blocked baselines are rebuilt from the issue timeline.
+- Retry state is local and in memory only: restarting the runner resets failure counters, and a crash-retry release needs the claim stamp captured by the runner process that claimed the issue — after a restart, move a stranded `in_progress` issue to `todo` manually to retry it.
 
 ## GitHub integration
 
@@ -139,7 +139,7 @@ Full table: [Configuration](docs/configuration.md).
 | [Configuration](docs/configuration.md) | Environment variables |
 | [Deployment](docs/deployment.md) | Docker Compose and Coolify |
 | [MCP](docs/mcp.md) | Tokens, client config, tools, `work_on_issue` |
-| [Agent runner](docs/runner.md) | Polling runner: command templates, outcomes, blocked/resume, safety limits |
+| [Agent runner](docs/runner.md) | Polling runner: command templates, outcomes, structured-question resume, safety limits |
 | [GitHub integration](docs/github-integration.md) | GitHub App, pull-request linking, `onPrMerged` |
 | [Architecture](docs/architecture.md) | Stack, layout, data model, security model |
 | [Development](docs/development.md) | Contributor commands, tests, migrations |

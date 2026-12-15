@@ -172,6 +172,7 @@ function toQuestionOutput(q: IssueQuestion): IssueQuestionResponse {
     recommendedDefaultMd: q.recommendedDefaultMd,
     answerMd: q.answerMd,
     answeredByKind: q.answeredByKind,
+    answeredAt: q.answeredAt?.toISOString() ?? null,
     status: q.status,
     createdAt: q.createdAt.toISOString(),
     updatedAt: q.updatedAt.toISOString(),
@@ -442,7 +443,7 @@ export function registerTools(
       try {
         const output: CapabilitiesResponse = {
           protocolVersion: 1,
-          features: ['server_prompt', 'structured_questions'],
+          features: ['server_prompt', 'structured_questions', 'conditional_release'],
           // Read at call time: registration of every tool below has
           // completed by the time any handler runs.
           tools: [...toolNames],
@@ -670,7 +671,8 @@ export function registerTools(
     'update_issue',
     {
       title: 'Update issue',
-      description: 'Patch an issue by key; only supplied fields change.',
+      description:
+        'Patch an issue by key; only supplied fields change. With `if_claimed_at` (the exact claimedAt stamp from claim_issue) this performs only a conditional release to `todo`: it fails unless the issue is still in_progress, agent-assigned, stamped with that value, and has no open question, completion since the claim, or open PR.',
       inputSchema: mcpUpdateIssueInputSchema,
       outputSchema: issueDetailResponseSchema,
     },
@@ -694,6 +696,7 @@ export function registerTools(
             priority: args.priority,
             labels: args.labels,
             assigneeKind: args.assignee_kind,
+            ifClaimedAt: args.if_claimed_at,
             parentId,
             actorKind: 'agent',
           },
@@ -736,7 +739,7 @@ export function registerTools(
     'claim_issue',
     {
       title: 'Claim issue',
-      description: 'Claim an issue by key: status becomes `in_progress` and the assignee becomes the agent. Only a `backlog`/`todo` issue, or an `in_progress` issue whose claim heartbeat is stale (older than 15 minutes), can be claimed. Heartbeat periodically with heartbeat_issue so your claim is not reclaimed.',
+      description: 'Claim an issue by key: status becomes `in_progress` and the assignee becomes the agent. Only a `backlog`/`todo` issue, or an `in_progress` issue whose claim heartbeat is stale (older than 15 minutes), can be claimed — and never while a structured question is open, even if the status was moved manually. Heartbeat periodically with heartbeat_issue so your claim is not reclaimed.',
       inputSchema: mcpClaimIssueInputSchema,
       outputSchema: issueDetailResponseSchema,
     },

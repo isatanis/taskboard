@@ -71,6 +71,11 @@ export interface UpdateIssuePatch {
   priority?: Priority;
   labels?: string[];
   assigneeKind?: AssigneeKind;
+  // Service-only conditional release (MCP `if_claimed_at`): ISO stamp of
+  // the claim being released. Stripped by `updateIssueRequestSchema`, so
+  // it is read off the raw patch like `actorKind` below. Only valid with
+  // `status: 'todo'`; see the conditional-release guard in `updateIssue`.
+  ifClaimedAt?: string | null;
   // TB-3: number attaches as a sub-issue of that parent; null detaches.
   parentId?: number | null;
   // Service-only (stripped by `updateIssueRequestSchema`): who is applying
@@ -401,6 +406,41 @@ async function findIssueById(executor: Executor, id: number): Promise<IssueRow> 
   return row;
 }
 
+/** `findIssueById` under a row lock (conditional-release matching). */
+async function findIssueByIdLocked(tx: Executor, id: number): Promise<IssueRow> {
+  const [row] = await tx.select().from(issues).where(eq(issues.id, id)).for('update').limit(1);
+  if (!row) throw new ApiError(404, `Issue ${id} not found`);
+  return row;
+}
+
+/**
+ * True when this question's ask is what moved the issue to `blocked`.
+ * New asks stamp the `status_changed` activity with the question id;
+ * legacy rows share the ask transaction timestamp with the question.
+ * A question asked while the issue was already blocked (free-form) has
+ * no such activity, so answering it must not return the issue to todo.
+ */
+async function askBlockedTheIssue(
+  executor: Executor,
+  issueId: number,
+  question: { id: number; createdAt: Date },
+): Promise<boolean> {
+  const rows = await executor
+    .select()
+    .from(activities)
+    .where(and(eq(activities.issueId, issueId), eq(activities.kind, 'status_changed')))
+    .orderBy(desc(activities.createdAt), desc(activities.id));
+  return rows.some((row) => {
+    const payload = (row.payload ?? {}) as { to?: unknown; questionId?: unknown };
+    if (payload.to !== 'blocked') return false;
+    if (payload.questionId === question.id) return true;
+    return (
+      payload.questionId === undefined &&
+      row.createdAt.getTime() === question.createdAt.getTime()
+    );
+  });
+}
+
 async function findIssueByKey(executor: Executor, rawKey: string): Promise<IssueRow> {
   const key = normalizeKey(rawKey);
   const [row] = key
@@ -638,6 +678,86 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     };
   }
 
+  /**
+   * Conditional release guard (legacy runner retry only): the patch may
+   * only set `status: 'todo'`, and only when the locked row is still the
+   * exact claim being released — `in_progress`, agent-assigned, matching
+   * claim stamp, no open question, no completion since the claim, and no
+   * open PR. Any mismatch leaves state untouched (409) for owner review;
+   * this is a cancellation guard, not proof of ownership.
+   */
+  async function assertConditionalRelease(
+    tx: Executor,
+    existing: IssueRow,
+    data: ReturnType<typeof updateIssueRequestSchema.parse>,
+    rawStamp: string | null,
+  ): Promise<void> {
+    const refused = (detail: string): ApiError =>
+      new ApiError(
+        409,
+        `Issue ${existing.key} conditional release refused: ${detail}; leave the issue for owner review`,
+      );
+    const otherFields = [
+      data.title !== undefined,
+      data.descriptionMd !== undefined,
+      data.acceptanceCriteriaMd !== undefined,
+      data.priority !== undefined,
+      data.labels !== undefined,
+      data.assigneeKind !== undefined,
+      data.parentId !== undefined,
+    ].some(Boolean);
+    if (data.status !== 'todo' || otherFields) {
+      throw new ApiError(
+        400,
+        'Conditional release (if_claimed_at) may only set status to todo',
+      );
+    }
+    if (rawStamp === null || rawStamp.trim() === '') throw refused('claim stamp is missing');
+    const stamp = new Date(rawStamp);
+    if (Number.isNaN(stamp.getTime())) {
+      throw new ApiError(400, 'if_claimed_at must be an ISO timestamp');
+    }
+    if (existing.status !== 'in_progress') {
+      throw refused(`status is ${existing.status}, not in_progress`);
+    }
+    if (existing.assigneeKind !== 'agent') {
+      throw refused(`assignee is ${existing.assigneeKind}, not agent`);
+    }
+    if (existing.claimedAt === null) throw refused('claim stamp is missing on the issue');
+    if (existing.claimedAt.getTime() !== stamp.getTime()) {
+      throw refused('claim stamp does not match the current claim');
+    }
+    const [openQuestion] = await tx
+      .select({ id: issueQuestions.id })
+      .from(issueQuestions)
+      .where(
+        and(eq(issueQuestions.issueId, existing.id), eq(issueQuestions.status, 'open')),
+      )
+      .limit(1);
+    if (openQuestion) throw refused('a question is open');
+    const [completion] = await tx
+      .select({ id: activities.id })
+      .from(activities)
+      .where(
+        and(
+          eq(activities.issueId, existing.id),
+          eq(activities.kind, 'agent_completed'),
+          sql`${activities.createdAt} >= ${existing.claimedAt}`,
+        ),
+      )
+      .limit(1);
+    if (completion) throw refused('the issue completed since the claim');
+    const [openPr] = await tx
+      .select({ id: pullRequests.id })
+      .from(issuePullRequests)
+      .innerJoin(pullRequests, eq(issuePullRequests.pullRequestId, pullRequests.id))
+      .where(
+        and(eq(issuePullRequests.issueId, existing.id), eq(pullRequests.state, 'open')),
+      )
+      .limit(1);
+    if (openPr) throw refused('an open PR is linked');
+  }
+
   async function updateIssue(
     id: number,
     patch: UpdateIssuePatch,
@@ -647,13 +767,21 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
     const data = parsed.data;
     const actorKind: AuthorKind = patch.actorKind ?? (actor !== undefined ? 'agent' : 'user');
+    // Read off the raw patch: the request schema strips `ifClaimedAt`.
+    const ifClaimedAtRaw = patch.ifClaimedAt;
 
     let beforeStatus: IssueStatus | undefined;
     let beforeAssigneeKind: AssigneeKind | undefined;
     const row = await db.transaction(async (tx) => {
-      const existing = await findIssueById(tx, id);
+      const existing =
+        ifClaimedAtRaw !== undefined
+          ? await findIssueByIdLocked(tx, id)
+          : await findIssueById(tx, id);
       beforeStatus = existing.status;
       beforeAssigneeKind = existing.assigneeKind;
+      if (ifClaimedAtRaw !== undefined) {
+        await assertConditionalRelease(tx, existing, data, ifClaimedAtRaw);
+      }
 
       const updates: Partial<IssueRow> = {};
       if (data.title !== undefined) updates.title = data.title;
@@ -819,6 +947,22 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         throw new ApiError(404, `Issue ${normalized || key} not found`);
       }
       beforeStatus = existing.status;
+      // An open question refuses the claim even when the status was moved
+      // to todo/backlog manually: only answering the structured question
+      // (which returns a question-blocked issue to todo) reopens claiming.
+      const [openQuestion] = await tx
+        .select({ id: issueQuestions.id })
+        .from(issueQuestions)
+        .where(
+          and(eq(issueQuestions.issueId, existing.id), eq(issueQuestions.status, 'open')),
+        )
+        .limit(1);
+      if (openQuestion) {
+        throw new ApiError(
+          409,
+          `Issue ${normalized} cannot be claimed from status ${existing.status} while a question is open`,
+        );
+      }
       // The claim itself is the guard: only a backlog/todo row transitions,
       // or an in_progress row whose heartbeat went stale (lease reclaim),
       // so a second/concurrent claim updates zero rows and fails with 409
@@ -1002,6 +1146,9 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         await insertActivity(tx, existing.id, 'status_changed', {
           from: existing.status,
           to: 'blocked',
+          // Stamped so the answer gate can tell a question that blocked
+          // the issue from one asked while it was already blocked.
+          questionId: inserted.id,
         });
       }
       return inserted;
@@ -1010,8 +1157,11 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
 
   /**
    * Shared answer core: conditional `open → answered` update (double
-   * answers lose with 404), then a blocked issue returns to `todo` so a
-   * runner can claim/resume it.
+   * answers lose with 404) stamping `answeredAt`, then — only when this
+   * question's ask moved the issue to `blocked` — the issue returns to
+   * `todo` so a runner can claim it. A question asked while the issue
+   * was already blocked does not flip it to todo; that recovery stays
+   * an explicit human move. Ordinary comments never have this effect.
    */
   async function answerOpenQuestion(
     issueId: number,
@@ -1026,15 +1176,24 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         eq(issueQuestions.status, 'open'),
       ];
       if (questionId !== null) conditions.push(eq(issueQuestions.id, questionId));
+      const [candidate] = await tx
+        .select()
+        .from(issueQuestions)
+        .where(and(...conditions))
+        .limit(1);
       const [answered] = await tx
         .update(issueQuestions)
-        .set({ answerMd, answeredByKind, status: 'answered' })
+        .set({ answerMd, answeredByKind, status: 'answered', answeredAt: now() })
         .where(and(...conditions))
         .returning();
       if (!answered) {
         throw new ApiError(404, `Issue ${existing.key} has no open question`);
       }
-      if (existing.status === 'blocked') {
+      if (
+        existing.status === 'blocked' &&
+        candidate !== undefined &&
+        (await askBlockedTheIssue(tx, issueId, candidate))
+      ) {
         // Status predicate guards the transition: if a concurrent update
         // already moved the issue out of blocked, don't revert it to todo
         // or record a blocked -> todo change that never happened.

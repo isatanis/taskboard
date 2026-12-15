@@ -234,33 +234,126 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('external agent runner (real MCP
     expect(spawnedPrompt).toBe(context.prompt);
   });
 
-  it('resumes a blocked issue over MCP only after a new user comment', async () => {
+  it('structured answer is the sole resume path: open question + ordinary comment spawn nothing on two runners; REST answer spawns exactly once', async () => {
     const { key } = await seedTodoAgentIssue();
     const issues = createIssuesService(testDb);
     const detail = await issues.getIssueByKey(key);
-    await issues.addComment(detail.id, {
-      authorKind: 'agent',
-      bodyMd: 'Question: password login or SSO?',
+    const question = await issues.askQuestion(key, {
+      questionMd: 'Which output format?',
+      options: ['OUTPUT_CSV_ONLY'],
+      recommendedDefaultMd: 'OUTPUT_CSV_ONLY',
     });
-    await issues.updateIssue(detail.id, { status: 'blocked', assigneeKind: 'agent' });
+    expect((await issues.getIssueByKey(key)).status).toBe('blocked');
 
     const spawner = new RecordingSpawner();
-    const runner = makeRunner(spawner);
+    const runnerA = makeRunner(spawner);
 
-    let summary = await runner.pollOnce();
-    expect(summary.resumed).toBe(0);
+    // An ordinary comment is never a resume signal — not for the
+    // existing runner, and not for a fresh instance after a restart.
+    await issues.addComment(detail.id, { authorKind: 'user', bodyMd: 'please wait' });
+    const runnerB = makeRunner(spawner);
+    await runnerA.pollOnce();
+    await runnerB.pollOnce();
     expect(spawner.calls).toHaveLength(0);
 
-    await issues.addComment(detail.id, {
-      authorKind: 'user',
-      bodyMd: 'Password login is broken.',
+    // Answer the question by ID through REST (human session + CSRF).
+    const setupRes = await app.request('/api/v1/auth/setup', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'owner@example.com', password: 'correct horse battery staple' }),
     });
-    summary = await runner.pollOnce();
-    expect(summary.resumed).toBe(1);
+    expect(setupRes.status).toBe(201);
+    const setCookies =
+      (setupRes.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie?.() ?? [];
+    const cookieMap = new Map<string, string>();
+    for (const raw of setCookies) {
+      const pair = raw.split(';')[0]!;
+      const eqIdx = pair.indexOf('=');
+      if (eqIdx > 0) cookieMap.set(pair.slice(0, eqIdx).trim(), pair.slice(eqIdx + 1).trim());
+    }
+    const cookie = [...cookieMap.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+    const answerRes = await app.request(
+      `/api/v1/issues/${String(detail.id)}/questions/${String(question.id)}/answer`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          cookie,
+          'x-csrf-token': cookieMap.get('tb_csrf')!,
+        },
+        body: JSON.stringify({ answerMd: 'OUTPUT_CSV_ONLY' }),
+      },
+    );
+    expect(answerRes.status).toBe(200);
+    // A second answer to the same question fails: exactly one success.
+    await expect(
+      issues.answerQuestionById(detail.id, question.id, { answerMd: 'late' }),
+    ).rejects.toMatchObject({ status: 404 });
+    expect((await issues.getIssueByKey(key)).status).toBe('todo');
+
+    // Both runners poll concurrently: the atomic claim admits one launch.
+    const results = await Promise.all([runnerA.pollOnce(), runnerB.pollOnce()]);
+    expect(results.reduce((n, r) => n + r.spawned, 0)).toBe(1);
     expect(spawner.calls).toHaveLength(1);
-    expect(spawner.calls[0]!.prompt).toContain('Password login is broken.');
+    expect(spawner.calls[0]!.prompt).toContain('OUTPUT_CSV_ONLY');
 
     const state = await issueComments(key);
     expect(state.status).toBe('in_progress');
+  });
+
+  it('missing folder records a structured question over MCP (no Question: comment) and spawns after answer + fix', async () => {
+    const folder = mkdtempSync(join(tmpdir(), 'tb-runner-folder-'));
+    tempDirs.push(folder);
+    const project = await createProjectsService(testDb).createProject({
+      name: 'Infra',
+      slug: 'infra',
+      keyPrefix: 'IS',
+    });
+    const missing = join(folder, 'does-not-exist');
+    const repo = await createRepositoriesService(testDb).createRepository({
+      name: 'App',
+      slug: 'app',
+      folderHint: missing,
+    });
+    const issues = createIssuesService(testDb);
+    const created = await issues.createIssue({
+      projectId: project.id,
+      title: 'Folder blocked',
+      repositoryIds: [repo.id],
+      assigneeKind: 'agent',
+    });
+    await issues.updateIssue(created.id, { status: 'todo' });
+
+    const spawner = new RecordingSpawner();
+    const runner = makeRunner(spawner);
+    const blockedSummary = await runner.pollOnce();
+    expect(blockedSummary.folderBlocked).toBe(1);
+    expect(spawner.calls).toHaveLength(0);
+
+    const afterBlock = await issues.getIssueByKey(created.key);
+    expect(afterBlock.status).toBe('blocked');
+    const questions = await issues.listQuestions(created.id);
+    expect(questions).toHaveLength(1);
+    expect(questions[0]).toMatchObject({ status: 'open' });
+    expect(questions[0]!.questionMd).toContain(missing);
+    expect(questions[0]!.recommendedDefaultMd).toContain('Recheck');
+    const comments = afterBlock.timeline
+      .filter((t) => t.kind === 'comment')
+      .map((t) => (t.kind === 'comment' ? t.comment.bodyMd : ''));
+    expect(comments.some((b) => b.startsWith('Question:'))).toBe(false);
+
+    // Still blocked: polling again does not re-ask or spawn.
+    await runner.pollOnce();
+    expect(await issues.listQuestions(created.id)).toHaveLength(1);
+    expect(spawner.calls).toHaveLength(0);
+
+    // Fix the hint and answer the structured question.
+    await createRepositoriesService(testDb).updateRepository(repo.id, { folderHint: folder });
+    await issues.answerQuestionById(created.id, questions[0]!.id, { answerMd: 'Folder fixed.' });
+    expect((await issues.getIssueByKey(created.key)).status).toBe('todo');
+    const resumed = await runner.pollOnce();
+    expect(resumed.spawned).toBe(1);
+    expect(spawner.calls).toHaveLength(1);
+    expect(spawner.calls[0]!.cwd).toBe(folder);
   });
 });

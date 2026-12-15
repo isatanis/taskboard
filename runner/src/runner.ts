@@ -4,8 +4,8 @@ import type { AgentSpawner, SpawnOutcome } from './spawner.js';
 import {
   isClaimConflict,
   type CapabilitiesPayload,
-  type CommentPayload,
   type IssueDetailPayload,
+  type IssueSummaryPayload,
   type TaskboardClient,
 } from './taskboardClient.js';
 
@@ -15,22 +15,27 @@ import {
  *
  * State kept in memory for the life of the process:
  * - `inFlight`: issues with a live agent session (never double-spawned).
- * - `blockedWatches`: per blocked issue, the newest user comment id seen
- *   when the issue blocked. Only a *newer* user comment resumes it.
  * - `retries`: per issue, consecutive crash/timeout count + next allowed
  *   attempt time (exponential backoff, capped). Restarting the runner
  *   resets these counters — v1 keeps no on-disk runner state.
  *
+ * Resume protocol (structured questions only): the runner polls only
+ * `todo` + agent issues. An agent's structured question blocks the
+ * issue server-side and answering it returns the issue to `todo`, where
+ * the atomic claim picks it up again with the answer in the fresh
+ * context. Ordinary comments — including replies to free-form blocked
+ * issues — never resume anything; a free-form blocked issue needs an
+ * explicit human move to `todo`. The runner never patches
+ * `blocked -> in_progress` itself.
+ *
  * Outcome handling after a spawn:
- * - timeout / non-zero exit / spawn error -> failure comment, release to
- *   `todo` with backoff, or stop retrying at the cap (left `in_progress`
- *   for a human; moving it back to `todo` after a runner restart retries).
- * - clean exit + issue now `blocked` -> wait for a new user comment, then
- *   resume with a fresh session seeded by a fresh `get_issue_context`.
- * - clean exit otherwise -> done from the runner's side. The agent owns
- *   calling `complete_issue`; the runner does not infer completion from
- *   comments (any comment heuristic would false-positive on progress
- *   comments).
+ * - timeout / non-zero exit / spawn error -> failure comment, then a
+ *   conditional release back to `todo` (only when the server advertises
+ *   `conditional_release` and the claim stamp captured at claim time is
+ *   present and still current), or stop retrying at the cap (left
+ *   `in_progress` for a human).
+ * - clean exit -> done from the runner's side. The agent owns calling
+ *   `complete_issue`; the runner does not infer completion from comments.
  */
 
 export interface RunnerLogger {
@@ -62,12 +67,10 @@ export interface RunnerDeps {
 export interface PollSummary {
   claimed: number;
   spawned: number;
-  resumed: number;
   skippedConflict: number;
   deferredBackoff: number;
   capped: number;
   failed: number;
-  blockedWaiting: number;
   folderBlocked: number;
   clean: number;
   errors: number;
@@ -79,11 +82,15 @@ export interface Runner {
   run(): Promise<void>;
   stop(): void;
   /** Test/diagnostic introspection. */
-  blockedBaseline(issueKey: string): number | null | undefined;
   retryCount(issueKey: string): number;
 }
 
-type RunOutcome = 'clean' | 'blocked' | 'failed' | 'folder-blocked';
+type RunOutcome = 'clean' | 'failed' | 'folder-blocked' | 'aborted';
+
+interface RunResult {
+  outcome: RunOutcome;
+  spawned: boolean;
+}
 
 interface RetryState {
   count: number;
@@ -101,6 +108,7 @@ interface RetryState {
 const REQUIRED_SERVER_FEATURES = ['server_prompt', 'structured_questions'] as const;
 const REQUIRED_TOOLS = [
   'add_comment',
+  'ask_question',
   'claim_issue',
   'get_capabilities',
   'get_issue',
@@ -109,54 +117,27 @@ const REQUIRED_TOOLS = [
   'update_issue',
 ] as const;
 
-function commentsOf(detail: IssueDetailPayload): CommentPayload[] {
-  return detail.timeline
-    .filter((t): t is { kind: 'comment'; comment: CommentPayload } => t.kind === 'comment')
-    .map((t) => t.comment);
+/** Legacy queue order: priority first, then ascending issue id. */
+const PRIORITY_RANK: Record<string, number> = {
+  urgent: 0,
+  high: 1,
+  medium: 2,
+  low: 3,
+  none: 4,
+};
+
+function queueIdOf(issue: IssueSummaryPayload): number {
+  if (typeof issue.id === 'number') return issue.id;
+  const suffix = Number(issue.key.split('-').pop());
+  return Number.isFinite(suffix) ? suffix : Number.MAX_SAFE_INTEGER;
 }
 
-function latestUserComment(comments: CommentPayload[]): CommentPayload | null {
-  let latest: CommentPayload | null = null;
-  for (const c of comments) {
-    if (c.authorKind === 'user' && (latest === null || c.id > latest.id)) latest = c;
-  }
-  return latest;
-}
-
-/** Baseline for a blocked issue first seen by this runner process. */
-export function initialBlockedWatch(comments: CommentPayload[]): {
-  baselineUserCommentId: number | null;
-  trigger: CommentPayload | null;
-} {
-  const question = [...comments]
-    .filter(
-      (c) => c.authorKind === 'agent' && c.bodyMd.trimStart().startsWith('Question:'),
-    )
-    .sort((a, b) => b.id - a.id)[0];
-
-  if (question) {
-    const answers = comments
-      .filter((c) => c.authorKind === 'user' && c.id > question.id)
-      .sort((a, b) => b.id - a.id);
-    const trigger = answers[0] ?? null;
-    if (trigger) return { baselineUserCommentId: question.id, trigger };
-    const before = latestUserComment(comments.filter((c) => c.id < question.id));
-    return { baselineUserCommentId: before?.id ?? null, trigger: null };
-  }
-
-  const latest = latestUserComment(comments);
-  return { baselineUserCommentId: latest?.id ?? null, trigger: null };
-}
-
-/** The newest user comment strictly after `baselineId` (null baseline = any). */
-export function userCommentAfter(
-  comments: CommentPayload[],
-  baselineId: number | null,
-): CommentPayload | null {
-  const threshold = baselineId ?? 0;
-  let latest = latestUserComment(comments);
-  if (latest !== null && latest.id <= threshold) latest = null;
-  return latest;
+export function sortLegacyQueue(issues: IssueSummaryPayload[]): IssueSummaryPayload[] {
+  return [...issues].sort((a, b) => {
+    const rankA = PRIORITY_RANK[a.priority ?? 'none'] ?? PRIORITY_RANK.none;
+    const rankB = PRIORITY_RANK[b.priority ?? 'none'] ?? PRIORITY_RANK.none;
+    return rankA - rankB || queueIdOf(a) - queueIdOf(b);
+  });
 }
 
 /**
@@ -180,12 +161,10 @@ function emptySummary(): PollSummary {
   return {
     claimed: 0,
     spawned: 0,
-    resumed: 0,
     skippedConflict: 0,
     deferredBackoff: 0,
     capped: 0,
     failed: 0,
-    blockedWaiting: 0,
     folderBlocked: 0,
     clean: 0,
     errors: 0,
@@ -209,8 +188,10 @@ export function createRunner(deps: RunnerDeps): Runner {
   const baseChildEnv = buildChildEnv(deps.childEnv ?? process.env);
 
   const inFlight = new Set<string>();
-  const blockedWatches = new Map<string, { baselineUserCommentId: number | null }>();
   const retries = new Map<string, RetryState>();
+  // Features from the latest successful capability check; the conditional
+  // retry release is only attempted when the server advertises it.
+  let serverFeatures: string[] = [];
   let cycling = false;
   let stopped = false;
   let resolveStop: (() => void) | undefined;
@@ -253,7 +234,7 @@ export function createRunner(deps: RunnerDeps): Runner {
   }
 
   /**
-   * Discovery-then-capabilities check, run before any claim or resume.
+   * Discovery-then-capabilities check, run before any claim.
    * Returns a human-readable refusal reason, or null when the server is
    * capable. Old servers fail at the first step: their `tools/list`
    * has no `get_capabilities`.
@@ -294,6 +275,7 @@ export function createRunner(deps: RunnerDeps): Runner {
     if (missingFromCaps.length > 0) {
       return `get_capabilities does not report required tool(s): ${missingFromCaps.join(', ')}`;
     }
+    serverFeatures = [...capabilities.features];
     return null;
   }
 
@@ -301,6 +283,7 @@ export function createRunner(deps: RunnerDeps): Runner {
     issueKey: string,
     reason: string,
     outcome?: SpawnOutcome,
+    claimedAt?: string | null,
   ): Promise<void> {
     const previous = retries.get(issueKey);
     const attempts = (previous?.count ?? 0) + 1;
@@ -320,24 +303,51 @@ export function createRunner(deps: RunnerDeps): Runner {
       .trim()
       .slice(-1_500);
     const detail = tail ? `\n\nLast output:\n${tail}` : '';
-    const capNote = capReached
-      ? 'Retry cap reached; leaving the issue `in_progress` for a human. Move it back to `todo` (after fixing the cause) to retry.'
-      : `Released back to \`todo\`; will retry after a ${backoffMs} ms backoff (attempt ${attempts}/${config.maxRetries}).`;
-
-    await safeAddComment(
-      issueKey,
-      `Runner: agent run ${reason} — attempt ${attempts}/${config.maxRetries}. ${capNote}${detail}`,
-    );
 
     if (capReached) {
+      await safeAddComment(
+        issueKey,
+        `Runner: agent run ${reason} — attempt ${attempts}/${config.maxRetries}. Retry cap reached; leaving the issue \`in_progress\` for a human. Move it back to \`todo\` (after fixing the cause) to retry.${detail}`,
+      );
       logger.error(
         `${issueKey}: retry cap reached (${attempts}/${config.maxRetries}); leaving in_progress for a human`,
       );
       return;
     }
-    if (await safeUpdate(issueKey, { status: 'todo' })) {
-      logger.warn(`${issueKey}: released to todo after failure (attempt ${attempts})`);
+
+    // Legacy retry only via a conditional server write: the release to
+    // todo applies only while the exact claim captured at claim time is
+    // still current. A missing capability or stamp, or a refused
+    // conditional write (cancelled/changed claim, completion, open PR,
+    // open question), leaves the issue untouched for owner review —
+    // never an unconditional fallback PATCH.
+    let releaseNote: string;
+    if (!serverFeatures.includes('conditional_release')) {
+      releaseNote =
+        'Left `in_progress` for owner review: the server does not advertise `conditional_release`, so no automatic retry release was attempted. Move it to `todo` manually after review to retry.';
+      logger.error(
+        `${issueKey}: conditional_release not advertised; leaving in_progress for owner review`,
+      );
+    } else if (!claimedAt) {
+      releaseNote =
+        'Left `in_progress` for owner review: the claim stamp from claim time is missing, so no automatic retry release was attempted. Move it to `todo` manually after review to retry.';
+      logger.error(
+        `${issueKey}: claim stamp missing; leaving in_progress for owner review`,
+      );
+    } else if (await safeUpdate(issueKey, { status: 'todo', ifClaimedAt: claimedAt })) {
+      releaseNote = `Released back to \`todo\`; will retry after a ${backoffMs} ms backoff.`;
+      logger.warn(`${issueKey}: conditionally released to todo after failure (attempt ${attempts})`);
+    } else {
+      releaseNote =
+        'Left `in_progress` for owner review: the conditional release was refused (claim changed/cancelled, completion since claim, open PR, or open question). Move it to `todo` manually after review to retry.';
+      logger.error(
+        `${issueKey}: conditional release refused; leaving in_progress for owner review`,
+      );
     }
+    await safeAddComment(
+      issueKey,
+      `Runner: agent run ${reason} — attempt ${attempts}/${config.maxRetries}. ${releaseNote}${detail}`,
+    );
   }
 
   async function handleFolderBlocked(
@@ -345,40 +355,56 @@ export function createRunner(deps: RunnerDeps): Runner {
     reason: string,
   ): Promise<RunOutcome> {
     logger.error(`${issueKey}: cannot spawn agent — ${reason}`);
-    // Starts with "Question:" so the next adoption pass treats the next
-    // user comment as the answer (see `initialBlockedWatch`). The watch
-    // is dropped here on purpose: the full-timeline adoption logic sets
-    // the baseline relative to this comment, which the truncated
-    // 10-comment context payload cannot guarantee.
-    blockedWatches.delete(issueKey);
-    await safeAddComment(
-      issueKey,
-      `Question: runner cannot start an agent session — ${reason}. Fix the repository folder (set \`folder_hint\` or create the workspace folder), then reply here; the runner will resume with a fresh agent session.`,
-    );
-    await safeUpdate(issueKey, { status: 'blocked', assigneeKind: 'agent' });
+    // A structured question carries the fix request; answering it is
+    // what returns the issue to todo for a fresh claim. No retry charge
+    // and no magic `Question:` comment. If the write fails the state is
+    // unresolved: report it and leave the issue alone (never requeue
+    // unconditionally) for owner review.
+    try {
+      await client.askQuestion(issueKey, {
+        questionMd: `Runner cannot start an agent session: ${reason}. Fix the repository folder (set \`folder_hint\` or create the workspace folder), then answer this question.`,
+        recommendedDefaultMd:
+          'Recheck: verify the folder exists (or correct folder_hint), then the runner claims the issue again and spawns a fresh session.',
+      });
+    } catch (err) {
+      logger.error(
+        `${issueKey}: folder blocked but the structured question write failed (${err instanceof Error ? err.message : String(err)}); state unresolved — leaving the issue for owner review`,
+      );
+    }
     return 'folder-blocked';
   }
 
   async function executeRun(
     issueKey: string,
-    mode: 'claim' | 'resume',
-  ): Promise<RunOutcome> {
+    claimedAt: string | null,
+  ): Promise<RunResult> {
+    let spawned = false;
     try {
-      if (mode === 'resume') {
-        // `claim_issue` only transitions backlog/todo, so resuming a
-        // blocked issue goes through `update_issue`. The guard on this
-        // path is the new-user-comment check in `pollOnce`.
-        const moved = await safeUpdate(issueKey, {
-          status: 'in_progress',
-          assigneeKind: 'agent',
-        });
-        if (!moved) {
-          await handleFailure(issueKey, 'could not move blocked issue back to in_progress to resume');
-          return 'failed';
-        }
+      // Re-read the claim outcome (post-automation) before spawning:
+      // automations run inside claim_issue and may have moved the issue
+      // or reassigned it. Only an agent-assigned in_progress claim with
+      // no pending structured question may spawn.
+      const detail = await safeGetIssue(issueKey);
+      if (!detail || detail.status !== 'in_progress' || detail.assigneeKind !== 'agent') {
+        logger.error(
+          `${issueKey}: claim outcome uncertain after re-read (status ${detail?.status ?? 'unknown'}, assignee ${detail?.assigneeKind ?? 'unknown'}); not spawning, leaving for owner review`,
+        );
+        return { outcome: 'aborted', spawned };
       }
 
       const ctx = await client.getIssueContext(issueKey);
+      if (ctx.pendingQuestion) {
+        logger.error(
+          `${issueKey}: open structured question present after claim; not spawning, leaving for owner review`,
+        );
+        return { outcome: 'aborted', spawned };
+      }
+      if (ctx.issue.status !== 'in_progress') {
+        logger.error(
+          `${issueKey}: context status ${ctx.issue.status} is not in_progress after claim; not spawning, leaving for owner review`,
+        );
+        return { outcome: 'aborted', spawned };
+      }
       // Defense in depth (the HTTP client already validates): a missing or
       // empty server prompt must never reach the spawner.
       if (typeof ctx.prompt !== 'string' || ctx.prompt.trim() === '') {
@@ -393,11 +419,12 @@ export function createRunner(deps: RunnerDeps): Runner {
         exists,
       });
       if (!folder.ok) {
-        return await handleFolderBlocked(issueKey, folder.reason);
+        return { outcome: await handleFolderBlocked(issueKey, folder.reason), spawned };
       }
 
       // Verbatim: the server's rendered prompt is the authoritative handoff.
       const prompt = ctx.prompt;
+      spawned = true;
       const outcome: SpawnOutcome = await spawner.spawn({
         commandTemplate: config.agentCommand,
         prompt,
@@ -412,34 +439,21 @@ export function createRunner(deps: RunnerDeps): Runner {
       if (outcome.timedOut || outcome.error || outcome.exitCode !== 0) {
         const reason = describeSpawnFailure(outcome);
         logger.error(`${issueKey}: agent run ${reason}`);
-        await handleFailure(issueKey, reason, outcome);
-        return 'failed';
+        await handleFailure(issueKey, reason, outcome, claimedAt);
+        return { outcome: 'failed', spawned };
       }
 
       retries.delete(issueKey);
-      const detail = await safeGetIssue(issueKey);
-      if (detail?.status === 'blocked') {
-        const latestUser = latestUserComment(commentsOf(detail));
-        blockedWatches.set(issueKey, {
-          baselineUserCommentId: latestUser?.id ?? null,
-        });
-        logger.info(
-          `${issueKey}: agent blocked the issue; waiting for a new user comment before resuming`,
-        );
-        return 'blocked';
-      }
-      logger.info(
-        `${issueKey}: agent exited cleanly${detail ? ` (status ${detail.status})` : ''}`,
-      );
-      return 'clean';
+      logger.info(`${issueKey}: agent exited cleanly`);
+      return { outcome: 'clean', spawned };
     } catch (err) {
       // e.g. get_issue_context failed after a successful claim. Treat it
-      // like a crashed run so the issue is released instead of stranded
-      // in_progress with no agent.
+      // like a crashed run: the conditional release puts the issue back
+      // to todo only while this claim is still current.
       const reason = `runner error: ${err instanceof Error ? err.message : String(err)}`;
       logger.error(`${issueKey}: ${reason}`);
-      await handleFailure(issueKey, reason);
-      return 'failed';
+      await handleFailure(issueKey, reason, undefined, claimedAt);
+      return { outcome: 'failed', spawned };
     } finally {
       inFlight.delete(issueKey);
     }
@@ -447,22 +461,22 @@ export function createRunner(deps: RunnerDeps): Runner {
 
   function launch(
     issueKey: string,
-    mode: 'claim' | 'resume',
-    launches: Array<Promise<RunOutcome>>,
+    claimedAt: string | null,
+    launches: Array<Promise<RunResult>>,
   ): void {
     inFlight.add(issueKey);
-    launches.push(executeRun(issueKey, mode));
+    launches.push(executeRun(issueKey, claimedAt));
   }
 
   async function pollOnce(): Promise<PollSummary> {
     const summary = emptySummary();
     if (cycling) return summary;
     cycling = true;
-    const launches: Array<Promise<RunOutcome>> = [];
+    const launches: Array<Promise<RunResult>> = [];
 
     try {
       // 0) Capability gate: discover via tools/list, then get_capabilities.
-      // An incapable (old) server aborts the cycle before any claim/resume.
+      // An incapable (old) server aborts the cycle before any claim.
       const capabilityError = await verifyServerCapabilities();
       if (capabilityError !== null) {
         summary.errors++;
@@ -472,117 +486,71 @@ export function createRunner(deps: RunnerDeps): Runner {
         return summary;
       }
 
-      // 1) Blocked issues: adopt unknown ones, resume answered ones.
-      let blockedIssues: Array<{ key: string }> = [];
+      // Todo + agent only. Blocked issues are never listed or scanned:
+      // a structured answer returns its issue to todo server-side, and
+      // free-form blocked issues require an explicit human move to todo.
+      // The server's list order (ascending id) is retained here by
+      // sorting only this legacy runner queue by priority, then id.
+      let todos: IssueSummaryPayload[] = [];
       try {
-        blockedIssues = await client.listIssues({
-          status: 'blocked',
-          assigneeKind: 'agent',
-        });
+        todos = sortLegacyQueue(
+          await client.listIssues({
+            status: 'todo',
+            assigneeKind: 'agent',
+          }),
+        );
       } catch (err) {
         summary.errors++;
         logger.error(
-          `failed to list blocked issues: ${err instanceof Error ? err.message : String(err)}`,
+          `failed to list todo issues: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
 
-      for (const issue of blockedIssues) {
+      for (const issue of todos) {
+        if (launches.length >= config.maxConcurrent) break;
         const key = issue.key;
         if (inFlight.has(key)) continue;
-        const detail = await safeGetIssue(key);
-        if (!detail) {
-          summary.errors++;
+
+        const retry = retries.get(key);
+        if (retry && retry.count >= config.maxRetries) {
+          // A capped card is left in_progress, so seeing it in todo means
+          // an operator explicitly reset it — clear the local cap entry.
+          retries.delete(key);
+          summary.capped++;
+          logger.info(`${key}: capped entry cleared after explicit reset to todo`);
+        } else if (retry && retry.nextAllowedAt > now()) {
+          summary.deferredBackoff++;
           continue;
-        }
-        const comments = commentsOf(detail);
-        let trigger: CommentPayload | null;
-        const watch = blockedWatches.get(key);
-        if (watch) {
-          trigger = userCommentAfter(comments, watch.baselineUserCommentId);
-        } else {
-          const initial = initialBlockedWatch(comments);
-          trigger = initial.trigger;
-          if (!trigger) {
-            blockedWatches.set(key, {
-              baselineUserCommentId: initial.baselineUserCommentId,
-            });
-          }
         }
 
-        if (!trigger) {
-          summary.blockedWaiting++;
-          continue;
-        }
-        if (launches.length >= config.maxConcurrent) {
-          // No free slot this cycle; the trigger is recomputed next
-          // cycle (watch baseline / Question logic), so nothing is lost.
-          summary.blockedWaiting++;
-          continue;
-        }
-        blockedWatches.delete(key);
-        summary.resumed++;
-        launch(key, 'resume', launches);
-      }
-
-      // 2) Todo issues: claim atomically, skip lost races, spawn.
-      if (launches.length < config.maxConcurrent) {
-        let todos: Array<{ key: string }> = [];
+        let claimedDetail: IssueDetailPayload;
         try {
-          todos = await client.listIssues({
-            status: 'todo',
-            assigneeKind: 'agent',
-          });
+          claimedDetail = await client.claimIssue(key);
         } catch (err) {
+          if (isClaimConflict(err)) {
+            summary.skippedConflict++;
+            logger.info(`${key}: claim lost race (409/conflict); skipping`);
+            continue;
+          }
           summary.errors++;
-          logger.error(
-            `failed to list todo issues: ${err instanceof Error ? err.message : String(err)}`,
+          logger.warn(
+            `${key}: claim failed (${err instanceof Error ? err.message : String(err)}); will retry next poll`,
           );
+          continue;
         }
-
-        for (const issue of todos) {
-          if (launches.length >= config.maxConcurrent) break;
-          const key = issue.key;
-          if (inFlight.has(key)) continue;
-
-          const retry = retries.get(key);
-          if (retry && retry.count >= config.maxRetries) {
-            summary.capped++;
-            continue;
-          }
-          if (retry && retry.nextAllowedAt > now()) {
-            summary.deferredBackoff++;
-            continue;
-          }
-
-          try {
-            await client.claimIssue(key);
-          } catch (err) {
-            if (isClaimConflict(err)) {
-              summary.skippedConflict++;
-              logger.info(`${key}: claim lost race (409/conflict); skipping`);
-              continue;
-            }
-            summary.errors++;
-            logger.warn(
-              `${key}: claim failed (${err instanceof Error ? err.message : String(err)}); will retry next poll`,
-            );
-            continue;
-          }
-          summary.claimed++;
-          launch(key, 'claim', launches);
-        }
+        summary.claimed++;
+        launch(key, claimedDetail.claimedAt ?? null, launches);
       }
       // Await launches while still holding the cycle guard: releasing it
       // earlier would let a concurrent poll start more runs than
       // `maxConcurrent` allows.
-      const outcomes = launches.length > 0 ? await Promise.all(launches) : [];
-      // Folder-blocked launches never reached the spawner.
-      summary.spawned = outcomes.filter((o) => o !== 'folder-blocked').length;
-      for (const outcome of outcomes) {
-        if (outcome === 'clean') summary.clean++;
-        else if (outcome === 'failed') summary.failed++;
-        else if (outcome === 'folder-blocked') summary.folderBlocked++;
-        // 'blocked' runs are counted via blockedWaiting on the next cycle.
+      const results = launches.length > 0 ? await Promise.all(launches) : [];
+      summary.spawned = results.filter((r) => r.spawned).length;
+      for (const result of results) {
+        if (result.outcome === 'clean') summary.clean++;
+        else if (result.outcome === 'failed') summary.failed++;
+        else if (result.outcome === 'folder-blocked') summary.folderBlocked++;
+        else summary.errors++;
       }
       return summary;
     } finally {
@@ -617,8 +585,6 @@ export function createRunner(deps: RunnerDeps): Runner {
       stopped = true;
       resolveStop?.();
     },
-    blockedBaseline: (issueKey) =>
-      blockedWatches.get(issueKey)?.baselineUserCommentId,
     retryCount: (issueKey) => retries.get(issueKey)?.count ?? 0,
   };
 }

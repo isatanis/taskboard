@@ -538,7 +538,19 @@ export default function IssueDetailPage() {
                   {answerBusy ? 'Answering…' : 'Answer question'}
                 </button>
               </form>
+              <p className="state-message">
+                Answering records your answer. When this question blocked the issue, answering
+                returns it to <code>todo</code> so the runner can claim it again — ordinary
+                comments never resume a blocked issue.
+              </p>
             </div>
+          )}
+          {pendingQuestion === null && issue.status === 'blocked' && (
+            <p className="state-message">
+              This issue is blocked without an open structured question. Move it explicitly to{' '}
+              <code>todo</code> when it should be picked up again; comments alone do not resume
+              it.
+            </p>
           )}
           {answeredQuestions.map((question) => (
             <div key={question.id} className="question-card question-answered">

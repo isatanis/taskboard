@@ -7,6 +7,7 @@ import {
   comments,
   issues,
   issuePullRequests,
+  issueQuestions,
   issueRepositories,
   projects,
   pullRequests,
@@ -808,6 +809,129 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
     expect(rejected[0].status === 'rejected' && rejected[0].reason).toMatchObject({
       status: 409,
     });
+  });
+
+  it('claim refuses with an open question even after a manual move to todo; answering a question asked while blocked does not flip to todo', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const created = await createIssueOk(session, { projectId: project.id, title: 'Gate me' });
+    const service = createIssuesService(testDb);
+
+    const question = await service.askQuestion('IS-1', { questionMd: 'Allowed?' });
+    expect((await service.getIssueByKey('IS-1')).status).toBe('blocked');
+
+    // Manual move to todo does not bypass the open question.
+    await service.updateIssue(created.id, { status: 'todo' });
+    await expect(service.claimIssue('IS-1')).rejects.toMatchObject({ status: 409 });
+
+    const answered = await service.answerQuestionById(created.id, question.id, {
+      answerMd: 'Yes',
+    });
+    expect(answered.status).toBe('answered');
+    expect(answered.answeredAt).toBeInstanceOf(Date);
+    await expect(service.claimIssue('IS-1')).resolves.toMatchObject({
+      status: 'in_progress',
+      assigneeKind: 'agent',
+    });
+
+    // A question asked while the issue was already blocked (free-form)
+    // did not move it to blocked, so answering it leaves it blocked:
+    // recovery is an explicit move to todo.
+    await service.updateIssue(created.id, { status: 'blocked' });
+    const late = await service.askQuestion('IS-1', { questionMd: 'Asked while blocked?' });
+    await service.answerQuestionById(created.id, late.id, { answerMd: 'Answer' });
+    expect((await service.getIssueByKey('IS-1')).status).toBe('blocked');
+    await service.updateIssue(created.id, { status: 'todo' });
+    await expect(service.claimIssue('IS-1')).resolves.toMatchObject({ status: 'in_progress' });
+  });
+
+  it('conditional release (ifClaimedAt) releases only the exact claimed in_progress issue to todo', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const repo = await createRepoOk(session);
+    const created = await createIssueOk(session, { projectId: project.id, title: 'Release me' });
+    const service = createIssuesService(testDb);
+    const stampOf = (detail: { claimedAt: Date | null }) => {
+      expect(detail.claimedAt).toBeInstanceOf(Date);
+      return (detail.claimedAt as Date).toISOString();
+    };
+
+    const first = await service.claimIssue('IS-1');
+    const s1 = stampOf(first);
+    // Wrong stamp: refused, state untouched.
+    await expect(
+      service.updateIssue(created.id, { status: 'todo', ifClaimedAt: '2026-01-01T00:00:00.000Z' }),
+    ).rejects.toMatchObject({ status: 409 });
+    expect((await service.getIssueByKey('IS-1')).status).toBe('in_progress');
+    // Conditional release is to todo only.
+    await expect(
+      service.updateIssue(created.id, { status: 'review', ifClaimedAt: s1 }),
+    ).rejects.toMatchObject({ status: 400 });
+    const released = await service.updateIssue(created.id, { status: 'todo', ifClaimedAt: s1 });
+    expect(released.status).toBe('todo');
+    expect(released.claimedAt).toBeNull();
+
+    // Completion since the claim blocks the release.
+    const second = await service.claimIssue('IS-1');
+    const s2 = stampOf(second);
+    await service.completeIssue('IS-1', { summary: 'Actually done' });
+    await expect(
+      service.updateIssue(created.id, { status: 'todo', ifClaimedAt: s2 }),
+    ).rejects.toMatchObject({ status: 409 });
+    expect((await service.getIssueByKey('IS-1')).status).toBe('in_progress');
+
+    // An open PR blocks the release.
+    await service.updateIssue(created.id, { status: 'todo' });
+    const third = await service.claimIssue('IS-1');
+    const s3 = stampOf(third);
+    const [pr] = await testDb
+      .insert(pullRequests)
+      .values({
+        repositoryId: repo.id,
+        number: 7,
+        url: 'https://github.com/octo/app/pull/7',
+        state: 'open',
+      })
+      .returning();
+    await testDb.insert(issuePullRequests).values({ issueId: created.id, pullRequestId: pr!.id });
+    await expect(
+      service.updateIssue(created.id, { status: 'todo', ifClaimedAt: s3 }),
+    ).rejects.toMatchObject({ status: 409 });
+    expect((await service.getIssueByKey('IS-1')).status).toBe('in_progress');
+
+    // An open question blocks the release (stamp and status still match).
+    await testDb
+      .delete(issuePullRequests)
+      .where(eq(issuePullRequests.issueId, created.id));
+    await testDb.insert(issueQuestions).values({
+      issueId: created.id,
+      authorKind: 'agent',
+      questionMd: 'Blocking question?',
+      status: 'open',
+    });
+    await expect(
+      service.updateIssue(created.id, { status: 'todo', ifClaimedAt: s3 }),
+    ).rejects.toMatchObject({ status: 409 });
+    await testDb.delete(issueQuestions).where(eq(issueQuestions.issueId, created.id));
+    await expect(
+      service.updateIssue(created.id, { status: 'todo', ifClaimedAt: s3 }),
+    ).resolves.toMatchObject({ status: 'todo' });
+
+    // Missing stamp blocks the release; a cancelled claim is never requeued.
+    const fifth = await service.claimIssue('IS-1');
+    const s5 = stampOf(fifth);
+    await testDb.execute(sql`update issues set claimed_at = null where id = ${created.id}`);
+    await expect(
+      service.updateIssue(created.id, { status: 'todo', ifClaimedAt: s5 }),
+    ).rejects.toMatchObject({ status: 409 });
+    await service.updateIssue(created.id, { status: 'todo' });
+    const sixth = await service.claimIssue('IS-1');
+    const s6 = stampOf(sixth);
+    await service.updateIssue(created.id, { status: 'cancelled' });
+    await expect(
+      service.updateIssue(created.id, { status: 'todo', ifClaimedAt: s6 }),
+    ).rejects.toMatchObject({ status: 409 });
+    expect((await service.getIssueByKey('IS-1')).status).toBe('cancelled');
   });
 
   it('claim lease: claim stamps heartbeat, heartbeat advances it, stale claim is reclaimable, leaving in_progress clears it', async () => {

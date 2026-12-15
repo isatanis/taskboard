@@ -249,6 +249,9 @@ export const issueQuestions = pgTable(
     recommendedDefaultMd: text('recommended_default_md'),
     answerMd: text('answer_md'),
     answeredByKind: authorKindEnum('answered_by_kind'),
+    // Set when the question is answered; null while open. Distinct from
+    // `updatedAt` so resume eligibility can name the answer instant.
+    answeredAt: timestamp('answered_at', { withTimezone: true }),
     status: questionStatusEnum('status').notNull().default('open'),
     ...timestamps,
   },
