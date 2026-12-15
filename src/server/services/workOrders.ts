@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, notInArray } from 'drizzle-orm';
+import { and, desc, eq, inArray, notInArray, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import {
   activities,
@@ -267,12 +267,27 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
 
   const lockOrderContext = lockWorkOrderContext;
 
-  /** End any live run and retire any open question for this order's issue. */
+  /**
+   * End any live run and retire any open question for this order's issue.
+   * A `waiting_answer` run is already terminal-shaped (it finished at
+   * the ask, `finishedAt` set) but not ended: ending the work cancels
+   * it too (5C-f), preserving that original finish instant via
+   * COALESCE instead of rewriting history. Questions withdraw exactly
+   * as before.
+   */
   async function endLiveWork(tx: Executor, order: WorkOrder, at: Date): Promise<void> {
     await tx
       .update(agentRuns)
-      .set({ state: 'cancelled', finishedAt: at })
-      .where(and(eq(agentRuns.orderId, order.id), eq(agentRuns.state, 'running')));
+      .set({
+        state: 'cancelled',
+        finishedAt: sql`coalesce(${agentRuns.finishedAt}, ${at})`,
+      })
+      .where(
+        and(
+          eq(agentRuns.orderId, order.id),
+          inArray(agentRuns.state, ['running', 'waiting_answer']),
+        ),
+      );
     await tx
       .update(issueQuestions)
       .set({ status: 'withdrawn' })

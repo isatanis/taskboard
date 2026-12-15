@@ -124,8 +124,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP Streamable HTTP transport',
     expect(tools.map((t) => t.name)).toContain('list_projects');
     // Task 3.2 replaced the probe-only registration with the full toolset;
     // 3A added the six managed operations and 4A added submit_work. The
-    // exact 28 names are pinned in tests/integration/mcp.test.ts.
-    expect(tools).toHaveLength(28);
+    // exact 29 names are pinned in tests/integration/mcp.test.ts.
+    expect(tools).toHaveLength(29);
     expect(tools.map((t) => t.name)).toContain('get_capabilities');
   });
 

@@ -1,18 +1,27 @@
 import { and, asc, eq, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
-import { agentRuns, apiTokens, issueQuestions, issues, workOrders } from '../db/schema.js';
+import { agentRuns, apiTokens, issueLinks, issueQuestions, issueRepositories, issues, workOrders } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
+import type { AgentTokenActor } from '../lib/attribution.js';
 import { insertIssueQuestionRow, type IssueQuestionRow } from '../lib/questions.js';
 import { retryDelayMs } from '../lib/retryPolicy.js';
 import { lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { bumpContext } from './workContext.js';
+import {
+  createAutomationRunContext,
+  createAutomationsService,
+  type AutomationsService,
+} from './automations.js';
+import { insertIssueTx } from './issues.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import {
   askRunQuestionRequestSchema,
+  createFollowupRequestSchema,
   releaseRunRequestSchema,
   reportProgressRequestSchema,
   runRefSchema,
   type AskRunQuestionRequest,
+  type FollowupResponse,
   type HeartbeatRunResponse,
   type Owner,
   type ProgressRunResponse,
@@ -76,6 +85,7 @@ export function normalizeTokenOwner(owner: RunOwner): NormalizedTokenOwner {
 
 export interface RunsServiceDeps {
   now?: () => Date;
+  automations?: AutomationsService;
 }
 
 export interface RunsService {
@@ -94,6 +104,21 @@ export interface RunsService {
    * order in `waiting_answer` and blocks the issue — atomically.
    */
   ask(owner: RunOwner, ref: RunRef, input: AskRunQuestionRequest): Promise<IssueQuestionRow>;
+  /**
+   * Capture a follow-up from a live attempt (5C): only the fenced run
+   * owner may propose one. Creates an unassigned backlog issue in the
+   * source project (normal counter, repositories defaulting to the
+   * approved scope and never extending it) linked `related_to` the
+   * source — never a sub-issue, `blocks` edge, approval, or closing
+   * reference. Receipt-replayed by request UUID; stale, cancelled,
+   * waiting, or otherwise non-running attempts are refused. The
+   * recorded `issue_created` automation hook fires once, after commit.
+   */
+  createFollowup(
+    owner: RunOwner,
+    ref: RunRef,
+    input: { title: string; descriptionMd: string; repositoryIds?: number[] },
+  ): Promise<FollowupResponse>;
   expireDue(projectId: number, limit?: number): Promise<number>;
 }
 
@@ -349,6 +374,7 @@ export async function expireDueRuns(
 
 export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
   const now = deps?.now ?? (() => new Date());
+  const automations = deps?.automations ?? createAutomationsService(db);
 
   async function heartbeat(owner: RunOwner, ref: RunRef): Promise<HeartbeatRunResponse> {
     const parsedRef = parseRef(ref);
@@ -722,6 +748,179 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
     return outcome.value;
   }
 
+  async function createFollowup(
+    owner: RunOwner,
+    ref: RunRef,
+    input: { title: string; descriptionMd: string; repositoryIds?: number[] },
+  ): Promise<FollowupResponse> {
+    const parsedRef = parseRef(ref);
+    const parsed = createFollowupRequestSchema.safeParse(input);
+    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error), 'INVALID_RESULT');
+    const data = parsed.data;
+    const normalized = normalizeTokenOwner(owner);
+    const actor: AgentTokenActor | undefined = normalized.tokenName
+      ? { tokenId: normalized.tokenId, tokenName: normalized.tokenName }
+      : undefined;
+
+    // Captured inside the winning transaction for the one post-commit
+    // `issue_created` hook (the standard creation hook); a replay
+    // never reaches it, so the hook fires exactly once per follow-up.
+    let createdIssueId: number | undefined;
+
+    type FollowupOutcome = FollowupResponse | { expired: true };
+    const outcome = await withReceipt<FollowupOutcome>(
+      db,
+      {
+        ownerKey: normalized.ownerKey,
+        operation: 'create_followup',
+        requestId: parsedRef.requestId,
+        input: {
+          runId: parsedRef.runId,
+          title: data.title,
+          descriptionMd: data.descriptionMd,
+          repositoryIds: data.repositoryIds ?? null,
+        },
+      },
+      async (tx) => {
+        const ctx = await lockRunContext(tx, parsedRef.runId);
+        const at = now();
+        await assertRunFence(tx, ctx, normalized);
+        if (isExpiredByClock(ctx.run, at)) {
+          // Expiry wins at/past the deadline, exactly like ask/submit:
+          // commit it once, then refuse after withReceipt returns.
+          await applyExpiry(tx, ctx, at);
+          return { resultRef: `run_expired:${ctx.run.id}`, value: { expired: true as const } };
+        }
+
+        // Repositories default to the approved scope and can never
+        // extend it: an explicit id outside the snapshot is refused
+        // before any issue exists.
+        const allowed = ctx.order.snapshot.allowedRepositoryIds ?? [];
+        const allowedSet = new Set(allowed);
+        const requested =
+          data.repositoryIds === undefined ? [...allowed] : [...new Set(data.repositoryIds)];
+        const outside = requested.filter((id) => !allowedSet.has(id));
+        if (outside.length > 0) {
+          throw new ApiError(
+            400,
+            `Follow-up repository id(s) ${outside.join(', ')} are outside the approved scope (${allowed.join(', ') || 'none'}); a follow-up may only reference repositories the current work order already allows`,
+            'INVALID_RESULT',
+          );
+        }
+
+        const followup = await insertIssueTx(
+          tx,
+          {
+            projectId: ctx.issue.projectId,
+            title: data.title,
+            descriptionMd: data.descriptionMd,
+            repositoryIds: requested,
+            parent: null,
+            assigneeKind: 'unassigned',
+          },
+          actor,
+          'agent',
+        );
+        // `related_to` is stored with sorted ids (5A canonical form).
+        const [sourceId, targetId] =
+          ctx.issue.id < followup.id
+            ? [ctx.issue.id, followup.id]
+            : [followup.id, ctx.issue.id];
+        const [link] = await tx
+          .insert(issueLinks)
+          .values({ sourceId, targetId, kind: 'related_to' })
+          .returning();
+        // The new related fact renders in the source run's context, so
+        // its version advances once in this transaction; the follow-up
+        // itself starts at version 1 with no live reader to notify.
+        await bumpContext(tx, ctx.issue.id);
+        createdIssueId = followup.id;
+        const value: FollowupResponse = {
+          issueId: followup.id,
+          key: followup.key,
+          title: followup.title,
+          status: followup.status,
+          projectId: followup.projectId,
+          sourceIssueId: ctx.issue.id,
+          sourceKey: ctx.issue.key,
+          linkId: link.id,
+          repositoryIds: [...requested].sort((a, b) => a - b),
+        };
+        return { resultRef: `issue:${followup.id}`, value };
+      },
+      async (executor: ReceiptExecutor, resultRef: string): Promise<FollowupOutcome> => {
+        if (resultRef.startsWith('run_expired:')) return { expired: true as const };
+        const match = /^issue:([1-9][0-9]*)$/.exec(resultRef);
+        if (!match) throw new ApiError(409, `Recorded result "${resultRef}" is not an issue reference`);
+        const followupId = Number(match[1]);
+        const [followup] = await executor
+          .select()
+          .from(issues)
+          .where(eq(issues.id, followupId))
+          .limit(1);
+        if (!followup) throw new ApiError(409, 'Recorded follow-up issue no longer exists', 'STALE_RUN');
+        const [run] = await executor
+          .select({ issueId: agentRuns.issueId })
+          .from(agentRuns)
+          .where(eq(agentRuns.id, parsedRef.runId))
+          .limit(1);
+        if (!run) throw new ApiError(409, 'Recorded run no longer exists', 'STALE_RUN');
+        const [source] = await executor
+          .select({ key: issues.key })
+          .from(issues)
+          .where(eq(issues.id, run.issueId))
+          .limit(1);
+        if (!source) throw new ApiError(409, 'Recorded source issue no longer exists', 'STALE_RUN');
+        const [link] = await executor
+          .select({ id: issueLinks.id })
+          .from(issueLinks)
+          .where(
+            and(
+              eq(issueLinks.kind, 'related_to'),
+              eq(issueLinks.sourceId, Math.min(run.issueId, followupId)),
+              eq(issueLinks.targetId, Math.max(run.issueId, followupId)),
+            ),
+          )
+          .limit(1);
+        if (!link) throw new ApiError(409, 'Recorded follow-up link no longer exists', 'STALE_RUN');
+        const repoRows = await executor
+          .select({ repositoryId: issueRepositories.repositoryId })
+          .from(issueRepositories)
+          .where(eq(issueRepositories.issueId, followupId))
+          .orderBy(asc(issueRepositories.repositoryId));
+        return {
+          issueId: followup.id,
+          key: followup.key,
+          title: followup.title,
+          status: followup.status,
+          projectId: followup.projectId,
+          sourceIssueId: run.issueId,
+          sourceKey: source.key,
+          linkId: link.id,
+          repositoryIds: repoRows.map((r) => r.repositoryId),
+        };
+      },
+    );
+    if ('expired' in outcome.value) {
+      throw new ApiError(
+        409,
+        `Run ${parsedRef.runId} expired at its deadline; the follow-up was not created`,
+        'STALE_RUN',
+      );
+    }
+    if (!outcome.replayed && createdIssueId !== undefined) {
+      try {
+        await automations.runForEvent(
+          { type: 'issue_created', issueId: createdIssueId },
+          createAutomationRunContext(),
+        );
+      } catch (err) {
+        console.error('Automation evaluation failed', err);
+      }
+    }
+    return outcome.value;
+  }
+
   async function expireDue(projectId: number, limit = EXPIRE_BATCH_LIMIT): Promise<number> {
     if (!Number.isInteger(projectId) || projectId < 1) {
       throw new ApiError(400, 'Project id must be a positive integer', 'INVALID_RESULT');
@@ -729,5 +928,5 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
     return expireDueRuns(db, projectId, limit, now);
   }
 
-  return { heartbeat, progress, release, ask, expireDue };
+  return { heartbeat, progress, release, ask, createFollowup, expireDue };
 }

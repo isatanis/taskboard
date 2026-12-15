@@ -39,10 +39,12 @@ import {
   mcpGetCapabilitiesInputSchema,
   mcpListAutomationsInputSchema,
   mcpUpdateAutomationInputSchema,
+  followupResponseSchema,
   heartbeatRunResponseSchema,
   mcpClaimIssueInputSchema,
   mcpClaimNextIssueInputSchema,
   mcpCompleteIssueInputSchema,
+  mcpCreateFollowupInputSchema,
   mcpCreateIssueInputSchema,
   mcpCreateProjectInputSchema,
   mcpGetIssueContextInputSchema,
@@ -430,7 +432,7 @@ function renderIssueContextPrompt(ctx: IssueContext): string {
 }
 
 /**
- * Registers all 28 MCP tools plus the `work_on_issue` prompt on a fresh
+ * Registers all 29 MCP tools plus the `work_on_issue` prompt on a fresh
  * server instance. Every handler parses through its snake_case zod schema
  * (the SDK validates tool inputs and surfaces failures as `isError`
  * results), translates to the camelCase service inputs, and returns the
@@ -975,6 +977,33 @@ export function registerTools(
                 : {}),
               ...(artifact.head_sha !== undefined ? { headSha: artifact.head_sha } : {}),
             })),
+          },
+        );
+        return toolSuccess(result);
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  registerTool(
+    'create_followup',
+    {
+      title: 'Capture a follow-up from a managed run',
+      description:
+        'Capture an unrelated defect spotted while working on your live managed run as a new unassigned backlog issue in the same project, linked `related_to` the source issue. Repositories default to the approved scope; `repository_ids` may only narrow that scope. The follow-up is never a sub-issue, a blocking dependency, an approval, or a closing reference, and capturing it changes neither the source approval nor the queue. Only the owning token of a running attempt may call this; replaying the same `request_id` with the same body returns the recorded follow-up.',
+      inputSchema: mcpCreateFollowupInputSchema,
+      outputSchema: followupResponseSchema,
+    },
+    async (args) => {
+      try {
+        const result = await services.runs.createFollowup(
+          runOwner,
+          { runId: args.run_id, requestId: args.request_id },
+          {
+            title: args.title,
+            descriptionMd: args.description_md,
+            repositoryIds: args.repository_ids,
           },
         );
         return toolSuccess(result);

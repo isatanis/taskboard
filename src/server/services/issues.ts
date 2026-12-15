@@ -561,6 +561,95 @@ function escapeLike(term: string): string {
   return term.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
 }
 
+/**
+ * Transaction-taking issue creation core (5C): counter allocation,
+ * repository validation, the row + `created` activity, family bumps
+ * for a sub-issue parent, and repository links — everything the
+ * public `createIssue` does inside its transaction, factored so the
+ * run-fenced follow-up capture (`runs.ts`) can mint an issue inside
+ * ITS transaction (run lock -> issue -> link) instead of duplicating
+ * the counter/activity logic. The caller resolves repository
+ * precedence (explicit / parent / project defaults / approved scope)
+ * and validates any parent beforehand; post-commit automations stay
+ * the caller's job, fired once after commit.
+ */
+export interface InsertIssueTxInput {
+  projectId: number;
+  title: string;
+  descriptionMd?: string;
+  acceptanceCriteriaMd?: string | null;
+  priority?: Priority;
+  labels?: string[];
+  assigneeKind?: AssigneeKind;
+  /** Explicit, already-resolved repository ids (deduped here). */
+  repositoryIds: number[];
+  /** Pre-validated parent row, or null for a top-level issue. */
+  parent: IssueRow | null;
+}
+
+export async function insertIssueTx(
+  tx: Executor,
+  input: InsertIssueTxInput,
+  actor: AgentTokenActor | undefined,
+  actorKind: AuthorKind,
+): Promise<IssueRow> {
+  const repositoryIds = dedupe(input.repositoryIds);
+  await assertRepositoriesExist(tx, repositoryIds);
+
+  const [project] = await tx
+    .update(projects)
+    .set({ issueCounter: sql`${projects.issueCounter} + 1` })
+    .where(eq(projects.id, input.projectId))
+    .returning();
+  if (!project) throw new ApiError(404, `Project ${input.projectId} not found`);
+  const key = `${project.keyPrefix}-${project.issueCounter}`;
+
+  const parent = input.parent;
+  const [inserted] = await tx
+    .insert(issues)
+    .values({
+      projectId: input.projectId,
+      key,
+      title: input.title,
+      descriptionMd: input.descriptionMd ?? '',
+      acceptanceCriteriaMd: input.acceptanceCriteriaMd ?? null,
+      // A sub inherits priority/labels from its parent when the caller
+      // omits them; an explicit value (including []) always wins.
+      priority: input.priority ?? parent?.priority ?? 'none',
+      labels: input.labels ?? (parent !== null ? [...parent.labels] : []),
+      assigneeKind: input.assigneeKind ?? 'unassigned',
+      parentId: parent?.id ?? null,
+    })
+    .returning();
+
+  await insertActivity(tx, inserted.id, 'created', agentTokenAttribution(actor), actorKind);
+  // A new sub-issue changes its parent's sub-issue list and every
+  // existing sibling's sibling list (5B family adjacency, review
+  // fix): parent and siblings advance in this transaction
+  // (no-op for legacy projects, whose counters never move).
+  if (parent !== null) {
+    const siblingRows = await tx
+      .select({ id: issues.id })
+      .from(issues)
+      .where(
+        and(eq(issues.parentId, parent.id), sql`${issues.id} <> ${inserted.id}`),
+      );
+    const familyIds = [parent.id, ...siblingRows.map((row) => row.id)].sort(
+      (a, b) => a - b,
+    );
+    for (const familyId of familyIds) {
+      await bumpContext(tx, familyId);
+    }
+  }
+  if (repositoryIds.length > 0) {
+    await tx
+      .insert(issueRepositories)
+      .values(repositoryIds.map((repositoryId) => ({ issueId: inserted.id, repositoryId })));
+    await insertActivity(tx, inserted.id, 'repo_linked', { repositoryIds }, actorKind);
+  }
+  return inserted;
+}
+
 export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesService {
   const now = deps?.now ?? (() => new Date());
   const automations = deps?.automations ?? createAutomationsService(db);
@@ -628,59 +717,26 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           .orderBy(asc(projectRepositories.repositoryId));
         repositoryIds = projectRepos.map((r) => r.repositoryId);
       }
-      await assertRepositoriesExist(tx, repositoryIds);
-
-      const [project] = await tx
-        .update(projects)
-        .set({ issueCounter: sql`${projects.issueCounter} + 1` })
-        .where(eq(projects.id, data.projectId))
-        .returning();
-      if (!project) throw new ApiError(404, `Project ${data.projectId} not found`);
-      const key = `${project.keyPrefix}-${project.issueCounter}`;
-
-      const [inserted] = await tx
-        .insert(issues)
-        .values({
+      // Counter, row, activities and links live in the shared core
+      // (5C) so follow-up capture mints issues identically inside its
+      // own run-locked transaction; repository existence is asserted
+      // there, still before the counter moves.
+      return insertIssueTx(
+        tx,
+        {
           projectId: data.projectId,
-          key,
           title: data.title,
-          descriptionMd: data.descriptionMd ?? '',
-          acceptanceCriteriaMd: data.acceptanceCriteriaMd ?? null,
-          // A sub inherits priority/labels from its parent when the caller
-          // omits them; an explicit value (including []) always wins.
-          priority: data.priority ?? parent?.priority ?? 'none',
-          labels: data.labels ?? (parent !== null ? [...parent.labels] : []),
-          assigneeKind: data.assigneeKind ?? 'unassigned',
-          parentId,
-        })
-        .returning();
-
-      await insertActivity(tx, inserted.id, 'created', agentTokenAttribution(actor), actorKind);
-      // A new sub-issue changes its parent's sub-issue list and every
-      // existing sibling's sibling list (5B family adjacency, review
-      // fix): parent and siblings advance in this transaction
-      // (no-op for legacy projects, whose counters never move).
-      if (parent !== null) {
-        const siblingRows = await tx
-          .select({ id: issues.id })
-          .from(issues)
-          .where(
-            and(eq(issues.parentId, parent.id), sql`${issues.id} <> ${inserted.id}`),
-          );
-        const familyIds = [parent.id, ...siblingRows.map((row) => row.id)].sort(
-          (a, b) => a - b,
-        );
-        for (const familyId of familyIds) {
-          await bumpContext(tx, familyId);
-        }
-      }
-      if (repositoryIds.length > 0) {
-        await tx
-          .insert(issueRepositories)
-          .values(repositoryIds.map((repositoryId) => ({ issueId: inserted.id, repositoryId })));
-        await insertActivity(tx, inserted.id, 'repo_linked', { repositoryIds }, actorKind);
-      }
-      return inserted;
+          descriptionMd: data.descriptionMd,
+          acceptanceCriteriaMd: data.acceptanceCriteriaMd,
+          priority: data.priority,
+          labels: data.labels,
+          assigneeKind: data.assigneeKind,
+          repositoryIds,
+          parent,
+        },
+        actor,
+        actorKind,
+      );
     });
 
     await runAutomations([{ type: 'issue_created', issueId: row.id }]);
@@ -981,8 +1037,22 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       // the new family only on the no-status-change paths — exactly
       // once each. All bumps go through the one helper in this
       // transaction. No-ops and legacy projects never bump.
+      // Priority ownership (5C-a) and title-driven child bumps
+      // (5C-b) are layered on below; status-driven child bumps are
+      // owned by `transitionIssue`, mirroring its parent/sibling set.
       let bumpIds: number[] = [];
       const familyQueryParents = new Set<number>();
+      let childBumpIds: number[] = [];
+      if (managed) {
+        // Priority is rendered in every managed prompt header and
+        // stays editable under a live order (5C-a), so a real priority
+        // change advances the issue's own version exactly once —
+        // merged into the deduped bump set below, never the family
+        // (parent/sibling lines do not render priority).
+        if (data.priority !== undefined && data.priority !== existing.priority) {
+          bumpIds.push(id);
+        }
+      }
       if (managed && !liveOrder) {
         const titleChanged = data.title !== undefined && data.title !== existing.title;
         const scopeChanged =
@@ -1012,14 +1082,29 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         if (titleChanged && !statusChanged && existing.parentId !== null) {
           familyQueryParents.add(existing.parentId);
         }
+        // Downward adjacency for titles (5C-b): direct children render
+        // this issue's `Parent issue:` line, so a parent title edit
+        // advances every child in this transaction. On a combined
+        // title+status patch the status-driven downward bump inside
+        // `transitionIssue` below already covers the children, so
+        // this set stays empty there — exactly once either way.
+        if (titleChanged && !statusChanged) {
+          const childRows = await tx
+            .select({ id: issues.id })
+            .from(issues)
+            .where(eq(issues.parentId, id));
+          childBumpIds = childRows.map((row) => row.id);
+        }
       }
 
       let current = existing;
       if (Object.keys(updates).length > 0) {
         [current] = await tx.update(issues).set(updates).where(eq(issues.id, id)).returning();
       }
+      const bumpedOnce = new Set<number>();
       for (const bumpId of [...new Set(bumpIds)].sort((a, b) => a - b)) {
         await bumpContext(tx, bumpId);
+        bumpedOnce.add(bumpId);
       }
       if (familyQueryParents.size > 0) {
         // Sibling sets are read after the update above settled the new
@@ -1038,8 +1123,14 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           familyIds.push(...siblingRows.map((row) => row.id));
         }
         for (const familyId of [...new Set(familyIds)].sort((a, b) => a - b)) {
+          if (bumpedOnce.has(familyId)) continue;
           await bumpContext(tx, familyId);
+          bumpedOnce.add(familyId);
         }
+      }
+      for (const childId of [...new Set(childBumpIds)].sort((a, b) => a - b)) {
+        if (bumpedOnce.has(childId)) continue;
+        await bumpContext(tx, childId);
       }
 
       // Status/assignment (and the lease stamps that ride with them) go

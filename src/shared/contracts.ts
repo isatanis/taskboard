@@ -1140,6 +1140,49 @@ export const mcpSubmitWorkInputSchema = z.object({
   }),
 });
 
+// Follow-ups (Phase 5, 5C). A live run owner may capture an unrelated
+// defect spotted while working as a new unassigned backlog issue in the
+// same project, linked `related_to` the source — never a sub-issue, a
+// `blocks` edge, an approval, or a closing reference, so capturing a
+// suggestion can never expand the approved scope or the queue.
+// `repositoryIds` omitted defaults to the approved scope's repositories;
+// explicit ids must stay inside that scope (enforced in the runs
+// service). The response is the compact follow-up receipt: the new
+// issue plus the source and link ids a replay returns unchanged.
+export const createFollowupRequestSchema = z.object({
+  title: z.string().trim().min(1, 'Title is required'),
+  descriptionMd: z.string(),
+  repositoryIds: z
+    .array(positiveIntSchema('Repository id'))
+    .optional(),
+});
+
+export const mcpCreateFollowupInputSchema = z.object({
+  run_id: positiveIntSchema('Run id'),
+  request_id: z.uuid(),
+  title: z.string().trim().min(1, 'Title is required'),
+  description_md: z.string(),
+  repository_ids: z
+    .array(positiveIntSchema('Repository id'))
+    .optional(),
+});
+
+export const followupResponseSchema = z.object({
+  issueId: z.number().int().positive(),
+  key: z.string(),
+  title: z.string(),
+  status: issueStatusSchema,
+  projectId: z.number().int().positive(),
+  sourceIssueId: z.number().int().positive(),
+  sourceKey: z.string(),
+  linkId: z.number().int().positive(),
+  repositoryIds: z.array(z.number().int().positive()),
+});
+
+export type CreateFollowupRequest = z.infer<typeof createFollowupRequestSchema>;
+export type McpCreateFollowupInput = z.infer<typeof mcpCreateFollowupInputSchema>;
+export type FollowupResponse = z.infer<typeof followupResponseSchema>;
+
 export type McpSubmitWorkInput = z.infer<typeof mcpSubmitWorkInputSchema>;
 export type McpStartWorkInput = z.infer<typeof mcpStartWorkInputSchema>;
 export type McpClaimNextIssueInput = z.infer<typeof mcpClaimNextIssueInputSchema>;

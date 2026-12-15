@@ -67,6 +67,15 @@ export interface CamelSubmission {
   artifacts: CamelArtifact[];
 }
 
+export interface CamelFollowup {
+  title: string;
+  descriptionMd?: string;
+  repositoryIds?: number[];
+}
+
+/** Bounded follow-up suggestions a child may attach to a valid outcome (5C). */
+export const MAX_FOLLOWUPS = 5;
+
 export type ChildOutcome =
   | {
       type: 'question';
@@ -75,8 +84,9 @@ export type ChildOutcome =
       options?: string[];
       recommendedDefaultMd?: string | null;
       handoffMd: string;
+      followups?: CamelFollowup[];
     }
-  | { type: 'submission'; runId: number; submission: CamelSubmission };
+  | { type: 'submission'; runId: number; submission: CamelSubmission; followups?: CamelFollowup[] };
 
 const CHECK_RESULTS = new Set(['pass', 'fail', 'unknown']);
 const ARTIFACT_KINDS = new Set(['pr', 'report', 'commit', 'test']);
@@ -160,6 +170,45 @@ function firstDocumentEnd(text: string): number {
   return -1;
 }
 
+
+/**
+ * Validates the optional bounded `followups` array (5C). A malformed
+ * array fails the whole outcome (the caller releases `invalid_result`)
+ * rather than being silently dropped: a suggestion the server would
+ * reject must never vanish while the outcome reports success.
+ */
+function parseFollowups(value: unknown): CamelFollowup[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    throw malformed('followups must be an array');
+  }
+  if (value.length > MAX_FOLLOWUPS) {
+    throw malformed(`followups exceeds ${MAX_FOLLOWUPS} entries`);
+  }
+  return value.map((raw, index) => {
+    if (!isPlainObject(raw)) throw malformed(`followups[${index}] must be an object`);
+    requireKeys(raw, ['title', 'description_md', 'repository_ids'], `followups[${index}]`);
+    const followup: CamelFollowup = {
+      title: nonEmptyString(raw.title, `followups[${index}].title`),
+    };
+    if (raw.description_md !== undefined) {
+      followup.descriptionMd = stringValue(raw.description_md, `followups[${index}].description_md`);
+    }
+    if (raw.repository_ids !== undefined) {
+      if (!Array.isArray(raw.repository_ids)) {
+        throw malformed(`followups[${index}].repository_ids must be an array of positive integers`);
+      }
+      followup.repositoryIds = raw.repository_ids.map((id) => {
+        if (typeof id !== 'number' || !Number.isInteger(id) || id < 1) {
+          throw malformed(`followups[${index}].repository_ids must be positive integers`);
+        }
+        return id;
+      });
+    }
+    return followup;
+  });
+}
+
 /**
  * Parses and strictly validates one outcome document for `expectedRunId`.
  * Throws {@link OutcomeError} for every invalid shape.
@@ -207,7 +256,7 @@ export function parseOutcomeText(text: string, expectedRunId: number): ChildOutc
   if (parsed.type === 'question') {
     requireKeys(
       parsed,
-      ['run_id', 'type', 'question_md', 'options', 'recommended_default_md', 'handoff_md'],
+      ['run_id', 'type', 'question_md', 'options', 'recommended_default_md', 'handoff_md', 'followups'],
       'question outcome',
     );
     const questionMd = nonEmptyString(parsed.question_md, 'question_md');
@@ -233,6 +282,7 @@ export function parseOutcomeText(text: string, expectedRunId: number): ChildOutc
         );
       }
     }
+    const followups = parseFollowups(parsed.followups);
     return {
       type: 'question',
       runId,
@@ -242,12 +292,19 @@ export function parseOutcomeText(text: string, expectedRunId: number): ChildOutc
         ? { recommendedDefaultMd }
         : {}),
       handoffMd,
+      ...(followups !== undefined ? { followups } : {}),
     };
   }
 
   if (parsed.type === 'submission') {
-    requireKeys(parsed, ['run_id', 'type', 'submission'], 'submission outcome');
-    return { type: 'submission', runId, submission: parseSubmission(parsed.submission) };
+    requireKeys(parsed, ['run_id', 'type', 'submission', 'followups'], 'submission outcome');
+    const followups = parseFollowups(parsed.followups);
+    return {
+      type: 'submission',
+      runId,
+      submission: parseSubmission(parsed.submission),
+      ...(followups !== undefined ? { followups } : {}),
+    };
   }
 
   throw malformed(`unknown outcome type ${JSON.stringify(parsed.type)}`);
@@ -447,6 +504,7 @@ export function buildOutcomeInstructions(input: {
     `Write exactly one JSON document (no prose around it) to the result file path in TASKBOARD_RESULT_PATH: ${input.resultPath}`,
     `A question document has the shape {"run_id":${input.runId},"type":"question","question_md":"...","options":["..."],"recommended_default_md":"...","handoff_md":"..."}.`,
     `A submission document has the shape {"run_id":${input.runId},"type":"submission","submission":{"summary":"...","checks":[{"criterion_id":"C1","result":"pass","evidence":"..."}],"artifacts":[{"role":"...","kind":"report","value":"..."}]}}.`,
+    'Either document may carry an optional "followups" array (at most 5 entries, each {"title":"...","description_md":"...","repository_ids":[1]} with description_md and repository_ids optional) proposing unrelated defects found while working; the supervisor captures them as linked backlog issues before acting on the outcome, and a malformed followups array invalidates the whole document.',
     'Write the document once, then exit. Anything else in that file — missing, malformed, or multiple documents — is treated as an invalid result.',
   ].join('\n');
 }

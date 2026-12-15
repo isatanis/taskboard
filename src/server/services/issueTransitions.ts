@@ -300,20 +300,33 @@ export async function transitionIssue(
   // project lock first, so the equal-version snapshot stays sound).
   // The transitioning issue itself is NOT bumped here — callers that
   // own the operation bump it exactly once via `bumpContext`.
-  if (statusChanged && before.parentId !== null) {
-    const siblingRows = await executor
+  // Downward adjacency (5C-b): direct children render this issue's
+  // status in their `Parent issue:` line, so a parent's status change
+  // advances every child here too — status-driven downward bumps are
+  // owned by this helper, which is why the title-driven set in
+  // `updateIssue` stays empty on combined title+status patches.
+  if (statusChanged) {
+    const familyIds = new Set<number>();
+    if (before.parentId !== null) {
+      familyIds.add(before.parentId);
+      const siblingRows = await executor
+        .select({ id: issues.id })
+        .from(issues)
+        .where(
+          and(
+            eq(issues.parentId, before.parentId),
+            sql`${issues.id} <> ${before.id}`,
+          ),
+        );
+      for (const sibling of siblingRows) familyIds.add(sibling.id);
+    }
+    const childRows = await executor
       .select({ id: issues.id })
       .from(issues)
-      .where(
-        and(
-          eq(issues.parentId, before.parentId),
-          sql`${issues.id} <> ${before.id}`,
-        ),
-      );
-    const familyIds = [before.parentId, ...siblingRows.map((row) => row.id)].sort(
-      (a, b) => a - b,
-    );
-    for (const familyId of familyIds) {
+      .where(eq(issues.parentId, before.id));
+    for (const child of childRows) familyIds.add(child.id);
+    familyIds.delete(before.id);
+    for (const familyId of [...familyIds].sort((a, b) => a - b)) {
       await bumpContext(executor, familyId);
     }
   }

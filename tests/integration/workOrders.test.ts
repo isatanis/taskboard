@@ -828,4 +828,53 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     expect(order.state).toBe('queued');
     await expectApiError(issuesSvc.claimIssue(created.key), 409);
   });
+
+  it('(5C-f) stopping a waiting_answer order ends its waiting_answer run as cancelled and withdraws the question', async () => {
+    const project = await seedProject('managed');
+    const user = await seedUser();
+    const token = await seedToken();
+    const agent = await createAgentsService(testDb).registerAgent({
+      tokenId: token.id,
+      displayName: 'Runner',
+      kind: 'runner',
+      allowedProjectIds: [project.id],
+      allowedRepositoryIds: [],
+    });
+    const issuesSvc = createIssuesService(testDb);
+    const ordersSvc = createWorkOrdersService(testDb);
+    const ownerKey = `user:${user.id}`;
+    const created = await issuesSvc.createIssue({ projectId: project.id, title: 'Waiting answer run' });
+    const order = await ordersSvc.approve(created.id, 1, researchSnapshot(), ownerKey, randomUUID());
+    const askedAt = new Date('2026-01-01T00:05:00.000Z');
+    const [run] = await testDb
+      .insert(agentRuns)
+      .values({
+        orderId: order.id,
+        issueId: created.id,
+        agentId: agent.id,
+        ownerTokenId: token.id,
+        attempt: 1,
+        state: 'waiting_answer',
+        finishedAt: askedAt,
+        handoffMd: 'Blocked on the answer',
+        agentDisplayName: 'Runner',
+      })
+      .returning();
+    await testDb.update(workOrders).set({ state: 'waiting_answer' }).where(eq(workOrders.id, order.id));
+    await testDb.update(issuesTable).set({ status: 'blocked' }).where(eq(issuesTable.id, created.id));
+    const [question] = await testDb
+      .insert(issueQuestions)
+      .values({ issueId: created.id, authorKind: 'agent', questionMd: 'Which?', runId: run.id })
+      .returning();
+
+    const stopped = await ordersSvc.stop(order.id, ownerKey, randomUUID());
+    expect(stopped.state).toBe('held');
+    const [runAfter] = await testDb.select().from(agentRuns).where(eq(agentRuns.id, run.id));
+    expect(runAfter.state).toBe('cancelled');
+    // The run finished at the ask; ending the work must not rewrite
+    // that instant, and the open question is withdrawn unchanged.
+    expect(runAfter.finishedAt?.getTime()).toBe(askedAt.getTime());
+    const [qAfter] = await testDb.select().from(issueQuestions).where(eq(issueQuestions.id, question.id));
+    expect(qAfter.status).toBe('withdrawn');
+  });
 });

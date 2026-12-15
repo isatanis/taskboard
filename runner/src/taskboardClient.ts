@@ -225,6 +225,29 @@ export interface ManagedWorkPayload {
   contextVersion: number;
   prompt: string;
   repositories: ManagedWorkRepositoryPayload[];
+  /**
+   * Known-good commit references from earlier deliveries (5B), carried
+   * only by the full `get_work_context` response — acquisition work
+   * omits the field. Data for 3B resume provisioning (5C), never
+   * shell text to execute.
+   */
+  knownGoodCommits?: Array<{
+    repositoryId: number | null;
+    commitSha: string;
+    source: string;
+  }>;
+}
+
+export interface ManagedFollowupPayload {
+  issueId: number;
+  key: string;
+  title: string;
+  status: string;
+  projectId: number;
+  sourceIssueId: number;
+  sourceKey: string;
+  linkId: number;
+  repositoryIds: number[];
 }
 
 export interface ManagedAcquisitionPayload {
@@ -281,6 +304,13 @@ export interface ManagedTaskboardClient {
     requestId: string,
     submission: CamelSubmission,
   ): Promise<ManagedSubmitPayload>;
+  createFollowup(input: {
+    runId: number;
+    requestId: string;
+    title: string;
+    descriptionMd?: string;
+    repositoryIds?: number[];
+  }): Promise<ManagedFollowupPayload>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -305,6 +335,23 @@ function validWorkPayload(value: unknown, tool: string): ManagedWorkPayload {
       !(repo.baseSha === null || typeof repo.baseSha === 'string')
     ) {
       throw bad('repository entries are malformed');
+    }
+  }
+  if (value.knownGoodCommits !== undefined) {
+    if (!Array.isArray(value.knownGoodCommits)) throw bad('knownGoodCommits must be an array');
+    for (const commit of value.knownGoodCommits) {
+      if (
+        !isRecord(commit) ||
+        !(commit.repositoryId === null ||
+          (typeof commit.repositoryId === 'number' &&
+            Number.isInteger(commit.repositoryId) &&
+            commit.repositoryId >= 1)) ||
+        typeof commit.commitSha !== 'string' ||
+        commit.commitSha.trim() === '' ||
+        typeof commit.source !== 'string'
+      ) {
+        throw bad('knownGoodCommits entries are malformed');
+      }
     }
   }
   if (
@@ -675,6 +722,40 @@ export class HttpMcpClient implements TaskboardClient, ManagedTaskboardClient {
       deliveryId: structured.deliveryId,
       issueStatus: structured.issueStatus,
     };
+  }
+
+  async createFollowup(input: {
+    runId: number;
+    requestId: string;
+    title: string;
+    descriptionMd?: string;
+    repositoryIds?: number[];
+  }): Promise<ManagedFollowupPayload> {
+    const args: Record<string, unknown> = {
+      run_id: input.runId,
+      request_id: input.requestId,
+      title: input.title,
+      description_md: input.descriptionMd ?? '',
+    };
+    if (input.repositoryIds !== undefined) args.repository_ids = input.repositoryIds;
+    const structured = await this.callTool('create_followup', args);
+    if (
+      typeof structured.issueId !== 'number' ||
+      !Number.isInteger(structured.issueId) ||
+      structured.issueId < 1 ||
+      typeof structured.key !== 'string' ||
+      structured.key.trim() === '' ||
+      typeof structured.title !== 'string' ||
+      typeof structured.status !== 'string' ||
+      typeof structured.projectId !== 'number' ||
+      typeof structured.sourceIssueId !== 'number' ||
+      typeof structured.sourceKey !== 'string' ||
+      typeof structured.linkId !== 'number' ||
+      !Array.isArray(structured.repositoryIds)
+    ) {
+      throw new TaskboardToolError('Malformed create_followup response');
+    }
+    return structured as unknown as ManagedFollowupPayload;
   }
 
   /** One JSON-RPC round trip; returns the `result` object. */

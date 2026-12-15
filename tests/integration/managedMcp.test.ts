@@ -194,6 +194,7 @@ const EXPECTED_MANAGED_TOOLS = [
   'claim_next_issue',
   'complete_issue',
   'create_automation',
+  'create_followup',
   'create_issue',
   'create_project',
   'delete_automation',

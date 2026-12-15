@@ -1003,4 +1003,188 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
       markers.some((m) => m.kind === 'automation_applied'),
     ).toBe(true);
   });
+
+  // Carried minors from the 5B review, pinned in 5C.
+
+  it('(5C-a) priority-only edits bump the managed issue exactly once; same-value is a no-op', async () => {
+    const { project, issue } = await approvedIssue();
+    const { agent, owner } = await seedAgent([project.id]);
+    void agent;
+    const work = await acquireNext(owner, agent.id, issue.key);
+    const issuesSvc = createIssuesService(testDb, { now });
+    const queue = createWorkQueueService(testDb, { now });
+
+    // Live run: priority edits stay editable under a current order and
+    // are rendered in the prompt header, so the version must advance.
+    const v0 = (await issueRow(issue.id)).contextVersion;
+    const scope0 = (await issueRow(issue.id)).scopeVersion;
+    await issuesSvc.updateIssue(issue.id, { priority: 'high' });
+    const afterPriority = await issueRow(issue.id);
+    expect(afterPriority.contextVersion).toBe(v0 + 1);
+    expect(afterPriority.scopeVersion).toBe(scope0);
+    const refreshed = await queue.getWorkContext(owner, work.runId, v0);
+    if ('unchanged' in refreshed) throw new Error('answered unchanged after priority edit');
+    expect(refreshed.prompt).toContain('Priority: high');
+
+    // Re-supplying the same priority changes nothing rendered.
+    await issuesSvc.updateIssue(issue.id, { priority: 'high' });
+    expect((await issueRow(issue.id)).contextVersion).toBe(v0 + 1);
+    expect(await queue.getWorkContext(owner, work.runId, v0 + 1)).toEqual({
+      unchanged: true,
+      contextVersion: v0 + 1,
+    });
+
+    // Orderless managed issues bump too; legacy issues stay inert.
+    const orderless = await issuesSvc.createIssue({ projectId: project.id, title: 'Orderless' });
+    await issuesSvc.updateIssue(orderless.id, { priority: 'low' });
+    expect((await issueRow(orderless.id)).contextVersion).toBe(2);
+    const legacyProject = await seedProject('legacy', 'LG');
+    const legacyIssue = await issuesSvc.createIssue({ projectId: legacyProject.id, title: 'Legacy' });
+    await issuesSvc.updateIssue(legacyIssue.id, { priority: 'low' });
+    expect((await issueRow(legacyIssue.id)).contextVersion).toBe(1);
+  });
+
+  it('(5C-b/d) parent title/status edits bump children exactly once; combined child and move patches stay exactly-once', async () => {
+    const project = await seedProject('managed');
+    const issuesSvc = createIssuesService(testDb, { now });
+    const parent = await issuesSvc.createIssue({ projectId: project.id, title: 'Parent P' });
+    const parent2 = await issuesSvc.createIssue({ projectId: project.id, title: 'Parent P2' });
+    const a = await issuesSvc.createIssue({ projectId: project.id, title: 'Child A', parentId: parent.id });
+    const b = await issuesSvc.createIssue({ projectId: project.id, title: 'Child B', parentId: parent.id });
+    const c = await issuesSvc.createIssue({ projectId: project.id, title: 'Child C', parentId: parent.id });
+    const e = await issuesSvc.createIssue({ projectId: project.id, title: 'Child E', parentId: parent2.id });
+    const user = await seedUser(`approver-${randomUUID()}@example.com`);
+    await createWorkOrdersService(testDb, { now }).approve(
+      a.id,
+      (await issueRow(a.id)).scopeVersion,
+      researchSnapshot(),
+      `user:${user.id}`,
+      randomUUID(),
+    );
+    const { agent, owner } = await seedAgent([project.id]);
+    const workA = await acquireNext(owner, agent.id, a.key);
+    const queue = createWorkQueueService(testDb, { now });
+    const versionOf = async (id: number) => (await issueRow(id)).contextVersion;
+    const snapshotVersions = async () => ({
+      p: await versionOf(parent.id),
+      p2: await versionOf(parent2.id),
+      a: await versionOf(a.id),
+      b: await versionOf(b.id),
+      c: await versionOf(c.id),
+      e: await versionOf(e.id),
+    });
+
+    // Parent title edit: self + every child +1 (children render the
+    // parent line); the other family is untouched.
+    let before = await snapshotVersions();
+    await issuesSvc.updateIssue(parent.id, { title: 'Parent renamed' });
+    let after = await snapshotVersions();
+    expect(after.p).toBe(before.p + 1);
+    expect(after.a).toBe(before.a + 1);
+    expect(after.b).toBe(before.b + 1);
+    expect(after.c).toBe(before.c + 1);
+    expect(after.p2).toBe(before.p2);
+    expect(after.e).toBe(before.e);
+    const afterTitle = await queue.getWorkContext(owner, workA.runId, before.a);
+    if ('unchanged' in afterTitle) throw new Error('child answered unchanged after parent title edit');
+    expect(afterTitle.prompt).toContain('Parent renamed');
+
+    // Parent status edit: self + every child +1, exactly once.
+    before = await snapshotVersions();
+    await issuesSvc.updateIssue(parent.id, { status: 'blocked' });
+    after = await snapshotVersions();
+    expect(after.p).toBe(before.p + 1);
+    expect(after.a).toBe(before.a + 1);
+    expect(after.b).toBe(before.b + 1);
+    expect(after.c).toBe(before.c + 1);
+    const afterStatus = await queue.getWorkContext(owner, workA.runId, before.a);
+    if ('unchanged' in afterStatus) throw new Error('child answered unchanged after parent status edit');
+    expect(afterStatus.prompt).toContain('[blocked]');
+
+    // Parent combined title+status patch: children still +1 (not +2).
+    before = await snapshotVersions();
+    await issuesSvc.updateIssue(parent.id, { title: 'Parent final', status: 'todo' });
+    after = await snapshotVersions();
+    expect(after.p).toBe(before.p + 1);
+    expect(after.a).toBe(before.a + 1);
+    expect(after.b).toBe(before.b + 1);
+    expect(after.c).toBe(before.c + 1);
+
+    // Child combined title+status patch: self, parent, siblings +1 each.
+    before = await snapshotVersions();
+    await issuesSvc.updateIssue(b.id, { title: 'Child B renamed', status: 'todo' });
+    after = await snapshotVersions();
+    expect(after.b).toBe(before.b + 1);
+    expect(after.p).toBe(before.p + 1);
+    expect(after.a).toBe(before.a + 1);
+    expect(after.c).toBe(before.c + 1);
+    expect(after.p2).toBe(before.p2);
+    expect(after.e).toBe(before.e);
+
+    // Move+status patch: self, both parents, old siblings and the new
+    // sibling +1 each, exactly once.
+    before = await snapshotVersions();
+    await issuesSvc.updateIssue(b.id, { parentId: parent2.id, status: 'blocked' });
+    after = await snapshotVersions();
+    expect(after.b).toBe(before.b + 1);
+    expect(after.p).toBe(before.p + 1);
+    expect(after.p2).toBe(before.p2 + 1);
+    expect(after.a).toBe(before.a + 1);
+    expect(after.c).toBe(before.c + 1);
+    expect(after.e).toBe(before.e + 1);
+  });
+
+  it('(5C-c) a repository edit racing approve+acquire never leaves a stale unchanged prompt', async () => {
+    const prefixes = ['RA', 'RB', 'RC'] as const;
+    for (const prefix of prefixes) {
+      const project = await seedProject('managed', prefix);
+      const repo = await seedRepo(`repo-${prefix.toLowerCase()}`);
+      const issuesSvc = createIssuesService(testDb, { now });
+      // Explicitly unlinked: only the future approved snapshot names
+      // the repository, so a pre-lock scan alone would miss this issue.
+      const issue = await issuesSvc.createIssue({
+        projectId: project.id,
+        title: `Racing ${prefix}`,
+        repositoryIds: [],
+      });
+      const user = await seedUser(`approver-${randomUUID()}@example.com`);
+      const ordersSvc = createWorkOrdersService(testDb, { now });
+      const reposSvc = createRepositoriesService(testDb);
+      const { agent, owner } = await seedAgent([project.id], [repo.id]);
+      const queue = createWorkQueueService(testDb, { now });
+
+      const approvePromise = ordersSvc.approve(
+        issue.id,
+        (await issueRow(issue.id)).scopeVersion,
+        implementSnapshot(repo.id),
+        `user:${user.id}`,
+        randomUUID(),
+      );
+      const acquirePromise = approvePromise.then(() =>
+        queue.acquire(owner, { agentId: agent.id, issueKey: issue.key, requestId: randomUUID() }),
+      );
+      const repoPromise = reposSvc.updateRepository(repo.id, { folderHint: `hints/${prefix.toLowerCase()}` });
+      const [approveResult, acquireResult, repoResult] = await Promise.allSettled([
+        approvePromise,
+        acquirePromise,
+        repoPromise,
+      ]);
+      expect(approveResult.status).toBe('fulfilled');
+      expect(repoResult.status).toBe('fulfilled');
+      expect(acquireResult.status).toBe('fulfilled');
+      if (acquireResult.status !== 'fulfilled') throw new Error('acquire failed');
+      const work = acquireResult.value.work;
+      expect(work).not.toBeNull();
+
+      // The invariant: either acquisition already rendered the new
+      // folder hint, or the repository edit advanced the version so
+      // an equal-since refresh can never answer unchanged stale.
+      const refreshed = await queue.getWorkContext(owner, work!.runId, work!.contextVersion);
+      if ('unchanged' in refreshed) {
+        expect(work!.prompt).toContain(`folder_hint: hints/${prefix.toLowerCase()}`);
+      } else {
+        expect(refreshed.prompt).toContain(`folder_hint: hints/${prefix.toLowerCase()}`);
+      }
+    }
+  });
 });

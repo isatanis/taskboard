@@ -1,0 +1,386 @@
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { and, eq } from 'drizzle-orm';
+import { setupTestDb, testDb, truncateAll, closeTestDb } from '../setup/testDb.js';
+import { createApp } from '../../src/server/app.js';
+import {
+  activities,
+  apiTokens,
+  issueLinks,
+  issueRepositories,
+  issues as issuesTable,
+  projects,
+  repositories,
+  users,
+  workOrders,
+} from '../../src/server/db/schema.js';
+import { hashToken } from '../../src/server/auth/tokens.js';
+import { createAgentsService } from '../../src/server/services/agents.js';
+import type { AutomationsService } from '../../src/server/services/automations.js';
+import { createIssuesService } from '../../src/server/services/issues.js';
+import { createRunsService } from '../../src/server/services/runs.js';
+import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
+import { createWorkQueueService } from '../../src/server/services/workQueue.js';
+import { ApiError } from '../../src/server/lib/errors.js';
+import type { WorkOrderSnapshot } from '../../src/shared/contracts.js';
+
+const url = process.env.TEST_DATABASE_URL;
+const BASE_MS = Date.parse('2026-01-01T00:00:00.000Z');
+let nowMs = BASE_MS;
+const now = () => new Date(nowMs);
+function resetClock() {
+  nowMs = BASE_MS;
+}
+
+async function seedUser() {
+  const [user] = await testDb
+    .insert(users)
+    .values({ email: `owner-${randomUUID()}@example.com`, passwordHash: 'hash' })
+    .returning();
+  return user;
+}
+
+async function seedProject(keyPrefix = 'IS') {
+  const [project] = await testDb
+    .insert(projects)
+    .values({
+      name: `Project ${keyPrefix}`,
+      slug: `${keyPrefix.toLowerCase()}-${randomUUID().slice(0, 8)}`,
+      keyPrefix,
+      executionMode: 'managed',
+    })
+    .returning();
+  return project;
+}
+
+async function seedRepo(slug: string) {
+  const [repo] = await testDb.insert(repositories).values({ name: 'Repo', slug }).returning();
+  return repo;
+}
+
+async function issueRow(issueId: number) {
+  const [row] = await testDb.select().from(issuesTable).where(eq(issuesTable.id, issueId));
+  return row;
+}
+
+async function orderRow(orderId: number) {
+  const [row] = await testDb.select().from(workOrders).where(eq(workOrders.id, orderId));
+  return row;
+}
+
+function implementSnapshot(repoIds: number[]): WorkOrderSnapshot {
+  return {
+    objective: 'Ship the thing',
+    description: 'Because it matters',
+    criteria: [{ id: 'c1', text: 'It works' }],
+    allowedRepositoryIds: repoIds,
+    requiredCapabilities: [],
+    requiredArtifactRoles: [{ role: 'commit-evidence', kind: 'commit', repositoryId: repoIds[0] }],
+    requiresHumanReview: true,
+    maxAttempts: 3,
+    initialBaseCommits: [],
+  };
+}
+
+async function seedAgent(projectId: number, repoIds: number[], capacity = 2) {
+  const raw = `tb_followup-${randomUUID()}`;
+  const [token] = await testDb
+    .insert(apiTokens)
+    .values({ name: `followup-${randomUUID()}`, tokenHash: hashToken(raw) })
+    .returning();
+  const agent = await createAgentsService(testDb).registerAgent({
+    tokenId: token.id,
+    displayName: 'Runner',
+    kind: 'runner',
+    capacity,
+    allowedProjectIds: [projectId],
+    allowedRepositoryIds: repoIds,
+  });
+  return { raw, token, agent, owner: { tokenId: token.id, tokenName: token.name } };
+}
+
+/** Managed project + approved+acquired live run over two repositories. */
+async function liveRun(clock: () => Date = now) {
+  const project = await seedProject();
+  const repo1 = await seedRepo('repo-one');
+  const repo2 = await seedRepo('repo-two');
+  const repo3 = await seedRepo('repo-three');
+  const issuesSvc = createIssuesService(testDb, { now: clock });
+  const issue = await issuesSvc.createIssue({
+    projectId: project.id,
+    title: 'Source task',
+    descriptionMd: 'Body',
+    repositoryIds: [repo1.id, repo2.id],
+  });
+  const user = await seedUser();
+  const order = await createWorkOrdersService(testDb, { now: clock }).approve(
+    issue.id,
+    (await issueRow(issue.id)).scopeVersion,
+    implementSnapshot([repo1.id, repo2.id]),
+    `user:${user.id}`,
+    randomUUID(),
+  );
+  const { raw, token, agent, owner } = await seedAgent(project.id, [repo1.id, repo2.id]);
+  const acq = await createWorkQueueService(testDb, { now: clock }).acquire(owner, {
+    agentId: agent.id,
+    issueKey: issue.key,
+    requestId: randomUUID(),
+  });
+  expect(acq.work).not.toBeNull();
+  return { project, repo1, repo2, repo3, issue, order, user, raw, token, agent, owner, work: acq.work! };
+}
+
+async function relatedLinksBetween(aId: number, bId: number) {
+  const rows = await testDb.select().from(issueLinks);
+  return rows.filter(
+    (l) =>
+      (l.sourceId === aId && l.targetId === bId) || (l.sourceId === bId && l.targetId === aId),
+  );
+}
+
+describe.skipIf(!url)('follow-ups (5C)', () => {
+  beforeAll(setupTestDb);
+  afterAll(closeTestDb);
+  beforeEach(async () => {
+    resetClock();
+    await truncateAll(testDb);
+  });
+
+  it('live attempt creates a linked unassigned backlog follow-up exactly once on replay, with no scope/queue change and one post-commit hook', async () => {
+    const { project, repo1, repo2, issue: source, order, agent, owner, work } = await liveRun();
+    const hookEvents: Array<Record<string, unknown>> = [];
+    const fakeAutomations = {
+      runForEvent: async (event: Record<string, unknown>) => {
+        hookEvents.push(event);
+      },
+    } as unknown as AutomationsService;
+    const runsSvc = createRunsService(testDb, { now, automations: fakeAutomations });
+
+    const orderBefore = await orderRow(order.id);
+    const sourceBefore = await issueRow(source.id);
+    const requestId = randomUUID();
+
+    const created = await runsSvc.createFollowup(owner, { runId: work.runId, requestId }, {
+      title: 'Fix unrelated defect',
+      descriptionMd: 'Found while shipping the source task',
+    });
+    expect(created.key).not.toBe(source.key);
+    expect(created.status).toBe('backlog');
+    expect(created.projectId).toBe(project.id);
+    expect(created.sourceKey).toBe(source.key);
+    // Default repositories come from the approved scope.
+    expect([...created.repositoryIds].sort((a, b) => a - b)).toEqual(
+      [repo1.id, repo2.id].sort((a, b) => a - b),
+    );
+
+    const followup = await issueRow(created.issueId);
+    expect(followup.assigneeKind).toBe('unassigned');
+    expect(followup.parentId).toBeNull();
+    expect(followup.title).toBe('Fix unrelated defect');
+    expect(followup.descriptionMd).toBe('Found while shipping the source task');
+
+    const links = await relatedLinksBetween(source.id, created.issueId);
+    expect(links).toHaveLength(1);
+    expect(links[0]!.kind).toBe('related_to');
+    expect(created.linkId).toBe(links[0]!.id);
+
+    // No change to the source approval or the queue: snapshot + scope
+    // version untouched, order still running, follow-up has no order
+    // of its own and the next claim finds nothing.
+    const orderAfter = await orderRow(order.id);
+    expect(orderAfter.snapshot).toEqual(orderBefore.snapshot);
+    expect(orderAfter.state).toBe('running');
+    expect((await issueRow(source.id)).scopeVersion).toBe(sourceBefore.scopeVersion);
+    // The source context advanced exactly once for the new related fact.
+    expect((await issueRow(source.id)).contextVersion).toBe(sourceBefore.contextVersion + 1);
+    expect(
+      await testDb.select().from(workOrders).where(eq(workOrders.issueId, created.issueId)),
+    ).toEqual([]);
+    const next = await createWorkQueueService(testDb, { now }).acquire(owner, {
+      agentId: agent.id,
+      requestId: randomUUID(),
+    });
+    expect(next.work).toBeNull();
+
+    // Actor metadata rides on the created activity, and the standard
+    // issue_created hook fired exactly once.
+    const createdActs = await testDb
+      .select()
+      .from(activities)
+      .where(and(eq(activities.issueId, created.issueId), eq(activities.kind, 'created')));
+    expect(createdActs).toHaveLength(1);
+    expect(createdActs[0]!.actorKind).toBe('agent');
+    expect(createdActs[0]!.payload).toMatchObject({
+      agentTokenId: owner.tokenId,
+      agentTokenName: owner.tokenName,
+    });
+    expect(hookEvents).toEqual([{ type: 'issue_created', issueId: created.issueId }]);
+
+    // Replay: same request id + body returns the one new key, linked
+    // once, with no new issue, version bump, or hook.
+    const replayed = await runsSvc.createFollowup(owner, { runId: work.runId, requestId }, {
+      title: 'Fix unrelated defect',
+      descriptionMd: 'Found while shipping the source task',
+    });
+    expect(replayed.issueId).toBe(created.issueId);
+    expect(replayed.key).toBe(created.key);
+    expect(await relatedLinksBetween(source.id, created.issueId)).toHaveLength(1);
+    expect(
+      await testDb
+        .select()
+        .from(issuesTable)
+        .where(eq(issuesTable.title, 'Fix unrelated defect')),
+    ).toHaveLength(1);
+    expect((await issueRow(source.id)).contextVersion).toBe(sourceBefore.contextVersion + 1);
+    expect(hookEvents).toHaveLength(1);
+  });
+
+  it('honours an explicit in-scope repository subset and rejects ids outside the approved scope', async () => {
+    const { repo2, repo3, owner, work } = await liveRun();
+    const runsSvc = createRunsService(testDb, { now });
+
+    const err = await runsSvc
+      .createFollowup(owner, { runId: work.runId, requestId: randomUUID() }, {
+        title: 'Out of scope suggestion',
+        descriptionMd: 'Needs a repository outside the approval',
+        repositoryIds: [repo3.id],
+      })
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).code).toBe('INVALID_RESULT');
+    expect((err as ApiError).message).toContain(String(repo3.id));
+    expect(
+      await testDb
+        .select()
+        .from(issuesTable)
+        .where(eq(issuesTable.title, 'Out of scope suggestion')),
+    ).toEqual([]);
+
+    const subset = await runsSvc.createFollowup(owner, { runId: work.runId, requestId: randomUUID() }, {
+      title: 'Subset suggestion',
+      descriptionMd: 'Only in the UI repository',
+      repositoryIds: [repo2.id],
+    });
+    expect(subset.repositoryIds).toEqual([repo2.id]);
+    const linkedRepos = await testDb
+      .select()
+      .from(issueRepositories)
+      .where(eq(issueRepositories.issueId, subset.issueId));
+    expect(linkedRepos.map((r) => r.repositoryId)).toEqual([repo2.id]);
+  });
+
+  it('rejects a non-owner and a stale (released) attempt with no issue created', async () => {
+    const { project, repo1, repo2, owner, work } = await liveRun();
+    const runsSvc = createRunsService(testDb, { now });
+    const other = await seedAgent(project.id, [repo1.id, repo2.id], 1);
+
+    const notOwner = await runsSvc
+      .createFollowup(other.owner, { runId: work.runId, requestId: randomUUID() }, {
+        title: 'Not mine',
+        descriptionMd: 'Wrong token',
+      })
+      .catch((e) => e);
+    expect(notOwner).toBeInstanceOf(ApiError);
+    expect((notOwner as ApiError).status).toBe(403);
+    expect((notOwner as ApiError).code).toBe('NOT_OWNER');
+
+    await runsSvc.release(owner, { runId: work.runId, requestId: randomUUID() }, 'voluntary', false);
+    const stale = await runsSvc
+      .createFollowup(owner, { runId: work.runId, requestId: randomUUID() }, {
+        title: 'Too late',
+        descriptionMd: 'The attempt already ended',
+      })
+      .catch((e) => e);
+    expect(stale).toBeInstanceOf(ApiError);
+    expect((stale as ApiError).status).toBe(409);
+    expect((stale as ApiError).code).toBe('STALE_RUN');
+    expect(
+      await testDb.select().from(issuesTable).where(eq(issuesTable.title, 'Too late')),
+    ).toEqual([]);
+  });
+
+  it('duplicate titles under different request ids are not merged; both surface as related links only', async () => {
+    const { issue: source, owner, work } = await liveRun();
+    const runsSvc = createRunsService(testDb, { now });
+    const body = { title: 'Same sounding defect', descriptionMd: 'First report' };
+
+    const first = await runsSvc.createFollowup(owner, { runId: work.runId, requestId: randomUUID() }, body);
+    const second = await runsSvc.createFollowup(owner, { runId: work.runId, requestId: randomUUID() }, body);
+    expect(second.issueId).not.toBe(first.issueId);
+    expect(second.key).not.toBe(first.key);
+    expect(await relatedLinksBetween(source.id, first.issueId)).toHaveLength(1);
+    expect(await relatedLinksBetween(source.id, second.issueId)).toHaveLength(1);
+
+    // Review-only surfacing: no automatic duplicate_of (or blocks, or
+    // parent) link was fabricated between the look-alikes.
+    const allLinks = await testDb.select().from(issueLinks);
+    expect(allLinks.filter((l) => l.kind === 'duplicate_of')).toEqual([]);
+    expect(allLinks.filter((l) => l.kind === 'blocks')).toEqual([]);
+    expect(allLinks.length).toBe(2);
+    expect((await issueRow(first.issueId)).parentId).toBeNull();
+    expect((await issueRow(second.issueId)).parentId).toBeNull();
+  });
+
+  it('create_followup is exposed over MCP and replays to the same key', async () => {
+    const app = createApp({ db: testDb });
+    const { raw, issue: source, work } = await liveRun(() => new Date());
+    let nextId = 1;
+    async function rpc(method: string, params: Record<string, unknown>) {
+      const id = nextId++;
+      const res = await app.request('/mcp', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          authorization: `Bearer ${raw}`,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+      });
+      const text = await res.text();
+      let parsed: any = null;
+      for (const line of text.split('\n')) {
+        const trimmed = line.startsWith('data:') ? line.slice(5).trim() : line.trim();
+        if (!trimmed || trimmed === '[DONE]') continue;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          // ignore keep-alive lines
+        }
+      }
+      return parsed;
+    }
+
+    const listed = await rpc('tools/list', {});
+    const names = ((listed?.result?.tools ?? []) as Array<{ name: string }>).map((t) => t.name);
+    expect(names).toContain('create_followup');
+
+    const requestId = randomUUID();
+    const args = {
+      run_id: work.runId,
+      request_id: requestId,
+      title: 'MCP follow-up',
+      description_md: 'Proposed over the wire',
+    };
+    const firstCall = await rpc('tools/call', { name: 'create_followup', arguments: args });
+    const first = firstCall?.result?.structuredContent;
+    expect(firstCall?.result?.isError).not.toBe(true);
+    expect(first.sourceKey).toBe(source.key);
+    expect(first.key).not.toBe(source.key);
+    expect(first.status).toBe('backlog');
+
+    const replayCall = await rpc('tools/call', { name: 'create_followup', arguments: args });
+    const replayed = replayCall?.result?.structuredContent;
+    expect(replayed.issueId).toBe(first.issueId);
+    expect(replayed.key).toBe(first.key);
+    expect(await relatedLinksBetween(source.id, first.issueId)).toHaveLength(1);
+
+    // A different body under the same request id is a mismatch, and a
+    // call for an unknown run never creates anything.
+    const mismatch = await rpc('tools/call', {
+      name: 'create_followup',
+      arguments: { ...args, title: 'Different title' },
+    });
+    expect(mismatch?.result?.isError).toBe(true);
+    expect(mismatch?.result?._meta?.errorCode).toBe('REQUEST_MISMATCH');
+  });
+});

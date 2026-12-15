@@ -15,6 +15,7 @@ import {
   WorkspaceSetupError,
   type CleanupResult,
   type PreparedWorkspace,
+  type PrepareWorkspaceOptions,
 } from '../../runner/src/workspace.js';
 import type { RunnerLogger } from '../../runner/src/runner.js';
 import {
@@ -125,6 +126,7 @@ class FakeManagedClient implements ManagedTaskboardClient {
   askImpl: (() => Promise<QuestionPayload>) | null = null;
   releaseImpl: (() => Promise<{ orderState: string }>) | null = null;
   submitImpl: ((call: { runId: number; requestId: string; submission: CamelSubmission }, n: number) => Promise<unknown>) | null = null;
+  followupImpl: ((call: { runId: number; requestId: string; title: string; descriptionMd?: string; repositoryIds?: number[] }) => Promise<unknown>) | null = null;
 
   readonly claims: Array<{ agentId: number; projectKey?: string; requestId: string }> = [];
   readonly heartbeats: Array<{ runId: number; requestId: string }> = [];
@@ -132,6 +134,7 @@ class FakeManagedClient implements ManagedTaskboardClient {
   readonly asks: Array<{ runId: number; requestId: string; input: Record<string, unknown> }> = [];
   readonly progresses: Array<{ runId: number; requestId: string; summary: string }> = [];
   readonly submits: Array<{ runId: number; requestId: string; submission: CamelSubmission }> = [];
+  readonly followups: Array<{ runId: number; requestId: string; title: string; descriptionMd?: string; repositoryIds?: number[] }> = [];
   readonly works = new Map<number, ManagedWorkItem>();
   listToolsCalls = 0;
   getCapabilitiesCalls = 0;
@@ -187,6 +190,23 @@ class FakeManagedClient implements ManagedTaskboardClient {
       await this.submitImpl(call, this.submits.length);
     }
     return { deliveryId: 1, issueStatus: 'review' };
+  }
+  async createFollowup(input: { runId: number; requestId: string; title: string; descriptionMd?: string; repositoryIds?: number[] }) {
+    const call = { ...input };
+    this.followups.push(call);
+    if (this.followupImpl) await this.followupImpl(call);
+    const n = this.followups.length;
+    return {
+      issueId: 900 + n,
+      key: `IS-9${String(n).padStart(2, '0')}`,
+      title: input.title,
+      status: 'backlog',
+      projectId: 3,
+      sourceIssueId: 42,
+      sourceKey: 'IS-42',
+      linkId: 700 + n,
+      repositoryIds: input.repositoryIds ?? [],
+    };
   }
   async askRunQuestion(runId: number, requestId: string, input: { questionMd: string; options?: string[]; recommendedDefaultMd?: string | null; handoffMd: string }) {
     this.asks.push({ runId, requestId, input: input as unknown as Record<string, unknown> });
@@ -298,6 +318,7 @@ interface Harness {
   logs: string[];
   submitCalls: Array<{ runId: number; requestId: string; submission: CamelSubmission }>;
   workspaceCalls: number[];
+  workspaceOptions: Array<PrepareWorkspaceOptions | undefined>;
   cleanups: Array<{ runId: number; result: CleanupResult }>;
   tempDir: string;
   setWorkspaceImpl: (fn: ManagedRunnerDeps['prepareWorkspace']) => void;
@@ -325,6 +346,7 @@ function makeHarness(opts: {
   config?: Partial<RunnerConfig>;
   omitSubmit?: boolean;
   submitImpl?: (call: { runId: number; requestId: string; submission: CamelSubmission }, n: number) => Promise<unknown>;
+  followupImpl?: (call: { runId: number; requestId: string; title: string; descriptionMd?: string; repositoryIds?: number[] }, n: number) => Promise<unknown>;
   workspaceImpl?: ManagedRunnerDeps['prepareWorkspace'];
   cleanupResult?: (runId: number, cwd: string) => CleanupResult;
   sleep?: (ms: number) => Promise<void>;
@@ -336,6 +358,7 @@ function makeHarness(opts: {
   const logs: string[] = [];
   const submitCalls: Harness['submitCalls'] = [];
   const workspaceCalls: number[] = [];
+  const workspaceOptions: Array<PrepareWorkspaceOptions | undefined> = [];
   const cleanups: Harness['cleanups'] = [];
   const tempDir = mkdtempSync(join(tmpdir(), 'tb-managed-runner-'));
   let workspaceImpl = opts.workspaceImpl;
@@ -345,6 +368,7 @@ function makeHarness(opts: {
     error: (m) => logs.push(m),
   };
   let submitCounter = 0;
+  let followupCounter = 0;
   const submitImpl = opts.submitImpl ?? (async () => ({ deliveryId: 1 }));
   let uuidCounter = 0;
 
@@ -387,6 +411,11 @@ function makeHarness(opts: {
     submitCounter++;
     return submitImpl(input, submitCounter);
   };
+  client.followupImpl = async (call) => {
+    events.push(`followup:${call.runId}`);
+    followupCounter++;
+    if (opts.followupImpl) await opts.followupImpl(call, followupCounter);
+  };
   if (opts.omitSubmit) {
     (client as unknown as { submitWork: unknown }).submitWork = undefined;
   }
@@ -412,6 +441,7 @@ function makeHarness(opts: {
     },
     outcomeRoot: join(tempDir, 'outcomes'),
     prepareWorkspace: async (w, mappings, o) => {
+      workspaceOptions.push(o);
       if (workspaceImpl) return workspaceImpl(w, mappings, o);
       return defaultWorkspace(w, mappings, o);
     },
@@ -429,6 +459,7 @@ function makeHarness(opts: {
     logs,
     submitCalls,
     workspaceCalls,
+    workspaceOptions,
     cleanups,
     tempDir,
     setWorkspaceImpl: (fn) => {
@@ -1082,5 +1113,184 @@ describe('workspace appendix in the child prompt', () => {
     expect(req.prompt).toContain('b'.repeat(40));
     h.spawner.resolveFor(42, { exitCode: 1 });
     await p;
+  });
+});
+
+describe('managed runner follow-ups and resume refs (5C)', () => {
+  it('submission followups are created before submit_work, with a stable UUID across a transient retry', async () => {
+    let firstAttempt = true;
+    const h = harness({
+      followupImpl: async (call) => {
+        if (call.title === 'Fix unrelated defect' && firstAttempt) {
+          firstAttempt = false;
+          throw transient('followup ack lost');
+        }
+      },
+    });
+    h.client.claimQueue = [work(42, h.clock)];
+    h.spawner.onSpawn = (req) =>
+      writeOutcome(req, {
+        ...(submissionDoc(42) as Record<string, unknown>),
+        followups: [
+          { title: 'Fix unrelated defect', description_md: 'Found en route', repository_ids: [7] },
+          { title: 'Docs typo' },
+        ],
+      });
+    const p = h.runner.pollOnce();
+    await untilSpawnPending(h.spawner, 42);
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    const summary = await p;
+    expect(summary.submitted).toBe(1);
+    expect(summary.followupsCreated).toBe(2);
+    expect(summary.unsubmittedFollowups).toEqual([]);
+    expect(h.client.followups.map((f) => f.title)).toEqual([
+      'Fix unrelated defect',
+      'Fix unrelated defect',
+      'Docs typo',
+    ]);
+    // The retried item replays its one UUID; the next item gets its own.
+    expect(h.client.followups[0]!.requestId).toBe(h.client.followups[1]!.requestId);
+    expect(h.client.followups[2]!.requestId).not.toBe(h.client.followups[0]!.requestId);
+    expect(h.client.followups[0]).toMatchObject({
+      runId: 42,
+      descriptionMd: 'Found en route',
+      repositoryIds: [7],
+    });
+    expect(h.events.indexOf('followup:42')).toBeGreaterThanOrEqual(0);
+    expect(h.events.indexOf('followup:42')).toBeLessThan(h.events.indexOf('submit:42'));
+    expect(h.client.releases).toHaveLength(0);
+  });
+
+  it('question followups are created before ask_question', async () => {
+    const h = harness();
+    h.client.claimQueue = [work(42, h.clock)];
+    h.spawner.onSpawn = (req) =>
+      writeOutcome(req, {
+        ...(questionDoc(42) as Record<string, unknown>),
+        followups: [{ title: 'Side defect' }],
+      });
+    const p = h.runner.pollOnce();
+    await untilSpawnPending(h.spawner, 42);
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    const summary = await p;
+    expect(summary.questioned).toBe(1);
+    expect(summary.followupsCreated).toBe(1);
+    expect(h.client.followups.map((f) => f.title)).toEqual(['Side defect']);
+    expect(h.client.asks).toHaveLength(1);
+  });
+
+  it('lease loss during followups shows every unsubmitted suggestion and takes no terminal action', async () => {
+    const h = harness({
+      followupImpl: async () => {
+        throw coded('STALE_RUN', 'run expired');
+      },
+    });
+    h.client.claimQueue = [work(42, h.clock)];
+    h.spawner.onSpawn = (req) =>
+      writeOutcome(req, {
+        ...(submissionDoc(42) as Record<string, unknown>),
+        followups: [{ title: 'First suggestion' }, { title: 'Second suggestion' }],
+      });
+    const p = h.runner.pollOnce();
+    await untilSpawnPending(h.spawner, 42);
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    const summary = await p;
+    expect(summary.lostLease).toBe(1);
+    expect(summary.submitted).toBe(0);
+    expect(summary.followupsCreated).toBe(0);
+    expect(summary.unsubmittedFollowups).toEqual(['First suggestion', 'Second suggestion']);
+    expect(h.client.followups.map((f) => f.title)).toEqual(['First suggestion']);
+    expect(h.submitCalls).toHaveLength(0);
+    expect(h.client.asks).toHaveLength(0);
+    expect(h.client.releases).toHaveLength(0);
+    const logText = h.logs.join('\n');
+    expect(logText).toContain('First suggestion');
+    expect(logText).toContain('Second suggestion');
+  });
+
+  it('server known-good commits become 3B resume refs for in-scope repositories only', async () => {
+    const h = harness();
+    const claimed = work(42, h.clock, {
+      repositories: [{ id: 7, slug: 'app', defaultBranch: 'main', baseSha: 'a'.repeat(40) }],
+    });
+    h.client.claimQueue = [claimed];
+    h.client.getWorkContextImpl = async () => ({
+      ...claimed,
+      knownGoodCommits: [
+        { repositoryId: 7, commitSha: 'c'.repeat(40), source: 'commit_artifact' },
+        { repositoryId: null, commitSha: 'd'.repeat(40), source: 'pr_head_sha' },
+        { repositoryId: 999, commitSha: 'e'.repeat(40), source: 'commit_artifact' },
+      ],
+    });
+    h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(42));
+    const p = h.runner.pollOnce();
+    await untilSpawnPending(h.spawner, 42);
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    const summary = await p;
+    expect(summary.submitted).toBe(1);
+    expect(h.workspaceOptions[0]?.resume).toEqual([
+      { repositoryId: 7, sha: 'c'.repeat(40) },
+    ]);
+  });
+
+  it('HttpMcpClient.createFollowup sends snake_case and get_work_context carries knownGoodCommits through', async () => {
+    const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    const knownGood = [{ repositoryId: 7, commitSha: 'c'.repeat(40), source: 'commit_artifact' }];
+    const workPayload = {
+      runId: 42,
+      orderId: 100,
+      issueKey: 'IS-42',
+      attempt: 1,
+      expiresAt: new Date(BASE + 900_000).toISOString(),
+      scopeVersion: 1,
+      contextVersion: 1,
+      prompt: 'Prompt',
+      repositories: [],
+      knownGoodCommits: knownGood,
+    };
+    const fetchFn = (async (_url: unknown, init: { body: string }) => {
+      const body = JSON.parse(init.body) as { params: { name: string; arguments: Record<string, unknown> } };
+      calls.push({ tool: body.params.name, args: body.params.arguments });
+      const structured =
+        body.params.name === 'create_followup'
+          ? {
+              issueId: 901,
+              key: 'IS-901',
+              title: 'Side defect',
+              status: 'backlog',
+              projectId: 3,
+              sourceIssueId: 42,
+              sourceKey: 'IS-42',
+              linkId: 701,
+              repositoryIds: [7],
+            }
+          : workPayload;
+      return new Response(JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        result: { structuredContent: structured },
+      }), { headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof fetch;
+    const client = new HttpMcpClient({ baseUrl: 'http://localhost:8787', token: 'tb_t', fetchFn });
+    const created = await client.createFollowup({
+      runId: 42,
+      requestId: 'req-followup',
+      title: 'Side defect',
+      descriptionMd: 'Details',
+      repositoryIds: [7],
+    });
+    expect(created).toMatchObject({ issueId: 901, key: 'IS-901', status: 'backlog' });
+    expect(calls[0]).toEqual({
+      tool: 'create_followup',
+      args: {
+        run_id: 42,
+        request_id: 'req-followup',
+        title: 'Side defect',
+        description_md: 'Details',
+        repository_ids: [7],
+      },
+    });
+    const ctx = await client.getWorkContext(42);
+    expect(ctx.knownGoodCommits).toEqual(knownGood);
   });
 });
