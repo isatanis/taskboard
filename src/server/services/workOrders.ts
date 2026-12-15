@@ -3,6 +3,7 @@ import type { Db } from '../db/client.js';
 import {
   activities,
   agentRuns,
+  agents,
   comments,
   deliveries,
   issues,
@@ -12,6 +13,7 @@ import {
   workOrders,
 } from '../db/schema.js';
 import { countSubIssues } from '../lib/subIssues.js';
+import { isStrictProfileTask, tupleFromProfile } from '../lib/modelPolicy.js';
 import { ApiError } from '../lib/errors.js';
 import {
   snapshotRequiredFieldBytes,
@@ -20,15 +22,21 @@ import {
 } from '../lib/contextBudget.js';
 import {
   buildInteractiveWorkInstructions,
+  buildRefineInteractiveWorkInstructions,
+  buildRefineRunnerWorkInstructions,
+  buildReviewInteractiveWorkInstructions,
+  buildReviewRunnerWorkInstructions,
   buildRunnerWorkInstructions,
 } from '../lib/instructions.js';
 import { loadLatestGuidance } from './projects.js';
-import { lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
+import { bumpQueueRevision, lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import { insertWorkEvent } from './workEvents.js';
 import {
   ownerKeySchema,
   workOrderSnapshotSchema,
+  type ModelPolicy,
+  type ModelProfileTuple,
   type WorkOrderKind,
   type WorkOrderSnapshot,
 } from '../../shared/contracts.js';
@@ -174,11 +182,12 @@ export async function lockWorkOrderContext(
  * The builder remains authoritative at run time (decisions and handoff
  * can only grow after approval, and those take the typed-hold path).
  */
-function assertSnapshotFitsBudget(args: {
+export function assertSnapshotFitsBudget(args: {
   snapshot: WorkOrderSnapshot;
   issueKey: string;
   issueTitle: string;
   repositoryLinesBytes: number;
+  kind: WorkOrderKind;
 }): void {
   const fields = snapshotRequiredFieldBytes({
     objective: args.snapshot.objective,
@@ -189,10 +198,24 @@ function assertSnapshotFitsBudget(args: {
     projectGuidanceBodyMd: args.snapshot.projectGuidanceBodyMd ?? '',
   });
   const fieldTotal = fields.reduce((sum, field) => sum + field.bytes, 0);
-  const instructionsBytes = Math.max(
-    utf8ByteLength(buildRunnerWorkInstructions(args.issueKey)),
-    utf8ByteLength(buildInteractiveWorkInstructions(args.issueKey)),
-  );
+  // Refine and review orders carry the longer read-only instructions
+  // (7B/7C); the acquiring agent kind is unknown at approval, so the
+  // kind-appropriate pair is measured, mirroring the context probe.
+  const instructionsBytes =
+    args.kind === 'review'
+      ? Math.max(
+          utf8ByteLength(buildReviewRunnerWorkInstructions(args.issueKey)),
+          utf8ByteLength(buildReviewInteractiveWorkInstructions(args.issueKey)),
+        )
+      : args.kind === 'refine'
+        ? Math.max(
+            utf8ByteLength(buildRefineRunnerWorkInstructions(args.issueKey)),
+            utf8ByteLength(buildRefineInteractiveWorkInstructions(args.issueKey)),
+          )
+        : Math.max(
+            utf8ByteLength(buildRunnerWorkInstructions(args.issueKey)),
+            utf8ByteLength(buildInteractiveWorkInstructions(args.issueKey)),
+          );
   const skeletonBytes =
     utf8ByteLength(
       `Approved scope for ${args.issueKey}\nObjective: \n${args.snapshot.description ? 'Description: \n' : ''}Criteria:\nRequired artifacts:\nIssue ${args.issueKey}: ${args.issueTitle}\nStatus: in_progress | Priority: none\nRepositories:\nInstructions:\nWork only in the repositories listed above; create a branch named ${args.issueKey}-<slug> in each repository you change and mention ${args.issueKey} in the PR description.\n`,
@@ -216,8 +239,201 @@ function assertSnapshotFitsBudget(args: {
   }
 }
 
+/**
+ * Distinct registered tuples for one profile id (7A review C1).
+ * Several agents may carry the same profile id (one profile on many
+ * machines); they must agree on the tuple or the approver must
+ * supply the definition explicitly.
+ */
+async function lookupRegisteredTuples(
+  executor: Executor,
+  profileId: string,
+): Promise<ModelProfileTuple[]> {
+  const rows = await executor
+    .select({ modelProfile: agents.modelProfile })
+    .from(agents)
+    .where(sql`${agents.modelProfile}->>'profileId' = ${profileId}`);
+  const byKey = new Map<string, ModelProfileTuple>();
+  for (const row of rows) {
+    const tuple = tupleFromProfile(row.modelProfile);
+    if (tuple === null) continue;
+    const key = JSON.stringify([
+      tuple.provider,
+      tuple.model,
+      tuple.reasoningEffort ?? null,
+      tuple.pricingSupported ?? null,
+    ]);
+    byKey.set(key, tuple);
+  }
+  return [...byKey.values()];
+}
+
+/**
+ * Monetary-ceiling gate (7A review I2): the ceiling is recorded
+ * only — the server runs no pricing engine and enforces nothing by
+ * estimation. Approval therefore requires BOTH operator assertions:
+ * `cycleLimits.pricingSupported` and `pricingSupported` on every
+ * required profile definition. Neither assertion is verified
+ * server-side; an unsupported ceiling is never assumed zero.
+ */
+function assertCeilingAssertions(args: {
+  issueKey: string;
+  snapshot: WorkOrderSnapshot;
+  resolvedTuples: Array<ModelProfileTuple | null>;
+}): void {
+  const limits = args.snapshot.cycleLimits;
+  if (limits?.maxCostMicros === undefined) return;
+  const bothMessage = `Issue ${args.issueKey} carries a monetary ceiling, which is RECORDED ONLY (this server runs no pricing engine and does not enforce ceilings by estimation): approval requires BOTH operator assertions — cycleLimits.pricingSupported and pricingSupported on the required model profile definition — or remove the ceiling. Neither assertion is verified server-side`;
+  if (limits.pricingSupported !== true) {
+    throw new ApiError(409, bothMessage);
+  }
+  if (
+    args.resolvedTuples.length === 0 ||
+    args.resolvedTuples.some((tuple) => tuple === null || tuple.pricingSupported !== true)
+  ) {
+    throw new ApiError(409, bothMessage);
+  }
+}
+
+/**
+ * Strict model-policy approval gate (7A + review C1/I2/I3). Every
+ * child/review task (priority-independent) must carry `inherit` with
+ * an explicit parent (controller) profile, or — when no parent
+ * identity exists — an explicit `exact` profile; absent and
+ * `allowed` are refused for them. The snapshot policy is resolved to
+ * FULL tuples here: approver-supplied provider/model win; otherwise
+ * the unique registered profile definition for the id fills them
+ * (exact/inherit refuse when no unique definition exists). The
+ * resolved policy is what gets stored in the immutable snapshot.
+ * Runs inside the approval transaction before anything is inserted,
+ * so a refusal leaves the issue exactly as it was.
+ */
+export async function resolveModelPolicyForApproval(
+  executor: Executor,
+  args: {
+    issueKey: string;
+    parentId: number | null;
+    kind: WorkOrderKind;
+    snapshot: WorkOrderSnapshot;
+  },
+): Promise<ModelPolicy | undefined> {
+  const policy = args.snapshot.modelPolicy;
+  if (isStrictProfileTask({ kind: args.kind, parentId: args.parentId })) {
+    if (policy === undefined) {
+      throw new ApiError(
+        409,
+        `Issue ${args.issueKey} is a child/review task and requires a strict model policy before approval: use modelPolicy inherit with the explicit parent (controller) profile, or exact with an explicit profile when no parent identity exists — a different model profile is never substituted for this work`,
+      );
+    }
+    if (policy.mode === 'allowed') {
+      throw new ApiError(
+        409,
+        `Issue ${args.issueKey} is a child/review task and cannot be approved with an allowed-profile list: use modelPolicy inherit with the explicit parent (controller) profile, or exact with an explicit profile when no parent identity exists`,
+      );
+    }
+  }
+  if (policy === undefined) {
+    assertCeilingAssertions({ ...args, resolvedTuples: [] });
+    return undefined;
+  }
+
+  const suppliedTuple = (
+    id: string,
+    fields: {
+      provider?: string;
+      model?: string;
+      reasoningEffort?: string;
+      pricingSupported?: boolean;
+    },
+  ): ModelProfileTuple | null =>
+    fields.provider !== undefined && fields.model !== undefined
+      ? {
+          profileId: id,
+          provider: fields.provider,
+          model: fields.model,
+          ...(fields.reasoningEffort !== undefined
+            ? { reasoningEffort: fields.reasoningEffort }
+            : {}),
+          ...(fields.pricingSupported !== undefined
+            ? { pricingSupported: fields.pricingSupported }
+            : {}),
+        }
+      : null;
+
+  async function resolveRequiredTuple(
+    id: string,
+    fields: {
+      provider?: string;
+      model?: string;
+      reasoningEffort?: string;
+      pricingSupported?: boolean;
+    },
+  ): Promise<ModelProfileTuple> {
+    const supplied = suppliedTuple(id, fields);
+    if (supplied !== null) return supplied;
+    const registered = await lookupRegisteredTuples(executor, id);
+    if (registered.length === 0) {
+      throw new ApiError(
+        409,
+        `Issue ${args.issueKey} requires model profile ${id}, but the snapshot supplies no provider/model tuple and no registered agent profile defines it: supply provider and exact model in the model policy, or register the profile first — a partial or unknown tuple is never guessed`,
+      );
+    }
+    if (registered.length > 1) {
+      throw new ApiError(
+        409,
+        `Registered agents disagree on the tuple for model profile ${id}: supply provider and exact model explicitly in the model policy instead of relying on registration`,
+      );
+    }
+    return registered[0]!;
+  }
+
+  if (policy.mode === 'exact' || policy.mode === 'inherit') {
+    const id = policy.mode === 'exact' ? policy.profileId : policy.parent;
+    const tuple = await resolveRequiredTuple(id, policy);
+    assertCeilingAssertions({ ...args, resolvedTuples: [tuple] });
+    const withTuple = {
+      provider: tuple.provider,
+      model: tuple.model,
+      ...(tuple.reasoningEffort !== undefined ? { reasoningEffort: tuple.reasoningEffort } : {}),
+      ...(tuple.pricingSupported !== undefined
+        ? { pricingSupported: tuple.pricingSupported }
+        : {}),
+    };
+    return policy.mode === 'exact'
+      ? { mode: 'exact', profileId: id, ...withTuple }
+      : { mode: 'inherit', parent: id, ...withTuple };
+  }
+
+  // allowed: resolve each entry best-effort. Entries nobody has
+  // registered yet stay id-only in the snapshot; at acquisition the
+  // matched agent's registered tuple becomes the required tuple.
+  const profiles: ModelProfileTuple[] = [];
+  const resolvedTuples: Array<ModelProfileTuple | null> = [];
+  for (const id of policy.profileIds) {
+    const entry = (policy.profiles ?? []).find((p) => p.profileId === id) ?? null;
+    if (entry !== null) {
+      profiles.push(entry);
+      resolvedTuples.push(entry);
+      continue;
+    }
+    const registered = await lookupRegisteredTuples(executor, id);
+    if (registered.length === 1) {
+      profiles.push(registered[0]!);
+      resolvedTuples.push(registered[0]!);
+    } else {
+      resolvedTuples.push(null);
+    }
+  }
+  assertCeilingAssertions({ ...args, resolvedTuples });
+  return {
+    mode: 'allowed',
+    profileIds: [...policy.profileIds],
+    ...(profiles.length > 0 ? { profiles } : {}),
+  };
+}
+
 /** Rendered repository-line bytes for the approval estimate (builder format). */
-function repositoryLinesBytes(
+export function repositoryLinesBytes(
   rows: { slug: string; folderHint: string | null; defaultBranch: string; id: number }[],
   snapshot: WorkOrderSnapshot,
 ): number {
@@ -380,6 +596,16 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
         actorKind: 'user',
         toState: 'queued',
       });
+      // Wake hint (7D): a fresh queued order is readiness-changing
+      // even when approval lands on an issue already todo+agent (the
+      // transition writer then writes no status change to bump from).
+      // Callers hold the project lock; the helper no-ops for legacy.
+      const [ownerRow] = await tx
+        .select({ projectId: issues.projectId })
+        .from(issues)
+        .where(eq(issues.id, issueId))
+        .limit(1);
+      if (ownerRow) await bumpQueueRevision(tx, ownerRow.projectId);
       return inserted;
     } catch (err) {
       const code = (err as { code?: unknown; cause?: { code?: unknown } })?.code
@@ -405,6 +631,15 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
     const parsedSnapshot = parsed.data;
     const resolvedKind: WorkOrderKind =
       kind ?? (parsedSnapshot.allowedRepositoryIds.length > 0 ? 'implement' : 'research');
+    // Review orders (7C) are created only by the reviews service from a
+    // submitted delivery binding — generic approval must never mint one
+    // (that would let an implementer approve their own review).
+    if (resolvedKind === 'review') {
+      throw new ApiError(
+        409,
+        'Review orders are created by an independent review request on a submitted delivery, not by generic approval',
+      );
+    }
 
     const outcome = await withReceipt(
       db,
@@ -461,6 +696,51 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
         if (resolvedKind === 'implement' && parsedSnapshot.allowedRepositoryIds.length === 0) {
           throw new ApiError(409, 'An implementation work order requires at least one allowed repository');
         }
+        // Refinement orders (7B) are read-only proposal runs on an
+        // unscheduled top-level draft. They require an explicit model
+        // policy — acquisition then matches the registered profile
+        // (including its allowed task kinds) exactly, with no
+        // downgrade path — and exactly one required artifact: the
+        // `proposal` report that carries the bounded JSON proposal.
+        // Applying or rejecting that proposal is the finishing owner
+        // act, never delivery acceptance or revision.
+        if (resolvedKind === 'refine') {
+          if (issue.parentId !== null) {
+            throw new ApiError(
+              409,
+              `Issue ${issue.key} is a sub-issue and cannot be refined: proposal children would nest below a sub-issue (single-level only)`,
+            );
+          }
+          if (issue.status !== 'backlog') {
+            throw new ApiError(
+              409,
+              `Issue ${issue.key} cannot be refined from status ${issue.status}; refinement requires an unscheduled backlog draft`,
+            );
+          }
+          if (parsedSnapshot.modelPolicy === undefined) {
+            throw new ApiError(
+              409,
+              `Issue ${issue.key} is a refinement order and requires an explicit model policy before approval: refine work is restricted to a local profile that supports the refine task kind, and a different model profile is never substituted for it`,
+            );
+          }
+          const roles = parsedSnapshot.requiredArtifactRoles;
+          if (
+            roles.length !== 1 ||
+            roles[0]!.role !== 'proposal' ||
+            roles[0]!.kind !== 'report'
+          ) {
+            throw new ApiError(
+              409,
+              `Issue ${issue.key} is a refinement order and must require exactly one artifact: the "proposal" report role that carries the bounded JSON proposal`,
+            );
+          }
+        }
+        const resolvedModelPolicy = await resolveModelPolicyForApproval(tx, {
+          issueKey: issue.key,
+          parentId: issue.parentId,
+          kind: resolvedKind,
+          snapshot: parsedSnapshot,
+        });
         let repoRows: { id: number; slug: string; folderHint: string | null; defaultBranch: string }[] = [];
         if (parsedSnapshot.allowedRepositoryIds.length > 0) {
           repoRows = await tx
@@ -495,6 +775,7 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
         const pinnedGuidance = await loadLatestGuidance(tx, project.id);
         const effectiveSnapshot: WorkOrderSnapshot = {
           ...parsedSnapshot,
+          ...(resolvedModelPolicy !== undefined ? { modelPolicy: resolvedModelPolicy } : {}),
           onPrMerged: project.onPrMerged,
           exclusions: parsedSnapshot.exclusions ?? [],
           projectGuidanceRevision: pinnedGuidance?.revision ?? null,
@@ -505,6 +786,7 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           issueKey: issue.key,
           issueTitle: issue.title,
           repositoryLinesBytes: repositoryLinesBytes(repoRows, effectiveSnapshot),
+          kind: resolvedKind,
         });
         const order = await insertApprovedOrder(
           tx,
@@ -679,6 +961,9 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           fromState: order.state,
           toState: 'queued',
         });
+        // Wake hint (7D): held/retry_wait -> queued is readiness-
+        // changing even when the issue was already todo+agent.
+        await bumpQueueRevision(tx, issue.projectId);
         return { resultRef: `work_order:${orderId}`, value: updated };
       },
       loadOrderByRef,
@@ -784,6 +1069,37 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
             `Work order ${orderId} is ${order.state}; only a submitted delivery can be revised`,
           );
         }
+        // A refinement proposal is answered by preview/edit/apply/
+        // reject, never by revision feedback: revising would approve
+        // new executable scope from a proposal the owner has not
+        // applied. Replacement orders are never refine orders either.
+        if (order.kind === 'refine') {
+          throw new ApiError(
+            409,
+            `Work order ${orderId} is a refinement order; preview, edit, apply or reject its proposal instead of revising it`,
+          );
+        }
+        if (resolvedKind === 'refine') {
+          throw new ApiError(
+            409,
+            'A revision cannot approve a refine order; approve refinement separately on an unscheduled backlog draft',
+          );
+        }
+        // A review verdict is a fact, not revisable implementation
+        // evidence (7C): the source order is revised with the findings
+        // as feedback instead. Replacement orders are never reviews.
+        if (order.kind === 'review') {
+          throw new ApiError(
+            409,
+            `Work order ${orderId} is an independent review order; its verdict is recorded as a fact — revise the source order with the findings instead`,
+          );
+        }
+        if (resolvedKind === 'review') {
+          throw new ApiError(
+            409,
+            'A revision cannot approve a review order; independent reviews are requested on a submitted delivery',
+          );
+        }
         if (input.expectedScopeVersion !== issue.scopeVersion) {
           throw new ApiError(
             409,
@@ -824,6 +1140,12 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
         if (resolvedKind === 'implement' && parsedSnapshot.allowedRepositoryIds.length === 0) {
           throw new ApiError(409, 'An implementation work order requires at least one allowed repository');
         }
+        const resolvedModelPolicy = await resolveModelPolicyForApproval(tx, {
+          issueKey: issue.key,
+          parentId: issue.parentId,
+          kind: resolvedKind,
+          snapshot: parsedSnapshot,
+        });
 
         // Pin the newest guidance revision into the replacement snapshot
         // and run the same approval budget guard (5B) — before the old
@@ -831,6 +1153,7 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
         const pinnedGuidance = await loadLatestGuidance(tx, project.id);
         const effectiveSnapshot: WorkOrderSnapshot = {
           ...parsedSnapshot,
+          ...(resolvedModelPolicy !== undefined ? { modelPolicy: resolvedModelPolicy } : {}),
           onPrMerged: project.onPrMerged,
           exclusions: parsedSnapshot.exclusions ?? [],
           projectGuidanceRevision: pinnedGuidance?.revision ?? null,
@@ -841,6 +1164,7 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           issueKey: issue.key,
           issueTitle: issue.title,
           repositoryLinesBytes: repositoryLinesBytes(repoRows, effectiveSnapshot),
+          kind: resolvedKind,
         });
 
         const at = now();

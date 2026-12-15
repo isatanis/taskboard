@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import type { RunnerModelProfile } from './config.js';
 
 /**
  * Agent-process spawning.
@@ -32,6 +33,13 @@ export interface SpawnRequest {
   resultPath?: string;
   /** Managed run id, substitutable as `{run_id}`. */
   runId?: number;
+  /**
+   * Verified local model profile passed to the child exactly as
+   * configured (7A), substitutable as `{model_profile}`, `{model}`,
+   * `{model_provider}` and `{reasoning_effort}`. There is no fallback
+   * chain: absent means those placeholders expand empty.
+   */
+  modelProfile?: RunnerModelProfile;
 }
 
 export interface SpawnOutcome {
@@ -56,6 +64,7 @@ export interface CommandSubstitutions {
   folder: string;
   resultPath?: string;
   runId?: number;
+  modelProfile?: RunnerModelProfile;
 }
 
 /**
@@ -117,16 +126,33 @@ export function parseCommandTemplate(
     throw new Error('agent command template is empty');
   }
 
+  // Typed block (7A review I4): referencing model placeholders with
+  // no configured profile must never expand silently to empty strings.
+  if (
+    substitutions.modelProfile === undefined &&
+    rawTokens.some((token) =>
+      /\{(model_profile|model_provider|model|reasoning_effort)\}/.test(token),
+    )
+  ) {
+    throw new Error(
+      'agent command template references model placeholders ({model}/{model_provider}/{model_profile}/{reasoning_effort}) but no model profile is configured; refusing to spawn (configure RUNNER_MODEL_* or remove the placeholders)',
+    );
+  }
+
   const values: Record<string, string> = {
     prompt: substitutions.prompt,
     issue_key: substitutions.issueKey,
     folder: substitutions.folder,
     result_path: substitutions.resultPath ?? '',
     run_id: substitutions.runId !== undefined ? String(substitutions.runId) : '',
+    model_profile: substitutions.modelProfile?.profileId ?? '',
+    model_provider: substitutions.modelProfile?.provider ?? '',
+    model: substitutions.modelProfile?.model ?? '',
+    reasoning_effort: substitutions.modelProfile?.reasoningEffort ?? '',
   };
   return rawTokens.map((token) =>
     token.replace(
-      /\{(prompt|issue_key|folder|result_path|run_id)\}/g,
+      /\{(prompt|issue_key|folder|result_path|run_id|model_profile|model_provider|model|reasoning_effort)\}/g,
       (_match, name: string) => values[name]!,
     ),
   );
@@ -164,6 +190,7 @@ export class NodeAgentSpawner implements AgentSpawner {
           folder: request.folder,
           resultPath: request.resultPath,
           runId: request.runId,
+          modelProfile: request.modelProfile,
         });
       } catch (err) {
         resolve({

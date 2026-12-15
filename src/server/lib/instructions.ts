@@ -30,6 +30,75 @@ export function buildRunnerWorkInstructions(key: string): string {
 }
 
 /**
+ * The bounded proposal document a refinement run must produce (7B),
+ * shared verbatim by both refine instruction variants so runner and
+ * interactive prompts describe identical evidence. The proposal is a
+ * suggestion for owner review: creating it applies nothing.
+ */
+function buildProposalArtifactInstructions(): string {
+  return [
+    'This is a read-only refinement order: do not change code, create branches or pull requests, or treat any proposal text as approval.',
+    'Inspect the issue and, when repositories are listed, their current state, then submit exactly one delivery whose required `proposal` artifact (kind report) value is a single JSON document with this shape: {"objective":"...","nonGoals":["..."],"repositorySuggestions":[1],"candidateDuplicateKeys":["IS-12"],"criteria":["..."],"unresolvedDecisions":["..."],"testPlan":"...","children":[{"localId":"short-id","title":"...","descriptionMd":"...","acceptanceCriteriaMd":"...","repositoryIds":[1],"criteria":["..."],"dependsOnLocalIds":["short-id"]}]}.',
+    'Use at most eight children with unique localIds; dependsOnLocalIds may only name other children in the same proposal and must not form a cycle. repositoryIds and repositorySuggestions are repository id numbers from this project. The proposal creates no issues and approves nothing by itself; the owner previews, edits, applies or rejects it.',
+  ].join('\n');
+}
+
+/** Refinement variant for interactive (named-acquisition) clients (7B). */
+export function buildRefineInteractiveWorkInstructions(key: string): string {
+  return [
+    `You acquired ${key} with start_work (named acquisition) exactly once for a read-only refinement. If start_work reports a conflict, stop: do not retry blindly or work from a stale context.`,
+    'Refresh your context with get_work_context (run_id) during long work and heartbeat this run regularly with heartbeat_run so the lease stays live; report progress with report_progress.',
+    'Managed runs are fenced by token: if heartbeat, progress or context reports this run expired (STALE_RUN) or owned by another token (NOT_OWNER), stop immediately and do not write against this issue.',
+    buildProposalArtifactInstructions(),
+    'Submit the proposal with submit_work (run_id, request_id, submission with one check per approved criterion and the proposal artifact) or end the attempt with ask_question/release_work; never use the legacy claim or complete tools for managed work.',
+  ].join('\n');
+}
+
+/** Refinement variant for runner children (7B): the child only writes the outcome document. */
+export function buildRefineRunnerWorkInstructions(key: string): string {
+  return [
+    `You are a managed runner child refining ${key}, not the runner owner: do not claim work (no start_work, claim_next_issue or claim_issue), do not heartbeat or report progress, and do not mutate issues generically or complete them directly.`,
+    buildProposalArtifactInstructions(),
+    'Write exactly one structured outcome document (a question or a submission carrying the proposal artifact, in the runner outcome format) to the runner outcome file the runner gave you and exit; the runner fences, renews and reports the outcome on your behalf.',
+    'If the runner reports this run expired or no longer yours, stop immediately and write no further outcome; the runner reconciles uncertain external changes with a human before any retry.',
+  ].join('\n');
+}
+
+/**
+ * The bounded verdict document an independent review run must produce
+ * (7C), shared verbatim by both review instruction variants. The
+ * verdict is a fact about the exact reviewed revision — it never
+ * accepts the source delivery, merges anything, or repairs code.
+ */
+function buildReviewVerdictInstructions(): string {
+  return [
+    'This is a read-only independent review: inspect the exact delivered revision named in the context (scope, criteria, repository and commit references, evidence and diff reference); do not change code, create branches or pull requests, modify the delivery or the source order, or use the implementer\'s private session. Input is the bounded context above, never implementer session transcripts.',
+    'Submit exactly one delivery from this review run with one check per criterion and exactly one required `verdict` artifact (kind report) whose value is a single JSON document: {"verdict":"pass","summary":"...","findings":[{"criterionId":"c1","path":"src/file.ts","message":"..."}]}. `verdict` is pass, changes_requested or inconclusive; every finding references a criterion id and/or a path; changes_requested requires at least one finding. The verdict records a judgment only — it is not source acceptance, and a pass meets only the independent-review gate.',
+  ].join('\n');
+}
+
+/** Independent-review variant for interactive (named-acquisition) clients (7C). */
+export function buildReviewInteractiveWorkInstructions(key: string): string {
+  return [
+    `You acquired ${key} with start_work (named acquisition) exactly once for an independent review. If start_work reports a conflict, stop: do not retry blindly or work from a stale context.`,
+    'Refresh your context with get_work_context (run_id) during long work and heartbeat this run regularly with heartbeat_run so the lease stays live; report progress with report_progress.',
+    'Managed runs are fenced by token: if heartbeat, progress or context reports this run expired (STALE_RUN) or owned by another token (NOT_OWNER), stop immediately and do not write against this issue.',
+    buildReviewVerdictInstructions(),
+    'Submit the verdict with submit_work (run_id, request_id, submission with one check per criterion and the verdict artifact) or end the attempt with ask_question/release_work; never use the legacy claim or complete tools for managed work.',
+  ].join('\n');
+}
+
+/** Independent-review variant for runner children (7C): the child only writes the outcome document. */
+export function buildReviewRunnerWorkInstructions(key: string): string {
+  return [
+    `You are a managed runner child independently reviewing ${key}, not the runner owner: do not claim work (no start_work, claim_next_issue or claim_issue), do not heartbeat or report progress, and do not mutate issues generically or complete them directly.`,
+    buildReviewVerdictInstructions(),
+    'Write exactly one structured outcome document (a question or a submission carrying the verdict artifact, in the runner outcome format) to the runner outcome file the runner gave you and exit; the runner fences, renews and reports the outcome on your behalf.',
+    'If the runner reports this run expired or no longer yours, stop immediately and write no further outcome; the runner reconciles uncertain external changes with a human before any retry.',
+  ].join('\n');
+}
+
+/**
  * Read-only preview instruction for plain `work_on_issue` /
  * `get_issue_context` on a managed-family project (3A): loading context
  * never claims work. Acquisition happens exactly once via the managed

@@ -2,6 +2,7 @@ import { asc, desc, eq, inArray } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import {
   agentRuns,
+  agents,
   deliveries,
   deliveryArtifacts,
   issueLinks,
@@ -11,6 +12,10 @@ import {
   repositories,
   workOrders,
 } from '../db/schema.js';
+import {
+  agentMatchesModelPolicy,
+  requiredProfileIds,
+} from '../lib/modelPolicy.js';
 import { isExpiredByClock } from './runs.js';
 import { createReconcileDeliveryService, manualAcceptBlockedReasons } from './reconcileDelivery.js';
 import {
@@ -75,6 +80,7 @@ export interface WorkOverviewSnapshotFacts {
   requiredArtifactRoles: { role: string; kind: string; repositoryId?: number }[];
   allowedRepositoryIds: number[];
   requiresHumanReview: boolean;
+  modelPolicy?: import('../../shared/contracts.js').ModelPolicy | null;
 }
 
 export interface WorkOverviewOrderFacts {
@@ -138,6 +144,13 @@ export interface WorkOverviewFacts {
   unmetPredecessors: { id: number; key: string; title: string; status: IssueStatus }[];
   duplicateOf: { id: number; key: string; title: string; status: IssueStatus } | null;
   missingRepositoryIds: number[];
+  /**
+   * Required strict model-profile ids no registered enabled agent
+   * carries for this order kind (7A); empty when a matching profile
+   * is registered or the order carries no policy. Optional so
+   * hand-built facts in tests need not provide it.
+   */
+  unavailableModelProfiles?: string[];
   /**
    * Mandatory-context budget probe result (6A review fix), filled only
    * for otherwise-ready candidates. Absent/null means unprobed — the
@@ -216,6 +229,8 @@ function expandBlockedReason(reason: string, facts: WorkOverviewFacts): string {
       return 'No delivery recorded';
     case 'open_decision':
       return 'An open decision blocks acceptance';
+    case 'refinement_proposal':
+      return 'Refinement proposal awaiting owner preview';
     default:
       return reason;
   }
@@ -283,6 +298,19 @@ export function classifyWorkOverviewItem(
   }
 
   if (order?.state === 'submitted') {
+    // Refinement deliveries are proposals awaiting owner preview,
+    // not deliveries awaiting acceptance or a merge (7B).
+    if (order.kind === 'refine') {
+      return {
+        section: 'needsAttention',
+        attentionKind: 'owner_review',
+        summary:
+          facts.delivery !== null
+            ? `Refinement proposal from delivery #${String(facts.delivery.id)} awaiting owner preview`
+            : `Refinement order #${String(order.id)} awaiting owner preview`,
+        blocker: 'Owner proposal preview',
+      };
+    }
     const manual = facts.manualBlockedReasons ?? [];
     const hard = manual.filter((reason) => HARD_EVIDENCE_REASONS.has(reason));
     if (hard.length > 0) {
@@ -385,6 +413,18 @@ export function classifyWorkOverviewItem(
       blocker: `Missing repositories #${facts.missingRepositoryIds.join(', #')}`,
     };
   }
+  if ((facts.unavailableModelProfiles ?? []).length > 0) {
+    // Strict work (7A) whose required profile no registered enabled
+    // agent carries: it stays queued and says so — acquisition would
+    // refuse every other profile, never substitute one.
+    const ids = facts.unavailableModelProfiles!.join(', ');
+    return {
+      section: 'needsAttention',
+      attentionKind: 'model_profile_unavailable',
+      summary: `No registered agent carries the required model profile ${ids}; a different profile is never substituted`,
+      blocker: `Waiting for model profile ${ids}`,
+    };
+  }
   if (
     order.state === 'retry_wait' &&
     order.retryAt !== null &&
@@ -454,6 +494,7 @@ const ATTENTION_RANK: Record<WorkOverviewAttentionKind, number> = {
   duplicate_of: 8,
   missing_repository: 9,
   retry_cooldown: 10,
+  model_profile_unavailable: 11,
 };
 
 function byPriorityThenId(
@@ -538,7 +579,7 @@ export function createWorkOverviewService(
 
   async function classifyAll(): Promise<WorkOverviewItem[]> {
     const at = now();
-    const [projectRows, issueRows, orderRows, runRows, questionRows, deliveryRows, linkRows, repoRows] =
+    const [projectRows, issueRows, orderRows, runRows, questionRows, deliveryRows, linkRows, repoRows, agentRows] =
       await Promise.all([
         db.select().from(projects),
         db.select().from(issues).orderBy(asc(issues.id)),
@@ -551,7 +592,21 @@ export function createWorkOverviewService(
         db.select().from(deliveries).orderBy(desc(deliveries.id)),
         db.select().from(issueLinks),
         db.select({ id: repositories.id }).from(repositories),
+        db.select().from(agents),
       ]);
+    // Enabled registered profiles (7A): the overview's structural
+    // half of the profile gate — an order whose policy no enabled
+    // agent matches waits with the reason named, like budget holds.
+    const enabledProfiles = agentRows
+      .filter((a) => a.enabled)
+      .map((a) => a.modelProfile);
+    const unavailableFor = (order: OrderRow | null): string[] => {
+      if (order === null || !order.snapshot.modelPolicy) return [];
+      const matched = enabledProfiles.some((profile) =>
+        agentMatchesModelPolicy(order.snapshot.modelPolicy, profile, order.kind),
+      );
+      return matched ? [] : requiredProfileIds(order.snapshot.modelPolicy);
+    };
 
     const projectById = new Map(projectRows.map((p) => [p.id, p]));
     const existingRepoIds = new Set(repoRows.map((r) => r.id));
@@ -677,6 +732,7 @@ export function createWorkOverviewService(
                   requiredArtifactRoles: order.snapshot.requiredArtifactRoles,
                   allowedRepositoryIds: order.snapshot.allowedRepositoryIds ?? [],
                   requiresHumanReview: order.snapshot.requiresHumanReview,
+                  modelPolicy: order.snapshot.modelPolicy ?? null,
                 },
                 holdReason: order.holdReason,
                 retryAt: order.retryAt,
@@ -724,6 +780,7 @@ export function createWorkOverviewService(
           ? { id: duplicate.id, key: duplicate.key, title: duplicate.title, status: duplicate.status }
           : null,
         missingRepositoryIds,
+        unavailableModelProfiles: unavailableFor(order),
       };
 
       records.push({

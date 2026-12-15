@@ -15,7 +15,15 @@ import {
 import { createIssuesService } from '../../src/server/services/issues.js';
 import { createPullRequestsService } from '../../src/server/services/pullRequests.js';
 import { createAutomationsService } from '../../src/server/services/automations.js';
+import { randomUUID } from 'node:crypto';
 import { createProjectsService } from '../../src/server/services/projects.js';
+import { createAgentsService } from '../../src/server/services/agents.js';
+import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
+import { createWorkQueueService } from '../../src/server/services/workQueue.js';
+import { createRunsService } from '../../src/server/services/runs.js';
+import { createDeliveriesService } from '../../src/server/services/deliveries.js';
+import { users as usersTable, automations as automationsTable } from '../../src/server/db/schema.js';
+import type { WorkOrderSnapshot } from '../../src/shared/contracts.js';
 import { createRepositoriesService } from '../../src/server/services/repositories.js';
 import { hashToken } from '../../src/server/auth/tokens.js';
 
@@ -204,6 +212,74 @@ const PR_MERGED_RAW = readFileSync(
   new URL('../fixtures/github/pr-merged.json', import.meta.url),
   'utf8',
 );
+
+
+// --- 7D typed managed events: seeding helpers (mirrors managedMcp.test) ---
+const RESEARCH_SNAPSHOT_7D: WorkOrderSnapshot = {
+  objective: 'Investigate the options',
+  description: '',
+  criteria: [{ id: 'c1', text: 'Report written' }],
+  allowedRepositoryIds: [],
+  requiredCapabilities: [],
+  requiredArtifactRoles: [{ role: 'report', kind: 'report' }],
+  requiresHumanReview: true,
+  maxAttempts: 3,
+  initialBaseCommits: [],
+};
+
+async function seedManagedProject7D() {
+  const [project] = await testDb
+    .insert(projectsTable)
+    .values({ name: 'Managed 7D', slug: 'managed-7d', keyPrefix: 'MD', executionMode: 'managed' })
+    .returning();
+  return project;
+}
+
+async function seedAgent7D(projectId: number, label: string) {
+  const raw = `tb_7d-${label}-token`;
+  const [token] = await testDb
+    .insert(apiTokens)
+    .values({ name: `7d-${label}`, tokenHash: hashToken(raw) })
+    .returning();
+  const agent = await createAgentsService(testDb).registerAgent({
+    tokenId: token.id,
+    displayName: `Agent ${label}`,
+    kind: 'interactive',
+    capacity: 1,
+    allowedProjectIds: [projectId],
+    allowedRepositoryIds: [],
+    capabilityLabels: [],
+  });
+  return { raw, token, agent };
+}
+
+async function approvedIssue7D(project: { id: number }, title: string) {
+  const issuesSvc = createIssuesService(testDb);
+  const issue = await issuesSvc.createIssue({ projectId: project.id, title });
+  const [user] = await testDb
+    .insert(usersTable)
+    .values({ email: `approver7d-${randomUUID()}@example.com`, passwordHash: 'hash' })
+    .returning();
+  const [row] = await testDb.select().from(issues).where(eq(issues.id, issue.id));
+  const order = await createWorkOrdersService(testDb).approve(
+    issue.id,
+    row.scopeVersion,
+    RESEARCH_SNAPSHOT_7D,
+    `user:${user.id}`,
+    randomUUID(),
+  );
+  return { issue, order };
+}
+
+async function issueLabels7D(issueId: number): Promise<string[]> {
+  const [row] = await testDb.select().from(issues).where(eq(issues.id, issueId));
+  return row.labels;
+}
+
+async function appliedForTrigger7D(issueId: number, trigger: string) {
+  const rows = await appliedRows(issueId);
+  return rows.filter((a) => (a.payload as { trigger?: string }).trigger === trigger);
+}
 
 describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
   beforeAll(setupTestDb);
@@ -892,4 +968,169 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
     expect(payload.automationId).toBe(rule.id);
     expect(payload.skippedActionTypes).toEqual(['set_status', 'set_assignee_kind']);
   });
+  it('7D: typed triggers validate, malformed stored triggers never crash the engine', async () => {
+    const automations = createAutomationsService(testDb);
+    for (const type of ['run_started', 'work_submitted', 'question_opened'] as const) {
+      const rule = await automations.createAutomation({
+        name: `typed ${type}`,
+        trigger: { type },
+        actions: [{ type: 'add_label', label: `saw-${type}` }],
+      });
+      expect(rule.trigger.type).toBe(type);
+    }
+    await expect(
+      automations.createAutomation({
+        name: 'bogus',
+        // @ts-expect-error deliberately malformed trigger for the rejection assertion
+        trigger: { type: 'bogus_trigger' },
+        actions: [{ type: 'add_label', label: 'x' }],
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+
+    // A pre-existing malformed row (jsonb bypass) is skipped, not fatal:
+    // a later healthy rule for the same event still applies.
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const issue = await createIssueOk(session, { projectId: project.id, title: 'Malformed neighbor' });
+    await testDb.insert(automationsTable).values({
+      name: 'legacy bogus',
+      enabled: true,
+      trigger: { type: 'bogus_trigger' } as never,
+      conditions: {},
+      actions: [{ type: 'add_label', label: 'bogus-applied' }],
+    });
+    const good = await automations.createAutomation({
+      name: 'healthy run_started',
+      trigger: { type: 'run_started' },
+      actions: [{ type: 'add_label', label: 'healthy' }],
+    });
+    await automations.runForEvent({ type: 'run_started', issueId: issue.id, runId: 424242 });
+    expect(await issueLabels7D(issue.id)).toContain('healthy');
+    expect(await issueLabels7D(issue.id)).not.toContain('bogus-applied');
+    const goodApps = (await appliedForTrigger7D(issue.id, 'run_started')).filter(
+      (a) => (a.payload as { automationId?: number }).automationId === good.id,
+    );
+    expect(goodApps).toHaveLength(1);
+    expect(goodApps[0]!.payload).toMatchObject({
+      automationId: good.id,
+      sourceEvent: 'run_started',
+      sourceId: 424242,
+    });
+  });
+
+  it('7D: run_started fires once post-commit from acquisition; replay and restart never refire', async () => {
+    const project = await seedManagedProject7D();
+    const { issue } = await approvedIssue7D(project, 'Started event');
+    const identity = await seedAgent7D(project.id, 'a');
+    const automations = createAutomationsService(testDb);
+    await automations.createAutomation({
+      name: 'on run_started label',
+      trigger: { type: 'run_started' },
+      conditions: { projectId: project.id },
+      actions: [{ type: 'add_label', label: 'started' }],
+    });
+    const owner = { tokenId: identity.token.id, tokenName: identity.token.name };
+    const queue = createWorkQueueService(testDb, { automations });
+    const requestId = randomUUID();
+    const acq = await queue.acquire(owner, { agentId: identity.agent.id, requestId });
+    expect(acq.work).not.toBeNull();
+    const runId = acq.work!.runId;
+    expect(await issueLabels7D(issue.id)).toContain('started');
+    expect(await appliedForTrigger7D(issue.id, 'run_started')).toHaveLength(1);
+
+    // Replay of the same logical acquisition: no second process, no refire.
+    const replay = await queue.acquire(owner, { agentId: identity.agent.id, requestId });
+    expect(replay.work!.runId).toBe(runId);
+    expect(await appliedForTrigger7D(issue.id, 'run_started')).toHaveLength(1);
+
+    // Restart (fresh service instances, same DB facts): the immutable
+    // source-event idempotency still dedupes a re-fired hook.
+    const restarted = createAutomationsService(testDb);
+    await restarted.runForEvent({ type: 'run_started', issueId: issue.id, runId });
+    expect(await appliedForTrigger7D(issue.id, 'run_started')).toHaveLength(1);
+  });
+
+  it('7D: work_submitted fires once, is not an inbox notification, and cannot move managed status', async () => {
+    const project = await seedManagedProject7D();
+    const { issue } = await approvedIssue7D(project, 'Submitted event');
+    const identity = await seedAgent7D(project.id, 'a');
+    const automations = createAutomationsService(testDb);
+    await automations.createAutomation({
+      name: 'on work_submitted label',
+      trigger: { type: 'work_submitted' },
+      conditions: { projectId: project.id },
+      actions: [{ type: 'add_label', label: 'submitted-seen' }],
+    });
+    const escape = await automations.createAutomation({
+      name: 'on work_submitted escape attempt',
+      trigger: { type: 'work_submitted' },
+      conditions: { projectId: project.id },
+      actions: [
+        { type: 'set_status', status: 'done' },
+        { type: 'add_label', label: 'escape-attempted' },
+      ],
+    });
+    const owner = { tokenId: identity.token.id, tokenName: identity.token.name };
+    const queue = createWorkQueueService(testDb, { automations });
+    const acq = await queue.acquire(owner, { agentId: identity.agent.id, requestId: randomUUID() });
+    const deliveries = createDeliveriesService(testDb, { automations });
+    const submitRequestId = randomUUID();
+    const submission = {
+      summary: 'Report ready',
+      checks: [{ criterionId: 'c1', result: 'pass' as const, evidence: 'Checked' }],
+      artifacts: [{ role: 'report', kind: 'report' as const, value: 'Findings' }],
+    };
+    await deliveries.submit(owner, { runId: acq.work!.runId, requestId: submitRequestId }, submission);
+    expect(await issueLabels7D(issue.id)).toContain('submitted-seen');
+    expect(await issueLabels7D(issue.id)).toContain('escape-attempted');
+    const [after] = await testDb.select().from(issues).where(eq(issues.id, issue.id));
+    expect(after.status).toBe('review');
+    const submittedApps = await appliedForTrigger7D(issue.id, 'work_submitted');
+    expect(submittedApps).toHaveLength(2);
+    const escapeApp = submittedApps.find(
+      (a) => (a.payload as { automationId?: number }).automationId === escape.id,
+    )!;
+    expect(escapeApp).toBeDefined();
+    expect((escapeApp.payload as { skippedActionTypes?: string[] }).skippedActionTypes).toContain('set_status');
+    expect((escapeApp.payload as { sourceEvent?: string }).sourceEvent).toBe('work_submitted');
+    // Exactly one inbox completion fact: work_submitted added no notification.
+    const completed = (await activityRows(issue.id)).filter((a) => a.kind === 'agent_completed');
+    expect(completed).toHaveLength(1);
+
+    // Replay: same delivery, no refire of either rule.
+    await deliveries.submit(owner, { runId: acq.work!.runId, requestId: submitRequestId }, submission);
+    expect(await appliedForTrigger7D(issue.id, 'work_submitted')).toHaveLength(2);
+  });
+
+  it('7D: question_opened fires once from the managed ask; replay never refires', async () => {
+    const project = await seedManagedProject7D();
+    const { issue } = await approvedIssue7D(project, 'Question event');
+    const identity = await seedAgent7D(project.id, 'a');
+    const automations = createAutomationsService(testDb);
+    await automations.createAutomation({
+      name: 'on question_opened label',
+      trigger: { type: 'question_opened' },
+      conditions: { projectId: project.id },
+      actions: [{ type: 'add_label', label: 'asked' }],
+    });
+    const owner = { tokenId: identity.token.id, tokenName: identity.token.name };
+    const queue = createWorkQueueService(testDb, { automations });
+    const acq = await queue.acquire(owner, { agentId: identity.agent.id, requestId: randomUUID() });
+    const runs = createRunsService(testDb, { automations });
+    const askRequestId = randomUUID();
+    const question = await runs.ask(owner, { runId: acq.work!.runId, requestId: askRequestId }, {
+      questionMd: 'Which region?',
+      handoffMd: 'Started; region undecided.',
+    });
+    expect(await issueLabels7D(issue.id)).toContain('asked');
+    const apps = await appliedForTrigger7D(issue.id, 'question_opened');
+    expect(apps).toHaveLength(1);
+    expect(apps[0]!.payload).toMatchObject({ sourceEvent: 'question_opened', sourceId: question.id });
+    await runs.ask(owner, { runId: acq.work!.runId, requestId: askRequestId }, {
+      questionMd: 'Which region?',
+      handoffMd: 'Started; region undecided.',
+    });
+    expect(await appliedForTrigger7D(issue.id, 'question_opened')).toHaveLength(1);
+  });
+
 });

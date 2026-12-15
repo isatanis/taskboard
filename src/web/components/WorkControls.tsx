@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import type {
+  ModelPolicy,
   RepositoryResponse,
+  WorkAgentResponse,
   WorkArtifactKind,
   WorkIssueViewResponse,
   WorkOrderKind,
@@ -26,8 +28,10 @@ function newRequestId(): string {
   return crypto.randomUUID();
 }
 
+type ModelPolicyMode = ModelPolicy['mode'] | 'none';
+
 interface SnapshotFormState {
-  objective: string;
+    objective: string;
   description: string;
   /** One criterion per line: `id: text`. */
   criteriaText: string;
@@ -35,7 +39,96 @@ interface SnapshotFormState {
   rolesText: string;
   repositoryIds: number[];
   requiresHumanReview: boolean;
+  requiresIndependentReview: boolean;
   kind: WorkOrderKind;
+  // Strict model policy (7A): none | inherit(parent) | exact | allowed(list).
+  modelPolicyMode: ModelPolicyMode;
+  modelPolicyParent: string;
+  modelPolicyProfile: string;
+  modelPolicyAllowedText: string;
+  // Approver-supplied tuple definition (7A review C1): provider + exact
+  // model (together or neither — approval fills from registration), with
+  // reasoning and the pricing operator assertion riding along.
+  modelPolicyProvider: string;
+  modelPolicyModel: string;
+  modelPolicyReasoning: string;
+  modelPolicyPricing: boolean;
+  // Optional cycle limits (7A).
+  maxWallTimeMsText: string;
+  maxCostMicrosText: string;
+  currencyText: string;
+  pricingSupported: boolean;
+}
+
+function emptyPolicyForm(): Pick<
+  SnapshotFormState,
+  | 'modelPolicyMode'
+  | 'modelPolicyParent'
+  | 'modelPolicyProfile'
+  | 'modelPolicyAllowedText'
+  | 'modelPolicyProvider'
+  | 'modelPolicyModel'
+  | 'modelPolicyReasoning'
+  | 'modelPolicyPricing'
+  | 'maxWallTimeMsText'
+  | 'maxCostMicrosText'
+  | 'currencyText'
+  | 'pricingSupported'
+> {
+  return {
+    modelPolicyMode: 'none',
+    modelPolicyParent: '',
+    modelPolicyProfile: '',
+    modelPolicyAllowedText: '',
+    modelPolicyProvider: '',
+    modelPolicyModel: '',
+    modelPolicyReasoning: '',
+    modelPolicyPricing: false,
+    maxWallTimeMsText: '',
+    maxCostMicrosText: '',
+    currencyText: '',
+    pricingSupported: false,
+  };
+}
+
+function policyToForm(snapshot: WorkOrderSnapshot): Partial<SnapshotFormState> {
+  const policy = snapshot.modelPolicy;
+  const limits = snapshot.cycleLimits;
+  return {
+    modelPolicyMode: policy?.mode ?? 'none',
+    modelPolicyParent: policy?.mode === 'inherit' ? policy.parent : '',
+    modelPolicyProfile: policy?.mode === 'exact' ? policy.profileId : '',
+    modelPolicyAllowedText:
+      policy?.mode === 'allowed' ? policy.profileIds.join(', ') : '',
+    modelPolicyProvider:
+      policy?.mode === 'inherit' || policy?.mode === 'exact' ? (policy.provider ?? '') : '',
+    modelPolicyModel:
+      policy?.mode === 'inherit' || policy?.mode === 'exact' ? (policy.model ?? '') : '',
+    modelPolicyReasoning:
+      policy?.mode === 'inherit' || policy?.mode === 'exact'
+        ? (policy.reasoningEffort ?? '')
+        : '',
+    modelPolicyPricing:
+      policy?.mode === 'inherit' || policy?.mode === 'exact'
+        ? policy.pricingSupported === true
+        : false,
+    maxWallTimeMsText: limits?.maxWallTimeMs !== undefined ? String(limits.maxWallTimeMs) : '',
+    maxCostMicrosText: limits?.maxCostMicros !== undefined ? String(limits.maxCostMicros) : '',
+    currencyText: limits?.currency ?? '',
+    pricingSupported: limits?.pricingSupported === true,
+  };
+}
+
+function modelPolicyLabel(policy: ModelPolicy | undefined): string {
+  if (policy === undefined) return 'no model policy';
+  switch (policy.mode) {
+    case 'inherit':
+      return `inherit ${policy.parent}`;
+    case 'exact':
+      return `exact ${policy.profileId}`;
+    case 'allowed':
+      return `one of ${policy.profileIds.join(', ')}`;
+  }
 }
 
 function criteriaToText(snapshot: WorkOrderSnapshot): string {
@@ -91,6 +184,84 @@ function parseSnapshotForm(form: SnapshotFormState): WorkOrderSnapshot {
   if (requiredArtifactRoles.length === 0) {
     throw new Error('At least one required artifact role is required.');
   }
+  // Strict model policy (7A): built only when a mode is chosen; the
+  // server remains authoritative for child/review forcing rules.
+  const tupleFields = {
+    provider: form.modelPolicyProvider.trim(),
+    model: form.modelPolicyModel.trim(),
+  };
+  if ((tupleFields.provider === '') !== (tupleFields.model === '')) {
+    throw new Error('Tuple provider and exact model must be supplied together (or leave both blank to resolve from registration).');
+  }
+  const suppliedTuple =
+    tupleFields.provider !== ''
+      ? {
+          provider: tupleFields.provider,
+          model: tupleFields.model,
+          ...(form.modelPolicyReasoning.trim() !== ''
+            ? { reasoningEffort: form.modelPolicyReasoning.trim() }
+            : {}),
+          pricingSupported: form.modelPolicyPricing,
+        }
+      : {};
+  let modelPolicy: ModelPolicy | undefined;
+  if (form.modelPolicyMode === 'inherit') {
+    const parent = form.modelPolicyParent.trim();
+    if (parent === '') {
+      throw new Error('Inherit policy needs the explicit parent (controller) profile id.');
+    }
+    modelPolicy = { mode: 'inherit', parent, ...suppliedTuple };
+  } else if (form.modelPolicyMode === 'exact') {
+    const profileId = form.modelPolicyProfile.trim();
+    if (profileId === '') {
+      throw new Error('Exact policy needs the required profile id.');
+    }
+    modelPolicy = { mode: 'exact', profileId, ...suppliedTuple };
+  } else if (form.modelPolicyMode === 'allowed') {
+    const profileIds = form.modelPolicyAllowedText
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s !== '');
+    if (profileIds.length === 0) {
+      throw new Error('Allowed policy needs at least one profile id (comma-separated).');
+    }
+    modelPolicy = { mode: 'allowed', profileIds };
+  }
+
+  // Optional cycle limits (7A): attempts stay maxAttempts above.
+  const hasLimits =
+    form.maxWallTimeMsText.trim() !== '' ||
+    form.maxCostMicrosText.trim() !== '' ||
+    form.pricingSupported;
+  let cycleLimits: WorkOrderSnapshot['cycleLimits'];
+  if (hasLimits) {
+    const currency = form.currencyText.trim().toUpperCase();
+    const maxCostMicros =
+      form.maxCostMicrosText.trim() === '' ? undefined : Number(form.maxCostMicrosText);
+    if (
+      maxCostMicros !== undefined &&
+      (!Number.isInteger(maxCostMicros) || maxCostMicros < 0)
+    ) {
+      throw new Error('Cost ceiling must be a non-negative integer (micros).');
+    }
+    if (maxCostMicros !== undefined && currency === '') {
+      throw new Error('A monetary ceiling needs a currency (e.g. USD) — never assumed zero.');
+    }
+    const maxWallTimeMs =
+      form.maxWallTimeMsText.trim() === '' ? undefined : Number(form.maxWallTimeMsText);
+    if (
+      maxWallTimeMs !== undefined &&
+      (!Number.isInteger(maxWallTimeMs) || maxWallTimeMs < 1)
+    ) {
+      throw new Error('Wall-time limit must be a positive integer (milliseconds).');
+    }
+    cycleLimits = {
+      ...(maxWallTimeMs !== undefined ? { maxWallTimeMs } : {}),
+      ...(maxCostMicros !== undefined ? { maxCostMicros, currency } : {}),
+      pricingSupported: form.pricingSupported,
+    };
+  }
+
   return {
     objective: form.objective.trim(),
     description: form.description,
@@ -99,8 +270,11 @@ function parseSnapshotForm(form: SnapshotFormState): WorkOrderSnapshot {
     requiredCapabilities: [],
     requiredArtifactRoles,
     requiresHumanReview: form.requiresHumanReview,
+    requiresIndependentReview: form.requiresIndependentReview,
     maxAttempts: 3,
     initialBaseCommits: [],
+    ...(modelPolicy !== undefined ? { modelPolicy } : {}),
+    ...(cycleLimits !== undefined ? { cycleLimits } : {}),
   };
 }
 
@@ -124,6 +298,8 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [repositories, setRepositories] = useState<RepositoryResponse[]>([]);
+  // Registered exact profiles (7A), shown as the choices approval can name.
+  const [agents, setAgents] = useState<WorkAgentResponse[]>([]);
 
   const [approveForm, setApproveForm] = useState<SnapshotFormState | null>(null);
   const [reviseOpen, setReviseOpen] = useState(false);
@@ -144,6 +320,9 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
     api<RepositoryResponse[]>('/api/v1/repositories')
       .then(setRepositories)
       .catch(() => setRepositories([]));
+    api<WorkAgentResponse[]>('/api/v1/work/agents')
+      .then(setAgents)
+      .catch(() => setAgents([]));
   }, [load]);
 
   useEffect(() => {
@@ -162,7 +341,9 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
       rolesText: 'report: report',
       repositoryIds: [],
       requiresHumanReview: true,
+      requiresIndependentReview: false,
       kind: 'research',
+      ...emptyPolicyForm(),
     });
   }, [view, approveForm]);
 
@@ -269,6 +450,40 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
     );
   }
 
+  function requestIndependentReview() {
+    if (view === null || view.delivery === null) return;
+    if (
+      !window.confirm(
+        `Request an independent review of delivery #${String(view.delivery.id)} for ${view.issue.key}? This creates a distinct review issue for a different agent; the verdict never accepts the delivery by itself.`,
+      )
+    ) {
+      return;
+    }
+    const deliveryId = view.delivery.id;
+    void act(() =>
+      api(`/api/v1/work/deliveries/${String(deliveryId)}/review-requests`, jsonInit('POST', {
+        requestId: newRequestId(),
+      })),
+    );
+  }
+
+  function cancelIndependentReview() {
+    if (view === null || view.independentReview === null) return;
+    if (
+      !window.confirm(
+        `Cancel the independent review request for ${view.issue.key} (${view.independentReview.reviewKey})? A snapshotted independent-review requirement remains gated until a passing verdict.`,
+      )
+    ) {
+      return;
+    }
+    const reviewId = view.independentReview.id;
+    void act(() =>
+      api(`/api/v1/work/review-requests/${String(reviewId)}/cancel`, jsonInit('POST', {
+        requestId: newRequestId(),
+      })),
+    );
+  }
+
   function acknowledgeChildren() {
     if (view === null) return;
     const childIds = view.children.map((c) => c.id);
@@ -302,7 +517,10 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
       rolesText: rolesToText(snapshot),
       repositoryIds: [...snapshot.allowedRepositoryIds],
       requiresHumanReview: snapshot.requiresHumanReview,
+      requiresIndependentReview: snapshot.requiresIndependentReview ?? false,
       kind: view.currentOrder.kind,
+      ...emptyPolicyForm(),
+      ...policyToForm(snapshot),
     });
     setReviseOpen(true);
   }
@@ -395,10 +613,21 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
             <select
               id={`${idPrefix}-kind`}
               value={form.kind}
-              onChange={(e) => setForm({ ...form, kind: e.target.value as WorkOrderKind })}
+              onChange={(e) => {
+                const kind = e.target.value as WorkOrderKind;
+                // Refine orders (7B) require exactly the proposal
+                // report role; preselect it so approval cannot
+                // accidentally snapshot a different evidence shape.
+                setForm(
+                  kind === 'refine'
+                    ? { ...form, kind, rolesText: 'proposal: report' }
+                    : { ...form, kind },
+                );
+              }}
             >
               <option value="implement">implement</option>
               <option value="research">research</option>
+              <option value="refine">refine (read-only proposal)</option>
             </select>
           </div>
           <label className="repo-check work-review-check" htmlFor={`${idPrefix}-review`}>
@@ -409,6 +638,178 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
               onChange={(e) => setForm({ ...form, requiresHumanReview: e.target.checked })}
             />
             <span>Requires human review</span>
+          </label>
+          <label className="repo-check work-review-check" htmlFor={`${idPrefix}-indep-review`}>
+            <input
+              id={`${idPrefix}-indep-review`}
+              type="checkbox"
+              checked={form.requiresIndependentReview}
+              onChange={(e) =>
+                setForm({ ...form, requiresIndependentReview: e.target.checked })
+              }
+            />
+            <span>Requires independent review before acceptance</span>
+          </label>
+        </div>
+        <div className="field-row">
+          <div className="field">
+            <label htmlFor={`${idPrefix}-model-policy`}>Model policy (strict profile)</label>
+            <select
+              id={`${idPrefix}-model-policy`}
+              value={form.modelPolicyMode}
+              onChange={(e) =>
+                setForm({ ...form, modelPolicyMode: e.target.value as ModelPolicyMode })
+              }
+            >
+              <option value="none">none — any eligible agent</option>
+              <option value="inherit">inherit — controller's own profile</option>
+              <option value="exact">exact — one required profile</option>
+              <option value="allowed">allowed — owner-selected list</option>
+            </select>
+            <span className="field-hint">
+              A named profile is never substituted when unavailable. Registered:{' '}
+              {agents.some((a) => a.modelProfile !== null)
+                ? agents
+                    .filter((a) => a.modelProfile !== null)
+                    .map((a) => a.modelProfile!.profileId)
+                    .join(', ')
+                : 'none yet'}
+              . Child/review work must inherit or name an exact profile (any priority).
+            </span>
+          </div>
+          {form.modelPolicyMode === 'inherit' && (
+            <div className="field">
+              <label htmlFor={`${idPrefix}-model-parent`}>Parent (controller) profile id</label>
+              <input
+                id={`${idPrefix}-model-parent`}
+                type="text"
+                className="mono-input"
+                value={form.modelPolicyParent}
+                onChange={(e) => setForm({ ...form, modelPolicyParent: e.target.value })}
+                required
+              />
+            </div>
+          )}
+          {form.modelPolicyMode === 'exact' && (
+            <div className="field">
+              <label htmlFor={`${idPrefix}-model-profile`}>Required profile id</label>
+              <input
+                id={`${idPrefix}-model-profile`}
+                type="text"
+                className="mono-input"
+                value={form.modelPolicyProfile}
+                onChange={(e) => setForm({ ...form, modelPolicyProfile: e.target.value })}
+                required
+              />
+            </div>
+          )}
+          {form.modelPolicyMode === 'allowed' && (
+            <div className="field">
+              <label htmlFor={`${idPrefix}-model-allowed`}>Allowed profile ids (comma-separated)</label>
+              <input
+                id={`${idPrefix}-model-allowed`}
+                type="text"
+                className="mono-input"
+                value={form.modelPolicyAllowedText}
+                onChange={(e) => setForm({ ...form, modelPolicyAllowedText: e.target.value })}
+                required
+              />
+            </div>
+          )}
+        </div>
+        {(form.modelPolicyMode === 'inherit' || form.modelPolicyMode === 'exact') && (
+          <div className="field-row">
+            <div className="field">
+              <label htmlFor={`${idPrefix}-model-provider`}>Tuple provider (with exact model, or blank)</label>
+              <input
+                id={`${idPrefix}-model-provider`}
+                type="text"
+                className="mono-input"
+                value={form.modelPolicyProvider}
+                onChange={(e) => setForm({ ...form, modelPolicyProvider: e.target.value })}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor={`${idPrefix}-model-version`}>Tuple exact model / version</label>
+              <input
+                id={`${idPrefix}-model-version`}
+                type="text"
+                className="mono-input"
+                value={form.modelPolicyModel}
+                onChange={(e) => setForm({ ...form, modelPolicyModel: e.target.value })}
+              />
+              <span className="field-hint">
+                Supplied together, or both blank to resolve from the registered profile at
+                approval. The resolved tuple is stored in the snapshot.
+              </span>
+            </div>
+            <div className="field">
+              <label htmlFor={`${idPrefix}-model-reasoning`}>Tuple reasoning (optional)</label>
+              <input
+                id={`${idPrefix}-model-reasoning`}
+                type="text"
+                className="mono-input"
+                value={form.modelPolicyReasoning}
+                onChange={(e) => setForm({ ...form, modelPolicyReasoning: e.target.value })}
+              />
+            </div>
+            <label className="repo-check work-review-check" htmlFor={`${idPrefix}-model-pricing`}>
+              <input
+                id={`${idPrefix}-model-pricing`}
+                type="checkbox"
+                checked={form.modelPolicyPricing}
+                onChange={(e) => setForm({ ...form, modelPolicyPricing: e.target.checked })}
+              />
+              <span>Operator assertion: this profile can estimate cost preflight (recorded, not enforced)</span>
+            </label>
+          </div>
+        )}
+        <div className="field-row">
+          <div className="field">
+            <label htmlFor={`${idPrefix}-wall-ms`}>
+              Wall-time limit ms (optional cycle limit)
+            </label>
+            <input
+              id={`${idPrefix}-wall-ms`}
+              type="number"
+              min={1}
+              value={form.maxWallTimeMsText}
+              onChange={(e) => setForm({ ...form, maxWallTimeMsText: e.target.value })}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-cost-micros`}>
+              Cost ceiling (micros, optional)
+            </label>
+            <input
+              id={`${idPrefix}-cost-micros`}
+              type="number"
+              min={0}
+              value={form.maxCostMicrosText}
+              onChange={(e) => setForm({ ...form, maxCostMicrosText: e.target.value })}
+            />
+            <span className="field-hint">
+              Recorded only — the server does not estimate costs or enforce this ceiling.
+            </span>
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-currency`}>Ceiling currency (e.g. USD)</label>
+            <input
+              id={`${idPrefix}-currency`}
+              type="text"
+              className="mono-input"
+              value={form.currencyText}
+              onChange={(e) => setForm({ ...form, currencyText: e.target.value })}
+            />
+          </div>
+          <label className="repo-check work-review-check" htmlFor={`${idPrefix}-pricing`}>
+            <input
+              id={`${idPrefix}-pricing`}
+              type="checkbox"
+              checked={form.pricingSupported}
+              onChange={(e) => setForm({ ...form, pricingSupported: e.target.checked })}
+            />
+            <span>Operator assertion: this profile definition can estimate cost preflight (ceiling recorded, not enforced)</span>
           </label>
         </div>
       </>
@@ -462,6 +863,16 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
         <span className="chip">Scope v{String(view.issue.scopeVersion)}</span>
         {view.openQuestion !== null && <span className="chip">Waiting on an answer</span>}
         {order?.state === 'submitted' && <span className="chip">Delivery awaiting review</span>}
+        {view.independentReview !== null && (
+          <span className="chip">
+            Independent review: {view.independentReview.state}
+            {view.independentReview.verdict !== null
+              ? ` (${view.independentReview.verdict})`
+              : ''}
+            {' '}
+            ({view.independentReview.reviewKey})
+          </span>
+        )}
       </div>
 
       {actionError !== null && (
@@ -510,7 +921,32 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
             {' · '}
             {order.snapshot.requiresHumanReview ? 'human review required' : 'no human review required'}
             {' · '}
+            {order.snapshot.requiresIndependentReview
+              ? 'independent review required before acceptance'
+              : 'no independent review required'}
+            {' · '}
             merge policy at approval: {order.snapshot.onPrMerged ?? view.project.onPrMerged}
+            {' · '}
+            model policy: {modelPolicyLabel(order.snapshot.modelPolicy)}
+            {order.snapshot.cycleLimits !== undefined && (
+              <>
+                {' · '}
+                cycle limits: maxAttempts {String(order.snapshot.maxAttempts)}
+                {order.snapshot.cycleLimits.maxWallTimeMs !== undefined && (
+                  <>
+                    {' · '}
+                    wall {String(order.snapshot.cycleLimits.maxWallTimeMs)} ms
+                  </>
+                )}
+                {order.snapshot.cycleLimits.maxCostMicros !== undefined && (
+                  <>
+                    {' · '}
+                    cost ceiling {String(order.snapshot.cycleLimits.maxCostMicros)} micros (
+                    {order.snapshot.cycleLimits.currency ?? '—'}, recorded only)
+                  </>
+                )}
+              </>
+            )}
           </p>
         </div>
       )}
@@ -520,6 +956,10 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
           Last run: attempt {String(view.lastRun.attempt)} by {view.lastRun.agentDisplayName} —{' '}
           {view.lastRun.state}
           {view.lastRun.expiresAt !== null ? `, lease until ${view.lastRun.expiresAt}` : ''}
+          {view.lastRun.requestedModelProfileId !== null &&
+            `, requested profile ${view.lastRun.requestedModelProfileId}`}
+          {view.lastRun.observedModelProfileId !== null &&
+            `, observed profile ${view.lastRun.observedModelProfileId}`}
         </p>
       )}
 
@@ -561,6 +1001,84 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
               verified merge facts).
             </p>
           )}
+        </div>
+      )}
+
+      {(view.independentReview !== null ||
+        actions.has('request_review') ||
+        view.independentReviewManualRequired) && (
+        <div className="work-subsection">
+          <h3>Independent review</h3>
+          {view.independentReview !== null ? (
+            <>
+              <p className="state-message">
+                Review issue {view.independentReview.reviewKey} · state{' '}
+                {view.independentReview.state}
+                {view.independentReview.verdict !== null &&
+                  ` · verdict ${view.independentReview.verdict}`}
+                {' · '}
+                authorized:{' '}
+                {view.independentReview.authorization === 'preapproved'
+                  ? 'preapproved in the approved scope'
+                  : 'owner requested at submission review'}{' '}
+                · revision <code className="mono-input">{view.independentReview.revisionDigest.slice(0, 12)}…</code>
+              </p>
+              {view.independentReview.summary !== null && (
+                <Markdown>{view.independentReview.summary}</Markdown>
+              )}
+              {view.independentReview.findings.length > 0 && (
+                <ul className="work-scope-list">
+                  {view.independentReview.findings.map((finding, index) => (
+                    <li key={index}>
+                      {finding.criterionId !== undefined && (
+                        <strong>{finding.criterionId}</strong>
+                      )}{' '}
+                      {finding.path !== undefined && <code className="mono-input">{finding.path}</code>}{' '}
+                      {finding.message}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <p className="state-message">
+                A verdict is a recorded fact about this exact revision — it never accepts the
+                delivery by itself, and acceptance still needs every other gate.
+              </p>
+            </>
+          ) : (
+            <p className="state-message">
+              No independent review has been requested for this delivery yet.
+            </p>
+          )}
+          {view.independentReviewManualRequired && (
+            <p className="inline-error" role="alert">
+              Manual review required: the independent-review gate is unmet and no eligible
+              independent reviewer (different agent, matching exact profile with the review
+              kind) is currently registered. The requirement is never lowered — register a
+              matching reviewer or review manually outside the automated path.
+            </p>
+          )}
+          <div className="work-actions">
+            {actions.has('request_review') && view.delivery !== null && (
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={busy}
+                onClick={requestIndependentReview}
+              >
+                Request independent review
+              </button>
+            )}
+            {actions.has('cancel_review') && (
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={busy}
+                onClick={cancelIndependentReview}
+              >
+                Cancel review request
+              </button>
+            )}
+          </div>
         </div>
       )}
 

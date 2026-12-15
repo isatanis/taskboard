@@ -26,7 +26,7 @@ import { createWorkContextService } from '../../src/server/services/workContext.
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
 import { createWorkQueueService } from '../../src/server/services/workQueue.js';
 import { ApiError } from '../../src/server/lib/errors.js';
-import type { WorkOrderSnapshot } from '../../src/shared/contracts.js';
+import type { AgentModelProfile, WorkOrderSnapshot } from '../../src/shared/contracts.js';
 
 const url = process.env.TEST_DATABASE_URL;
 const BASE_MS = Date.parse('2026-01-01T00:00:00.000Z');
@@ -116,7 +116,29 @@ async function orderRow(orderId: number) {
   return row;
 }
 
-async function seedAgent(projectIds: number[], repoIds: number[] = []) {
+// Child issues now require an explicit strict model policy at approval
+// (7A review I3, priority-independent): fixtures approving a child seed
+// the matching registered profile and snapshot its tuple.
+const CHILD_PROFILE: AgentModelProfile = {
+  profileId: 'profile-A',
+  provider: 'openai',
+  model: 'gpt-5.2-2026-01-01',
+  reasoningEffort: 'high',
+  allowedKinds: ['implement', 'research'],
+};
+const CHILD_EXACT_POLICY: WorkOrderSnapshot['modelPolicy'] = {
+  mode: 'exact',
+  profileId: 'profile-A',
+  provider: 'openai',
+  model: 'gpt-5.2-2026-01-01',
+  reasoningEffort: 'high',
+};
+
+async function seedAgent(
+  projectIds: number[],
+  repoIds: number[] = [],
+  modelProfile?: AgentModelProfile,
+) {
   const token = await seedToken(`runner-${randomUUID()}`);
   const agent = await createAgentsService(testDb).registerAgent({
     tokenId: token.id,
@@ -125,6 +147,7 @@ async function seedAgent(projectIds: number[], repoIds: number[] = []) {
     capacity: 1,
     allowedProjectIds: projectIds,
     allowedRepositoryIds: repoIds,
+    ...(modelProfile !== undefined ? { modelProfile } : {}),
   });
   return { token, agent, owner: { tokenId: token.id, tokenName: token.name } };
 }
@@ -235,11 +258,11 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
     const order1 = await ordersSvc.approve(
       target.id,
       (await issueRow(target.id)).scopeVersion,
-      implementSnapshot(repo.id),
+      implementSnapshot(repo.id, { modelPolicy: CHILD_EXACT_POLICY }),
       userKey,
       randomUUID(),
     );
-    const { agent, owner } = await seedAgent([project.id], [repo.id]);
+    const { agent, owner } = await seedAgent([project.id], [repo.id], CHILD_PROFILE);
 
     // Two answered questions across attempts on the same order.
     const work1 = await acquireNext(owner, agent.id, target.key);
@@ -314,7 +337,7 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
     const order2 = await ordersSvc.revise(order1.id, userKey, randomUUID(), {
       feedbackMd: 'One more pass',
       expectedScopeVersion: (await issueRow(target.id)).scopeVersion,
-      snapshot: implementSnapshot(repo.id),
+      snapshot: implementSnapshot(repo.id, { modelPolicy: CHILD_EXACT_POLICY }),
     });
     const work4 = await acquireNext(owner, agent.id, target.key);
     expect(work4.orderId).toBe(order2.id);
@@ -874,11 +897,11 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
     await createWorkOrdersService(testDb, { now }).approve(
       a.id,
       (await issueRow(a.id)).scopeVersion,
-      researchSnapshot(),
+      researchSnapshot({ modelPolicy: CHILD_EXACT_POLICY }),
       `user:${user.id}`,
       randomUUID(),
     );
-    const { agent, owner } = await seedAgent([project.id]);
+    const { agent, owner } = await seedAgent([project.id], [], CHILD_PROFILE);
     const workA = await acquireNext(owner, agent.id, a.key);
     const queue = createWorkQueueService(testDb, { now });
     const versionOf = async (id: number) => (await issueRow(id)).contextVersion;
@@ -1057,11 +1080,11 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
     await createWorkOrdersService(testDb, { now }).approve(
       a.id,
       (await issueRow(a.id)).scopeVersion,
-      researchSnapshot(),
+      researchSnapshot({ modelPolicy: CHILD_EXACT_POLICY }),
       `user:${user.id}`,
       randomUUID(),
     );
-    const { agent, owner } = await seedAgent([project.id]);
+    const { agent, owner } = await seedAgent([project.id], [], CHILD_PROFILE);
     const workA = await acquireNext(owner, agent.id, a.key);
     const queue = createWorkQueueService(testDb, { now });
     const versionOf = async (id: number) => (await issueRow(id)).contextVersion;

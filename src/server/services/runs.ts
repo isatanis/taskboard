@@ -823,6 +823,20 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
         'STALE_RUN',
       );
     }
+    // Post-commit `question_opened` hook (7D): best effort, exactly
+    // once per recorded question — a replay returns above without
+    // refiring, and a rule failure never fails the recorded ask.
+    if (!outcome.replayed) {
+      const question = outcome.value;
+      try {
+        await automations.runForEvent(
+          { type: 'question_opened', issueId: question.issueId, questionId: question.id },
+          createAutomationRunContext(),
+        );
+      } catch (err) {
+        console.error('Automation evaluation failed', err);
+      }
+    }
     return outcome.value;
   }
 

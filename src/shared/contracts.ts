@@ -319,8 +319,14 @@ export const workOrderStateSchema = z.enum([
   'cancelled',
 ]);
 
-// 2A persists only the kinds that exist now; later phases add kinds.
-export const workOrderKindSchema = z.enum(['implement', 'research']);
+// 2A persisted implement/research; 7B adds `refine` (a read-only
+// proposal-producing order — its delivery carries a proposal, never
+// implementation evidence, and applying that proposal is an owner act,
+// not acceptance). 7C adds `review` (an independent read-only verdict
+// order on a distinctive review issue — its delivery records a verdict,
+// never source acceptance; review orders are created only by the
+// reviews service, never by generic approval).
+export const workOrderKindSchema = z.enum(['implement', 'research', 'refine', 'review']);
 
 export const agentKindSchema = z.enum(['runner', 'interactive']);
 
@@ -352,6 +358,177 @@ export const workBaseCommitSchema = z.object({
   commitSha: z.string().trim().min(1, 'Commit SHA is required'),
 });
 
+// Strict model profiles (Phase 7, 7A). A registered profile names one
+// exact local command mapping: immutable profile id, provider, exact
+// model/version string, and the reasoning setting where the provider
+// supports one. Matching is exact identity only — a provider alias,
+// a differently-cased id, or an unknown model is never evidence of
+// equivalence, and a requested profile is never silently downgraded
+// or substituted. The order snapshot carries the approved policy;
+// acquisition refuses any agent whose registered profile does not
+// match it exactly.
+export const modelProfileIdSchema = z
+  .string()
+  .trim()
+  .min(1, 'Model profile id is required')
+  .max(64, 'Model profile id is too long')
+  .regex(
+    /^[A-Za-z0-9][A-Za-z0-9._:-]*$/,
+    'Model profile id may contain only letters, digits, and . _ : -',
+  );
+
+export const agentModelProfileSchema = z.object({
+  profileId: modelProfileIdSchema,
+  provider: z.string().trim().min(1, 'Model provider is required').max(64),
+  // The exact model/version string the local command runs (for example
+  // a dated snapshot id). An empty or alias value cannot register.
+  model: z.string().trim().min(1, 'Exact model/version is required').max(128),
+  reasoningEffort: z.string().trim().min(1).max(32).optional(),
+  allowedKinds: z
+    .array(workOrderKindSchema)
+    .min(1, 'At least one allowed task kind is required'),
+  // Operator assertion only: the operator states this local mapping
+  // can produce a preflight cost estimate. The server runs no pricing
+  // engine and never enforces a ceiling by estimation (7A review).
+  pricingSupported: z.boolean().optional(),
+});
+
+// The full identity tuple of one profile (7A review C1): profile id,
+// provider, exact model/version and reasoning setting. Stored in the
+// approved snapshot at approval (approver-supplied, or resolved from
+// the registered profile definition) and carried in work payloads so
+// the runner can verify its local configured tuple field-by-field
+// before spawn. `pricingSupported` rides along as the recorded
+// operator assertion; it is not part of spawn-time identity equality.
+export const modelProfileTupleSchema = z.object({
+  profileId: modelProfileIdSchema,
+  provider: z.string().trim().min(1, 'Model provider is required').max(64),
+  model: z.string().trim().min(1, 'Exact model/version is required').max(128),
+  reasoningEffort: z.string().trim().min(1).max(32).optional(),
+  pricingSupported: z.boolean().optional(),
+});
+
+const modelTupleFields = {
+  provider: z.string().trim().min(1, 'Model provider is required').max(64).optional(),
+  model: z.string().trim().min(1, 'Exact model/version is required').max(128).optional(),
+  reasoningEffort: z.string().trim().min(1).max(32).optional(),
+  pricingSupported: z.boolean().optional(),
+};
+
+// The approved execution-profile policy snapshotted at approval:
+// `inherit` names the controller (parent) profile explicitly, `exact`
+// names the single required profile, and `allowed` is the
+// owner-selected list any one of which may run the work. Tuple fields
+// (provider/model/…) may be supplied by the approver; approval fills
+// any missing tuple from the registered profile definition and stores
+// the resolved tuple in the snapshot. Provider and model are supplied
+// together or not at all — a partial tuple is never guessed.
+export const modelPolicySchema = z
+  .discriminatedUnion('mode', [
+    z.object({
+      mode: z.literal('inherit'),
+      parent: modelProfileIdSchema,
+      ...modelTupleFields,
+    }),
+    z.object({
+      mode: z.literal('exact'),
+      profileId: modelProfileIdSchema,
+      ...modelTupleFields,
+    }),
+    z.object({
+      mode: z.literal('allowed'),
+      profileIds: z
+        .array(modelProfileIdSchema)
+        .min(1, 'At least one allowed profile is required'),
+      profiles: z.array(modelProfileTupleSchema).optional(),
+    }),
+  ])
+  .superRefine((policy, ctx) => {
+    const partialTuple = (
+      fields: { provider?: string; model?: string },
+      path: string[],
+    ) => {
+      if ((fields.provider === undefined) !== (fields.model === undefined)) {
+        ctx.addIssue({
+          code: 'custom',
+          path,
+          message: 'Provider and model must be supplied together (a partial model tuple is never guessed)',
+        });
+      }
+    };
+    if (policy.mode === 'inherit' || policy.mode === 'exact') {
+      partialTuple(policy, ['provider']);
+    }
+    if (policy.mode === 'allowed') {
+      if (new Set(policy.profileIds).size !== policy.profileIds.length) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['profileIds'],
+          message: 'Allowed profile ids must not contain duplicates',
+        });
+      }
+      const seen = new Set<string>();
+      (policy.profiles ?? []).forEach((entry, index) => {
+        if (seen.has(entry.profileId)) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['profiles', index, 'profileId'],
+            message: `Duplicate profile tuple for "${entry.profileId}"`,
+          });
+        }
+        seen.add(entry.profileId);
+        if (!policy.profileIds.includes(entry.profileId)) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['profiles', index, 'profileId'],
+            message: `Profile tuple "${entry.profileId}" is not in the allowed profile list`,
+          });
+        }
+      });
+    }
+  });
+
+// Optional operator-approved cycle limits (7A). Attempts remain the
+// snapshot's `maxAttempts`; this records the wall-time bound carried
+// to the runner and a monetary ceiling. The ceiling is RECORDED ONLY:
+// the server runs no pricing engine, performs no preflight estimate,
+// and does not enforce the ceiling by estimation. Approval requires
+// BOTH operator assertions (`pricingSupported` here and on the
+// required profile definition); neither assertion is verified
+// server-side, and no charge is ever assumed to be zero.
+export const cycleLimitsSchema = z
+  .object({
+    maxWallTimeMs: z
+      .number()
+      .int('Wall-time limit must be an integer')
+      .positive('Wall-time limit must be positive')
+      .optional(),
+    maxCostMicros: z
+      .number()
+      .int('Cost ceiling must be an integer')
+      .nonnegative('Cost ceiling must not be negative')
+      .optional(),
+    currency: z
+      .string()
+      .regex(/^[A-Z]{3}$/, 'Currency must be a three-letter uppercase code')
+      .optional(),
+    pricingSupported: z.boolean().optional(),
+  })
+  .superRefine((limits, ctx) => {
+    if (limits.maxCostMicros !== undefined && limits.currency === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['currency'],
+        message: 'A monetary ceiling requires a currency',
+      });
+    }
+  });
+
+export type AgentModelProfile = z.infer<typeof agentModelProfileSchema>;
+export type ModelProfileTuple = z.infer<typeof modelProfileTupleSchema>;
+export type ModelPolicy = z.infer<typeof modelPolicySchema>;
+export type CycleLimits = z.infer<typeof cycleLimitsSchema>;
+
 // The immutable snapshot captured at approval. Duplicate criterion ids,
 // duplicate artifact roles, and repository references outside
 // `allowedRepositoryIds` are rejected here so no stored snapshot can be
@@ -367,6 +544,16 @@ export const workOrderSnapshotSchema = z
       .array(workArtifactRoleSchema)
       .min(1, 'At least one required artifact role is required'),
     requiresHumanReview: z.boolean().default(true),
+    // Independent-review gate (7C), preapproved at approval: when true,
+    // neither auto-acceptance nor manual owner acceptance may complete
+    // this order until an independent reviewer records a passing
+    // verdict bound to the exact delivered revision digest. A pass
+    // meets only this gate — it never bypasses `requiresHumanReview`,
+    // the snapshotted merge policy, or verified-PR evidence. Default
+    // (absent/false) is manual: an owner may still request a review at
+    // submission review, which then gates that delivery until a pass
+    // or an owner cancellation. Optional so pre-7C snapshots parse.
+    requiresIndependentReview: z.boolean().optional(),
     // The `onPrMerged` policy in force at approval (4B). Optional on
     // input for pre-existing snapshots; the work-orders service fills
     // it from the project at approval time and never updates it after.
@@ -378,6 +565,11 @@ export const workOrderSnapshotSchema = z
       .int('Max attempts must be an integer')
       .min(1, 'Max attempts must be at least 1')
       .default(3),
+    // Strict model policy and cycle limits captured at approval (7A).
+    // Optional so pre-7A snapshots parse; when present, acquisition
+    // honors the policy exactly and never substitutes another profile.
+    modelPolicy: modelPolicySchema.optional(),
+    cycleLimits: cycleLimitsSchema.optional(),
     initialBaseCommits: z.array(workBaseCommitSchema).default([]),
     // Explicit out-of-scope lines captured at approval (5B); rendered
     // directly after the objective. Optional so pre-5B snapshots parse.
@@ -461,6 +653,9 @@ export const agentResponseSchema = z.object({
   allowedProjectIds: z.array(z.number()),
   allowedRepositoryIds: z.array(z.number()),
   capabilityLabels: z.array(z.string()),
+  // Registered exact model profile (7A); null for pre-7A registrations
+  // and agents that declared no local profile mapping.
+  modelProfile: agentModelProfileSchema.nullable(),
   runnerLabel: z.string().nullable(),
   lastSeenAt: z.string().nullable(),
   createdAt: z.string(),
@@ -480,6 +675,10 @@ export const registerAgentRequestSchema = z.object({
   allowedProjectIds: z.array(positiveIntSchema('Project id')).optional(),
   allowedRepositoryIds: z.array(positiveIntSchema('Repository id')).optional(),
   capabilityLabels: z.array(z.string().trim().min(1)).optional(),
+  // Immutable at registration: there is no agent-profile update path,
+  // so a changed local mapping is a new registration, and a live run
+  // whose registered profile drifts is refused stale on replay (7A).
+  modelProfile: agentModelProfileSchema.nullable().optional(),
   runnerLabel: z.string().trim().min(1).nullable().optional(),
 });
 
@@ -520,6 +719,12 @@ export const agentRunResponseSchema = z.object({
   progressMd: z.string().nullable(),
   agentDisplayName: z.string(),
   runnerLabel: z.string().nullable(),
+  // Requested vs observed model-profile identities (7A), recorded
+  // separately at acquisition: requested is the snapshot policy's
+  // resolved profile, observed is the acquiring agent's registered
+  // profile. Both null when the order carries no model policy.
+  requestedModelProfileId: z.string().nullable(),
+  observedModelProfileId: z.string().nullable(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -583,8 +788,21 @@ export const workSchema = z.object({
   expiresAt: z.string(),
   scopeVersion: z.number().int().min(1),
   contextVersion: z.number().int().min(1),
+  // Order kind (7C): additive so runner provisioning can treat review
+  // runs as read-only detached checkouts. Absent on pre-7C payloads.
+  kind: workOrderKindSchema.optional(),
   prompt: z.string(),
   repositories: z.array(workRepositorySchema),
+  // Strict model policy carried to the runner (7A). Optional for
+  // pre-7A payloads; when the snapshot carries a policy the work
+  // names the single resolved profile this run must use.
+  modelPolicy: modelPolicySchema.nullable().optional(),
+  requiredModelProfileId: z.string().nullable().optional(),
+  // Full required identity tuple (7A review C1): snapshot-sourced at
+  // approval (for `allowed`, the matched entry's tuple). The runner
+  // verifies its local configured tuple equals this before spawn.
+  requiredModelProfile: modelProfileTupleSchema.nullable().optional(),
+  cycleLimits: cycleLimitsSchema.nullable().optional(),
 });
 
 export const acquisitionResponseSchema = z.object({
@@ -1178,6 +1396,40 @@ export const mcpClaimNextIssueInputSchema = z.object({
   request_id: z.uuid(),
 });
 
+// Wake hints (Phase 7, 7D): `wait_for_work` is a bounded long-poll hint,
+// never work itself. It returns only the per-project queue-revision map
+// plus `changed`; a changed hint merely tells an idle consumer to
+// re-enter the authoritative acquisition path, which still decides
+// eligibility under locks. `after_revision` is the map the caller last
+// saw, keyed by project id (string keys on the wire) — a per-project
+// map, never a cross-project maximum that would hide a bump in a
+// quieter project. `timeout_ms` is clamped server-side to 15 seconds.
+export const WAIT_FOR_WORK_MAX_TIMEOUT_MS = 15_000;
+
+export const waitQueueRevisionSchema = z.record(
+  z.string(),
+  z.number().int().nonnegative(),
+);
+
+export const mcpWaitForWorkInputSchema = z.object({
+  agent_id: positiveIntSchema('Agent id'),
+  project_key: z.string().trim().min(1, 'Project key is required').optional(),
+  after_revision: waitQueueRevisionSchema.optional(),
+  timeout_ms: z.number().int().nonnegative().optional(),
+});
+
+export const waitForWorkResponseSchema = z.object({
+  revision: waitQueueRevisionSchema,
+  changed: z.boolean(),
+});
+
+export const waitForWorkRequestSchema = z.object({
+  agentId: positiveIntSchema('Agent id'),
+  projectKey: z.string().trim().min(1, 'Project key is required').optional(),
+  afterRevision: waitQueueRevisionSchema.optional(),
+  timeoutMs: z.number().int().nonnegative().optional(),
+});
+
 export const mcpGetWorkContextInputSchema = z.object({
   run_id: positiveIntSchema('Run id'),
   since_version: positiveIntSchema('Since version').optional(),
@@ -1279,6 +1531,9 @@ export type FollowupResponse = z.infer<typeof followupResponseSchema>;
 export type McpSubmitWorkInput = z.infer<typeof mcpSubmitWorkInputSchema>;
 export type McpStartWorkInput = z.infer<typeof mcpStartWorkInputSchema>;
 export type McpClaimNextIssueInput = z.infer<typeof mcpClaimNextIssueInputSchema>;
+export type McpWaitForWorkInput = z.infer<typeof mcpWaitForWorkInputSchema>;
+export type WaitForWorkRequest = z.infer<typeof waitForWorkRequestSchema>;
+export type WaitForWorkResponse = z.infer<typeof waitForWorkResponseSchema>;
 export type McpGetWorkContextInput = z.infer<typeof mcpGetWorkContextInputSchema>;
 export type McpHeartbeatRunInput = z.infer<typeof mcpHeartbeatRunInputSchema>;
 export type McpReportProgressInput = z.infer<typeof mcpReportProgressInputSchema>;
@@ -1402,6 +1657,11 @@ export const workContextOrderSchema = z.object({
   requiresHumanReview: z.boolean(),
   maxAttempts: z.number().int().min(1),
   allowedRepositoryIds: z.array(z.number()),
+  // Approved strict model policy and cycle limits (7A); null when the
+  // snapshot carries none.
+  modelPolicy: modelPolicySchema.nullable().optional(),
+  requiredModelProfile: modelProfileTupleSchema.nullable().optional(),
+  cycleLimits: cycleLimitsSchema.nullable().optional(),
 });
 
 export const workContextResponseSchema = workSchema.extend({
@@ -1478,6 +1738,15 @@ export const automationTriggerSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('pr_merged') }),
   z.object({ type: z.literal('agent_comment') }),
   z.object({ type: z.literal('agent_claimed') }),
+  // Typed managed-run facts (Phase 7, 7D). These are additive trigger
+  // names for real run lifecycle facts — they do not redefine the
+  // historic `agent_claimed`/`agent_comment` triggers, and the
+  // `work_submitted` automation trigger is not the inbox
+  // `agent_completed` notification. Rules keep the managed action
+  // restrictions (labels/priority/system notes only on managed work).
+  z.object({ type: z.literal('run_started') }),
+  z.object({ type: z.literal('work_submitted') }),
+  z.object({ type: z.literal('question_opened') }),
 ]);
 
 // Absent or null fields impose no condition; present fields must all match.
@@ -1887,6 +2156,9 @@ export const workActionSchema = z.enum([
   'accept',
   'revise',
   'acknowledge_children',
+  // Independent review (7C): owner actions on a submitted delivery.
+  'request_review',
+  'cancel_review',
 ]);
 
 export const setProjectExecutionModeRequestSchema = z.object({
@@ -2001,6 +2273,103 @@ export const workIssueChildViewSchema = z.object({
   status: issueStatusSchema,
 });
 
+// Independent review (Phase 7, 7C). A review request binds one
+// immutable delivered revision (delivery + revision digest: delivery
+// identity, scope version, implementer run/agent/token, checks and
+// artifacts including claimed head SHAs) to a distinct review issue
+// linked `related_to` the source — never a sub-issue, so the review
+// can never roll up into source completion. The reviewer must be a
+// different registered agent (and token) than the implementer, on a
+// fresh run, under the same exact profile for strict work; the
+// verdict is a recorded fact (`pass | changes_requested |
+// inconclusive`) carried by the review order's `verdict` report
+// artifact — it is explicitly not source acceptance.
+export const reviewVerdictSchema = z.enum(['pass', 'changes_requested', 'inconclusive']);
+
+export const reviewRequestStateSchema = z.enum([
+  'pending',
+  'decided',
+  'invalidated',
+  'cancelled',
+]);
+
+export const reviewAuthorizationSchema = z.enum(['preapproved', 'owner_at_review']);
+
+export const reviewFindingSchema = z
+  .object({
+    criterionId: z.string().trim().min(1, 'Finding criterion id is required').max(64).optional(),
+    path: z.string().trim().min(1, 'Finding path is required').max(500).optional(),
+    message: z.string().trim().min(1, 'Finding message is required').max(2000),
+  })
+  .superRefine((finding, ctx) => {
+    if (finding.criterionId === undefined && finding.path === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['criterionId'],
+        message: 'A finding must reference a criterion id and/or a path',
+      });
+    }
+  });
+
+export const reviewVerdictDocumentSchema = z
+  .object({
+    verdict: reviewVerdictSchema,
+    summary: z.string().trim().min(1, 'Verdict summary is required').max(4000),
+    findings: z.array(reviewFindingSchema).max(32).default([]),
+  })
+  .superRefine((doc, ctx) => {
+    if (doc.verdict === 'changes_requested' && doc.findings.length === 0) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['findings'],
+        message: 'A changes_requested verdict requires at least one finding',
+      });
+    }
+  });
+
+export const reviewRequestResponseSchema = z.object({
+  id: z.number(),
+  deliveryId: z.number(),
+  revisionDigest: z.string(),
+  sourceIssueId: z.number(),
+  sourceKey: z.string(),
+  sourceOrderId: z.number(),
+  reviewIssueId: z.number(),
+  reviewKey: z.string(),
+  reviewOrderId: z.number().nullable(),
+  implementerAgentId: z.number(),
+  reviewerAgentId: z.number().nullable(),
+  state: reviewRequestStateSchema,
+  verdict: reviewVerdictSchema.nullable(),
+  summary: z.string().nullable(),
+  findings: z.array(reviewFindingSchema),
+  authorization: reviewAuthorizationSchema,
+  decidedAt: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const requestReviewRequestSchema = z.object({
+  requestId: z.uuid(),
+  // Explicit exact/inherit policy for the review order when the source
+  // snapshot cannot supply one (allowed/none). Approval-time strict
+  // resolution still applies: a review order never snapshots `allowed`.
+  modelPolicy: modelPolicySchema.optional(),
+});
+
+export const cancelReviewRequestSchema = z.object({
+  requestId: z.uuid(),
+});
+
+export type ReviewVerdict = z.infer<typeof reviewVerdictSchema>;
+export type ReviewRequestState = z.infer<typeof reviewRequestStateSchema>;
+export type ReviewAuthorization = z.infer<typeof reviewAuthorizationSchema>;
+export type ReviewFinding = z.infer<typeof reviewFindingSchema>;
+export type ReviewVerdictDocument = z.infer<typeof reviewVerdictDocumentSchema>;
+export type ReviewRequestResponse = z.infer<typeof reviewRequestResponseSchema>;
+export type RequestReviewRequest = z.infer<typeof requestReviewRequestSchema>;
+export type CancelReviewRequest = z.infer<typeof cancelReviewRequestSchema>;
+
 // The owner issue view behind GET /work/issues/:id: current order and
 // its immutable scope, last run, the delivery under review, the gate
 // verdicts (automatic vs manual acceptance), and the actions the
@@ -2036,6 +2405,13 @@ export const workIssueViewResponseSchema = z.object({
   availableActions: z.array(workActionSchema),
   children: z.array(workIssueChildViewSchema),
   subIssueCounts: subIssueCountsSchema,
+  // Independent review of the delivery under review (7C): the request
+  // bound to the exact current revision digest, or null. The manual
+  // flag is true when the gate is unmet and no eligible independent
+  // reviewer is currently registered — the work waits for manual
+  // review, never a lowered policy.
+  independentReview: reviewRequestResponseSchema.nullable(),
+  independentReviewManualRequired: z.boolean(),
 });
 
 export type WorkAction = z.infer<typeof workActionSchema>;
@@ -2140,6 +2516,9 @@ export const workOverviewAttentionKindSchema = z.enum([
   'missing_repository',
   'retry_cooldown',
   'context_budget_hold',
+  // 7A: queued strict work whose required model profile no registered
+  // enabled agent carries — it waits, never substituted.
+  'model_profile_unavailable',
 ]);
 
 export const workOverviewRunSchema = z.object({
@@ -2232,3 +2611,181 @@ export type WorkOverviewCriterion = z.infer<typeof workOverviewCriterionSchema>;
 export type WorkOverviewDependency = z.infer<typeof workOverviewDependencySchema>;
 export type WorkOverviewItem = z.infer<typeof workOverviewItemSchema>;
 export type WorkOverviewResponse = z.infer<typeof workOverviewResponseSchema>;
+
+// Refinement proposals (Phase 7, 7B). A `refine` order's only output is
+// one bounded proposal, carried as the JSON value of its required
+// `proposal` report artifact and stored keyed by the delivery that
+// submitted it. The proposal suggests objective/criteria changes and up
+// to eight child drafts with local ids and dependency edges; it creates
+// nothing and approves nothing by itself. Applying is an explicit owner
+// act (preview → edit → apply/reject under /api/v1/work/proposals/:id)
+// that returns the source to backlog as an updated draft or planning
+// container — never acceptance of an implementation. Bounds are
+// structural here; referential checks (repositories inside the project,
+// candidate keys resolving in-project, graph soundness against current
+// state) are enforced by the proposals service at apply time.
+export const workProposalStateSchema = z.enum(['pending', 'applied', 'rejected']);
+
+export const workProposalLocalIdSchema = z
+  .string()
+  .trim()
+  .min(1, 'Local child id is required')
+  .max(64, 'Local child id is too long')
+  .regex(
+    /^[A-Za-z0-9][A-Za-z0-9_-]*$/,
+    'Local child id may contain only letters, digits, _ and -, starting with a letter or digit',
+  );
+
+const proposalLineSchema = z.string().trim().min(1).max(2000);
+
+export const workProposalChildSchema = z
+  .object({
+    localId: workProposalLocalIdSchema,
+    title: z.string().trim().min(1, 'Child title is required').max(200),
+    descriptionMd: z.string().max(4000).default(''),
+    acceptanceCriteriaMd: z.string().max(4000).nullable().optional(),
+    repositoryIds: z.array(positiveIntSchema('Repository id')).max(16).default([]),
+    criteria: z.array(proposalLineSchema).max(16).default([]),
+    dependsOnLocalIds: z.array(workProposalLocalIdSchema).max(8).default([]),
+  })
+  .superRefine((child, ctx) => {
+    if (new Set(child.repositoryIds).size !== child.repositoryIds.length) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['repositoryIds'],
+        message: `Child "${child.localId}" lists a repository more than once`,
+      });
+    }
+    if (new Set(child.dependsOnLocalIds).size !== child.dependsOnLocalIds.length) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['dependsOnLocalIds'],
+        message: `Child "${child.localId}" lists a dependency more than once`,
+      });
+    }
+    if (child.dependsOnLocalIds.includes(child.localId)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['dependsOnLocalIds'],
+        message: `Child "${child.localId}" cannot depend on itself`,
+      });
+    }
+  });
+
+export const workProposalContentSchema = z.object({
+  objective: z.string().trim().min(1, 'Proposal objective is required').max(2000),
+  nonGoals: z.array(proposalLineSchema).max(16).default([]),
+  repositorySuggestions: z.array(positiveIntSchema('Repository id')).max(16).default([]),
+  candidateDuplicateKeys: z
+    .array(z.string().trim().min(1).max(32))
+    .max(16)
+    .default([]),
+  criteria: z.array(proposalLineSchema).max(16).default([]),
+  unresolvedDecisions: z.array(proposalLineSchema).max(16).default([]),
+  testPlan: z.string().max(4000).default(''),
+  children: z.array(workProposalChildSchema).max(8).default([]),
+});
+
+export const workProposalResponseSchema = z.object({
+  id: z.number(),
+  deliveryId: z.number(),
+  orderId: z.number(),
+  issueId: z.number(),
+  sourceKey: z.string(),
+  state: workProposalStateSchema,
+  revision: z.number().int().min(1),
+  sourceScopeVersion: z.number().int().min(1),
+  content: workProposalContentSchema,
+  childIds: z.array(z.number()),
+  childKeys: z.array(z.string()),
+  appliedAt: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+const workProposalDiffFieldSchema = z.object({
+  from: z.string().nullable(),
+  to: z.string().nullable(),
+  changed: z.boolean(),
+});
+
+export const workProposalDiffChildSchema = z.object({
+  localId: workProposalLocalIdSchema,
+  title: z.string(),
+  descriptionMd: z.string(),
+  acceptanceCriteriaMd: z.string().nullable(),
+  repositoryIds: z.array(z.number()),
+  criteria: z.array(z.string()),
+  dependsOnLocalIds: z.array(workProposalLocalIdSchema),
+});
+
+export const workProposalDiffSchema = z.object({
+  descriptionMd: workProposalDiffFieldSchema,
+  acceptanceCriteriaMd: workProposalDiffFieldSchema,
+  children: z.array(workProposalDiffChildSchema),
+});
+
+export const workProposalPreviewResponseSchema = z.object({
+  proposal: workProposalResponseSchema,
+  sourceIssue: z.object({
+    id: z.number(),
+    key: z.string(),
+    title: z.string(),
+    descriptionMd: z.string(),
+    acceptanceCriteriaMd: z.string().nullable(),
+    status: issueStatusSchema,
+    scopeVersion: z.number().int().min(1),
+    contextVersion: z.number().int().min(1),
+    parentId: z.number().nullable(),
+  }),
+  diff: workProposalDiffSchema,
+  applyBlockers: z.array(z.string()),
+});
+
+export const editWorkProposalRequestSchema = z.object({
+  requestId: z.uuid(),
+  expectedRevision: positiveIntSchema('Expected proposal revision'),
+  content: workProposalContentSchema,
+});
+
+export const applyWorkProposalRequestSchema = z.object({
+  requestId: z.uuid(),
+  expectedScopeVersion: positiveIntSchema('Expected scope version'),
+  expectedRevision: positiveIntSchema('Expected proposal revision'),
+});
+
+export const rejectWorkProposalRequestSchema = z.object({
+  requestId: z.uuid(),
+  expectedRevision: positiveIntSchema('Expected proposal revision'),
+});
+
+export const applyWorkProposalResponseSchema = z.object({
+  proposalId: z.number().int().positive(),
+  state: z.literal('applied'),
+  sourceIssueId: z.number().int().positive(),
+  sourceKey: z.string(),
+  sourceScopeVersion: z.number().int().min(1),
+  childIds: z.array(z.number()),
+  childKeys: z.array(z.string()),
+});
+
+export const rejectWorkProposalResponseSchema = z.object({
+  proposalId: z.number().int().positive(),
+  state: z.literal('rejected'),
+  sourceIssueId: z.number().int().positive(),
+  sourceKey: z.string(),
+  sourceStatus: issueStatusSchema,
+  orderId: z.number().int().positive(),
+});
+
+export type WorkProposalState = z.infer<typeof workProposalStateSchema>;
+export type WorkProposalChild = z.infer<typeof workProposalChildSchema>;
+export type WorkProposalContent = z.infer<typeof workProposalContentSchema>;
+export type WorkProposalResponse = z.infer<typeof workProposalResponseSchema>;
+export type WorkProposalDiff = z.infer<typeof workProposalDiffSchema>;
+export type WorkProposalPreviewResponse = z.infer<typeof workProposalPreviewResponseSchema>;
+export type EditWorkProposalRequest = z.infer<typeof editWorkProposalRequestSchema>;
+export type ApplyWorkProposalRequest = z.infer<typeof applyWorkProposalRequestSchema>;
+export type RejectWorkProposalRequest = z.infer<typeof rejectWorkProposalRequestSchema>;
+export type ApplyWorkProposalResponse = z.infer<typeof applyWorkProposalResponseSchema>;
+export type RejectWorkProposalResponse = z.infer<typeof rejectWorkProposalResponseSchema>;

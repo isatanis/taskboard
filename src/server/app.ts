@@ -27,6 +27,10 @@ export interface AppDeps {
   db: Db;
   githubClient?: GitHubAppClient;
   githubWebhookSecret?: string;
+  // Opt-in wake hints (7D): enables the bounded `wait_for_work` long
+  // poll and its capability advertisement. Default off; index.ts maps
+  // TASKBOARD_WAIT_FOR_WORK_ENABLED=true onto it.
+  waitForWorkEnabled?: boolean;
   // Absolute path to the built SPA (`dist/web`). When set, the app serves
   // static assets plus an index.html fallback for page routes. `index.ts`
   // derives the default from `import.meta.url` (never `process.cwd()`), so

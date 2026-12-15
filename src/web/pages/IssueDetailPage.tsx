@@ -23,6 +23,7 @@ import PriorityPill, { PRIORITIES, priorityLabel } from '../components/PriorityP
 import StatusPill, { ISSUE_STATUSES, statusLabel } from '../components/StatusPill.js';
 import Timeline from '../components/Timeline.js';
 import WorkControls from '../components/WorkControls.js';
+import ProposalReview from '../components/ProposalReview.js';
 
 function errorMessage(err: unknown): string {
   return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
@@ -625,6 +626,13 @@ export default function IssueDetailPage() {
         issueId={issue.id}
         onChanged={() => void refetch().catch(() => undefined)}
       />
+
+      {issue.executionMode !== 'legacy' && (
+        <ProposalReview
+          issueId={issue.id}
+          onChanged={() => void refetch().catch(() => undefined)}
+        />
+      )}
 
       <section className="detail-section" aria-labelledby="issue-links-title">
         <h2 id="issue-links-title">Dependencies</h2>

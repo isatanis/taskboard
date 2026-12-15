@@ -9,6 +9,20 @@
 
 export type RunnerMode = 'legacy' | 'managed';
 
+/**
+ * This machine's verified local execution profile (7A): the exact
+ * profile id, provider, and model/version the agent command runs,
+ * plus the reasoning setting where supported. Parsed from the
+ * `RUNNER_MODEL_*` variables as one all-or-nothing mapping — a
+ * partial profile is a config error, never a guess.
+ */
+export interface RunnerModelProfile {
+  profileId: string;
+  provider: string;
+  model: string;
+  reasoningEffort?: string;
+}
+
 export interface RunnerConfig {
   /**
    * Which supervisor this process runs (4C): `legacy` polls legacy
@@ -66,6 +80,46 @@ export interface RunnerConfig {
   managedHeartbeatIntervalMs?: number;
   /** Per-request deadline for managed calls, always before lease expiry. */
   managedRequestTimeoutMs?: number;
+  /**
+   * Verified local model profile for this machine's command mapping
+   * (7A). Strict work is spawned only when this profile id exactly
+   * matches the work's required profile; otherwise the run is held
+   * without spawning — never substituted with another profile.
+   */
+  modelProfile?: RunnerModelProfile;
+}
+
+function parseModelProfile(
+  env: Record<string, string | undefined>,
+): RunnerModelProfile | undefined {
+  const profileId = clean(env.RUNNER_MODEL_PROFILE_ID);
+  const provider = clean(env.RUNNER_MODEL_PROVIDER);
+  const model = clean(env.RUNNER_MODEL);
+  const reasoningEffort = clean(env.RUNNER_MODEL_REASONING_EFFORT);
+  if (
+    profileId === undefined &&
+    provider === undefined &&
+    model === undefined &&
+    reasoningEffort === undefined
+  ) {
+    return undefined;
+  }
+  const missing = [
+    ...(profileId === undefined ? ['RUNNER_MODEL_PROFILE_ID'] : []),
+    ...(provider === undefined ? ['RUNNER_MODEL_PROVIDER'] : []),
+    ...(model === undefined ? ['RUNNER_MODEL'] : []),
+  ];
+  if (missing.length > 0) {
+    throw new RunnerConfigError(
+      `Incomplete local model profile: ${missing.join(', ')} must also be set (RUNNER_MODEL_PROFILE_ID, RUNNER_MODEL_PROVIDER and RUNNER_MODEL name this machine's exact command mapping; a partial profile is never guessed)`,
+    );
+  }
+  return {
+    profileId: profileId!,
+    provider: provider!,
+    model: model!,
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+  };
 }
 
 /**
@@ -298,5 +352,6 @@ export function parseRunnerConfig(
       30_000,
       { min: 1_000 },
     ),
+    modelProfile: parseModelProfile(env),
   };
 }

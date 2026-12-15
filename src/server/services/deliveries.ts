@@ -3,14 +3,20 @@ import type { Db } from '../db/client.js';
 import {
   activities,
   agentRuns,
+  agents,
   comments,
   deliveries,
   deliveryArtifacts,
   issues,
   repositories,
   workOrders,
+  workProposals,
 } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
+import {
+  requiredTupleForRun,
+  resolveRequiredProfileId,
+} from '../lib/modelPolicy.js';
 import { agentTokenAttribution, type AgentTokenActor } from '../lib/attribution.js';
 import { transitionIssue } from './issueTransitions.js';
 import { bumpContext } from './workContext.js';
@@ -34,6 +40,17 @@ import {
 } from './automations.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import { insertWorkEvent, runUsageColumns } from './workEvents.js';
+import {
+  parseProposalArtifactValue,
+  PROPOSAL_ARTIFACT_ROLE,
+} from './proposals.js';
+import {
+  assertReviewVerdictAllowedTx,
+  createReviewsService,
+  parseReviewVerdictArtifactValue,
+  recordReviewVerdictTx,
+  REVIEW_VERDICT_ARTIFACT_ROLE,
+} from './reviews.js';
 import {
   deliverySubmissionSchema,
   observedUsageSchema,
@@ -343,6 +360,7 @@ export function createDeliveriesService(
     let submittedIssueId: number | undefined;
     let submittedFromStatus: string | undefined;
     let submittedOrderId: number | undefined;
+    let submittedRequiresIndependentReview = false;
 
     type SubmitOutcome = SubmitWorkResponse | { expired: true };
     const outcome = await withReceipt<SubmitOutcome>(
@@ -372,7 +390,82 @@ export function createDeliveriesService(
           return { resultRef: `run_expired:${ctx.run.id}`, value: { expired: true as const } };
         }
 
+        // Strict tuple cross-check (7A review C1c): usage stays
+        // self-reported and unverified for metrics (6B), but when a
+        // submission DOES report provider/model they must not
+        // contradict the required tuple — a mismatch is an invalid
+        // result, never a recorded delivery. Absent usage fields are
+        // not rejected here (the server cannot prove runtime model
+        // identity; spawn-time tuple equality is the verified gate).
+        if (observed?.provider !== undefined || observed?.model !== undefined) {
+          const [agentRow] = await tx
+            .select({ modelProfile: agents.modelProfile })
+            .from(agents)
+            .where(eq(agents.id, ctx.run.agentId))
+            .limit(1);
+          const requiredTuple = requiredTupleForRun(
+            ctx.order.snapshot.modelPolicy,
+            ctx.run.requestedModelProfileId ??
+              resolveRequiredProfileId(ctx.order.snapshot.modelPolicy),
+            agentRow?.modelProfile ?? null,
+          );
+          if (requiredTuple !== null) {
+            if (
+              observed.provider !== undefined &&
+              observed.provider !== requiredTuple.provider
+            ) {
+              throw invalidResult(
+                `Reported usage provider "${observed.provider}" does not match the required model profile "${requiredTuple.profileId}" provider "${requiredTuple.provider}"; strict profiles are never substituted`,
+              );
+            }
+            if (observed.model !== undefined && observed.model !== requiredTuple.model) {
+              throw invalidResult(
+                `Reported usage model "${observed.model}" does not match the required model profile "${requiredTuple.profileId}" model "${requiredTuple.model}"; strict profiles are never substituted`,
+              );
+            }
+          }
+        }
+
         const prNumbers = validateSubmission(ctx.order.snapshot, submission);
+
+        // Refinement deliveries (7B) carry their own result format:
+        // the required `proposal` report artifact holds one bounded
+        // JSON proposal document. It is parsed and graph-validated
+        // here, inside the submission transaction, so a malformed or
+        // cyclic proposal is `INVALID_RESULT` with no delivery
+        // recorded (the run stays live for a corrected resubmission).
+        // Approval guarantees the snapshot requires exactly this one
+        // role, so the artifact is present whenever the kind is
+        // refine; referential checks stay with proposal application.
+        const proposalContent =
+          ctx.order.kind === 'refine'
+            ? parseProposalArtifactValue(
+                submission.artifacts.find((a) => a.role === PROPOSAL_ARTIFACT_ROLE)?.value ??
+                  '',
+              )
+            : undefined;
+
+        // Independent-review deliveries (7C) carry their own result
+        // format: the required `verdict` report artifact holds one
+        // bounded JSON verdict document. Independence (different
+        // agent/token than the implementer), fresh-session, parent
+        // state and the exact revision digest are verified inside
+        // this transaction before anything is recorded; a refusal
+        // leaves the review run live with no verdict fact.
+        const reviewVerdict =
+          ctx.order.kind === 'review'
+            ? parseReviewVerdictArtifactValue(
+                submission.artifacts.find((a) => a.role === REVIEW_VERDICT_ARTIFACT_ROLE)
+                  ?.value ?? '',
+                new Set(ctx.order.snapshot.criteria.map((c) => c.id)),
+              )
+            : undefined;
+        if (reviewVerdict !== undefined) {
+          await assertReviewVerdictAllowedTx(tx, {
+            reviewOrderId: ctx.order.id,
+            run: ctx.run,
+          });
+        }
 
         // PR artifacts bind by repository + number inside this
         // transaction (no network): the shared helper returns any
@@ -444,6 +537,28 @@ export function createDeliveriesService(
             headSha: artifact.headSha?.trim() ?? null,
           })),
         );
+        if (proposalContent !== undefined) {
+          await tx.insert(workProposals).values({
+            deliveryId: delivery.id,
+            orderId: ctx.order.id,
+            issueId: ctx.issue.id,
+            state: 'pending',
+            revision: 1,
+            sourceScopeVersion: ctx.order.scopeVersion,
+            content: proposalContent,
+          });
+        }
+        if (reviewVerdict !== undefined) {
+          // Same transaction as the review delivery: the verdict fact
+          // and its delivery commit (or roll back) together. The
+          // source order is never transitioned by recording it.
+          await recordReviewVerdictTx(tx, {
+            reviewOrderId: ctx.order.id,
+            run: ctx.run,
+            verdict: reviewVerdict,
+            at,
+          });
+        }
 
         await tx
           .update(agentRuns)
@@ -488,6 +603,9 @@ export function createDeliveriesService(
         submittedIssueId = ctx.issue.id;
         submittedFromStatus = ctx.issue.status;
         submittedOrderId = ctx.order.id;
+        submittedRequiresIndependentReview =
+          ctx.order.kind !== 'review' &&
+          ctx.order.snapshot.requiresIndependentReview === true;
         await transitionIssue(tx, ctx.issue, {
           actor: transitionActor,
           cause: 'work_order',
@@ -577,6 +695,26 @@ export function createDeliveriesService(
       }
     }
 
+    // Post-commit `work_submitted` hook (7D): a typed automation
+    // trigger for the same committed delivery, fired once alongside
+    // the status hook above. It is not another notification — the
+    // inbox still derives exactly one item from `agent_completed` —
+    // and a rule failure never fails the recorded submission.
+    if (!outcome.replayed && submittedIssueId !== undefined) {
+      try {
+        await automations.runForEvent(
+          {
+            type: 'work_submitted',
+            issueId: submittedIssueId,
+            deliveryId: outcome.value.deliveryId,
+          },
+          createAutomationRunContext(),
+        );
+      } catch (err) {
+        console.error('Automation evaluation failed', err);
+      }
+    }
+
     // Post-commit reconciliation (4B): re-read the committed submission
     // and evaluate it against verified merge facts, so a PR merged
     // before submission converges without waiting for another webhook.
@@ -601,6 +739,23 @@ export function createDeliveriesService(
         await reconcileDeliveryService.reconcileDelivery(orderIdToReconcile);
       } catch (err) {
         console.error('Delivery reconciliation failed', err);
+      }
+    }
+
+    // Preapproved independent review (7C): the snapshotted owner
+    // authorization lets this fresh submission spawn its distinct
+    // review issue/order post-commit. Best-effort like reconciliation:
+    // when no strict profile can be snapshotted the delivery stays
+    // submitted behind the gate as a manual review requirement (the
+    // owner can request it explicitly with a profile), and the
+    // submission itself never fails for review setup.
+    if (!outcome.replayed && submittedRequiresIndependentReview) {
+      try {
+        await createReviewsService(db, { now }).createForPreapprovedDelivery(
+          outcome.value.deliveryId,
+        );
+      } catch (err) {
+        console.error('Independent review creation failed', err);
       }
     }
     return outcome.value;

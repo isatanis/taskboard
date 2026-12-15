@@ -12,7 +12,7 @@ import {
 } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
 import { utf8ByteLength, WORK_PROMPT_BUDGET_BYTES } from '../lib/contextBudget.js';
-import { lockIssueRow, lockProjectRow } from './issueTransitions.js';
+import { bumpQueueRevision, lockIssueRow, lockProjectRow } from './issueTransitions.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import {
   appendProjectGuidanceRequestSchema,
@@ -486,6 +486,11 @@ export function createProjectsService(db: Db): ProjectsService {
           .set({ executionMode: target })
           .where(eq(projects.id, id))
           .returning();
+        // Wake hint (7D): entering/leaving managed admission changes
+        // which projects are visible to waiters, so the revision
+        // advances in the switch transaction (a switch to paused
+        // bumps too — waiters re-check and find admission closed).
+        await bumpQueueRevision(tx, id);
         return {
           resultRef: `project:${id}`,
           value: await withRepositoryIds(tx, updated),

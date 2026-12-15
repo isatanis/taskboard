@@ -408,6 +408,26 @@ describe('prepareWorkspace', () => {
     }
   });
 
+  it('read-only provisioning (7C reviews) checks out detached at the exact revision with no branch', async () => {
+    const repo = await makeRepo('readonly');
+    const root = await managedRoot();
+    const prepared = await prepareWorkspace(
+      work(71, [repoRef(7, 'app', repo.headSha)]),
+      [{ id: 7, path: repo.source, expectedRemote: repo.origin }],
+      { root, readOnly: true },
+    );
+
+    expect(await currentHead(prepared.cwd)).toBe(repo.headSha);
+    // Detached HEAD: no current branch, and no run branch was created.
+    expect(await git(prepared.cwd, 'branch', '--show-current')).toBe('');
+    expect(await git(repo.source, 'branch', '--list')).not.toContain('IS-12-r71-7');
+    expect(prepared.revisions[7]).toBe(repo.headSha);
+
+    await prepared.cleanup();
+    expect(await worktreeList(repo.source)).toContain(repo.source);
+    expect((await worktreeList(repo.source)).match(/worktree /g)).toHaveLength(1);
+  });
+
   it('creates an empty directory for repo-less work', async () => {
     const root = await managedRoot();
     const prepared = await prepareWorkspace(work(56, []), [], { root });

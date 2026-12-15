@@ -23,17 +23,30 @@ import {
   createIssueLinksService,
   type IssueLinkView,
 } from '../services/issueLinks.js';
+import {
+  createProposalsService,
+  type ProposalRecord,
+} from '../services/proposals.js';
+import {
+  createReviewsService,
+  type ReviewRecord,
+} from '../services/reviews.js';
 import type { agentRuns } from '../db/schema.js';
 import {
   acknowledgeChildrenRequestSchema,
   acceptDeliveryRequestSchema,
   appendIssueDecisionRequestSchema,
   appendProjectGuidanceRequestSchema,
+  applyWorkProposalRequestSchema,
   approveWorkOrderRequestSchema,
+  cancelReviewRequestSchema,
   createIssueLinkRequestSchema,
   deleteIssueLinkRequestSchema,
+  editWorkProposalRequestSchema,
   reconcileProjectWorkRequestSchema,
   registerAgentRequestSchema,
+  rejectWorkProposalRequestSchema,
+  requestReviewRequestSchema,
   reviseDeliveryRequestSchema,
   setProjectExecutionModeRequestSchema,
   workOrderActionRequestSchema,
@@ -88,6 +101,7 @@ function agentOut(agent: Agent, tokenName: string | null, tokenRevoked: boolean)
     allowedProjectIds: [...agent.allowedProjectIds],
     allowedRepositoryIds: [...agent.allowedRepositoryIds],
     capabilityLabels: [...agent.capabilityLabels],
+    modelProfile: agent.modelProfile ?? null,
     runnerLabel: agent.runnerLabel,
     lastSeenAt: iso(agent.lastSeenAt),
     createdAt: agent.createdAt.toISOString(),
@@ -141,6 +155,8 @@ function runOut(run: AgentRunRow): AgentRunResponse {
     progressMd: run.progressMd,
     agentDisplayName: run.agentDisplayName,
     runnerLabel: run.runnerLabel,
+    requestedModelProfileId: run.requestedModelProfileId,
+    observedModelProfileId: run.observedModelProfileId,
     createdAt: run.createdAt.toISOString(),
     updatedAt: run.updatedAt.toISOString(),
   };
@@ -204,6 +220,8 @@ function issueViewOut(view: WorkIssueView) {
     availableActions: view.availableActions,
     children: view.children,
     subIssueCounts: view.subIssueCounts,
+    independentReview: view.independentReview ? reviewOut(view.independentReview) : null,
+    independentReviewManualRequired: view.independentReviewManualRequired,
   };
 }
 
@@ -244,6 +262,49 @@ function decisionOut(decision: IssueDecisionRow) {
     bodyMd: decision.bodyMd,
     supersedesId: decision.supersedesId,
     createdAt: decision.createdAt.toISOString(),
+  };
+}
+
+function reviewOut(record: ReviewRecord) {
+  return {
+    id: record.id,
+    deliveryId: record.deliveryId,
+    revisionDigest: record.revisionDigest,
+    sourceIssueId: record.sourceIssueId,
+    sourceKey: record.sourceKey,
+    sourceOrderId: record.sourceOrderId,
+    reviewIssueId: record.reviewIssueId,
+    reviewKey: record.reviewKey,
+    reviewOrderId: record.reviewOrderId,
+    implementerAgentId: record.implementerAgentId,
+    reviewerAgentId: record.reviewerAgentId,
+    state: record.state,
+    verdict: record.verdict,
+    summary: record.summary,
+    findings: record.findings,
+    authorization: record.authorization,
+    decidedAt: iso(record.decidedAt),
+    createdAt: record.createdAt.toISOString(),
+    updatedAt: record.updatedAt.toISOString(),
+  };
+}
+
+function proposalOut(record: ProposalRecord) {
+  return {
+    id: record.id,
+    deliveryId: record.deliveryId,
+    orderId: record.orderId,
+    issueId: record.issueId,
+    sourceKey: record.sourceKey,
+    state: record.state,
+    revision: record.revision,
+    sourceScopeVersion: record.sourceScopeVersion,
+    content: record.content,
+    childIds: [...record.appliedChildIds],
+    childKeys: [...record.childKeys],
+    appliedAt: iso(record.appliedAt),
+    createdAt: record.createdAt.toISOString(),
+    updatedAt: record.updatedAt.toISOString(),
   };
 }
 
@@ -668,6 +729,162 @@ export function createWorkRoutes(): Hono<AuthEnv> {
         },
       );
       return c.json(orderOut(order), 201);
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  // Refinement proposals (7B): owner-only preview/edit/apply/reject.
+  // The submitting agent's proposal is data until one of these owner
+  // acts finishes it — applying never counts as implementation
+  // acceptance, and child approvals stay separate approve calls.
+  routes.get('/proposals/:id', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const preview = await createProposalsService(db).getPreview(id, ownerKeyOf(c));
+      return c.json({
+        proposal: proposalOut(preview.proposal),
+        sourceIssue: preview.sourceIssue,
+        diff: preview.diff,
+        applyBlockers: preview.applyBlockers,
+      });
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.get('/issues/:id/proposals', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const records = await createProposalsService(db).listForIssue(id, ownerKeyOf(c));
+      return c.json(records.map(proposalOut));
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.post('/proposals/:id/edit', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = editWorkProposalRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const record = await createProposalsService(db).editProposal(
+        id,
+        ownerKeyOf(c),
+        parsed.data.requestId,
+        { expectedRevision: parsed.data.expectedRevision, content: parsed.data.content },
+      );
+      return c.json(proposalOut(record));
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.post('/proposals/:id/apply', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = applyWorkProposalRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const result = await createProposalsService(db).applyProposal(
+        id,
+        ownerKeyOf(c),
+        parsed.data.requestId,
+        {
+          expectedScopeVersion: parsed.data.expectedScopeVersion,
+          expectedRevision: parsed.data.expectedRevision,
+        },
+      );
+      return c.json(result);
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.post('/proposals/:id/reject', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = rejectWorkProposalRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const result = await createProposalsService(db).rejectProposal(
+        id,
+        ownerKeyOf(c),
+        parsed.data.requestId,
+        { expectedRevision: parsed.data.expectedRevision },
+      );
+      return c.json(result);
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  // Independent review requests (7C): owner authorization at
+  // submission review (or the snapshotted preapproval) creates the
+  // distinct review issue/order bound to the exact revision digest.
+  // Cancellation is likewise owner-only and receipted; the recorded
+  // verdict itself arrives through the review run's submit_work.
+  routes.post('/deliveries/:id/review-requests', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = requestReviewRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const record = await createReviewsService(db).requestReview(
+        id,
+        ownerKeyOf(c),
+        parsed.data.requestId,
+        { modelPolicy: parsed.data.modelPolicy },
+      );
+      return c.json(reviewOut(record), 201);
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.post('/review-requests/:id/cancel', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = cancelReviewRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const record = await createReviewsService(db).cancelReview(
+        id,
+        ownerKeyOf(c),
+        parsed.data.requestId,
+      );
+      return c.json(reviewOut(record));
     } catch (err) {
       const response = apiErrorResponse(c, err);
       if (response) return response;

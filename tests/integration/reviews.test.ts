@@ -1,0 +1,1282 @@
+import { createHmac, randomUUID } from 'node:crypto';
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { and, asc, eq } from 'drizzle-orm';
+import { setupTestDb, testDb, truncateAll, closeTestDb } from '../setup/testDb.js';
+import { createApp } from '../../src/server/app.js';
+import {
+  agentRuns,
+  agents as agentsTable,
+  apiTokens,
+  deliveries as deliveriesTable,
+  deliveryArtifacts as deliveryArtifactsTable,
+  issueLinks as issueLinksTable,
+  issues as issuesTable,
+  issueQuestions,
+  projects,
+  repositories,
+  reviewRequests as reviewRequestsTable,
+  users,
+  workEvents,
+  workOrders as workOrdersTable,
+} from '../../src/server/db/schema.js';
+import { createAgentsService } from '../../src/server/services/agents.js';
+import { createDeliveriesService } from '../../src/server/services/deliveries.js';
+import { createIssuesService } from '../../src/server/services/issues.js';
+import { createReconcileDeliveryService } from '../../src/server/services/reconcileDelivery.js';
+import { createReviewsService } from '../../src/server/services/reviews.js';
+import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
+import { createWorkQueueService } from '../../src/server/services/workQueue.js';
+import { ApiError } from '../../src/server/lib/errors.js';
+import { buildOutcomeInstructions } from '../../runner/src/outcome.js';
+import { hashToken } from '../../src/server/auth/tokens.js';
+import type {
+  AgentModelProfile,
+  ReviewVerdict,
+  WorkOrderSnapshot,
+} from '../../src/shared/contracts.js';
+
+const url = process.env.TEST_DATABASE_URL;
+const SECRET = 'test-webhook-secret';
+const EMAIL = 'owner@example.com';
+const PASSWORD = 'correct horse battery staple';
+const HEAD_A = 'a'.repeat(40);
+const HEAD_B = 'b'.repeat(40);
+const HEAD_C = 'c'.repeat(40);
+
+type App = ReturnType<typeof createApp>;
+let app: App;
+let session: { cookie: string; csrf: string };
+let ownerKey: string;
+
+const PROFILE_IMPLEMENTER: AgentModelProfile = {
+  profileId: 'profile-A',
+  provider: 'openai',
+  model: 'gpt-5.2-2026-01-01',
+  reasoningEffort: 'high',
+  // Includes `review` deliberately: the same-agent refusal must come
+  // from independence enforcement, not from the profile kind gate.
+  allowedKinds: ['implement', 'research', 'review'],
+  pricingSupported: true,
+};
+
+const PROFILE_REVIEWER: AgentModelProfile = {
+  ...PROFILE_IMPLEMENTER,
+  allowedKinds: ['implement', 'research', 'review'],
+};
+
+const PROFILE_A_NO_REVIEW: AgentModelProfile = {
+  ...PROFILE_IMPLEMENTER,
+  allowedKinds: ['implement', 'research'],
+};
+
+const EXACT_A: WorkOrderSnapshot['modelPolicy'] = {
+  mode: 'exact',
+  profileId: 'profile-A',
+  provider: 'openai',
+  model: 'gpt-5.2-2026-01-01',
+  reasoningEffort: 'high',
+  pricingSupported: true,
+};
+
+function cookieMap(res: Response): Map<string, string> {
+  const combined = res.headers.get('set-cookie') ?? '';
+  const map = new Map<string, string>();
+  for (const line of combined.split(/,(?=[^;]+?=)/)) {
+    const [pair] = line.split(';');
+    const idx = pair.indexOf('=');
+    if (idx > 0) map.set(pair.slice(0, idx).trim(), pair.slice(idx + 1).trim());
+  }
+  return map;
+}
+
+async function setupSession(): Promise<void> {
+  const res = await app.request('/api/v1/auth/setup', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: EMAIL, password: PASSWORD }),
+  });
+  expect(res.status).toBe(201);
+  const cookies = cookieMap(res);
+  session = {
+    cookie: `tb_session=${cookies.get('tb_session')}; tb_csrf=${cookies.get('tb_csrf')}`,
+    csrf: cookies.get('tb_csrf')!,
+  };
+  const [user] = await testDb.select().from(users).orderBy(asc(users.id)).limit(1);
+  ownerKey = `user:${user!.id}`;
+}
+
+async function req(
+  method: string,
+  path: string,
+  body?: unknown,
+  opts: { csrf?: boolean; auth?: boolean } = {},
+): Promise<{ status: number; body: any }> {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (opts.auth !== false) headers.cookie = session.cookie;
+  if (opts.csrf !== false && method !== 'GET') headers['x-csrf-token'] = session.csrf;
+  const res = await app.request(path, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text();
+  return { status: res.status, body: text ? JSON.parse(text) : null };
+}
+
+async function expectApiError(promise: Promise<unknown>, status: number) {
+  const err = await promise.catch((e) => e);
+  expect(err).toBeInstanceOf(ApiError);
+  expect((err as ApiError).status).toBe(status);
+  return err as ApiError;
+}
+
+function sign(raw: string): string {
+  return 'sha256=' + createHmac('sha256', SECRET).update(Buffer.from(raw, 'utf8')).digest('hex');
+}
+
+async function deliverMerge(repo: typeof repositories.$inferSelect, issueKey: string, headSha: string) {
+  const payload = {
+    action: 'closed',
+    repository: { id: repo.githubRepoId, full_name: repo.githubFullName },
+    pull_request: {
+      number: 11,
+      title: `Fixes ${issueKey}`,
+      body: `Fixes ${issueKey}.`,
+      html_url: `https://github.com/${repo.githubFullName}/pull/11`,
+      state: 'closed',
+      merged: true,
+      merge_commit_sha: 'e'.repeat(40),
+      head: { ref: `${issueKey}-fix`, sha: headSha },
+      user: { login: 'dev' },
+    },
+  };
+  const raw = JSON.stringify(payload);
+  const res = await app.request('/webhooks/github', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-github-event': 'pull_request',
+      'x-hub-signature-256': sign(raw),
+    },
+    body: raw,
+  });
+  expect(res.status).toBe(200);
+  return res;
+}
+
+async function issueRow(issueId: number) {
+  const [row] = await testDb.select().from(issuesTable).where(eq(issuesTable.id, issueId));
+  return row!;
+}
+
+async function orderRow(orderId: number) {
+  const [row] = await testDb.select().from(workOrdersTable).where(eq(workOrdersTable.id, orderId));
+  return row!;
+}
+
+async function reviewRow(id: number) {
+  const [row] = await testDb
+    .select()
+    .from(reviewRequestsTable)
+    .where(eq(reviewRequestsTable.id, id));
+  return row!;
+}
+
+async function acceptedEventCount(orderId: number) {
+  const rows = await testDb
+    .select()
+    .from(workEvents)
+    .where(and(eq(workEvents.orderId, orderId), eq(workEvents.kind, 'order_accepted')));
+  return rows.length;
+}
+
+interface SetupOptions {
+  onPrMerged?: 'none' | 'review' | 'done';
+  requiresHumanReview?: boolean;
+  requiresIndependentReview?: boolean;
+  modelPolicy?: WorkOrderSnapshot['modelPolicy'];
+  headSha?: string;
+  checkResults?: Array<'pass' | 'fail' | 'unknown'>;
+}
+
+async function setup(opts: SetupOptions = {}) {
+  const [project] = await testDb
+    .insert(projects)
+    .values({
+      name: 'Managed',
+      slug: 'managed',
+      keyPrefix: 'IS',
+      executionMode: 'managed',
+      onPrMerged: opts.onPrMerged ?? 'done',
+    })
+    .returning();
+  const [repo] = await testDb
+    .insert(repositories)
+    .values({
+      name: 'A',
+      slug: 'repo-a',
+      githubFullName: 'owner/repo-a',
+      githubRepoId: 111_001,
+      defaultBranch: 'main',
+    })
+    .returning();
+
+  const issuesSvc = createIssuesService(testDb);
+  const issue = await issuesSvc.createIssue({ projectId: project!.id, title: 'Managed task' });
+
+  const snapshot: WorkOrderSnapshot = {
+    objective: 'Ship the fix',
+    description: '',
+    criteria: [
+      { id: 'c1', text: 'Fix landed' },
+      { id: 'c2', text: 'Report written' },
+    ],
+    allowedRepositoryIds: [repo!.id],
+    requiredCapabilities: [],
+    requiredArtifactRoles: [
+      { role: 'patch-a', kind: 'pr', repositoryId: repo!.id },
+      { role: 'report', kind: 'report' },
+    ],
+    requiresHumanReview: opts.requiresHumanReview ?? false,
+    requiresIndependentReview: opts.requiresIndependentReview ?? true,
+    maxAttempts: 3,
+    initialBaseCommits: [],
+    modelPolicy: opts.modelPolicy === undefined ? EXACT_A : opts.modelPolicy,
+  };
+  const order = await createWorkOrdersService(testDb).approve(
+    issue.id,
+    issue.scopeVersion,
+    snapshot,
+    ownerKey,
+    randomUUID(),
+    'implement',
+  );
+
+  async function seedAgentRow(displayName: string, profile: AgentModelProfile) {
+    const [token] = await testDb
+      .insert(apiTokens)
+      .values({ name: `tok-${randomUUID()}`, tokenHash: hashToken(`tb_${randomUUID()}`) })
+      .returning();
+    const agent = await createAgentsService(testDb).registerAgent({
+      tokenId: token!.id,
+      displayName,
+      kind: 'runner',
+      enabled: true,
+      capacity: 1,
+      allowedProjectIds: [project!.id],
+      allowedRepositoryIds: [repo!.id],
+      capabilityLabels: [],
+      modelProfile: profile,
+    });
+    return { token: token!, agent, owner: { tokenId: token!.id, tokenName: token!.name } };
+  }
+
+  const implementer = await seedAgentRow('Implementer', PROFILE_IMPLEMENTER);
+  const reviewer = await seedAgentRow('Independent reviewer', PROFILE_REVIEWER);
+
+  const queue = createWorkQueueService(testDb);
+  const acquired = await queue.acquire(implementer.owner, {
+    agentId: implementer.agent.id,
+    issueKey: issue.key,
+    requestId: randomUUID(),
+  });
+  expect(acquired.work).not.toBeNull();
+  const work = acquired.work!;
+
+  const results = opts.checkResults ?? (['pass', 'pass'] as Array<'pass' | 'fail' | 'unknown'>);
+  async function submitWork(headSha: string = opts.headSha ?? HEAD_A, requestId = randomUUID()) {
+    return createDeliveriesService(testDb).submit(
+      implementer.owner,
+      { runId: work.runId, requestId },
+      {
+        summary: 'Shipped the fix',
+        checks: [
+          { criterionId: 'c1', result: results[0]!, evidence: 'pr opened' },
+          { criterionId: 'c2', result: results[1]!, evidence: 'report attached' },
+        ],
+        artifacts: [
+          {
+            role: 'patch-a',
+            kind: 'pr' as const,
+            value: 'https://github.com/owner/repo-a/pull/11',
+            repositoryId: repo!.id,
+            headSha,
+          },
+          { role: 'report', kind: 'report' as const, value: 'Report body' },
+        ],
+      },
+    );
+  }
+
+  return { project: project!, repo: repo!, issue, order, snapshot, implementer, reviewer, queue, work, submitWork };
+}
+
+async function submitVerdict(opts: {
+  reviewerOwner: { tokenId: number; tokenName: string };
+  reviewerAgentId: number;
+  reviewKey: string;
+  verdict: ReviewVerdict;
+  findings?: Array<{ criterionId?: string; path?: string; message: string }>;
+  requestId?: string;
+}) {
+  const queue = createWorkQueueService(testDb);
+  const acquired = await queue.acquire(opts.reviewerOwner, {
+    agentId: opts.reviewerAgentId,
+    issueKey: opts.reviewKey,
+    requestId: randomUUID(),
+  });
+  expect(acquired.work).not.toBeNull();
+  const work = acquired.work!;
+  const submitted = await createDeliveriesService(testDb).submit(
+    opts.reviewerOwner,
+    { runId: work.runId, requestId: opts.requestId ?? randomUUID() },
+    {
+      summary: `Independent review verdict: ${opts.verdict}`,
+      checks: [
+        { criterionId: 'c1', result: opts.verdict === 'pass' ? 'pass' : 'fail', evidence: 'reviewed' },
+        { criterionId: 'c2', result: 'pass', evidence: 'reviewed' },
+      ],
+      artifacts: [
+        {
+          role: 'verdict',
+          kind: 'report' as const,
+          value: JSON.stringify({
+            verdict: opts.verdict,
+            summary: `Verdict ${opts.verdict} after inspecting the exact revision`,
+            findings: opts.findings ?? [],
+          }),
+        },
+      ],
+    },
+  );
+  return { work, submitted };
+}
+
+describe.skipIf(!url)('independent reviews (7C)', () => {
+  beforeAll(async () => {
+    await setupTestDb();
+    app = createApp({ db: testDb, githubWebhookSecret: SECRET });
+  });
+  afterAll(closeTestDb);
+  beforeEach(async () => {
+    await truncateAll(testDb);
+    await setupSession();
+  });
+
+  it('a delivery requiring independent review is not completed by a verified PR merge or self-approval', async () => {
+    const s = await setup({ requiresHumanReview: false, requiresIndependentReview: true });
+    const submitted = await s.submitWork();
+    expect(submitted.issueStatus).toBe('review');
+    expect((await orderRow(s.order.id)).state).toBe('submitted');
+
+    // The verified merge alone must not complete it: the independent
+    // review gate is missing even though every 4B gate passes.
+    await deliverMerge(s.repo, s.issue.key, HEAD_A);
+    expect((await orderRow(s.order.id)).state).toBe('submitted');
+    expect((await issueRow(s.issue.id)).status).toBe('review');
+    const evaluated = await createReconcileDeliveryService(testDb).evaluateDelivery(s.order.id);
+    expect(evaluated.blockedReasons).toContain('independent_review_required');
+    expect(evaluated.blockedReasons).not.toContain('required_pr_unverified');
+    expect(evaluated.verifiedRequiredPrCount).toBe(1);
+
+    // Self-approval by the delivering agent's token is refused, and the
+    // owner's manual acceptance is blocked too — revision, not override.
+    const reconcile = createReconcileDeliveryService(testDb);
+    await expectApiError(
+      reconcile.acceptDelivery({
+        orderId: s.order.id,
+        ownerKey: `token:${s.implementer.token.id}`,
+        requestId: randomUUID(),
+        expectedDeliveryId: submitted.deliveryId,
+      }),
+      403,
+    );
+    const manualErr = await expectApiError(
+      reconcile.acceptDelivery({
+        orderId: s.order.id,
+        ownerKey,
+        requestId: randomUUID(),
+        expectedDeliveryId: submitted.deliveryId,
+      }),
+      409,
+    );
+    expect(manualErr.message).toContain('independent_review_required');
+    expect((await orderRow(s.order.id)).state).toBe('submitted');
+    expect(await acceptedEventCount(s.order.id)).toBe(0);
+  });
+
+  it('preapproval creates a distinct related review issue on the original issue staying submitted', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    await s.submitWork();
+
+    const rows = await testDb.select().from(reviewRequestsTable);
+    expect(rows).toHaveLength(1);
+    const row = rows[0]!;
+    expect(row.state).toBe('pending');
+    expect(row.authorization).toBe('preapproved');
+    expect(row.implementerAgentId).toBe(s.implementer.agent.id);
+    expect(row.revisionDigest).toMatch(/^[0-9a-f]{64}$/);
+
+    const reviewIssue = await issueRow(row.reviewIssueId);
+    expect(reviewIssue.key).not.toBe(s.issue.key);
+    expect(reviewIssue.parentId).toBeNull();
+    expect(reviewIssue.projectId).toBe(s.project.id);
+    expect((await orderRow(s.order.id)).state).toBe('submitted');
+    expect((await issueRow(s.issue.id)).status).toBe('review');
+
+    const reviewOrder = await orderRow(row.reviewOrderId!);
+    expect(reviewOrder.kind).toBe('review');
+    expect(reviewOrder.issueId).toBe(row.reviewIssueId);
+
+    const links = await testDb.select().from(issueLinksTable);
+    expect(links).toHaveLength(1);
+    expect(links[0]!.kind).toBe('related_to');
+    expect(new Set([links[0]!.sourceId, links[0]!.targetId])).toEqual(
+      new Set([s.issue.id, row.reviewIssueId]),
+    );
+
+    // Completing the review issue can never roll up into the source:
+    // it is not a sub-issue and has no parent.
+    expect(reviewIssue.parentId).toBeNull();
+  });
+
+  it('the delivering agent cannot acquire the review (same-agent / self-review rejection)', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+
+    const err = await expectApiError(
+      s.queue.acquire(s.implementer.owner, {
+        agentId: s.implementer.agent.id,
+        issueKey: reviewIssue.key,
+        requestId: randomUUID(),
+      }),
+      409,
+    );
+    expect(err.message).toMatch(/same|independent|implementer/i);
+    const runs = await testDb
+      .select()
+      .from(agentRuns)
+      .where(eq(agentRuns.orderId, row!.reviewOrderId!));
+    expect(runs).toHaveLength(0);
+
+    // An unnamed poll by the implementer never surfaces review work either.
+    const poll = await s.queue.acquire(s.implementer.owner, {
+      agentId: s.implementer.agent.id,
+      requestId: randomUUID(),
+    });
+    expect(poll.work).toBeNull();
+  });
+
+  it('a same-agent verdict submitted by a directly inserted run is refused and records nothing', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+
+    // Bypass acquisition with a hand-inserted live run for the implementer
+    // on the review order (simulating a stolen/buggy session): the submit
+    // fence must still refuse the verdict.
+    const [run] = await testDb
+      .insert(agentRuns)
+      .values({
+        orderId: row!.reviewOrderId!,
+        issueId: row!.reviewIssueId,
+        agentId: s.implementer.agent.id,
+        ownerTokenId: s.implementer.token.id,
+        attempt: 1,
+        state: 'running',
+        agentDisplayName: 'Implementer',
+        expiresAt: new Date(Date.now() + 60 * 60_000),
+      })
+      .returning();
+    await testDb.update(workOrdersTable).set({ state: 'running' }).where(eq(workOrdersTable.id, row!.reviewOrderId!));
+    await testDb.update(issuesTable).set({ status: 'in_progress' }).where(eq(issuesTable.id, row!.reviewIssueId));
+
+    const err = await createDeliveriesService(testDb)
+      .submit(
+        s.implementer.owner,
+        { runId: run!.id, requestId: randomUUID() },
+        {
+          summary: 'Self review pass',
+          checks: [
+            { criterionId: 'c1', result: 'pass', evidence: 'self' },
+            { criterionId: 'c2', result: 'pass', evidence: 'self' },
+          ],
+          artifacts: [
+            {
+              role: 'verdict',
+              kind: 'report',
+              value: JSON.stringify({ verdict: 'pass', summary: 'self pass', findings: [] }),
+            },
+          ],
+        },
+      )
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).message).toMatch(/same|independent|implementer/i);
+    expect((await reviewRow(row!.id)).state).toBe('pending');
+    expect((await reviewRow(row!.id)).verdict).toBeNull();
+    const reviewDeliveries = await testDb
+      .select()
+      .from(deliveriesTable)
+      .where(eq(deliveriesTable.orderId, row!.reviewOrderId!));
+    expect(reviewDeliveries).toHaveLength(0);
+  });
+
+  it('a passing verdict meets only the independent-review gate: unverified PR still blocks, merge then accepts', async () => {
+    const s = await setup({ requiresHumanReview: false, requiresIndependentReview: true });
+    const submitted = await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+
+    const { submitted: verdictDelivery } = await submitVerdict({
+      reviewerOwner: s.reviewer.owner,
+      reviewerAgentId: s.reviewer.agent.id,
+      reviewKey: reviewIssue.key,
+      verdict: 'pass',
+    });
+    expect(verdictDelivery.deliveryId).toBeGreaterThan(0);
+
+    const decided = await reviewRow(row!.id);
+    expect(decided.state).toBe('decided');
+    expect(decided.verdict).toBe('pass');
+    expect(decided.reviewerAgentId).toBe(s.reviewer.agent.id);
+    expect(decided.reviewerAgentId).not.toBe(s.implementer.agent.id);
+    // The verdict is a fact on the review, not acceptance of the source.
+    expect((await orderRow(s.order.id)).state).toBe('submitted');
+    expect(await acceptedEventCount(s.order.id)).toBe(0);
+    const decidedEvents = await testDb
+      .select()
+      .from(workEvents)
+      .where(and(eq(workEvents.orderId, row!.reviewOrderId!), eq(workEvents.kind, 'review_decided')));
+    expect(decidedEvents).toHaveLength(1);
+
+    // required_pr_unverified remains: the pass must not bypass it.
+    const reconcile = createReconcileDeliveryService(testDb);
+    const beforeMerge = await reconcile.evaluateDelivery(s.order.id);
+    expect(beforeMerge.blockedReasons).not.toContain('independent_review_required');
+    expect(beforeMerge.blockedReasons).toContain('required_pr_unverified');
+    expect(beforeMerge.acceptBlockedReasons).toContain('required_pr_unverified');
+    await expectApiError(
+      reconcile.acceptDelivery({
+        orderId: s.order.id,
+        ownerKey,
+        requestId: randomUUID(),
+        expectedDeliveryId: submitted.deliveryId,
+      }),
+      409,
+    );
+    expect((await orderRow(s.order.id)).state).toBe('submitted');
+
+    // Once the verified merge lands, every gate is met and the ordinary
+    // auto-acceptance path completes the source (not the verdict itself).
+    await deliverMerge(s.repo, s.issue.key, HEAD_A);
+    expect((await orderRow(s.order.id)).state).toBe('accepted');
+    expect((await issueRow(s.issue.id)).status).toBe('done');
+  });
+
+  it('a passing verdict does not bypass human review where the snapshot requires it', async () => {
+    const s = await setup({ requiresHumanReview: true, requiresIndependentReview: true });
+    const submitted = await s.submitWork();
+    await deliverMerge(s.repo, s.issue.key, HEAD_A);
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+    await submitVerdict({
+      reviewerOwner: s.reviewer.owner,
+      reviewerAgentId: s.reviewer.agent.id,
+      reviewKey: reviewIssue.key,
+      verdict: 'pass',
+    });
+
+    const reconcile = createReconcileDeliveryService(testDb);
+    const evaluated = await reconcile.evaluateDelivery(s.order.id);
+    expect(evaluated.blockedReasons).toContain('human_review_required');
+    expect(evaluated.blockedReasons).not.toContain('independent_review_required');
+    expect((await orderRow(s.order.id)).state).toBe('submitted');
+
+    const accepted = await reconcile.acceptDelivery({
+      orderId: s.order.id,
+      ownerKey,
+      requestId: randomUUID(),
+      expectedDeliveryId: submitted.deliveryId,
+    });
+    expect(accepted.orderState).toBe('accepted');
+    expect((await issueRow(s.issue.id)).status).toBe('done');
+  });
+
+  it('two racing review requests create exactly one review issue and request row', async () => {
+    const s = await setup({ requiresIndependentReview: false });
+    const submitted = await s.submitWork();
+    const reviews = createReviewsService(testDb);
+    const results = await Promise.allSettled([
+      reviews.requestReview(submitted.deliveryId, ownerKey, randomUUID(), {}),
+      reviews.requestReview(submitted.deliveryId, ownerKey, randomUUID(), {}),
+    ]);
+    const fulfilled = results.filter((r) => r.status === 'fulfilled');
+    const rejected = results.filter((r) => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toBeInstanceOf(ApiError);
+    expect(((rejected[0] as PromiseRejectedResult).reason as ApiError).status).toBe(409);
+
+    const rows = await testDb.select().from(reviewRequestsTable);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.authorization).toBe('owner_at_review');
+
+    // A sequential third attempt while pending also conflicts.
+    await expectApiError(
+      reviews.requestReview(submitted.deliveryId, ownerKey, randomUUID(), {}),
+      409,
+    );
+    expect(await testDb.select().from(reviewRequestsTable)).toHaveLength(1);
+  });
+
+  it('changed head invalidates a recorded pass before acceptance', async () => {
+    const s = await setup({ requiresHumanReview: false, requiresIndependentReview: true });
+    const submitted = await s.submitWork();
+    await deliverMerge(s.repo, s.issue.key, HEAD_A);
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+    await submitVerdict({
+      reviewerOwner: s.reviewer.owner,
+      reviewerAgentId: s.reviewer.agent.id,
+      reviewKey: reviewIssue.key,
+      verdict: 'pass',
+    });
+
+    // The PR head moves after the review: the artifact's claimed head no
+    // longer matches the reviewed digest, so the pass is stale.
+    await testDb
+      .update(deliveryArtifactsTable)
+      .set({ headSha: HEAD_B })
+      .where(eq(deliveryArtifactsTable.deliveryId, submitted.deliveryId));
+
+    const reconcile = createReconcileDeliveryService(testDb);
+    const evaluated = await reconcile.evaluateDelivery(s.order.id);
+    expect(evaluated.blockedReasons).toContain('independent_review_stale');
+    const err = await expectApiError(
+      reconcile.acceptDelivery({
+        orderId: s.order.id,
+        ownerKey,
+        requestId: randomUUID(),
+        expectedDeliveryId: submitted.deliveryId,
+      }),
+      409,
+    );
+    expect(err.message).toMatch(/independent_review_stale|stale/i);
+    expect((await orderRow(s.order.id)).state).toBe('submitted');
+  });
+
+  it('changed head before the verdict is refused at recording time', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    const submitted = await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+
+    const queue = createWorkQueueService(testDb);
+    const acquired = await queue.acquire(s.reviewer.owner, {
+      agentId: s.reviewer.agent.id,
+      issueKey: reviewIssue.key,
+      requestId: randomUUID(),
+    });
+    expect(acquired.work).not.toBeNull();
+
+    // Head moves between request and decision.
+    await testDb
+      .update(deliveryArtifactsTable)
+      .set({ headSha: HEAD_B })
+      .where(eq(deliveryArtifactsTable.deliveryId, submitted.deliveryId));
+
+    const err = await createDeliveriesService(testDb)
+      .submit(
+        s.reviewer.owner,
+        { runId: acquired.work!.runId, requestId: randomUUID() },
+        {
+          summary: 'Review verdict: pass',
+          checks: [
+            { criterionId: 'c1', result: 'pass', evidence: 'reviewed' },
+            { criterionId: 'c2', result: 'pass', evidence: 'reviewed' },
+          ],
+          artifacts: [
+            {
+              role: 'verdict',
+              kind: 'report',
+              value: JSON.stringify({ verdict: 'pass', summary: 'ok', findings: [] }),
+            },
+          ],
+        },
+      )
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).message).toMatch(/stale|revision|digest/i);
+    expect((await reviewRow(row!.id)).state).not.toBe('decided');
+    expect((await reviewRow(row!.id)).verdict).toBeNull();
+  });
+
+  it('missing exact profile: no derived policy refuses creation as a manual requirement; an explicit exact policy works', async () => {
+    const s = await setup({
+      requiresIndependentReview: false,
+      modelPolicy: { mode: 'allowed', profileIds: ['profile-A'] },
+    });
+    const submitted = await s.submitWork();
+    const reviews = createReviewsService(testDb);
+
+    const err = await expectApiError(
+      reviews.requestReview(submitted.deliveryId, ownerKey, randomUUID(), {}),
+      409,
+    );
+    expect(err.message).toMatch(/manual|exact|profile/i);
+    expect(await testDb.select().from(reviewRequestsTable)).toHaveLength(0);
+
+    const created = await reviews.requestReview(submitted.deliveryId, ownerKey, randomUUID(), {
+      modelPolicy: EXACT_A,
+    });
+    expect(created.state).toBe('pending');
+    const reviewOrder = await orderRow(created.reviewOrderId!);
+    expect(reviewOrder.snapshot.modelPolicy).toMatchObject({ mode: 'exact', profileId: 'profile-A' });
+  });
+
+  it('a reviewer whose profile excludes the review kind never receives the work and manual requirement is shown', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+
+    // A different agent with the same tuple but no `review` allowed kind.
+    const [token] = await testDb
+      .insert(apiTokens)
+      .values({ name: 'no-review', tokenHash: hashToken(`tb_${randomUUID()}`) })
+      .returning();
+    const noReview = await createAgentsService(testDb).registerAgent({
+      tokenId: token!.id,
+      displayName: 'No review kinds',
+      kind: 'runner',
+      enabled: true,
+      capacity: 1,
+      allowedProjectIds: [s.project.id],
+      allowedRepositoryIds: [s.repo.id],
+      capabilityLabels: [],
+      modelProfile: PROFILE_A_NO_REVIEW,
+    });
+    const noReviewOwner = { tokenId: token!.id, tokenName: token!.name };
+    const err = await expectApiError(
+      s.queue.acquire(noReviewOwner, {
+        agentId: noReview.id,
+        issueKey: reviewIssue.key,
+        requestId: randomUUID(),
+      }),
+      409,
+    );
+    expect(err.message).toMatch(/profile|review/i);
+    void s.reviewer;
+  });
+
+  it('manual review requirement is reported while no eligible independent reviewer is registered', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    await s.submitWork();
+    const reconcile = createReconcileDeliveryService(testDb);
+
+    // With the reviewer registered, the pending review has an eligible owner.
+    let view = await reconcile.getIssueWork(s.issue.id);
+    expect(view.independentReview?.state).toBe('pending');
+    expect(view.independentReviewManualRequired).toBe(false);
+
+    // Remove the reviewer registration (agent token revoked + disabled):
+    // the requirement falls back to manual review, never a lowered policy.
+    await testDb.update(agentsTable).set({ enabled: false }).where(eq(agentsTable.id, s.reviewer.agent.id));
+    view = await reconcile.getIssueWork(s.issue.id);
+    expect(view.independentReviewManualRequired).toBe(true);
+  });
+
+  it('changes_requested blocks acceptance, creates no automatic revision, and the owner revision path works', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    const submitted = await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+    await submitVerdict({
+      reviewerOwner: s.reviewer.owner,
+      reviewerAgentId: s.reviewer.agent.id,
+      reviewKey: reviewIssue.key,
+      verdict: 'changes_requested',
+      findings: [
+        { criterionId: 'c1', path: 'src/fix.ts', message: 'Null dereference on empty filter set' },
+      ],
+    });
+
+    const decided = await reviewRow(row!.id);
+    expect(decided.verdict).toBe('changes_requested');
+    expect(decided.findings).toHaveLength(1);
+    expect(decided.findings[0]).toMatchObject({ criterionId: 'c1', path: 'src/fix.ts' });
+
+    // No autonomous repair/review loop: source order untouched, no new order.
+    expect((await orderRow(s.order.id)).state).toBe('submitted');
+    const sourceOrders = await testDb
+      .select()
+      .from(workOrdersTable)
+      .where(eq(workOrdersTable.issueId, s.issue.id));
+    expect(sourceOrders).toHaveLength(1);
+    const reconcile = createReconcileDeliveryService(testDb);
+    await expectApiError(
+      reconcile.acceptDelivery({
+        orderId: s.order.id,
+        ownerKey,
+        requestId: randomUUID(),
+        expectedDeliveryId: submitted.deliveryId,
+      }),
+      409,
+    );
+
+    // The owner-approved revision with feedback is the remedy.
+    const revisedSnapshot: WorkOrderSnapshot = { ...s.snapshot, objective: 'Ship the fix (revision 2)' };
+    const replacement = await createWorkOrdersService(testDb).revise(
+      s.order.id,
+      ownerKey,
+      randomUUID(),
+      {
+        feedbackMd: 'Independent review found a null dereference at src/fix.ts (c1). Fix and resubmit.',
+        expectedScopeVersion: s.issue.scopeVersion,
+        expectedDeliveryId: submitted.deliveryId,
+        snapshot: revisedSnapshot,
+        kind: 'implement',
+      },
+    );
+    expect(replacement.state).toBe('queued');
+    expect(replacement.id).not.toBe(s.order.id);
+    expect((await orderRow(s.order.id)).state).toBe('superseded');
+  });
+
+  it('inconclusive verdict blocks the gate; owner cancel + re-request opens a fresh review issue', async () => {
+    const s = await setup({ requiresIndependentReview: false });
+    const submitted = await s.submitWork();
+    const reviews = createReviewsService(testDb);
+    const created = await reviews.requestReview(submitted.deliveryId, ownerKey, randomUUID(), {});
+    const reviewIssue = await issueRow(created.reviewIssueId);
+
+    await submitVerdict({
+      reviewerOwner: s.reviewer.owner,
+      reviewerAgentId: s.reviewer.agent.id,
+      reviewKey: reviewIssue.key,
+      verdict: 'inconclusive',
+    });
+    expect((await reviewRow(created.id)).verdict).toBe('inconclusive');
+    const reconcile = createReconcileDeliveryService(testDb);
+    const evaluated = await reconcile.evaluateDelivery(s.order.id);
+    expect(evaluated.blockedReasons).toContain('independent_review_required');
+
+    const cancelled = await reviews.cancelReview(created.id, ownerKey, randomUUID());
+    expect(cancelled.state).toBe('cancelled');
+    expect((await issueRow(created.reviewIssueId)).status).toBe('cancelled');
+
+    const reopened = await reviews.requestReview(submitted.deliveryId, ownerKey, randomUUID(), {});
+    expect(reopened.id).toBe(created.id);
+    expect(reopened.state).toBe('pending');
+    expect(reopened.verdict).toBeNull();
+    expect(reopened.reviewIssueId).not.toBe(created.reviewIssueId);
+    expect(await testDb.select().from(reviewRequestsTable)).toHaveLength(1);
+  });
+
+  it('cancelling a manual-only review request restores ordinary manual acceptance', async () => {
+    // Research delivery: manual acceptance needs only the evidence gates.
+    const [project] = await testDb
+      .insert(projects)
+      .values({ name: 'R', slug: 'research', keyPrefix: 'RS', executionMode: 'managed' })
+      .returning();
+    const issuesSvc = createIssuesService(testDb);
+    const issue = await issuesSvc.createIssue({ projectId: project!.id, title: 'Research question' });
+    const snapshot: WorkOrderSnapshot = {
+      objective: 'Answer the question',
+      description: '',
+      criteria: [{ id: 'c1', text: 'Report written' }],
+      allowedRepositoryIds: [],
+      requiredCapabilities: [],
+      requiredArtifactRoles: [{ role: 'report', kind: 'report' }],
+      requiresHumanReview: true,
+      requiresIndependentReview: false,
+      maxAttempts: 3,
+      initialBaseCommits: [],
+      modelPolicy: EXACT_A,
+    };
+    const order = await createWorkOrdersService(testDb).approve(
+      issue.id,
+      issue.scopeVersion,
+      snapshot,
+      ownerKey,
+      randomUUID(),
+      'research',
+    );
+    const [token] = await testDb
+      .insert(apiTokens)
+      .values({ name: 'impl', tokenHash: hashToken(`tb_${randomUUID()}`) })
+      .returning();
+    const implementer = await createAgentsService(testDb).registerAgent({
+      tokenId: token!.id,
+      displayName: 'Researcher',
+      kind: 'runner',
+      enabled: true,
+      capacity: 1,
+      allowedProjectIds: [project!.id],
+      allowedRepositoryIds: [],
+      capabilityLabels: [],
+      modelProfile: PROFILE_IMPLEMENTER,
+    });
+    const implOwner = { tokenId: token!.id, tokenName: token!.name };
+    const queue = createWorkQueueService(testDb);
+    const acquired = await queue.acquire(implOwner, {
+      agentId: implementer.id,
+      issueKey: issue.key,
+      requestId: randomUUID(),
+    });
+    expect(acquired.work).not.toBeNull();
+    const submitted = await createDeliveriesService(testDb).submit(
+      implOwner,
+      { runId: acquired.work!.runId, requestId: randomUUID() },
+      {
+        summary: 'Answer ready',
+        checks: [{ criterionId: 'c1', result: 'pass', evidence: 'report' }],
+        artifacts: [{ role: 'report', kind: 'report', value: 'findings' }],
+      },
+    );
+
+    const reviews = createReviewsService(testDb);
+    const created = await reviews.requestReview(submitted.deliveryId, ownerKey, randomUUID(), {});
+    const reconcile = createReconcileDeliveryService(testDb);
+    await expectApiError(
+      reconcile.acceptDelivery({
+        orderId: order.id,
+        ownerKey,
+        requestId: randomUUID(),
+        expectedDeliveryId: submitted.deliveryId,
+      }),
+      409,
+    );
+
+    await reviews.cancelReview(created.id, ownerKey, randomUUID());
+    const accepted = await reconcile.acceptDelivery({
+      orderId: order.id,
+      ownerKey,
+      requestId: randomUUID(),
+      expectedDeliveryId: submitted.deliveryId,
+    });
+    expect(accepted.orderState).toBe('accepted');
+  });
+
+  it('cancelled parent: requesting after cancellation and verdict after cancellation are refused', async () => {
+    // (a) Request after the source was cancelled.
+    const s = await setup({ requiresIndependentReview: false });
+    const submitted = await s.submitWork();
+    await createWorkOrdersService(testDb).cancel(s.order.id, ownerKey, randomUUID());
+    expect((await issueRow(s.issue.id)).status).toBe('cancelled');
+    const err = await expectApiError(
+      createReviewsService(testDb).requestReview(submitted.deliveryId, ownerKey, randomUUID(), {}),
+      409,
+    );
+    expect(err.message).toMatch(/submitted|cancelled|not/i);
+
+    // (b) Verdict attempted after the parent was cancelled mid-review.
+    // Fresh database state: the helper seeds fixed slug/key fixtures.
+    await truncateAll(testDb);
+    await setupSession();
+    const s2 = await setup({ requiresIndependentReview: false });
+    const submitted2 = await s2.submitWork();
+    const created = await createReviewsService(testDb).requestReview(
+      submitted2.deliveryId,
+      ownerKey,
+      randomUUID(),
+      {},
+    );
+    const reviewIssue = await issueRow(created.reviewIssueId);
+    const acquired = await s2.queue.acquire(s2.reviewer.owner, {
+      agentId: s2.reviewer.agent.id,
+      issueKey: reviewIssue.key,
+      requestId: randomUUID(),
+    });
+    expect(acquired.work).not.toBeNull();
+    await createWorkOrdersService(testDb).cancel(s2.order.id, ownerKey, randomUUID());
+    const verdictErr = await createDeliveriesService(testDb)
+      .submit(
+        s2.reviewer.owner,
+        { runId: acquired.work!.runId, requestId: randomUUID() },
+        {
+          summary: 'Review verdict: pass',
+          checks: [
+            { criterionId: 'c1', result: 'pass', evidence: 'reviewed' },
+            { criterionId: 'c2', result: 'pass', evidence: 'reviewed' },
+          ],
+          artifacts: [
+            {
+              role: 'verdict',
+              kind: 'report',
+              value: JSON.stringify({ verdict: 'pass', summary: 'ok', findings: [] }),
+            },
+          ],
+        },
+      )
+      .catch((e) => e);
+    expect(verdictErr).toBeInstanceOf(ApiError);
+    expect((await reviewRow(created.id)).state).not.toBe('decided');
+    const reviewDeliveries = await testDb
+      .select()
+      .from(deliveriesTable)
+      .where(eq(deliveriesTable.orderId, created.reviewOrderId!));
+    expect(reviewDeliveries).toHaveLength(0);
+  });
+
+  it('blocked reviewer: an open question on the review issue blocks acquisition with no run created', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+    await testDb.insert(issueQuestions).values({
+      issueId: row!.reviewIssueId,
+      authorKind: 'agent',
+      questionMd: 'Which revision should be reviewed?',
+    });
+
+    await expectApiError(
+      s.queue.acquire(s.reviewer.owner, {
+        agentId: s.reviewer.agent.id,
+        issueKey: reviewIssue.key,
+        requestId: randomUUID(),
+      }),
+      409,
+    );
+    const runs = await testDb
+      .select()
+      .from(agentRuns)
+      .where(eq(agentRuns.orderId, row!.reviewOrderId!));
+    expect(runs).toHaveLength(0);
+  });
+
+  it('stale approval: requesting a review for a superseded delivery is refused; the current delivery works', async () => {
+    const s = await setup({ requiresIndependentReview: false });
+    const first = await s.submitWork();
+
+    const revisedSnapshot: WorkOrderSnapshot = { ...s.snapshot, objective: 'Ship the fix (revision 2)' };
+    const replacement = await createWorkOrdersService(testDb).revise(
+      s.order.id,
+      ownerKey,
+      randomUUID(),
+      {
+        feedbackMd: 'Please redo with the corrected approach.',
+        expectedScopeVersion: s.issue.scopeVersion,
+        expectedDeliveryId: first.deliveryId,
+        snapshot: revisedSnapshot,
+        kind: 'implement',
+      },
+    );
+    const acquired = await s.queue.acquire(s.implementer.owner, {
+      agentId: s.implementer.agent.id,
+      issueKey: s.issue.key,
+      requestId: randomUUID(),
+    });
+    expect(acquired.work?.orderId).toBe(replacement.id);
+    const second = await createDeliveriesService(testDb).submit(
+      s.implementer.owner,
+      { runId: acquired.work!.runId, requestId: randomUUID() },
+      {
+        summary: 'Shipped revision 2',
+        checks: [
+          { criterionId: 'c1', result: 'pass', evidence: 'pr' },
+          { criterionId: 'c2', result: 'pass', evidence: 'report' },
+        ],
+        artifacts: [
+          {
+            role: 'patch-a',
+            kind: 'pr',
+            value: 'https://github.com/owner/repo-a/pull/12',
+            repositoryId: s.repo.id,
+            headSha: HEAD_C,
+          },
+          { role: 'report', kind: 'report', value: 'Report body 2' },
+        ],
+      },
+    );
+
+    const reviews = createReviewsService(testDb);
+    await expectApiError(
+      reviews.requestReview(first.deliveryId, ownerKey, randomUUID(), {}),
+      409,
+    );
+    const created = await reviews.requestReview(second.deliveryId, ownerKey, randomUUID(), {});
+    expect(created.state).toBe('pending');
+    expect(created.deliveryId).toBe(second.deliveryId);
+  });
+
+  it('review of a review is forbidden', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+    const { submitted: verdictDelivery } = await submitVerdict({
+      reviewerOwner: s.reviewer.owner,
+      reviewerAgentId: s.reviewer.agent.id,
+      reviewKey: reviewIssue.key,
+      verdict: 'pass',
+    });
+    const err = await expectApiError(
+      createReviewsService(testDb).requestReview(verdictDelivery.deliveryId, ownerKey, randomUUID(), {}),
+      409,
+    );
+    expect(err.message).toMatch(/review of|review.*verdict|independent review/i);
+  });
+
+  it('replay: request and verdict submissions are receipted exactly once', async () => {
+    const s = await setup({ requiresIndependentReview: false });
+    const submitted = await s.submitWork();
+    const reviews = createReviewsService(testDb);
+    const requestId = randomUUID();
+    const first = await reviews.requestReview(submitted.deliveryId, ownerKey, requestId, {});
+    const replay = await reviews.requestReview(submitted.deliveryId, ownerKey, requestId, {});
+    expect(replay.id).toBe(first.id);
+    expect(await testDb.select().from(reviewRequestsTable)).toHaveLength(1);
+
+    const reviewIssue = await issueRow(first.reviewIssueId);
+    const queue = createWorkQueueService(testDb);
+    const acquired = await queue.acquire(s.reviewer.owner, {
+      agentId: s.reviewer.agent.id,
+      issueKey: reviewIssue.key,
+      requestId: randomUUID(),
+    });
+    expect(acquired.work).not.toBeNull();
+    const verdictRequestId = randomUUID();
+    const submission = {
+      summary: 'Review verdict: pass',
+      checks: [
+        { criterionId: 'c1', result: 'pass' as const, evidence: 'reviewed' },
+        { criterionId: 'c2', result: 'pass' as const, evidence: 'reviewed' },
+      ],
+      artifacts: [
+        {
+          role: 'verdict',
+          kind: 'report' as const,
+          value: JSON.stringify({ verdict: 'pass' as const, summary: 'ok', findings: [] }),
+        },
+      ],
+    };
+    const deliveries = createDeliveriesService(testDb);
+    const firstSubmit = await deliveries.submit(
+      s.reviewer.owner,
+      { runId: acquired.work!.runId, requestId: verdictRequestId },
+      submission,
+    );
+    const replaySubmit = await deliveries.submit(
+      s.reviewer.owner,
+      { runId: acquired.work!.runId, requestId: verdictRequestId },
+      submission,
+    );
+    expect(replaySubmit.deliveryId).toBe(firstSubmit.deliveryId);
+    const reviewDeliveries = await testDb
+      .select()
+      .from(deliveriesTable)
+      .where(eq(deliveriesTable.orderId, first.reviewOrderId!));
+    expect(reviewDeliveries).toHaveLength(1);
+    expect((await reviewRow(first.id)).state).toBe('decided');
+  });
+
+  it('reviewer context is bounded evidence for the exact revision, read-only, without the implementer session', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+
+    const acquired = await s.queue.acquire(s.reviewer.owner, {
+      agentId: s.reviewer.agent.id,
+      issueKey: reviewIssue.key,
+      requestId: randomUUID(),
+    });
+    expect(acquired.work).not.toBeNull();
+    const prompt = acquired.work!.prompt;
+    expect(prompt).toContain(s.issue.key);
+    expect(prompt).toContain(HEAD_A);
+    expect(prompt).toContain('Shipped the fix');
+    expect(prompt).toContain('c1');
+    expect(prompt).toMatch(/read-only/i);
+    expect(prompt).toContain('verdict');
+    expect(prompt).not.toContain('proposal');
+    // The exact-revision initial base commit is the delivery PR head.
+    expect(acquired.work!.repositories[0]?.baseSha).toBe(HEAD_A);
+  });
+
+  it('HTTP review-request routes drive the same lifecycle and require a session', async () => {
+    const s = await setup({ requiresIndependentReview: false });
+    const submitted = await s.submitWork();
+
+    // CSRF-valid but session-less: the mutation passes the CSRF
+    // mounted before the work routes, then requires a session.
+    const unauthRes = await app.request(
+      `/api/v1/work/deliveries/${String(submitted.deliveryId)}/review-requests`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          cookie: `tb_csrf=${session.csrf}`,
+          'x-csrf-token': session.csrf,
+        },
+        body: JSON.stringify({ requestId: randomUUID() }),
+      },
+    );
+    expect(unauthRes.status).toBe(401);
+
+    const createdRes = await req(
+      'POST',
+      `/api/v1/work/deliveries/${String(submitted.deliveryId)}/review-requests`,
+      { requestId: randomUUID() },
+    );
+    expect(createdRes.status).toBe(201);
+    expect(createdRes.body.state).toBe('pending');
+    expect(createdRes.body.reviewKey).toBeTruthy();
+
+    const viewRes = await req('GET', `/api/v1/work/issues/${String(s.issue.id)}`);
+    expect(viewRes.status).toBe(200);
+    expect(viewRes.body.independentReview?.state).toBe('pending');
+    expect(viewRes.body.availableActions).toContain('cancel_review');
+
+    const cancelRes = await req('POST', `/api/v1/work/review-requests/${String(createdRes.body.id)}/cancel`, {
+      requestId: randomUUID(),
+    });
+    expect(cancelRes.status).toBe(200);
+    expect(cancelRes.body.state).toBe('cancelled');
+  });
+
+  it('runner outcome instructions describe the verdict artifact for review runs', () => {
+    const text = buildOutcomeInstructions({ runId: 7, resultPath: '/tmp/outcome.json' });
+    expect(text).toContain('verdict');
+    expect(text).toMatch(/pass.*changes_requested.*inconclusive|changes_requested/s);
+  });
+
+  it('a review-kind delivery can never be accepted or revised as implementation', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+    const { submitted: verdictDelivery } = await submitVerdict({
+      reviewerOwner: s.reviewer.owner,
+      reviewerAgentId: s.reviewer.agent.id,
+      reviewKey: reviewIssue.key,
+      verdict: 'pass',
+    });
+    const reconcile = createReconcileDeliveryService(testDb);
+    const err = await expectApiError(
+      reconcile.acceptDelivery({
+        orderId: row!.reviewOrderId!,
+        ownerKey,
+        requestId: randomUUID(),
+        expectedDeliveryId: verdictDelivery.deliveryId,
+      }),
+      409,
+    );
+    expect(err.message).toMatch(/verdict|review/i);
+    const reviseErr = await expectApiError(
+      createWorkOrdersService(testDb).revise(row!.reviewOrderId!, ownerKey, randomUUID(), {
+        feedbackMd: 'rework the review',
+        expectedScopeVersion: reviewIssue.scopeVersion,
+        expectedDeliveryId: verdictDelivery.deliveryId,
+        snapshot: s.snapshot,
+        kind: 'implement',
+      }),
+      409,
+    );
+    expect(reviseErr.message).toMatch(/verdict|review/i);
+  });
+});

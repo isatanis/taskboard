@@ -238,11 +238,39 @@ export interface ManagedWorkPayload {
   orderId: number;
   issueKey: string;
   attempt: number;
+  /** Order kind when the server sends it (7C); `review` runs provision read-only. */
+  kind?: string;
   expiresAt: string;
   scopeVersion: number;
   contextVersion: number;
   prompt: string;
   repositories: ManagedWorkRepositoryPayload[];
+  /**
+   * Strict model profile required by the approved snapshot (7A):
+   * the single resolved profile this run must use, or null/absent
+   * when the order carries no policy. The supervisor verifies its
+   * locally configured profile against it before spawn.
+   */
+  requiredModelProfileId?: string | null;
+  /**
+   * Full required identity tuple (7A review C1): profile id, provider,
+   * exact model, reasoning. The supervisor verifies its local
+   * configured tuple equals this field-by-field before spawn.
+   */
+  requiredModelProfile?: {
+    profileId: string;
+    provider: string;
+    model: string;
+    reasoningEffort?: string;
+    pricingSupported?: boolean;
+  } | null;
+  /** Approved cycle limits (7A), when the snapshot carries them. */
+  cycleLimits?: {
+    maxWallTimeMs?: number;
+    maxCostMicros?: number;
+    currency?: string;
+    pricingSupported?: boolean;
+  } | null;
   /**
    * Known-good commit references from earlier deliveries (5B), carried
    * only by the full `get_work_context` response — acquisition work
@@ -297,6 +325,18 @@ export interface ManagedTaskboardClient {
     projectKey?: string;
     requestId: string;
   }): Promise<ManagedAcquisitionPayload>;
+  /**
+   * Wake hint (7D), optional: older servers and test fakes may not
+   * implement it, and the supervisor falls back to periodic polling
+   * whenever the capability is absent. Returns only the revision map
+   * plus `changed` — never work or ownership.
+   */
+  waitForWork?(input: {
+    agentId: number;
+    projectKey?: string;
+    afterRevision: Record<string, number>;
+    timeoutMs: number;
+  }): Promise<{ revision: Record<string, number>; changed: boolean }>;
   getWorkContext(runId: number): Promise<ManagedWorkPayload>;
   heartbeatRun(
     runId: number,
@@ -395,6 +435,50 @@ function validWorkPayload(value: unknown, tool: string): ManagedWorkPayload {
     value.prompt.trim() === ''
   ) {
     throw bad('work fields are malformed');
+  }
+  // Strict profile fields (7A) are optional for older servers, but a
+  // present malformed value must never be read as "no requirement".
+  if (
+    value.requiredModelProfileId !== undefined &&
+    value.requiredModelProfileId !== null &&
+    (typeof value.requiredModelProfileId !== 'string' ||
+      value.requiredModelProfileId.trim() === '')
+  ) {
+    throw bad('requiredModelProfileId is malformed');
+  }
+  if (value.requiredModelProfile !== undefined && value.requiredModelProfile !== null) {
+    if (!isRecord(value.requiredModelProfile)) {
+      throw bad('requiredModelProfile is malformed');
+    }
+    const tuple = value.requiredModelProfile;
+    if (
+      typeof tuple.profileId !== 'string' ||
+      tuple.profileId.trim() === '' ||
+      typeof tuple.provider !== 'string' ||
+      tuple.provider.trim() === '' ||
+      typeof tuple.model !== 'string' ||
+      tuple.model.trim() === '' ||
+      (tuple.reasoningEffort !== undefined && typeof tuple.reasoningEffort !== 'string')
+    ) {
+      throw bad('requiredModelProfile tuple fields are malformed');
+    }
+  }
+  if (
+    value.kind !== undefined &&
+    (typeof value.kind !== 'string' ||
+      !['implement', 'research', 'refine', 'review'].includes(value.kind))
+  ) {
+    throw bad('kind is malformed');
+  }
+  if (value.cycleLimits !== undefined && value.cycleLimits !== null) {
+    if (!isRecord(value.cycleLimits)) throw bad('cycleLimits is malformed');
+    const limits = value.cycleLimits;
+    if (
+      limits.maxWallTimeMs !== undefined &&
+      (typeof limits.maxWallTimeMs !== 'number' || !(limits.maxWallTimeMs > 0))
+    ) {
+      throw bad('cycleLimits.maxWallTimeMs is malformed');
+    }
   }
   return value as unknown as ManagedWorkPayload;
 }
@@ -619,6 +703,36 @@ export class HttpMcpClient implements TaskboardClient, ManagedTaskboardClient {
     }
     if (structured.work === null) return { work: null, retryAfterMs };
     return { work: validWorkPayload(structured.work, 'claim_next_issue'), retryAfterMs };
+  }
+
+  async waitForWork(input: {
+    agentId: number;
+    projectKey?: string;
+    afterRevision: Record<string, number>;
+    timeoutMs: number;
+  }): Promise<{ revision: Record<string, number>; changed: boolean }> {
+    const structured = await this.callTool('wait_for_work', {
+      agent_id: input.agentId,
+      ...(input.projectKey !== undefined ? { project_key: input.projectKey } : {}),
+      after_revision: input.afterRevision,
+      timeout_ms: input.timeoutMs,
+    });
+    const bad = (detail: string): TaskboardToolError =>
+      new TaskboardToolError(`Malformed wait_for_work response: ${detail}`);
+    const revision = structured.revision;
+    if (typeof revision !== 'object' || revision === null || Array.isArray(revision)) {
+      throw bad('revision must be an object map');
+    }
+    for (const [key, value] of Object.entries(revision as Record<string, unknown>)) {
+      if (!/^[1-9][0-9]*$/.test(key) || typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+        throw bad('revision entries must be project-id keys with nonnegative integer values');
+      }
+    }
+    if (typeof structured.changed !== 'boolean') throw bad('changed must be a boolean');
+    return {
+      revision: revision as Record<string, number>,
+      changed: structured.changed,
+    };
   }
 
   async getWorkContext(runId: number): Promise<ManagedWorkPayload> {

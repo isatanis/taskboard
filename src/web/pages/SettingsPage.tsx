@@ -12,6 +12,7 @@ import type {
   ProjectResponse,
   RepositoryResponse,
   WorkAgentResponse,
+  WorkOrderKind,
 } from '../../shared/contracts.js';
 import { api, ApiError } from '../api/client.js';
 import { githubInstallationLabel } from '../lib/githubInstallationLabel.js';
@@ -52,6 +53,9 @@ const AUTOMATION_TRIGGER_TYPES: Array<{ value: AutomationTrigger['type']; label:
   { value: 'pr_merged', label: 'Pull request merged' },
   { value: 'agent_comment', label: 'Agent comment added' },
   { value: 'agent_claimed', label: 'Issue claimed by an agent' },
+  { value: 'run_started', label: 'Managed run started' },
+  { value: 'work_submitted', label: 'Managed work submitted' },
+  { value: 'question_opened', label: 'Managed question opened' },
 ];
 
 function automationTriggerLabel(trigger: AutomationTrigger): string {
@@ -66,6 +70,12 @@ function automationTriggerLabel(trigger: AutomationTrigger): string {
       return 'Agent comment added';
     case 'agent_claimed':
       return 'Issue claimed by an agent';
+    case 'run_started':
+      return 'Managed run started';
+    case 'work_submitted':
+      return 'Managed work submitted';
+    case 'question_opened':
+      return 'Managed question opened';
   }
 }
 
@@ -153,6 +163,16 @@ export default function SettingsPage() {
   const [agentKind, setAgentKind] = useState<'runner' | 'interactive'>('runner');
   const [agentCapacity, setAgentCapacity] = useState('1');
   const [agentRunnerLabel, setAgentRunnerLabel] = useState('');
+  // Exact model profile for this machine's command mapping (7A).
+  const [agentProfileId, setAgentProfileId] = useState('');
+  const [agentProfileProvider, setAgentProfileProvider] = useState('');
+  const [agentProfileModel, setAgentProfileModel] = useState('');
+  const [agentProfileReasoning, setAgentProfileReasoning] = useState('');
+  const [agentProfileKinds, setAgentProfileKinds] = useState<WorkOrderKind[]>([
+    'implement',
+    'research',
+  ]);
+  const [agentProfilePricing, setAgentProfilePricing] = useState(false);
   const [agentCapabilities, setAgentCapabilities] = useState('');
   const [agentProjectIds, setAgentProjectIds] = useState<number[]>([]);
   const [agentRepositoryIds, setAgentRepositoryIds] = useState<number[]>([]);
@@ -232,6 +252,31 @@ export default function SettingsPage() {
       setAgentCreateError('Slots (capacity) must be between 1 and 16.');
       return;
     }
+    // A declared profile id is an exact identity (7A): provider, exact
+    // model/version, and at least one allowed kind must name the same
+    // command mapping — never a partial or alias-only profile.
+    const profileId = agentProfileId.trim();
+    let modelProfile: unknown;
+    if (profileId !== '') {
+      if (agentProfileProvider.trim() === '' || agentProfileModel.trim() === '') {
+        setAgentCreateError('A model profile needs both the provider and the exact model/version it runs.');
+        return;
+      }
+      if (agentProfileKinds.length === 0) {
+        setAgentCreateError('A model profile must allow at least one task kind.');
+        return;
+      }
+      modelProfile = {
+        profileId,
+        provider: agentProfileProvider.trim(),
+        model: agentProfileModel.trim(),
+        ...(agentProfileReasoning.trim() !== ''
+          ? { reasoningEffort: agentProfileReasoning.trim() }
+          : {}),
+        allowedKinds: agentProfileKinds,
+        pricingSupported: agentProfilePricing,
+      };
+    }
     agentSubmitting.current = true;
     setAgentCreating(true);
     setAgentCreateError(null);
@@ -249,11 +294,17 @@ export default function SettingsPage() {
             .split(',')
             .map((s) => s.trim())
             .filter((s) => s !== ''),
+          ...(modelProfile !== undefined ? { modelProfile } : {}),
           runnerLabel: agentRunnerLabel.trim() === '' ? null : agentRunnerLabel.trim(),
         }),
       );
       setAgentDisplayName('');
       setAgentRunnerLabel('');
+      setAgentProfileId('');
+      setAgentProfileProvider('');
+      setAgentProfileModel('');
+      setAgentProfileReasoning('');
+      setAgentProfilePricing(false);
       setAgentCapabilities('');
       await loadAgents();
     } catch (err) {
@@ -799,6 +850,94 @@ export default function SettingsPage() {
               />
             </div>
           </div>
+          <div className="field-row">
+            <div className="field">
+              <label htmlFor="settings-agent-profile-id">Model profile id (optional, exact)</label>
+              <input
+                id="settings-agent-profile-id"
+                type="text"
+                autoComplete="off"
+                placeholder="e.g. profile-A"
+                value={agentProfileId}
+                disabled={agentCreating}
+                onChange={(event) => setAgentProfileId(event.target.value)}
+              />
+              <span className="field-hint">
+                Immutable identity of this machine's command mapping. Strict work naming this
+                profile is never given to a different one.
+              </span>
+            </div>
+            <div className="field">
+              <label htmlFor="settings-agent-profile-provider">Model provider</label>
+              <input
+                id="settings-agent-profile-provider"
+                type="text"
+                autoComplete="off"
+                placeholder="e.g. openai"
+                value={agentProfileProvider}
+                disabled={agentCreating}
+                onChange={(event) => setAgentProfileProvider(event.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="settings-agent-profile-model">Exact model / version</label>
+              <input
+                id="settings-agent-profile-model"
+                type="text"
+                autoComplete="off"
+                placeholder="e.g. gpt-5.2-2026-01-01 (never an alias)"
+                value={agentProfileModel}
+                disabled={agentCreating}
+                onChange={(event) => setAgentProfileModel(event.target.value)}
+              />
+            </div>
+          </div>
+          <div className="field-row">
+            <div className="field">
+              <label htmlFor="settings-agent-profile-reasoning">Reasoning setting (where supported)</label>
+              <input
+                id="settings-agent-profile-reasoning"
+                type="text"
+                autoComplete="off"
+                placeholder="e.g. high"
+                value={agentProfileReasoning}
+                disabled={agentCreating}
+                onChange={(event) => setAgentProfileReasoning(event.target.value)}
+              />
+            </div>
+            <fieldset className="check-fieldset">
+              <legend>Profile allowed task kinds</legend>
+              <div className="repo-check-list">
+                {(['implement', 'research'] as WorkOrderKind[]).map((kind) => (
+                  <label key={kind} className="repo-check" htmlFor={`settings-agent-profile-kind-${kind}`}>
+                    <input
+                      id={`settings-agent-profile-kind-${kind}`}
+                      type="checkbox"
+                      checked={agentProfileKinds.includes(kind)}
+                      onChange={(event) =>
+                        setAgentProfileKinds((current) =>
+                          event.target.checked
+                            ? [...current, kind]
+                            : current.filter((k) => k !== kind),
+                        )
+                      }
+                    />
+                    <span>{kind}</span>
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+            <label className="toggle-label" htmlFor="settings-agent-profile-pricing">
+              <input
+                id="settings-agent-profile-pricing"
+                type="checkbox"
+                checked={agentProfilePricing}
+                disabled={agentCreating}
+                onChange={(event) => setAgentProfilePricing(event.target.checked)}
+              />
+              Operator assertion: preflight cost estimates available (ceilings recorded, not enforced)
+            </label>
+          </div>
           <div className="field">
             <label htmlFor="settings-agent-capabilities">Capability labels (comma-separated)</label>
             <input
@@ -911,6 +1050,23 @@ export default function SettingsPage() {
                       {label}
                     </span>
                   ))}
+                  {agent.modelProfile !== null && (
+                    <>
+                      <span className="chip">
+                        {agent.modelProfile.profileId} · {agent.modelProfile.provider}/
+                        {agent.modelProfile.model}
+                      </span>
+                      {agent.modelProfile.reasoningEffort !== undefined && (
+                        <span className="chip">reasoning {agent.modelProfile.reasoningEffort}</span>
+                      )}
+                      <span className="chip">
+                        kinds: {agent.modelProfile.allowedKinds.join(', ')}
+                      </span>
+                      {agent.modelProfile.pricingSupported === true && (
+                        <span className="chip">operator-asserted pricing</span>
+                      )}
+                    </>
+                  )}
                 </div>
                 <p className="entity-slug">
                   Projects:{' '}

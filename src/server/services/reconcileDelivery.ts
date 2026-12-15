@@ -26,6 +26,13 @@ import {
   type AutomationsService,
 } from './automations.js';
 import { lockWorkOrderContext, type LockedOrderContext } from './workOrders.js';
+import {
+  hasEligibleReviewer,
+  INDEPENDENT_REVIEW_STALE,
+  loadReviewGateState,
+  type ReviewGateState,
+  type ReviewRecord,
+} from './reviews.js';
 import { dependencyBlockedReasons } from './issueLinks.js';
 import { bumpContext } from './workContext.js';
 import {
@@ -118,6 +125,10 @@ export interface WorkIssueView {
   availableActions: WorkAction[];
   children: Array<{ id: number; key: string; title: string; status: string }>;
   subIssueCounts: ReturnType<typeof countSubIssues>;
+  /** Independent review of the delivery under review (7C), if any. */
+  independentReview: ReviewRecord | null;
+  /** Gate unmet and no eligible independent reviewer registered (7C). */
+  independentReviewManualRequired: boolean;
 }
 
 export interface ReconcileDeliveryService {
@@ -365,6 +376,12 @@ export function createReconcileDeliveryService(
     // already-verified evidence is exactly what a pause is for.
     if (project.executionMode === 'legacy') blockedReasons.push('project_not_managed');
     if (order.kind !== 'implement') blockedReasons.push('not_implement');
+    // Refinement deliveries are proposals, not implementation
+    // evidence (7B): acceptance — automatic or manual — is never the
+    // finishing act; applying or rejecting the proposal is. This
+    // reason is deliberately absent from AUTO_ACCEPT_ONLY_REASONS so
+    // manual acceptance refuses too.
+    if (order.kind === 'refine') blockedReasons.push('refinement_proposal');
     // Immutable scope: the order, the delivery, and the issue must all
     // still describe the same approved scope revision.
     if (
@@ -397,6 +414,16 @@ export function createReconcileDeliveryService(
       blockedReasons.push('policy_not_done');
     }
     if (issue.status !== 'review') blockedReasons.push('issue_not_in_review');
+
+    // Independent-review gate (7C): a snapshotted preapproval — or an
+    // owner-requested review — must be met by a passing verdict bound
+    // to the exact current revision digest before either acceptance
+    // path completes. Deliberately absent from
+    // AUTO_ACCEPT_ONLY_REASONS: manual owner acceptance is blocked
+    // too, and a pass meets ONLY this gate (verified-PR, human-review
+    // and every other 4B/4C reason above/below still apply).
+    const reviewGate = await loadReviewGateState(executor, { order, delivery, artifacts });
+    if (reviewGate.blockedReason !== null) blockedReasons.push(reviewGate.blockedReason);
 
     // Declared checks are agent-reported evidence (never independent
     // CI), but auto-acceptance still requires every approved criterion
@@ -671,6 +698,21 @@ export function createReconcileDeliveryService(
       },
       async (tx) => {
         const ctx = await lockWorkOrderContext(tx, input.orderId);
+        // A review verdict is a recorded fact, never source acceptance
+        // (7C): the review order itself can only be finished by the
+        // source's acceptance gates, never accepted as implementation.
+        if (ctx.order.kind === 'review') {
+          throw new ApiError(
+            409,
+            `Work order ${input.orderId} is an independent review order; its verdict is recorded as a fact and is never accepted as implementation — accept the source delivery instead`,
+          );
+        }
+        if (ctx.order.kind === 'refine') {
+          throw new ApiError(
+            409,
+            `Work order ${input.orderId} is a refinement order; its proposal is finished by preview/edit/apply/reject, not by delivery acceptance`,
+          );
+        }
         const evaluation = await evaluate(tx, ctx);
         if (ctx.order.state === 'accepted') {
           throw new ApiError(
@@ -832,6 +874,57 @@ export function createReconcileDeliveryService(
         .orderBy(asc(issues.id));
       const subIssueCounts = countSubIssues(childRows.map((c) => c.status));
 
+      // Independent review of the delivery under review (7C): the
+      // request bound to the current revision (or the latest for this
+      // delivery when the revision moved), plus whether the unmet
+      // gate currently has no eligible independent reviewer — shown
+      // as a manual review requirement, never a lowered policy.
+      let independentReview: ReviewRecord | null = null;
+      let independentReviewManualRequired = false;
+      let reviewGate: ReviewGateState | null = null;
+      if (currentOrder && delivery) {
+        reviewGate = await loadReviewGateState(tx, {
+          order: currentOrder,
+          delivery,
+          artifacts: delivery.artifacts,
+        });
+        if (reviewGate.record !== null) {
+          const [reviewIssueRow] = await tx
+            .select({ key: issues.key })
+            .from(issues)
+            .where(eq(issues.id, reviewGate.record.reviewIssueId))
+            .limit(1);
+          independentReview = {
+            ...reviewGate.record,
+            sourceKey: issue.key,
+            reviewKey: reviewIssueRow?.key ?? '',
+          };
+        }
+        if (reviewGate.blockedReason !== null) {
+          let eligible = false;
+          const record = reviewGate.record;
+          if (record !== null && record.reviewOrderId !== null) {
+            const [reviewOrder] = await tx
+              .select({ snapshot: workOrders.snapshot })
+              .from(workOrders)
+              .where(eq(workOrders.id, record.reviewOrderId))
+              .limit(1);
+            if (reviewOrder) {
+              eligible = await hasEligibleReviewer(tx, {
+                projectId: projectRow.id,
+                allowedRepositoryIds: reviewOrder.snapshot.allowedRepositoryIds ?? [],
+                modelPolicy: reviewOrder.snapshot.modelPolicy,
+                implementerAgentId: record.implementerAgentId,
+                implementerTokenId: record.implementerTokenId,
+              });
+            }
+          }
+          independentReviewManualRequired = !(
+            record !== null && record.state === 'pending' && eligible
+          );
+        }
+      }
+
       let blockedReasons: string[] = [];
       let acceptBlockedReasons: string[] = [];
       if (currentOrder && liveOrder && liveOrder.state === 'submitted') {
@@ -868,9 +961,39 @@ export function createReconcileDeliveryService(
           ) {
             actions.push('retry');
           }
-          if (liveOrder.state === 'submitted') {
+          // Refinement proposals are finished through the proposal
+          // surface (preview/apply/reject), never accept/revise (7B).
+          // Review orders likewise never accept/revise (7C); their
+          // source offers request/cancel of the independent review.
+          if (
+            liveOrder.state === 'submitted' &&
+            liveOrder.kind !== 'refine' &&
+            liveOrder.kind !== 'review'
+          ) {
             actions.push('revise');
             if (acceptBlockedReasons.length === 0) actions.push('accept');
+          }
+          if (
+            liveOrder.state === 'submitted' &&
+            liveOrder.kind !== 'refine' &&
+            liveOrder.kind !== 'review' &&
+            reviewGate !== null &&
+            !reviewGate.validPass
+          ) {
+            const record = reviewGate.record;
+            if (
+              reviewGate.blockedReason === INDEPENDENT_REVIEW_STALE ||
+              record === null ||
+              record.state === 'cancelled' ||
+              record.state === 'invalidated'
+            ) {
+              actions.push('request_review');
+            } else if (
+              record.state === 'pending' ||
+              (record.state === 'decided' && record.verdict !== 'pass')
+            ) {
+              actions.push('cancel_review');
+            }
           }
         }
         if (
@@ -901,6 +1024,8 @@ export function createReconcileDeliveryService(
         availableActions: actions,
         children: childRows,
         subIssueCounts,
+        independentReview,
+        independentReviewManualRequired,
       };
     });
   }

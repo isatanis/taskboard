@@ -434,9 +434,27 @@ export function createRunner(deps: RunnerDeps): Runner {
         issueKey,
         folder: folder.path,
         cwd: folder.path,
-        env: { ...baseChildEnv, TASKBOARD_ISSUE_KEY: issueKey },
+        env: {
+          ...baseChildEnv,
+          TASKBOARD_ISSUE_KEY: issueKey,
+          // Legacy spawns pass a fully configured local profile through
+          // the same spawner path (7A review I4); unset keeps legacy
+          // behavior unchanged (templates must not reference model
+          // placeholders, or the spawner blocks typed).
+          ...(config.modelProfile
+            ? {
+                TASKBOARD_MODEL_PROFILE_ID: config.modelProfile.profileId,
+                TASKBOARD_MODEL_PROVIDER: config.modelProfile.provider,
+                TASKBOARD_MODEL: config.modelProfile.model,
+                ...(config.modelProfile.reasoningEffort !== undefined
+                  ? { TASKBOARD_MODEL_REASONING_EFFORT: config.modelProfile.reasoningEffort }
+                  : {}),
+              }
+            : {}),
+        },
         timeoutMs: config.runTimeoutMs,
         killGraceMs: config.killGraceMs,
+        modelProfile: config.modelProfile,
       });
 
       if (outcome.timedOut || outcome.error || outcome.exitCode !== 0) {

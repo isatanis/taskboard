@@ -18,6 +18,7 @@ These are the only variables `parseEnv` reads. Other names in the environment ar
 | `GITHUB_APP_ID` | No | Unset | Server | GitHub App id. Empty or whitespace counts as unset. Both this and `GITHUB_APP_PRIVATE_KEY` must be set or the GitHub client stays unconfigured. |
 | `GITHUB_APP_PRIVATE_KEY` | No | Unset | Server | PEM private key. A real multi-line PEM works. A one-line value with newlines escaped as the two characters `\` and `n` also works; the client turns those into newlines. Empty counts as unset. |
 | `GITHUB_WEBHOOK_SECRET` | No | Unset | Server | HMAC secret for `POST /webhooks/github`. Empty counts as unset. When unset, every delivery is rejected with `401` before the body is parsed as JSON. |
+| `TASKBOARD_WAIT_FOR_WORK_ENABLED` | No | Unset (off) | Server | Opt-in wake hints (7D). Only the exact value `true` enables the bounded `wait_for_work` long poll and its `wait_for_work` capability advertisement; empty/unset keeps the default polling-only behavior. See [Managed agents (MCP)](mcp.md) and [Agent runner](runner.md). |
 
 `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` configure the Octokit app client (installation listing and pull-request lookups). `GITHUB_WEBHOOK_SECRET` is independent: it only verifies webhook signatures. Enabling the integration means setting all three. See [GitHub integration](github-integration.md).
 
@@ -67,6 +68,10 @@ The standalone runner (`runner/`) reads its own `RUNNER_*` variables — none of
 | `RUNNER_OUTCOME_ROOT` | No | Managed root's `.outcomes/` | Root for per-run private outcome directories (`TASKBOARD_RESULT_PATH`). |
 | `RUNNER_MANAGED_HEARTBEAT_INTERVAL_MS` | No | `180000` | Managed lease renewal cadence (3 minutes). Minimum `1000`. |
 | `RUNNER_MANAGED_REQUEST_TIMEOUT_MS` | No | `30000` | Per-request deadline for managed calls, always before lease expiry. Minimum `1000`. |
+| `RUNNER_MODEL_PROFILE_ID` | With `RUNNER_MODEL_PROVIDER` + `RUNNER_MODEL` | None | This machine's verified local model profile id (strict profiles, 7A). All-or-nothing with provider + model: a partial mapping fails runner config parsing instead of being guessed. Must match the profile the agent registration declares; strict work requiring a different tuple is held at spawn-time verification, never substituted. (Spawn-time tuple equality is verified; the child runtime model cannot be proven by the server.) |
+| `RUNNER_MODEL_PROVIDER` | With `RUNNER_MODEL_PROFILE_ID` + `RUNNER_MODEL` | None | Provider of the local profile (part of its exact identity). |
+| `RUNNER_MODEL` | With `RUNNER_MODEL_PROFILE_ID` + `RUNNER_MODEL_PROVIDER` | None | Exact model/version the agent command runs. An alias or unknown model is not evidence of equivalence. |
+| `RUNNER_MODEL_REASONING_EFFORT` | No | None | Reasoning setting of the local profile, where the provider supports one. |
 | `RUNNER_MAX_RETRIES` | No | `3` | Consecutive crash/timeout attempts before retrying stops. |
 | `RUNNER_RETRY_BACKOFF_MS` / `RUNNER_RETRY_MAX_BACKOFF_MS` | No | `60000` / `900000` | Exponential retry backoff and its cap. |
 

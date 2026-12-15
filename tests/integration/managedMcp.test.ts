@@ -217,6 +217,7 @@ const EXPECTED_MANAGED_TOOLS = [
   'update_automation',
   'update_issue',
   'update_repository',
+  'wait_for_work',
 ];
 
 describe.skipIf(!url)('managed MCP operations (3A)', () => {
@@ -752,4 +753,167 @@ describe.skipIf(!url)('managed MCP operations (3A)', () => {
     expect(restarted.structured.work.prompt).not.toContain('ANSWER-OLD-SCOPE');
     expect(restarted.structured.work.prompt).not.toContain('Superseded decision?');
   });
+  it('wait_for_work is default-off: clean UNSUPPORTED_PROTOCOL and no feature advertised', async () => {
+    const project = await seedManagedProject();
+    const a = await seedIdentity({ projectIds: [project.id], label: 'a' });
+    const caps = await callTool(a.raw, 'get_capabilities', {});
+    expect(caps.structured.features).not.toContain('wait_for_work');
+    const waited = await callTool(a.raw, 'wait_for_work', {
+      agent_id: a.agent.id,
+      timeout_ms: 0,
+    });
+    expect(waited.isError).toBe(true);
+    expect(waited.errorCode).toBe('UNSUPPORTED_PROTOCOL');
+    expect(waited.text).toContain('fall back to polling');
+  });
+
+  it('wait_for_work (enabled): snapshot, approval bump wakes with a per-project map and no ownership fields', async () => {
+    app = createApp({ db: testDb, waitForWorkEnabled: true });
+    const project = await seedManagedProject();
+    const legacy = await seedManagedProject('LG', 'legacy');
+    const a = await seedIdentity({ projectIds: [project.id, legacy.id], label: 'a' });
+    const caps = await callTool(a.raw, 'get_capabilities', {});
+    expect(caps.structured.features).toContain('wait_for_work');
+
+    const snap = await callTool(a.raw, 'wait_for_work', { agent_id: a.agent.id, timeout_ms: 0 });
+    expect(snap.isError).toBe(false);
+    expect(Object.keys(snap.structured).sort()).toEqual(['changed', 'revision']);
+    expect(snap.structured.changed).toBe(false);
+    expect(snap.structured.revision).toEqual({ [String(project.id)]: 0 });
+
+    const before = (snap.structured.revision as Record<string, number>)[String(project.id)]!;
+    await approvedIssue(project, { title: 'Wake me' });
+    const after = await callTool(a.raw, 'wait_for_work', {
+      agent_id: a.agent.id,
+      after_revision: snap.structured.revision,
+      timeout_ms: 0,
+    });
+    expect(after.isError).toBe(false);
+    expect(after.structured.changed).toBe(true);
+    expect((after.structured.revision as Record<string, number>)[String(project.id)]).toBeGreaterThan(before);
+
+    // Out-of-order/future revision: any mismatch is a hint to re-check
+    // authoritatively, never a grant. The returned map is the current one.
+    const future = await callTool(a.raw, 'wait_for_work', {
+      agent_id: a.agent.id,
+      after_revision: { [String(project.id)]: 9999 },
+      timeout_ms: 0,
+    });
+    expect(future.structured.changed).toBe(true);
+    expect(future.structured.revision).toEqual(after.structured.revision);
+
+    // Duplicate hint: same after_revision again returns the same current
+    // map (the runner re-enters acquisition; the server still decides).
+    const dup = await callTool(a.raw, 'wait_for_work', {
+      agent_id: a.agent.id,
+      after_revision: snap.structured.revision,
+      timeout_ms: 0,
+    });
+    expect(dup.structured.changed).toBe(true);
+    expect(dup.structured.revision).toEqual(after.structured.revision);
+    expect(dup.structured.work).toBeUndefined();
+
+    // Unchanged wait blocks for its timeout and reports changed=false.
+    const startedAt = Date.now();
+    const calm = await callTool(a.raw, 'wait_for_work', {
+      agent_id: a.agent.id,
+      after_revision: after.structured.revision,
+      timeout_ms: 300,
+    });
+    expect(calm.structured.changed).toBe(false);
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(250);
+  });
+
+  it('wait_for_work (enabled): a live wait wakes on approval; a second pending wait for the agent is refused', async () => {
+    app = createApp({ db: testDb, waitForWorkEnabled: true });
+    const project = await seedManagedProject();
+    const a = await seedIdentity({ projectIds: [project.id], label: 'a' });
+    const snap = await callTool(a.raw, 'wait_for_work', { agent_id: a.agent.id, timeout_ms: 0 });
+    const first = callTool(a.raw, 'wait_for_work', {
+      agent_id: a.agent.id,
+      after_revision: snap.structured.revision,
+      timeout_ms: 5_000,
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    const second = await callTool(a.raw, 'wait_for_work', { agent_id: a.agent.id, timeout_ms: 0 });
+    expect(second.isError).toBe(true);
+    expect(second.text).toContain('already has a pending');
+    await approvedIssue(project, { title: 'Concurrent wake' });
+    const firstResult = await first;
+    expect(firstResult.isError).toBe(false);
+    expect(firstResult.structured.changed).toBe(true);
+  });
+
+  it('wait_for_work (enabled): a due retry wakes the wait even without a revision bump', async () => {
+    app = createApp({ db: testDb, waitForWorkEnabled: true });
+    const project = await seedManagedProject();
+    const a = await seedIdentity({ projectIds: [project.id], label: 'a' });
+    const { order } = await approvedIssue(project, { title: 'Retry due' });
+    const started = await callTool(a.raw, 'claim_next_issue', {
+      agent_id: a.agent.id,
+      request_id: randomUUID(),
+    });
+    const runId = started.structured.work.runId as number;
+    const released = await callTool(a.raw, 'release_work', {
+      run_id: runId,
+      request_id: randomUUID(),
+      reason: 'crash',
+      retryable: true,
+    });
+    expect(released.isError).toBe(false);
+    // Seed the due instant directly: the retry-policy delay (60s) is a
+    // backoff detail, not what the wait re-evaluation is about.
+    await testDb.execute(
+      `update work_orders set retry_at = now() + interval '700 milliseconds' where id = ${order.id}`,
+    );
+    const snap = await callTool(a.raw, 'wait_for_work', { agent_id: a.agent.id, timeout_ms: 0 });
+    const waited = await callTool(a.raw, 'wait_for_work', {
+      agent_id: a.agent.id,
+      after_revision: snap.structured.revision,
+      timeout_ms: 5_000,
+    });
+    expect(waited.isError).toBe(false);
+    expect(waited.structured.changed).toBe(true);
+    expect(waited.structured.revision).toEqual(snap.structured.revision);
+  });
+
+  it('wait_for_work (enabled): foreign agent is refused; timeout cap is 15s', async () => {
+    app = createApp({ db: testDb, waitForWorkEnabled: true });
+    const project = await seedManagedProject();
+    const a = await seedIdentity({ projectIds: [project.id], label: 'a' });
+    const b = await seedIdentity({ projectIds: [project.id], label: 'b' });
+    const foreign = await callTool(a.raw, 'wait_for_work', { agent_id: b.agent.id, timeout_ms: 0 });
+    expect(foreign.isError).toBe(true);
+    expect(foreign.errorCode).toBe('NOT_OWNER');
+    const { capWaitTimeoutMs } = await import('../../src/server/services/workQueue.js');
+    expect(capWaitTimeoutMs(60_000)).toBe(15_000);
+    expect(capWaitTimeoutMs(0)).toBe(0);
+    expect(capWaitTimeoutMs(undefined)).toBe(15_000);
+    expect(capWaitTimeoutMs(-5)).toBe(0);
+    expect(capWaitTimeoutMs(123.9)).toBe(123);
+  });
+
+  it('wait_for_work (enabled): multi-project map never hides a quieter project bump behind a maximum', async () => {
+    app = createApp({ db: testDb, waitForWorkEnabled: true });
+    const p1 = await seedManagedProject('IS');
+    const p2 = await seedManagedProject('TS');
+    const a = await seedIdentity({ projectIds: [p1.id, p2.id], label: 'a' });
+    const snap = await callTool(a.raw, 'wait_for_work', { agent_id: a.agent.id, timeout_ms: 0 });
+    expect(Object.keys(snap.structured.revision as object).sort()).toEqual(
+      [String(p1.id), String(p2.id)].sort(),
+    );
+    await approvedIssue(p2, { title: 'Quieter project' });
+    const after = await callTool(a.raw, 'wait_for_work', {
+      agent_id: a.agent.id,
+      after_revision: snap.structured.revision,
+      timeout_ms: 0,
+    });
+    expect(after.structured.changed).toBe(true);
+    const rev = after.structured.revision as Record<string, number>;
+    expect(rev[String(p1.id)]).toBe((snap.structured.revision as Record<string, number>)[String(p1.id)]);
+    expect(rev[String(p2.id)]).toBeGreaterThan(
+      (snap.structured.revision as Record<string, number>)[String(p2.id)]!,
+    );
+  });
+
 });

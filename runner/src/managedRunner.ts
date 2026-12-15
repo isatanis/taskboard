@@ -101,6 +101,8 @@ export interface ManagedPollSummary {
   invalidResult: number;
   failed: number;
   setupBlocked: number;
+  /** Strict model-profile mismatch held before spawn (7A). */
+  policyBlocked: number;
   lostLease: number;
   duplicateRejected: number;
   uncertain: number;
@@ -163,6 +165,7 @@ interface EntryResult {
   invalidResult: number;
   failed: number;
   setupBlocked: number;
+  policyBlocked: number;
   lostLease: number;
   uncertain: number;
   errors: number;
@@ -180,6 +183,7 @@ function emptyEntry(): EntryResult {
     invalidResult: 0,
     failed: 0,
     setupBlocked: 0,
+    policyBlocked: 0,
     lostLease: 0,
     uncertain: 0,
     errors: 0,
@@ -221,6 +225,28 @@ function resumeRefsFromWork(
 }
 
 const LEASE_LOST_CODES = new Set(['STALE_RUN', 'NOT_OWNER', 'SCOPE_CHANGED', 'NOT_ELIGIBLE']);
+
+/** Wake-hint server cap (7D): a single wait never exceeds 15 seconds. */
+export const WAIT_FOR_WORK_MAX_TIMEOUT_MS = 15_000;
+/** Headroom kept between the server-side wait and the client deadline. */
+const WAIT_TRANSPORT_BUFFER_MS = 5_000;
+
+/**
+ * Effective wait timeout for one idle iteration: the 15s server cap,
+ * the remaining fallback budget, and — when the transport imposes a
+ * per-request deadline — that deadline minus a safety buffer. Zero
+ * means the transport cannot fit a wait and the caller must poll.
+ */
+export function effectiveWaitTimeoutMs(remainingMs: number, requestTimeoutMs: number): number {
+  let cap = Math.min(
+    WAIT_FOR_WORK_MAX_TIMEOUT_MS,
+    Math.max(0, Math.floor(remainingMs)),
+  );
+  if (requestTimeoutMs > 0) {
+    cap = Math.min(cap, requestTimeoutMs - WAIT_TRANSPORT_BUFFER_MS);
+  }
+  return Math.max(0, Math.floor(cap));
+}
 
 /** `retryAfterMs` plus bounded jitter (< 1s), never below the server ask. */
 export function boundedRetryDelay(retryAfterMs: number, random: () => number): number {
@@ -373,6 +399,13 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
   const inFlight = new Map<number, Promise<EntryResult>>();
   const seenRunIds = new Set<number>();
   let capabilityVerified = false;
+  // Wake hints (7D) are optional: only advertised when the server
+  // enabled wait_for_work AND this client implements it. The stored
+  // revision map is monotonic per project (out-of-order hint
+  // responses never rewind it); a hint itself grants nothing — the
+  // claim that follows decides authoritatively.
+  let waitFeatureAdvertised = false;
+  const waitRevision: Record<string, number> = {};
   let stopped = false;
   let polling = false;
   let cycling = false;
@@ -434,6 +467,14 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
     if (missingFromCaps.length > 0) {
       return `get_capabilities does not report required managed tool(s): ${missingFromCaps.join(', ')}`;
     }
+    // Optional wake hints (7D): usable only when the server advertises
+    // the feature AND lists the tool AND this client implements it.
+    // Absence is cleanly incompatible — the supervisor keeps polling.
+    waitFeatureAdvertised =
+      capabilities.features.includes('wait_for_work') &&
+      capabilities.tools.includes('wait_for_work') &&
+      advertised.includes('wait_for_work') &&
+      typeof client.waitForWork === 'function';
     capabilityVerified = true;
     return null;
   }
@@ -761,6 +802,10 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           root: config.managedWorkspaceRoot,
           homeDir: deps.homeDir,
           cwd: deps.cwd,
+          // Review runs (7C) inspect the exact delivered revision in
+          // a detached, branch-less checkout — read-only by
+          // construction on the runner side too.
+          readOnly: claimedWork.kind === 'review',
           ...(resumeRefs !== undefined ? { resume: resumeRefs } : {}),
         });
       } catch (err) {
@@ -843,6 +888,57 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         return entry;
       }
 
+      // Strict model tuple verification before spawn (7A review C1):
+      // when the work carries a full required tuple, the locally
+      // configured tuple must equal it field-by-field (profile id,
+      // provider, exact model, reasoning). Servers that send only
+      // `requiredModelProfileId` fall back to id equality. A mismatch
+      // (or no local profile for strict work) holds the run —
+      // released non-retryable as an invalid result — and never
+      // starts another command or profile.
+      const requiredTuple = freshWork.requiredModelProfile ?? null;
+      const requiredProfileId = freshWork.requiredModelProfileId ?? requiredTuple?.profileId ?? null;
+      const configured = config.modelProfile;
+      const tupleMismatchFields: string[] = [];
+      if (requiredTuple !== null) {
+        if (configured === undefined) {
+          tupleMismatchFields.push('profileId (none configured)');
+        } else {
+          if (configured.profileId !== requiredTuple.profileId) tupleMismatchFields.push('profileId');
+          if (configured.provider !== requiredTuple.provider) tupleMismatchFields.push('provider');
+          if (configured.model !== requiredTuple.model) tupleMismatchFields.push('model');
+          if ((configured.reasoningEffort ?? undefined) !== (requiredTuple.reasoningEffort ?? undefined)) {
+            tupleMismatchFields.push('reasoningEffort');
+          }
+        }
+      } else if (requiredProfileId !== null && configured?.profileId !== requiredProfileId) {
+        tupleMismatchFields.push('profileId');
+      }
+      if (tupleMismatchFields.length > 0) {
+        entry.policyBlocked = 1;
+        logger.error(
+          `run ${control.runId}: model tuple mismatch on ${tupleMismatchFields.join(', ')} — work requires profile ${requiredTuple?.profileId ?? requiredProfileId} (${requiredTuple ? `${requiredTuple.provider}/${requiredTuple.model}` : 'id only'}), local runner profile is ${configured ? `${configured.profileId} (${configured.provider}/${configured.model})` : 'none configured'}; holding without spawning (profiles are never substituted)`,
+        );
+        await dispatchRelease('invalid_result', false);
+        return entry;
+      }
+
+      // Placeholder block (7A review I4): a command template that
+      // references model placeholders needs a configured profile to
+      // expand them; without one the spawn is blocked typed instead
+      // of silently expanding empty strings.
+      if (
+        config.modelProfile === undefined &&
+        /\{(model_profile|model_provider|model|reasoning_effort)\}/.test(config.agentCommand)
+      ) {
+        entry.policyBlocked = 1;
+        logger.error(
+          `run ${control.runId}: agent command template references model placeholders but no model profile is configured (RUNNER_MODEL_*); refusing to spawn with empty expansion — no model profile configured`,
+        );
+        await dispatchRelease('invalid_result', false);
+        return entry;
+      }
+
       if (control.expiresAtMs - now() <= safetyMarginMs) {
         const renewed = await heartbeatNow(control);
         if (!renewed || control.leaseLost) {
@@ -908,7 +1004,10 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           repositoryId: repo.id,
           slug: repo.slug,
           path: workspace!.pathsByRepositoryId[repo.id]!,
-          branch: `${freshWork.issueKey}-r${freshWork.runId}-${repo.id}`,
+          branch:
+            freshWork.kind === 'review'
+              ? '(detached read-only checkout, no branch)'
+              : `${freshWork.issueKey}-r${freshWork.runId}-${repo.id}`,
           revision: workspace!.revisions[repo.id] ?? repo.baseSha ?? '',
         }));
       const prompt = `${withWorkspaceAppendix(freshWork.prompt, appendixEntries)}\n${buildOutcomeInstructions({ runId: freshWork.runId, resultPath })}\n`;
@@ -916,7 +1015,27 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         TASKBOARD_ISSUE_KEY: freshWork.issueKey,
         TASKBOARD_RUN_ID: String(freshWork.runId),
         TASKBOARD_RESULT_PATH: resultPath,
+        // The verified local profile, passed exactly as configured
+        // (7A) — non-secret identifiers only, never a fallback chain.
+        ...(config.modelProfile
+          ? {
+              TASKBOARD_MODEL_PROFILE_ID: config.modelProfile.profileId,
+              TASKBOARD_MODEL_PROVIDER: config.modelProfile.provider,
+              TASKBOARD_MODEL: config.modelProfile.model,
+              ...(config.modelProfile.reasoningEffort !== undefined
+                ? { TASKBOARD_MODEL_REASONING_EFFORT: config.modelProfile.reasoningEffort }
+                : {}),
+            }
+          : {}),
       });
+
+      // Approved wall-time cycle limit (7A) caps the local spawn
+      // timeout; it can only shorten, never extend, the runner's own.
+      const wallCapMs = freshWork.cycleLimits?.maxWallTimeMs;
+      const effectiveTimeoutMs =
+        typeof wallCapMs === 'number' && wallCapMs > 0
+          ? Math.min(config.runTimeoutMs, wallCapMs)
+          : config.runTimeoutMs;
 
       entry.spawned = 1;
       const outcome: SpawnOutcome = await spawner.spawn({
@@ -926,11 +1045,12 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         folder: workspace.cwd,
         cwd: workspace.cwd,
         env: childEnv,
-        timeoutMs: config.runTimeoutMs,
+        timeoutMs: effectiveTimeoutMs,
         killGraceMs: config.killGraceMs,
         signal: control.childAbort.signal,
         resultPath,
         runId: freshWork.runId,
+        modelProfile: config.modelProfile,
       });
 
       if (control.leaseLost || outcome.aborted === true) {
@@ -1190,6 +1310,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         summary.invalidResult += r.invalidResult;
         summary.failed += r.failed;
         summary.setupBlocked += r.setupBlocked;
+        summary.policyBlocked += r.policyBlocked;
         summary.lostLease += r.lostLease;
         summary.uncertain += r.uncertain;
         summary.errors += r.errors;
@@ -1201,6 +1322,87 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
     } finally {
       cycling = false;
     }
+  }
+
+  function waitUsable(): boolean {
+    return waitFeatureAdvertised && typeof client.waitForWork === 'function';
+  }
+
+  /**
+   * Idle wake-hint phase (7D): long-poll `wait_for_work` until a hint
+   * reports a change, an in-flight run settles (preserving the
+   * refill-on-finish behavior), stop() fires, the fallback deadline
+   * passes, or the hint path refuses — in which case the caller
+   * sleeps the remaining fallback and polling continues unchanged.
+   * Sequential by construction: one pending wait per idle runner.
+   * A changed hint never spawns anything by itself; the caller
+   * re-enters the authoritative claim loop.
+   */
+  async function waitForHint(
+    fallbackDeadlineMs: number,
+  ): Promise<'changed' | 'settled' | 'fallback' | 'refused' | 'stopped'> {
+    type WaitRace =
+      | { kind: 'hint'; v: { revision: Record<string, number>; changed: boolean } }
+      | { kind: 'error'; err: unknown }
+      | { kind: 'stop' }
+      | { kind: 'settled' };
+    while (!stopped && waitUsable()) {
+      const remainingMs = fallbackDeadlineMs - now();
+      if (remainingMs <= 0) return 'fallback';
+      const timeoutMs = effectiveWaitTimeoutMs(remainingMs, requestTimeoutMs);
+      if (timeoutMs <= 0) return 'refused';
+      let raced: WaitRace;
+      try {
+        const waitPromise = withRequestTimeout('wait_for_work', () =>
+          client.waitForWork!({
+            agentId: agentId!,
+            ...(projectKey !== undefined ? { projectKey } : {}),
+            afterRevision: { ...waitRevision },
+            timeoutMs,
+          }),
+        );
+        const racers: Array<Promise<WaitRace>> = [
+          waitPromise.then(
+            (v): WaitRace => ({ kind: 'hint', v }),
+            (err): WaitRace => ({ kind: 'error', err }),
+          ),
+          stopPromise.then((): WaitRace => ({ kind: 'stop' })),
+        ];
+        if (inFlight.size > 0) {
+          racers.push(
+            Promise.race([...inFlight.values()]).then((): WaitRace => ({ kind: 'settled' })),
+          );
+        }
+        raced = await Promise.race(racers);
+      } catch (err) {
+        raced = { kind: 'error', err };
+      }
+      if (raced.kind === 'stop') return 'stopped';
+      if (raced.kind === 'settled') return 'settled';
+      if (raced.kind === 'error') {
+        if (managedErrorCodeOf(raced.err) === 'UNSUPPORTED_PROTOCOL') {
+          waitFeatureAdvertised = false;
+          logger.warn(
+            'wait_for_work refused as unsupported by this server; falling back to periodic polling',
+          );
+        } else {
+          logger.error(
+            `wait_for_work failed (${errorTag(raced.err)}); falling back to the periodic claim`,
+          );
+        }
+        return 'refused';
+      }
+      // Monotonic merge: an out-of-order response never rewinds the
+      // stored map, so the next wait compares against the newest seen.
+      for (const [key, value] of Object.entries(raced.v.revision)) {
+        if (Number.isInteger(value) && value >= 0) {
+          waitRevision[key] = Math.max(waitRevision[key] ?? -1, value);
+        }
+      }
+      if (raced.v.changed) return 'changed';
+      // Unchanged timeout: wait again within the same fallback budget.
+    }
+    return stopped ? 'stopped' : 'refused';
   }
 
   async function waitOrStop(ms: number): Promise<void> {
@@ -1262,11 +1464,32 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           launch(claim.work);
         }
         if (stopped) break;
+        if (fillWaitMs !== null) {
+          // Idle phase after an empty claim (7D): the fallback deadline
+          // is the server's retry-after plus jitter from that claim.
+          // When wake hints are advertised and fit this transport,
+          // long-poll until a hint/finish/deadline; otherwise sleep
+          // the remainder exactly as before. Either way the next
+          // claim is authoritative — periodic fallback is retained.
+          const fallbackDeadlineMs = now() + fillWaitMs;
+          let hintOutcome: Awaited<ReturnType<typeof waitForHint>> | null = null;
+          if (waitUsable() && effectiveWaitTimeoutMs(fillWaitMs, requestTimeoutMs) > 0) {
+            hintOutcome = await waitForHint(fallbackDeadlineMs);
+          }
+          if (!stopped && (hintOutcome === null || hintOutcome === 'refused')) {
+            const remainingMs = fallbackDeadlineMs - now();
+            if (remainingMs > 0) {
+              const waits: Array<Promise<unknown>> = [waitOrStop(remainingMs)];
+              if (inFlight.size > 0) waits.push(Promise.race([...inFlight.values()]));
+              await Promise.race(waits);
+            }
+          }
+          continue;
+        }
         const waits: Array<Promise<unknown>> = [];
         if (inFlight.size > 0) {
           waits.push(Promise.race([...inFlight.values()]));
         }
-        if (fillWaitMs !== null) waits.push(waitOrStop(fillWaitMs));
         if (waits.length === 0) waits.push(waitOrStop(config.pollIntervalMs));
         await Promise.race(waits);
       }

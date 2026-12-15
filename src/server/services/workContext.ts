@@ -28,9 +28,17 @@ import {
 } from '../lib/contextBudget.js';
 import {
   buildInteractiveWorkInstructions,
+  buildRefineInteractiveWorkInstructions,
+  buildRefineRunnerWorkInstructions,
+  buildReviewInteractiveWorkInstructions,
+  buildReviewRunnerWorkInstructions,
   buildRunnerWorkInstructions,
 } from '../lib/instructions.js';
 import { countSubIssues } from '../lib/subIssues.js';
+import {
+  requiredTupleForRun,
+  resolveRequiredProfileId,
+} from '../lib/modelPolicy.js';
 import { bumpContext, lockIssueRow, lockProjectRow } from './issueTransitions.js';
 
 // Re-exported so existing `bumpContext` importers keep one surface; the
@@ -50,6 +58,7 @@ import {
   type WorkContextIssueDecision,
   type WorkContextKnownGoodCommit,
   type WorkContextOrder,
+  type WorkOrderKind,
   type WorkOrderSnapshot,
   type WorkRepositoryRef,
 } from '../../shared/contracts.js';
@@ -171,6 +180,7 @@ interface MandatorySectionInputs {
   shownRunIds: ReadonlySet<number>;
   knownGoodCommits: WorkContextKnownGoodCommit[];
   instructions: string;
+  kind: WorkOrderKind;
 }
 
 /**
@@ -200,6 +210,7 @@ function buildMandatorySections(inputs: MandatorySectionInputs): {
     shownRunIds,
     knownGoodCommits,
     instructions,
+    kind,
   } = inputs;
   const exclusions = snapshot.exclusions ?? [];
   const decisionCoreTexts: string[] = [];
@@ -363,7 +374,15 @@ function buildMandatorySections(inputs: MandatorySectionInputs): {
     mandatory: true,
     items: [
       {
-        text: `Work only in the repositories listed above; create a branch named ${issue.key}-<slug> in each repository you change and mention ${issue.key} in the PR description.`,
+        // Refine and review orders are read-only (7B/7C): no branches,
+        // no code changes, no PRs — the single proposal/verdict
+        // artifact is the output.
+        text:
+          kind === 'review'
+            ? `This independent review order is read-only for ${issue.key}: inspect the exact delivered revision named above; do not change code, create branches or pull requests, modify the delivery, or accept the source.`
+            : kind === 'refine'
+              ? `This refinement order is read-only for ${issue.key}: inspect only; do not change code, create branches or pull requests.`
+              : `Work only in the repositories listed above; create a branch named ${issue.key}-<slug> in each repository you change and mention ${issue.key} in the PR description.`,
         mandatory: true,
       },
       { text: instructions, mandatory: true },
@@ -481,8 +500,18 @@ export async function probeMandatoryContextBudget(
       ? { revision: snapshot.projectGuidanceRevision, bodyMd: guidanceBody }
       : null;
 
-  const runnerInstructions = buildRunnerWorkInstructions(issue.key);
-  const interactiveInstructions = buildInteractiveWorkInstructions(issue.key);
+  const runnerInstructions =
+    order.kind === 'review'
+      ? buildReviewRunnerWorkInstructions(issue.key)
+      : order.kind === 'refine'
+        ? buildRefineRunnerWorkInstructions(issue.key)
+        : buildRunnerWorkInstructions(issue.key);
+  const interactiveInstructions =
+    order.kind === 'review'
+      ? buildReviewInteractiveWorkInstructions(issue.key)
+      : order.kind === 'refine'
+        ? buildRefineInteractiveWorkInstructions(issue.key)
+        : buildInteractiveWorkInstructions(issue.key);
   const instructions =
     utf8ByteLength(runnerInstructions) >= utf8ByteLength(interactiveInstructions)
       ? runnerInstructions
@@ -501,6 +530,7 @@ export async function probeMandatoryContextBudget(
     shownRunIds,
     knownGoodCommits,
     instructions,
+    kind: order.kind,
   });
   const mandatoryOnly = mandatory.sections
     .map((section) => ({
@@ -586,14 +616,22 @@ export async function buildWorkContext(
   }));
 
   const [agentRow] = await executor
-    .select({ kind: agents.kind })
+    .select({ kind: agents.kind, modelProfile: agents.modelProfile })
     .from(agents)
     .where(eq(agents.id, run.agentId))
     .limit(1);
   const instructions =
-    agentRow?.kind === 'runner'
-      ? buildRunnerWorkInstructions(issue.key)
-      : buildInteractiveWorkInstructions(issue.key);
+    order.kind === 'review'
+      ? agentRow?.kind === 'runner'
+        ? buildReviewRunnerWorkInstructions(issue.key)
+        : buildReviewInteractiveWorkInstructions(issue.key)
+      : order.kind === 'refine'
+        ? agentRow?.kind === 'runner'
+          ? buildRefineRunnerWorkInstructions(issue.key)
+          : buildRefineInteractiveWorkInstructions(issue.key)
+        : agentRow?.kind === 'runner'
+          ? buildRunnerWorkInstructions(issue.key)
+          : buildInteractiveWorkInstructions(issue.key);
 
   const [openQuestion] = await executor
     .select()
@@ -793,6 +831,7 @@ export async function buildWorkContext(
     shownRunIds,
     knownGoodCommits,
     instructions,
+    kind: order.kind,
   });
   const decisionCoreTexts = mandatory.decisionCoreTexts;
   const sections: PromptSection[] = [...mandatory.sections];
@@ -940,8 +979,26 @@ export async function buildWorkContext(
       expiresAt: (run.expiresAt ?? run.startedAt).toISOString(),
       scopeVersion: order.scopeVersion,
       contextVersion: issue.contextVersion,
+      kind: order.kind,
       prompt: assembled.prompt,
       repositories: workRepos,
+      // Strict model policy carried in the work (7A): the runner
+      // verifies its local configured profile against the required
+      // identity before spawn and holds (never substitutes) on
+      // mismatch. Requested identity falls back to the policy's
+      // single resolved profile for runs recorded before 7A columns.
+      modelPolicy: snapshot.modelPolicy ?? null,
+      requiredModelProfileId:
+        run.requestedModelProfileId ?? resolveRequiredProfileId(snapshot.modelPolicy),
+      // Full required tuple (7A review C1): snapshot-stored at approval
+      // (matched entry for `allowed`), falling back to the acquiring
+      // agent's registered tuple for id-only snapshot entries.
+      requiredModelProfile: requiredTupleForRun(
+        snapshot.modelPolicy,
+        run.requestedModelProfileId ?? resolveRequiredProfileId(snapshot.modelPolicy),
+        agentRow?.modelProfile ?? null,
+      ),
+      cycleLimits: snapshot.cycleLimits ?? null,
     },
     decisions,
     issueDecisions: issueDecisionsView,
@@ -965,6 +1022,13 @@ export async function buildWorkContext(
       requiresHumanReview: snapshot.requiresHumanReview,
       maxAttempts: snapshot.maxAttempts ?? 3,
       allowedRepositoryIds: snapshot.allowedRepositoryIds ?? [],
+      modelPolicy: snapshot.modelPolicy ?? null,
+      requiredModelProfile: requiredTupleForRun(
+        snapshot.modelPolicy,
+        run.requestedModelProfileId ?? resolveRequiredProfileId(snapshot.modelPolicy),
+        agentRow?.modelProfile ?? null,
+      ),
+      cycleLimits: snapshot.cycleLimits ?? null,
     },
     omittedHistory,
   };
