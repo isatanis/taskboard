@@ -535,6 +535,46 @@ export const pullRequestMergeObservations = pgTable(
   ],
 );
 
+// Dependency graph between issues (5A), kept separate from the
+// parent/sub-issue hierarchy. Canonical rows only: `blocks(A, C)` means
+// A must be `done` before C can be acquired (the reverse `blocked_by`
+// presentation is derived, never stored); `related_to` is stored with
+// sorted endpoint ids; `duplicate_of(D, C)` marks D a duplicate of the
+// canonical C and disables D's automatic selection until the link is
+// resolved. The unique triple is the duplicate guard, the reverse
+// (target) index serves dependent-side readiness scans, and check
+// constraints keep self-edges and unsorted `related_to` rows out even
+// if a writer bypasses the service.
+export const issueLinkKindEnum = pgEnum('issue_link_kind', [
+  'blocks',
+  'related_to',
+  'duplicate_of',
+]);
+
+export const issueLinks = pgTable(
+  'issue_links',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    sourceId: integer('source_id')
+      .notNull()
+      .references(() => issues.id, { onDelete: 'cascade' }),
+    targetId: integer('target_id')
+      .notNull()
+      .references(() => issues.id, { onDelete: 'cascade' }),
+    kind: issueLinkKindEnum('kind').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    unique('issue_links_source_target_kind_unique').on(table.sourceId, table.targetId, table.kind),
+    index('issue_links_target_kind_idx').on(table.targetId, table.kind),
+    check('issue_links_no_self', sql`${table.sourceId} <> ${table.targetId}`),
+    check(
+      'issue_links_related_sorted',
+      sql`${table.kind}::text <> 'related_to' OR ${table.sourceId} < ${table.targetId}`,
+    ),
+  ],
+);
+
 export const issueQuestions = pgTable(
   'issue_questions',
   {

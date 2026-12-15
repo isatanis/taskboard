@@ -4,6 +4,7 @@ import {
   activities,
   agentRuns,
   comments,
+  issueLinks,
   issuePullRequests,
   issueQuestions,
   issueRepositories,
@@ -26,6 +27,11 @@ import { ApiError } from '../lib/errors.js';
 import { buildInstructionBlock, buildManagedPreviewInstructions } from '../lib/instructions.js';
 import { insertIssueQuestionRow } from '../lib/questions.js';
 import { lockProjectRow, transitionIssue } from './issueTransitions.js';
+import {
+  findLiveWorkOrderForIssue,
+  hasSchedulingLink,
+  holdDependentsAfterPredecessorReopen,
+} from './issueLinks.js';
 import { countSubIssues, maybeCompleteParent, type SubIssueCounts } from '../lib/subIssues.js';
 import {
   addCommentRequestSchema,
@@ -343,6 +349,23 @@ async function assertValidParent(
       );
     }
   }
+  // Attaching anything under `parent` converts it into a planning
+  // container (5A): a dependency endpoint and an active approved leaf
+  // must never silently become one — containers are unschedulable, so
+  // the conversion is refused while either fact holds.
+  const parentLiveOrder = await findLiveWorkOrderForIssue(executor, parent.id);
+  if (parentLiveOrder) {
+    throw new ApiError(
+      409,
+      `Issue ${parent.key} has a current approved work order (${parentLiveOrder.state}) and cannot become a planning container; stop, cancel or supersede it before attaching sub-issues`,
+    );
+  }
+  if (await hasSchedulingLink(executor, parent.id)) {
+    throw new ApiError(
+      409,
+      `Issue ${parent.key} is a dependency endpoint and cannot become a planning container; remove its scheduling dependency links before attaching sub-issues`,
+    );
+  }
   return parent;
 }
 
@@ -573,6 +596,10 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     const row = await db.transaction(async (tx) => {
       // Parent validation runs before the counter moves so a rejected
       // sub-issue create never burns an issue number (same for repos).
+      // The project lock comes first when a parent is named so the
+      // container guards in assertValidParent serialize against link
+      // creation under the same lock (5A).
+      if (parentId !== null) await lockProjectRow(tx, data.projectId);
       const parent =
         parentId !== null
           ? await assertValidParent(tx, parentId, data.projectId)
@@ -961,6 +988,18 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           at: now(),
         });
         current = result.after;
+      }
+      // Reopen (5A): leaving `done` invalidates every dependent that
+      // was acquired or submitted against this prerequisite, inside
+      // the same project-locked transaction, so acceptance can never
+      // race ahead of the hold.
+      if (beforeStatus === 'done' && current.status !== 'done') {
+        await holdDependentsAfterPredecessorReopen(
+          tx,
+          { id: existing.id, key: existing.key },
+          actorKind,
+          now(),
+        );
       }
       // Rollup (TB-3): check both the old and new parent so a terminal
       // transition, an attach, and a detach that leaves only terminal subs
@@ -1618,6 +1657,42 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       const peek = await findIssueById(tx, id);
       await lockProjectRow(tx, peek.projectId);
       const existing = await findIssueByIdLocked(tx, id);
+      // Deleting a predecessor (or canonical duplicate target) would
+      // cascade its scheduling links away and silently erase
+      // requirements that dependents still carry (5A). Refuse while
+      // any affected dependent/duplicate is not terminal.
+      const dependentRows = await tx
+        .select({ key: issues.key, status: issues.status })
+        .from(issueLinks)
+        .innerJoin(issues, eq(issues.id, issueLinks.targetId))
+        .where(and(eq(issueLinks.sourceId, id), eq(issueLinks.kind, 'blocks')));
+      const unresolvedDependents = dependentRows.filter(
+        (r) => r.status !== 'done' && r.status !== 'cancelled',
+      );
+      if (unresolvedDependents.length > 0) {
+        throw new ApiError(
+          409,
+          `Issue ${existing.key} is a predecessor with unresolved incoming requirements for dependent issue(s) ${unresolvedDependents
+            .map((r) => r.key)
+            .join(', ')}; deleting it would silently erase those requirements`,
+        );
+      }
+      const duplicateRows = await tx
+        .select({ key: issues.key, status: issues.status })
+        .from(issueLinks)
+        .innerJoin(issues, eq(issues.id, issueLinks.sourceId))
+        .where(and(eq(issueLinks.targetId, id), eq(issueLinks.kind, 'duplicate_of')));
+      const unresolvedDuplicates = duplicateRows.filter(
+        (r) => r.status !== 'done' && r.status !== 'cancelled',
+      );
+      if (unresolvedDuplicates.length > 0) {
+        throw new ApiError(
+          409,
+          `Issue ${existing.key} is the canonical issue for unresolved duplicate(s) ${unresolvedDuplicates
+            .map((r) => r.key)
+            .join(', ')}; deleting it would silently erase those duplicate requirements`,
+        );
+      }
       if ((await loadExecutionMode(tx, existing.projectId)) !== 'legacy') {
         const subs = await tx.select({ id: issues.id }).from(issues).where(eq(issues.parentId, id));
         const affectedIds = [id, ...subs.map((s) => s.id)];

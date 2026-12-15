@@ -473,6 +473,15 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
             `Work order ${orderId} is ${order.state} and cannot be retried; only held or retry_wait work can be retried by a human`,
           );
         }
+        // A prerequisite-reopened hold (5A) is not a retryable failure:
+        // the attempt ended against a stale prerequisite, so the only
+        // way back is supersede + a fresh approval, never retry.
+        if (order.holdReason === 'prerequisite_reopened') {
+          throw new ApiError(
+            409,
+            `Work order ${orderId} is held because a prerequisite was reopened; supersede this order and approve a fresh revision after its prerequisites are done again instead of retrying it`,
+          );
+        }
         const at = now();
         const [updated] = await tx
           .update(workOrders)

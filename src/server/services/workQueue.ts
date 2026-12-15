@@ -27,6 +27,7 @@ import {
   type RunOwner,
 } from './runs.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
+import { loadDuplicateCanonical, loadUnmetPredecessors } from './issueLinks.js';
 import {
   acquireWorkRequestSchema,
   type ManagedErrorCode,
@@ -342,6 +343,11 @@ async function peekCandidates(
     sql`${workOrders.scopeVersion} = ${issues.scopeVersion}`,
     sql`not exists (select 1 from "issue_questions" "q" where "q"."issue_id" = ${issues.id} and "q"."status" = 'open')`,
     sql`not exists (select 1 from "agent_runs" "r" where "r"."issue_id" = ${issues.id} and "r"."state" = 'running')`,
+    // Dependency readiness (5A): every direct blocks predecessor must be
+    // done (a cancelled predecessor does not satisfy the edge), and a
+    // duplicate issue is never automatically selected.
+    sql`not exists (select 1 from "issue_links" "l" inner join "issues" "p" on "p"."id" = "l"."source_id" where "l"."target_id" = ${issues.id} and "l"."kind" = 'blocks' and "p"."status"::text <> 'done')`,
+    sql`not exists (select 1 from "issue_links" "l" where "l"."source_id" = ${issues.id} and "l"."kind" = 'duplicate_of')`,
   ];
   if (resolvedProjectId !== undefined) conditions.push(eq(projects.id, resolvedProjectId));
   if (input.issueKey !== undefined) conditions.push(eq(issues.key, input.issueKey));
@@ -466,6 +472,26 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                   .where(eq(issues.key, input.issueKey))
                   .limit(1);
                 if (!namedIssue) throw new ApiError(404, `Issue ${input.issueKey} not found`, 'NOT_ELIGIBLE');
+                // Dependency reasons name the unmet predecessors / canonical
+                // issue explicitly instead of the generic ineligibility text.
+                const namedUnmet = await loadUnmetPredecessors(tx, namedIssue.id);
+                if (namedUnmet.length > 0) {
+                  throw new ApiError(
+                    409,
+                    `Issue ${input.issueKey} is blocked by unmet predecessor(s): ${namedUnmet
+                      .map((p) => `${p.key} (${p.status})`)
+                      .join(', ')}; a predecessor must be done before this work can be acquired`,
+                    'NOT_ELIGIBLE',
+                  );
+                }
+                const namedDuplicate = await loadDuplicateCanonical(tx, namedIssue.id);
+                if (namedDuplicate !== null) {
+                  throw new ApiError(
+                    409,
+                    `Issue ${input.issueKey} is a duplicate of ${namedDuplicate.key}; automatic selection is disabled until the duplicate link is resolved`,
+                    'NOT_ELIGIBLE',
+                  );
+                }
                 throw new ApiError(
                   409,
                   `Issue ${input.issueKey} is not currently acquirable by this agent; check project mode (managed admits work, paused/legacy do not), approval, due time, allowlists, capabilities and repositories`,
@@ -557,6 +583,23 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
               failCandidate(
                 `Scope version mismatch for ${issue.key}: approved at ${order.scopeVersion}, current scope is ${issue.scopeVersion}`,
                 'SCOPE_CHANGED',
+              );
+            }
+            // Dependency readiness rechecked under the project lock (5A):
+            // the peek is only a hint, so a predecessor reopened or a
+            // duplicate link added after the peek must still refuse here.
+            const unmetPredecessors = await loadUnmetPredecessors(tx, issue.id);
+            if (unmetPredecessors.length > 0) {
+              failCandidate(
+                `Issue ${issue.key} is blocked by unmet predecessor(s): ${unmetPredecessors
+                  .map((p) => `${p.key} (${p.status})`)
+                  .join(', ')}; a predecessor must be done before this work can be acquired`,
+              );
+            }
+            const duplicateCanonical = await loadDuplicateCanonical(tx, issue.id);
+            if (duplicateCanonical !== null) {
+              failCandidate(
+                `Issue ${issue.key} is a duplicate of ${duplicateCanonical.key}; automatic selection is disabled until the duplicate link is resolved`,
               );
             }
             const [openQuestion] = await tx
@@ -779,12 +822,16 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                   .where(inArray(repositories.id, allowedRepoIds));
                 reposExist = repoRows.length === new Set(allowedRepoIds).size;
               }
+              const replayUnmet = await loadUnmetPredecessors(tx, issue.id);
+              const replayDuplicate = await loadDuplicateCanonical(tx, issue.id);
               if (
                 project.executionMode !== 'managed' ||
                 !lockedAgent.allowedProjectIds.includes(project.id) ||
                 run.state !== 'running' ||
                 order.state !== 'running' ||
                 order.scopeVersion !== issue.scopeVersion ||
+                replayUnmet.length > 0 ||
+                replayDuplicate !== null ||
                 isExpiredByClock(run, at) ||
                 !allowedRepoIds.every((id) => lockedAgent.allowedRepositoryIds.includes(id)) ||
                 !reposExist ||

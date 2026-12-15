@@ -1692,3 +1692,59 @@ export type WorkReconcileResponse = z.infer<typeof workReconcileResponseSchema>;
 export type WorkAgentResponse = z.infer<typeof workAgentResponseSchema>;
 export type WorkDeliveryView = z.infer<typeof workDeliveryViewSchema>;
 export type WorkIssueViewResponse = z.infer<typeof workIssueViewResponseSchema>;
+
+// Issue dependency links (Phase 5, 5A). Stored rows are canonical:
+// `blocks(source, target)` means the source must be `done` before the
+// target may be acquired; `related_to` is stored with sorted ids;
+// `duplicate_of(source, target)` marks the source as a duplicate of the
+// canonical target. `blocked_by` / `has_duplicate` exist only as
+// request/presentation synonyms normalized to the canonical row — never
+// as a second stored row. Link mutations are owner-only (session, via
+// the work routes) and receipted by `requestId`; deleting an
+// unresolved scheduling link requires explicit `confirmUnresolved`.
+export const issueLinkKindSchema = z.enum(['blocks', 'related_to', 'duplicate_of']);
+
+export const issueLinkRelationSchema = z.enum([
+  'blocks',
+  'blocked_by',
+  'related_to',
+  'duplicate_of',
+  'has_duplicate',
+]);
+
+export const createIssueLinkRequestSchema = z.object({
+  requestId: z.uuid(),
+  otherIssueId: positiveIntSchema('Other issue id'),
+  relation: issueLinkRelationSchema,
+});
+
+export const deleteIssueLinkRequestSchema = z.object({
+  requestId: z.uuid(),
+  confirmUnresolved: z.boolean().optional(),
+});
+
+export const issueLinkResponseSchema = z.object({
+  id: z.number(),
+  kind: issueLinkKindSchema,
+  sourceId: z.number(),
+  targetId: z.number(),
+  sourceKey: z.string(),
+  targetKey: z.string(),
+  sourceTitle: z.string(),
+  targetTitle: z.string(),
+  sourceStatus: issueStatusSchema,
+  targetStatus: issueStatusSchema,
+  createdAt: z.string(),
+});
+
+export const deleteIssueLinkResponseSchema = z.object({
+  linkId: z.number().int().positive(),
+  deleted: z.literal(true),
+});
+
+export type IssueLinkKind = z.infer<typeof issueLinkKindSchema>;
+export type IssueLinkRelation = z.infer<typeof issueLinkRelationSchema>;
+export type CreateIssueLinkRequest = z.infer<typeof createIssueLinkRequestSchema>;
+export type DeleteIssueLinkRequest = z.infer<typeof deleteIssueLinkRequestSchema>;
+export type IssueLinkResponse = z.infer<typeof issueLinkResponseSchema>;
+export type DeleteIssueLinkResponse = z.infer<typeof deleteIssueLinkResponseSchema>;

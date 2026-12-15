@@ -25,6 +25,7 @@ import {
   type AutomationsService,
 } from './automations.js';
 import { lockWorkOrderContext, type LockedOrderContext } from './workOrders.js';
+import { dependencyBlockedReasons } from './issueLinks.js';
 import {
   ownerKeySchema,
   type ExecutionMode,
@@ -382,6 +383,13 @@ export function createReconcileDeliveryService(
       .for('update')
       .limit(1);
     if (openQuestion) blockedReasons.push('open_decision');
+    // Dependency recheck at acceptance (5A): a prerequisite reopened
+    // after acquisition holds the order in the issues service, but this
+    // gate is the race guard for every other path — auto-acceptance and
+    // manual acceptance both refuse while a predecessor is not done.
+    for (const reason of await dependencyBlockedReasons(executor, issue.id)) {
+      blockedReasons.push(reason);
+    }
     if (snapshot.requiresHumanReview) blockedReasons.push('human_review_required');
     if (effectivePolicy(snapshot, project.onPrMerged) !== 'done') {
       blockedReasons.push('policy_not_done');

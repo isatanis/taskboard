@@ -10,11 +10,17 @@ import {
   type WorkIssueView,
 } from '../services/reconcileDelivery.js';
 import { createWorkOrdersService, type WorkOrder } from '../services/workOrders.js';
+import {
+  createIssueLinksService,
+  type IssueLinkView,
+} from '../services/issueLinks.js';
 import type { agentRuns } from '../db/schema.js';
 import {
   acknowledgeChildrenRequestSchema,
   acceptDeliveryRequestSchema,
   approveWorkOrderRequestSchema,
+  createIssueLinkRequestSchema,
+  deleteIssueLinkRequestSchema,
   reconcileProjectWorkRequestSchema,
   registerAgentRequestSchema,
   reviseDeliveryRequestSchema,
@@ -190,6 +196,22 @@ function issueViewOut(view: WorkIssueView) {
   };
 }
 
+function linkOut(link: IssueLinkView) {
+  return {
+    id: link.id,
+    kind: link.kind,
+    sourceId: link.sourceId,
+    targetId: link.targetId,
+    sourceKey: link.sourceKey,
+    targetKey: link.targetKey,
+    sourceTitle: link.sourceTitle,
+    targetTitle: link.targetTitle,
+    sourceStatus: link.sourceStatus,
+    targetStatus: link.targetStatus,
+    createdAt: link.createdAt.toISOString(),
+  };
+}
+
 function projectOut(project: Project) {
   return {
     id: project.id,
@@ -305,6 +327,67 @@ export function createWorkRoutes(): Hono<AuthEnv> {
     try {
       const view = await createReconcileDeliveryService(db).getIssueWork(id);
       return c.json(issueViewOut(view));
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.get('/issues/:id/links', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const links = await createIssueLinksService(db).listLinks(id, ownerKeyOf(c));
+      return c.json(links.map(linkOut));
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.post('/issues/:id/links', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = createIssueLinkRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const link = await createIssueLinksService(db).createLink(
+        id,
+        ownerKeyOf(c),
+        parsed.data.requestId,
+        { otherIssueId: parsed.data.otherIssueId, relation: parsed.data.relation },
+      );
+      return c.json(linkOut(link), 201);
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.delete('/issues/:id/links/:linkId', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    const linkId = parseId(c, c.req.param('linkId'));
+    if (id === null || linkId === null) return error(c, 404, 'Not found');
+    const parsed = deleteIssueLinkRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const result = await createIssueLinksService(db).deleteLink(
+        id,
+        linkId,
+        ownerKeyOf(c),
+        parsed.data.requestId,
+        { confirmUnresolved: parsed.data.confirmUnresolved ?? false },
+      );
+      return c.json(result);
     } catch (err) {
       const response = apiErrorResponse(c, err);
       if (response) return response;
