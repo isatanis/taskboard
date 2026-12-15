@@ -25,6 +25,7 @@ import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import {
   assertSnapshotFitsBudget,
   endLiveWorkTx,
+  hasOtherLiveOrderTx,
   lockWorkOrderContext,
   repositoryLinesBytes,
   resolveModelPolicyForApproval,
@@ -1048,13 +1049,24 @@ export function createReviewsService(
           .set({ state: 'cancelled' })
           .where(eq(reviewRequests.id, reviewRequestId))
           .returning();
-        await transitionIssue(tx, reviewIssue, {
-          actor: { kind: 'user' },
-          cause: 'work_order',
-          toStatus: 'cancelled',
-          at,
-          statusPayloadExtra: { reviewRequestId, reviewCancelled: true },
-        });
+        // Fix F: a replacement order approved on the review issue
+        // after the review order ended owns the issue now; the
+        // request still cancels above, but the issue must not be
+        // cancelled out from under the replacement.
+        const ownedByReplacement = await hasOtherLiveOrderTx(
+          tx,
+          reviewIssue.id,
+          row.reviewOrderId,
+        );
+        if (!ownedByReplacement) {
+          await transitionIssue(tx, reviewIssue, {
+            actor: { kind: 'user' },
+            cause: 'work_order',
+            toStatus: 'cancelled',
+            at,
+            statusPayloadExtra: { reviewRequestId, reviewCancelled: true },
+          });
+        }
         await bumpContext(tx, ctx.issue.id);
         await tx.insert(comments).values({
           issueId: ctx.issue.id,

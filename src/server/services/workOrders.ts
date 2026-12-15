@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, notInArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, ne, notInArray, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import {
   activities,
@@ -122,6 +122,33 @@ type Executor = Pick<Db, 'select' | 'insert' | 'update' | 'delete'>;
 
 const ENDED_STATES: readonly WorkOrder['state'][] = ['accepted', 'superseded', 'cancelled'];
 
+/**
+ * Whether a work order other than `excludeOrderId` currently owns
+ * `issueId` (Fix F). Ownership is the one-live-order invariant (the
+ * `work_orders_live_issue_unique` partial index): a row in a
+ * non-ended state. Review disposal/cancellation consults this
+ * before moving the review issue, so a replacement order approved
+ * after the review order ended is never stranded by a stale
+ * review-driven terminal transition.
+ */
+export async function hasOtherLiveOrderTx(
+  tx: Executor,
+  issueId: number,
+  excludeOrderId: number | null,
+): Promise<boolean> {
+  const conditions = [
+    eq(workOrders.issueId, issueId),
+    notInArray(workOrders.state, [...ENDED_STATES]),
+  ];
+  if (excludeOrderId !== null) conditions.push(ne(workOrders.id, excludeOrderId));
+  const [row] = await tx
+    .select({ id: workOrders.id })
+    .from(workOrders)
+    .where(and(...conditions))
+    .limit(1);
+  return row !== undefined;
+}
+
 function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
   return errorObj.issues[0]?.message ?? 'Invalid request';
 }
@@ -244,6 +271,12 @@ export async function endLiveWorkTx(
  * order already ended (e.g. by a generic supersede of the review
  * order, which returns its issue to backlog) still completes here:
  * skipping it would strand the review issue in backlog forever.
+ * The exception is Fix F ownership: when a replacement order was
+ * approved on the review issue after the review order ended, that
+ * order owns the issue now — the review side above still ends and
+ * the `review_invalidated` fact still records, but the issue status
+ * is left untouched instead of stranding the replacement queued
+ * under a terminal issue.
  * Lock order after the caller's project→source issue→order
  * chain: review issue → review order → request row — the same order
  * the verdict-recording path takes via the run context.
@@ -286,8 +319,9 @@ export async function disposeReviewsForSourceOrderTx(
     const orderEnded =
       reviewOrder !== null && (ENDED_STATES as readonly string[]).includes(reviewOrder.state);
     // No early skip for an already-ended decided order: the issue
-    // completion below (guarded by terminal status) is what keeps a
-    // generically superseded review issue from stranding in backlog.
+    // completion below (guarded by terminal status and Fix F
+    // replacement ownership) is what keeps a generically superseded
+    // review issue from stranding in backlog.
 
     if (reviewOrder !== null && !orderEnded) {
       await endLiveWorkTx(
@@ -314,6 +348,11 @@ export async function disposeReviewsForSourceOrderTx(
       });
     }
 
+    // Fix F: evaluated after the review order above has ended, so
+    // any remaining live order on the review issue is a replacement
+    // approved since (the partial unique index still excludes the
+    // review order itself explicitly).
+    const ownedByReplacement = await hasOtherLiveOrderTx(tx, reviewIssue.id, row.reviewOrderId);
     const issueTerminal = reviewIssue.status === 'done' || reviewIssue.status === 'cancelled';
     if (row.state === 'pending') {
       await tx
@@ -330,7 +369,7 @@ export async function disposeReviewsForSourceOrderTx(
         fromState: 'pending',
         toState: 'cancelled',
       });
-      if (!issueTerminal) {
+      if (!issueTerminal && !ownedByReplacement) {
         await transitionIssue(tx, reviewIssue, {
           actor,
           cause: 'work_order',
@@ -339,7 +378,7 @@ export async function disposeReviewsForSourceOrderTx(
           statusPayloadExtra: { reviewRequestId: row.id, reviewInvalidated: true },
         });
       }
-    } else if (!issueTerminal) {
+    } else if (!issueTerminal && !ownedByReplacement) {
       // Decided: the request row/verdict stay exactly as recorded;
       // only the review issue completes as history.
       await transitionIssue(tx, reviewIssue, {
