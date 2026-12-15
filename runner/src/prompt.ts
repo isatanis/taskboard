@@ -110,3 +110,53 @@ export function resolveRepoFolder(
   }
   return { ok: true, path: candidate, repository: repo, source: 'workspace' };
 }
+
+/**
+ * One managed workspace entry for the prompt appendix. Built from the
+ * local provisioner's result (`workspace.ts`) — paths are local facts the
+ * server never sees, so they travel as a separate deterministic appendix
+ * to the unchanged server prompt rather than inside it.
+ */
+export interface WorkspaceAppendixEntry {
+  repositoryId: number;
+  slug: string;
+  path: string;
+  branch: string;
+  revision: string;
+}
+
+/**
+ * Renders the local-paths appendix in repository-id order. Deterministic:
+ * the same workspace always renders byte-identically (sorted ids, fixed
+ * wording), so a resumed session sees the same block shape.
+ */
+export function buildWorkspaceAppendix(entries: WorkspaceAppendixEntry[]): string {
+  if (entries.length === 0) {
+    return [
+      '## Local workspaces (runner-provisioned)',
+      '',
+      'This run has no repositories. Work in the empty directory you were spawned in; do not create files in any other checkout.',
+    ].join('\n');
+  }
+  const lines = [
+    '## Local workspaces (runner-provisioned)',
+    '',
+    'Work only in these per-run worktrees. They were created from the recorded revisions below; no other checkout on this machine is in scope for this run.',
+    '',
+  ];
+  for (const entry of [...entries].sort((a, b) => a.repositoryId - b.repositoryId)) {
+    lines.push(
+      `- repository ${entry.repositoryId} (${entry.slug}): ${entry.path} (branch ${entry.branch}, revision ${entry.revision})`,
+    );
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Appends the workspace appendix to the server prompt. The server prompt
+ * itself is passed through byte-identically as the prefix — the runner
+ * never edits, re-renders, or reorders server instructions.
+ */
+export function withWorkspaceAppendix(prompt: string, entries: WorkspaceAppendixEntry[]): string {
+  return `${prompt}\n\n${buildWorkspaceAppendix(entries)}\n`;
+}

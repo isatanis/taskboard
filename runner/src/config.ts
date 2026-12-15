@@ -19,12 +19,35 @@ export interface RunnerConfig {
   runTimeoutMs: number;
   /** Base folder for the slug fallback when a repository has no folder hint. */
   workspaceRoot?: string;
+  /**
+   * Dedicated local root under which managed per-run worktrees are created
+   * (see `workspace.ts`). Never a checkout the operator works in directly.
+   */
+  managedWorkspaceRoot?: string;
+  /**
+   * Local repository allowlist for managed runs (`RUNNER_REPOSITORIES`):
+   * server repository id → operator checkout path + expected `origin`.
+   * Empty in legacy-only setups; managed provisioning refuses a work
+   * repository with no mapping (typed setup block) instead of guessing.
+   */
+  repositories: RunnerRepositoryMapping[];
   /** Consecutive failed attempts tolerated before the runner stops retrying. */
   maxRetries: number;
   retryBackoffMs: number;
   retryMaxBackoffMs: number;
   /** Grace between SIGTERM and SIGKILL when a run times out. */
   killGraceMs: number;
+}
+
+/**
+ * One local checkout the runner may provision managed worktrees from.
+ * Identity is the server repository `id` plus the checkout's git remote —
+ * never the display name or a server-supplied folder.
+ */
+export interface RunnerRepositoryMapping {
+  id: number;
+  path: string;
+  expectedRemote: string;
 }
 
 export class RunnerConfigError extends Error {
@@ -94,6 +117,62 @@ function normalizeBaseUrl(raw: string): string {
   return `${url.origin}${path === '/' ? '' : path}`;
 }
 
+/**
+ * Parses `RUNNER_REPOSITORIES` (a JSON array of `{id, path, expectedRemote}`).
+ * Shape and uniqueness are enforced here; canonical-path, overlap, and git
+ * identity checks happen in `workspace.ts` before any worktree is created.
+ */
+export function parseRepositoryMappings(
+  raw: string | undefined,
+): RunnerRepositoryMapping[] {
+  const text = clean(raw);
+  if (text === undefined) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new RunnerConfigError(
+      'RUNNER_REPOSITORIES must be a JSON array of {id, path, expectedRemote} objects',
+    );
+  }
+  if (!Array.isArray(parsed)) {
+    throw new RunnerConfigError(
+      'RUNNER_REPOSITORIES must be a JSON array of {id, path, expectedRemote} objects',
+    );
+  }
+  const mappings: RunnerRepositoryMapping[] = [];
+  const seenIds = new Set<number>();
+  const seenPaths = new Set<string>();
+  for (const entry of parsed) {
+    const candidate = entry as Partial<RunnerRepositoryMapping> | null;
+    const id = candidate?.id;
+    const path = typeof candidate?.path === 'string' ? candidate.path.trim() : '';
+    const expectedRemote =
+      typeof candidate?.expectedRemote === 'string' ? candidate.expectedRemote.trim() : '';
+    if (
+      typeof id !== 'number' ||
+      !Number.isInteger(id) ||
+      id < 1 ||
+      path === '' ||
+      expectedRemote === ''
+    ) {
+      throw new RunnerConfigError(
+        'RUNNER_REPOSITORIES entries must carry a positive integer id, a non-empty path, and a non-empty expectedRemote',
+      );
+    }
+    if (seenIds.has(id)) {
+      throw new RunnerConfigError(`RUNNER_REPOSITORIES has a duplicate repository id ${id}`);
+    }
+    if (seenPaths.has(path)) {
+      throw new RunnerConfigError(`RUNNER_REPOSITORIES repeats the checkout path "${path}"`);
+    }
+    seenIds.add(id);
+    seenPaths.add(path);
+    mappings.push({ id, path, expectedRemote });
+  }
+  return mappings;
+}
+
 export function parseRunnerConfig(
   env: Record<string, string | undefined>,
 ): RunnerConfig {
@@ -132,6 +211,8 @@ export function parseRunnerConfig(
       min: 1_000,
     }),
     workspaceRoot: clean(env.RUNNER_WORKSPACE_ROOT),
+    managedWorkspaceRoot: clean(env.RUNNER_MANAGED_WORKSPACE_ROOT),
+    repositories: parseRepositoryMappings(env.RUNNER_REPOSITORIES),
     maxRetries: intEnv(env, 'RUNNER_MAX_RETRIES', RUNNER_DEFAULTS.maxRetries, { min: 1 }),
     retryBackoffMs: intEnv(
       env,

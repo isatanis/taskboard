@@ -69,6 +69,7 @@ function makeRunner(spawner: RecordingSpawner): ReturnType<typeof createRunner> 
     retryBackoffMs: 0,
     retryMaxBackoffMs: 0,
     killGraceMs: 5,
+    repositories: [],
   };
   return createRunner({
     client: new HttpMcpClient({ baseUrl: config.baseUrl, token: RAW_TOKEN, fetchFn }),

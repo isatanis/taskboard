@@ -1,14 +1,20 @@
 import { describe, it, expect } from 'vitest';
-import { parseRunnerConfig, type RunnerConfig } from '../../runner/src/config.js';
+import {
+  parseRepositoryMappings,
+  parseRunnerConfig,
+  type RunnerConfig,
+} from '../../runner/src/config.js';
 import {
   buildChildEnv,
   createRunner,
   type RunnerLogger,
 } from '../../runner/src/runner.js';
 import {
+  buildWorkspaceAppendix,
   expandHome,
   fallbackFolderName,
   resolveRepoFolder,
+  withWorkspaceAppendix,
 } from '../../runner/src/prompt.js';
 import type { AgentSpawner, SpawnOutcome, SpawnRequest } from '../../runner/src/spawner.js';
 import {
@@ -389,6 +395,7 @@ function makeConfig(overrides: Partial<RunnerConfig> = {}): RunnerConfig {
     retryMaxBackoffMs: 0,
     killGraceMs: 5,
     ...overrides,
+    repositories: overrides.repositories ?? [],
   };
 }
 
@@ -527,6 +534,92 @@ describe('parseRunnerConfig', () => {
   it('treats empty strings as unset', () => {
     const config = parseRunnerConfig({ ...baseEnv, RUNNER_BASE_URL: '  ' });
     expect(config.baseUrl).toBe('http://localhost:8787');
+  });
+
+  it('parses the managed repository allowlist and workspace root', () => {
+    const config = parseRunnerConfig({
+      ...baseEnv,
+      RUNNER_MANAGED_WORKSPACE_ROOT: '/srv/taskboard-runs',
+      RUNNER_REPOSITORIES: JSON.stringify([
+        { id: 7, path: '~/Projects/app', expectedRemote: 'https://github.com/octo/app.git' },
+        { id: 8, path: '/srv/lib', expectedRemote: '/srv/remotes/lib.git' },
+      ]),
+    });
+    expect(config.managedWorkspaceRoot).toBe('/srv/taskboard-runs');
+    expect(config.repositories).toEqual([
+      { id: 7, path: '~/Projects/app', expectedRemote: 'https://github.com/octo/app.git' },
+      { id: 8, path: '/srv/lib', expectedRemote: '/srv/remotes/lib.git' },
+    ]);
+    // Legacy-only setups may omit both entirely.
+    const legacy = parseRunnerConfig({ ...baseEnv });
+    expect(legacy.repositories).toEqual([]);
+    expect(legacy.managedWorkspaceRoot).toBeUndefined();
+  });
+
+  it('rejects malformed RUNNER_REPOSITORIES without echoing entry values', () => {
+    expect(() => parseRepositoryMappings('not json')).toThrow(/RUNNER_REPOSITORIES/);
+    expect(() => parseRepositoryMappings('{"id":7}')).toThrow(/RUNNER_REPOSITORIES/);
+    expect(() =>
+      parseRepositoryMappings(JSON.stringify([{ id: 0, path: '/x', expectedRemote: 'r' }])),
+    ).toThrow(/RUNNER_REPOSITORIES/);
+    expect(() =>
+      parseRepositoryMappings(JSON.stringify([{ id: 7, path: ' ', expectedRemote: 'r' }])),
+    ).toThrow(/RUNNER_REPOSITORIES/);
+    expect(() =>
+      parseRepositoryMappings(
+        JSON.stringify([
+          { id: 7, path: '/x', expectedRemote: 'r1' },
+          { id: 7, path: '/y', expectedRemote: 'r2' },
+        ]),
+      ),
+    ).toThrow(/duplicate.*7/);
+    expect(() =>
+      parseRepositoryMappings(
+        JSON.stringify([
+          { id: 7, path: '/x', expectedRemote: 'r1' },
+          { id: 8, path: '/x', expectedRemote: 'r2' },
+        ]),
+      ),
+    ).toThrow(/repeats/);
+  });
+});
+
+describe('workspace prompt appendix', () => {
+  const entries = [
+    {
+      repositoryId: 8,
+      slug: 'lib',
+      path: '/runs/run-1/8-lib',
+      branch: 'IS-12-r1-8',
+      revision: 'b'.repeat(40),
+    },
+    {
+      repositoryId: 7,
+      slug: 'app',
+      path: '/runs/run-1/7-app',
+      branch: 'IS-12-r1-7',
+      revision: 'a'.repeat(40),
+    },
+  ];
+
+  it('renders deterministically in repository-id order regardless of input order', () => {
+    const forward = buildWorkspaceAppendix(entries);
+    const reversed = buildWorkspaceAppendix([...entries].reverse());
+    expect(forward).toBe(reversed);
+    expect(forward.indexOf('repository 7')).toBeLessThan(forward.indexOf('repository 8'));
+    expect(forward).toContain('/runs/run-1/7-app');
+    expect(forward).toContain(`revision ${'a'.repeat(40)}`);
+  });
+
+  it('leaves the server prompt byte-identical as the prefix', () => {
+    const serverPrompt = 'SERVER PROMPT\nwith server lines';
+    const combined = withWorkspaceAppendix(serverPrompt, entries);
+    expect(combined.startsWith(`${serverPrompt}\n\n## Local workspaces`)).toBe(true);
+  });
+
+  it('renders an explicit no-repositories appendix for repo-less work', () => {
+    expect(buildWorkspaceAppendix([])).toContain('no repositories');
+    expect(withWorkspaceAppendix('PROMPT', [])).toContain('no repositories');
   });
 });
 
