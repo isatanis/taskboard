@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildChildEnv } from '../../runner/src/runner.js';
@@ -239,6 +239,78 @@ describe('NodeAgentSpawner (real child processes)', () => {
     );
     expect(outcome.timedOut).toBe(true);
     await new Promise((r) => setTimeout(r, 900));
+    expect(() => realpathSync(marker)).toThrow();
+  });
+
+  it('SIGKILL escalation survives leader close for a TERM-ignoring grandchild', async () => {
+    const dir = makeTempDir();
+    const marker = join(dir, 'term-ignoring-grandchild.txt');
+    const script = join(dir, 'parent-term-ignoring.mjs');
+    writeFileSync(
+      script,
+      [
+        `import { spawn } from 'node:child_process';`,
+        `spawn(process.execPath, ['-e', "process.on('SIGTERM',()=>{}); require('fs').writeFileSync(process.argv[1]+'.ready', String(process.pid)); setTimeout(()=>require('fs').writeFileSync(process.argv[1],'ran'),800); setInterval(()=>{},1000);", ${JSON.stringify(marker)}], { stdio: 'ignore' });`,
+        'setTimeout(() => {}, 30_000);',
+        '',
+      ].join('\n'),
+    );
+    const controller = new AbortController();
+    const outcomePromise = new NodeAgentSpawner().spawn(
+      request({
+        commandTemplate: `node ${script}`,
+        cwd: dir,
+        prompt: '',
+        timeoutMs: 30_000,
+        killGraceMs: 150,
+        signal: controller.signal,
+      }),
+    );
+    // Deterministic: abort only after the grandchild has installed its
+    // SIGTERM handler (ready file), so only the SIGKILL escalation can
+    // stop it. The leader dies on SIGTERM and `close` fires well before
+    // the grace timer — the escalation must not be cancelled by that.
+    for (let i = 0; i < 200 && !existsSync(`${marker}.ready`); i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(existsSync(`${marker}.ready`)).toBe(true);
+    controller.abort();
+    const outcome = await outcomePromise;
+    expect(outcome.aborted).toBe(true);
+    // Marker would be written ~800ms after grandchild start if it survived.
+    await new Promise((r) => setTimeout(r, 1_100));
+    expect(() => realpathSync(marker)).toThrow();
+  });
+
+  it('clean leader exit still terminates a lingering TERM-ignoring grandchild', async () => {
+    const dir = makeTempDir();
+    const marker = join(dir, 'clean-exit-grandchild.txt');
+    const script = join(dir, 'parent-clean-exit.mjs');
+    writeFileSync(
+      script,
+      [
+        `import { spawn } from 'node:child_process';`,
+        `spawn(process.execPath, ['-e', "process.on('SIGTERM',()=>{}); setTimeout(()=>require('fs').writeFileSync(process.argv[1],'ran'),800); setInterval(()=>{},1000);", ${JSON.stringify(marker)}], { stdio: 'ignore' });`,
+        'setTimeout(() => process.exit(0), 300);',
+        '',
+      ].join('\n'),
+    );
+    const controller = new AbortController();
+    const outcome = await new NodeAgentSpawner().spawn(
+      request({
+        commandTemplate: `node ${script}`,
+        cwd: dir,
+        prompt: '',
+        timeoutMs: 30_000,
+        killGraceMs: 150,
+        signal: controller.signal,
+      }),
+    );
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.aborted).toBeUndefined();
+    // Grandchild would write the marker ~800ms after spawn if the clean
+    // leader exit left it orphaned (group cleanup must TERM then KILL it).
+    await new Promise((r) => setTimeout(r, 1_100));
     expect(() => realpathSync(marker)).toThrow();
   });
 

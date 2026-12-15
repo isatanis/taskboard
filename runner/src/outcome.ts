@@ -341,10 +341,38 @@ function parseSubmission(value: unknown): CamelSubmission {
 }
 
 /**
+ * Reads a byte stream with a hard bound: chunks are accumulated only
+ * while the total stays within `maxBytes`; the first chunk that pushes
+ * the total over the cap stops the iteration (the source is not pulled
+ * any further) and rejects `oversized`. Buffering is therefore bounded
+ * by `maxBytes` plus at most one source chunk, however large or fast
+ * the underlying file grows while being read — a stat-then-readFile
+ * race cannot balloon memory.
+ */
+export async function readBoundedStreamText(
+  stream: AsyncIterable<Uint8Array | string>,
+  maxBytes: number,
+): Promise<string> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of stream) {
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new OutcomeError('oversized', `Outcome exceeds the ${maxBytes} byte limit`);
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
+}
+
+/**
  * Reads the per-run outcome file without following a symlink and
  * without buffering an oversized file: size is checked from `stat`
- * before any read, then the parsed document is revalidated against
- * the byte cap as defence in depth.
+ * before any read, then the content is streamed through the hard
+ * byte cap (a file growing after the stat still cannot balloon the
+ * read), and the parsed document is revalidated against the cap as
+ * defence in depth.
  */
 export async function readOutcomeFile(
   path: string,
@@ -382,7 +410,10 @@ export async function readOutcomeFile(
     if (info.size > maxBytes) {
       throw new OutcomeError('oversized', `Outcome exceeds the ${maxBytes} byte limit`);
     }
-    text = await handle.readFile('utf8');
+    // Small read chunks bound the overshoot past the cap to one chunk
+    // even if the file grows after the stat above; the iterator is
+    // destroyed when the cap throws, so no further bytes are pulled.
+    text = await readBoundedStreamText(handle.createReadStream({ highWaterMark: 8192 }), maxBytes);
   } catch (err) {
     if (err instanceof OutcomeError) throw err;
     if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') {

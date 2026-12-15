@@ -187,24 +187,65 @@ export class NodeAgentSpawner implements AgentSpawner {
       let killTimer: ReturnType<typeof setTimeout> | undefined;
       let onAbort: (() => void) | undefined;
 
-      const finish = (outcome: SpawnOutcome): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timeoutTimer);
-        clearTimeout(killTimer);
-        if (onAbort && request.signal) {
-          request.signal.removeEventListener('abort', onAbort);
-        }
-        resolve(outcome);
-      };
-
       // Managed spawns (those carrying an abort signal) become their own
       // POSIX process-group leaders so timeout/abort can signal the whole
       // group (agent CLI plus grandchildren) instead of orphaning them.
       // Legacy spawns carry no signal and keep the shared group, so a
       // terminal SIGINT still reaches them exactly as before.
       const useProcessGroup = process.platform !== 'win32' && request.signal !== undefined;
-      let child;
+      let child: ReturnType<typeof spawn> | undefined;
+
+      const signalGroup = (signal: NodeJS.Signals): void => {
+        if (useProcessGroup && child?.pid !== undefined) {
+          try {
+            process.kill(-child.pid, signal);
+            return;
+          } catch {
+            // Group already gone (or never created): fall through.
+          }
+        }
+        try {
+          child?.kill(signal);
+        } catch {
+          // Already exited; the close/error path settles the outcome.
+        }
+      };
+
+      // TERM now, KILL after the grace window — scheduled exactly once:
+      // later calls re-signal TERM but never push the KILL deadline out.
+      const terminateGroup = (): void => {
+        if (child?.pid === undefined) return;
+        signalGroup('SIGTERM');
+        if (killTimer !== undefined) return;
+        killTimer = setTimeout(() => {
+          killTimer = undefined;
+          signalGroup('SIGKILL');
+        }, Math.max(0, request.killGraceMs));
+        killTimer.unref?.();
+      };
+
+      const finish = (outcome: SpawnOutcome): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutTimer);
+        if (onAbort && request.signal) {
+          request.signal.removeEventListener('abort', onAbort);
+        }
+        if (useProcessGroup && child?.pid !== undefined) {
+          // Never clear a pending TERM→KILL escalation here: the leader's
+          // `close` can fire long before the grace deadline while a
+          // TERM-ignoring grandchild is still alive in the group. Keeping
+          // the timer guarantees it receives SIGKILL at grace expiry even
+          // though this outcome has settled. terminateGroup is a no-op
+          // deadline-wise when escalation already began, and when the
+          // leader ended cleanly it terminates any lingering group
+          // members (TERM now, KILL at grace) instead of orphaning them.
+          terminateGroup();
+        } else {
+          clearTimeout(killTimer);
+        }
+        resolve(outcome);
+      };
       try {
         child = spawn(command, args, {
           cwd: request.cwd,
@@ -225,41 +266,16 @@ export class NodeAgentSpawner implements AgentSpawner {
         return;
       }
 
-      const signalGroup = (signal: NodeJS.Signals): void => {
-        if (useProcessGroup && child.pid !== undefined) {
-          try {
-            process.kill(-child.pid, signal);
-            return;
-          } catch {
-            // Group already gone (or never created): fall through.
-          }
-        }
-        try {
-          child.kill(signal);
-        } catch {
-          // Already exited; the close/error path settles the outcome.
-        }
-      };
-
-      const terminate = (): void => {
-        signalGroup('SIGTERM');
-        if (killTimer !== undefined) clearTimeout(killTimer);
-        killTimer = setTimeout(() => {
-          signalGroup('SIGKILL');
-        }, Math.max(0, request.killGraceMs));
-        killTimer.unref?.();
-      };
-
       timeoutTimer = setTimeout(() => {
         timedOut = true;
-        terminate();
+        terminateGroup();
       }, Math.max(0, request.timeoutMs));
       timeoutTimer.unref?.();
 
       if (request.signal) {
         onAbort = () => {
           aborted = true;
-          terminate();
+          terminateGroup();
         };
         request.signal.addEventListener('abort', onAbort, { once: true });
       }

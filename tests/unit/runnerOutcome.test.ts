@@ -7,6 +7,7 @@ import {
   OutcomeError,
   buildOutcomeInstructions,
   parseOutcomeText,
+  readBoundedStreamText,
   readOutcomeFile,
 } from '../../runner/src/outcome.js';
 
@@ -242,6 +243,33 @@ describe('readOutcomeFile', () => {
     const path = join(dir, 'result.json');
     writeFileSync(path, 'x'.repeat(MAX_OUTCOME_BYTES + 1));
     expect(await fileErrorCode(path, 42)).toBe('oversized');
+  });
+});
+
+
+describe('readBoundedStreamText', () => {
+  it('stops reading beyond the cap instead of buffering the whole stream', async () => {
+    let yielded = 0;
+    async function* source(): AsyncGenerator<Buffer> {
+      for (let i = 0; i < 5; i++) {
+        yielded++;
+        yield Buffer.alloc(6, 120);
+      }
+    }
+    const err = await readBoundedStreamText(source(), 10).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(OutcomeError);
+    expect((err as OutcomeError).code).toBe('oversized');
+    // Cap 10: chunks of 6 + 6 cross it; the source must not be pulled further.
+    expect(yielded).toBe(2);
+  });
+
+  it('concatenates an under-cap stream', async () => {
+    async function* source(): AsyncGenerator<string> {
+      yield '{';
+      yield '"ok"';
+      yield '}';
+    }
+    await expect(readBoundedStreamText(source(), 64)).resolves.toBe('{"ok"}');
   });
 });
 
