@@ -26,6 +26,7 @@ import { users as usersTable, automations as automationsTable } from '../../src/
 import type { WorkOrderSnapshot } from '../../src/shared/contracts.js';
 import { createRepositoriesService } from '../../src/server/services/repositories.js';
 import { hashToken } from '../../src/server/auth/tokens.js';
+import { createDb } from '../../src/server/db/client.js';
 
 const EMAIL = 'owner@example.com';
 const PASSWORD = 'correct horse battery staple';
@@ -1131,6 +1132,110 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
       handoffMd: 'Started; region undecided.',
     });
     expect(await appliedForTrigger7D(issue.id, 'question_opened')).toHaveLength(1);
+  });
+
+  it('Fix A: mode flip after the legacy decision cannot complete the issue (project-lock recheck)', async () => {
+    // Deterministic interleaving: the automation engine classifies the
+    // project as legacy, then — on a second connection, before any
+    // legacy mutation transaction runs — the owner switches the project
+    // to managed through the real guarded switch. The legacy rule must
+    // re-read the mode under the project lock and degrade to managed
+    // skip semantics instead of completing the issue.
+    const [project] = await testDb
+      .insert(projectsTable)
+      .values({ name: 'Flip', slug: 'flip', keyPrefix: 'FA' })
+      .returning();
+    const [issueRow] = await testDb
+      .insert(issues)
+      .values({ projectId: project.id, key: 'FA-1', title: 'Race me' })
+      .returning();
+    const rule = await createAutomationsService(testDb).createAutomation({
+      name: 'Created → done',
+      trigger: { type: 'issue_created' },
+      actions: [
+        { type: 'set_status', status: 'done' },
+        { type: 'set_assignee_kind', assigneeKind: 'agent' },
+        { type: 'set_priority', priority: 'high' },
+        { type: 'add_label', label: 'managed-safe' },
+        { type: 'post_comment', bodyMd: 'Automation ran.' },
+      ],
+    });
+
+    const other = createDb(process.env.TEST_DATABASE_URL!);
+    try {
+      const flipped = createAutomationsService(testDb, {
+        afterLegacyModePeek: async () => {
+          await createProjectsService(other.db).setExecutionMode(
+            project.id,
+            { mode: 'managed', confirm: true, requestId: randomUUID() },
+            'user:1',
+          );
+        },
+      });
+      await flipped.runForEvent({ type: 'issue_created', issueId: issueRow.id });
+    } finally {
+      await other.pool.end();
+    }
+
+    const [after] = await testDb.select().from(issues).where(eq(issues.id, issueRow.id));
+    // Ownership-affecting actions were skipped under managed semantics...
+    expect(after.status).toBe('backlog');
+    expect(after.assigneeKind).toBe('unassigned');
+    // ...while the managed-safe actions still applied.
+    expect(after.priority).toBe('high');
+    expect(after.labels).toContain('managed-safe');
+    expect(
+      (await commentRows(issueRow.id)).filter((c) => c.authorKind === 'system'),
+    ).toHaveLength(1);
+    // No status_changed activity (least of all to done) was recorded.
+    expect(
+      (await activityRows(issueRow.id)).filter((a) => a.kind === 'status_changed'),
+    ).toEqual([]);
+    const applied = await appliedRows(issueRow.id);
+    expect(applied).toHaveLength(1);
+    expect(applied[0].payload).toMatchObject({ automationId: rule.id, trigger: 'issue_created' });
+    expect((applied[0].payload as { skippedActionTypes?: string[] }).skippedActionTypes).toEqual(
+      ['set_status', 'set_assignee_kind'],
+    );
+  });
+
+  it('Fix A: legacy automation still completes the issue when the mode stays legacy', async () => {
+    const [project] = await testDb
+      .insert(projectsTable)
+      .values({ name: 'Stay', slug: 'stay', keyPrefix: 'FB' })
+      .returning();
+    const [issueRow] = await testDb
+      .insert(issues)
+      .values({ projectId: project.id, key: 'FB-1', title: 'Complete me' })
+      .returning();
+    const rule = await createAutomationsService(testDb).createAutomation({
+      name: 'Created → done (legacy)',
+      trigger: { type: 'issue_created' },
+      actions: [
+        { type: 'set_status', status: 'done' },
+        { type: 'set_assignee_kind', assigneeKind: 'agent' },
+      ],
+    });
+
+    await createAutomationsService(testDb).runForEvent({
+      type: 'issue_created',
+      issueId: issueRow.id,
+    });
+
+    const [after] = await testDb.select().from(issues).where(eq(issues.id, issueRow.id));
+    expect(after.status).toBe('done');
+    expect(after.assigneeKind).toBe('agent');
+    const statusChanges = (await activityRows(issueRow.id)).filter(
+      (a) => a.kind === 'status_changed',
+    );
+    expect(statusChanges).toHaveLength(1);
+    expect(statusChanges[0].payload).toMatchObject({ from: 'backlog', to: 'done' });
+    const applied = await appliedRows(issueRow.id);
+    expect(applied).toHaveLength(1);
+    expect(applied[0].payload).toMatchObject({ automationId: rule.id, trigger: 'issue_created' });
+    expect(
+      (applied[0].payload as { skippedActionTypes?: string[] }).skippedActionTypes,
+    ).toBeUndefined();
   });
 
 });

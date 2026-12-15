@@ -51,16 +51,19 @@ export async function maybeCompleteParent(
     .where(eq(issues.id, parentId))
     .limit(1);
   if (!peek || peek.status === 'done' || peek.status === 'cancelled') return;
+
+  await lockProjectRow(executor, peek.projectId);
   // Managed parents complete only by explicit human acknowledgment (4C):
-  // automatic rollup is disabled for managed-family projects (2B).
+  // automatic rollup is disabled for managed-family projects (2B). The
+  // mode is re-read only after the project lock (Fix A) — the same lock
+  // the mode switch takes — so a legacy→managed flip committing while
+  // the last child completes cannot be followed by a rollup to done.
   const [modeRow] = await executor
     .select({ executionMode: projects.executionMode })
     .from(projects)
     .where(eq(projects.id, peek.projectId))
     .limit(1);
   if (modeRow !== undefined && modeRow.executionMode !== 'legacy') return;
-
-  await lockProjectRow(executor, peek.projectId);
   const parent = await lockIssueRow(executor, parentId);
   if (parent.status === 'done' || parent.status === 'cancelled') return;
 

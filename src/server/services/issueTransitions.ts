@@ -150,8 +150,7 @@ export async function bumpContext(
  * Called inside readiness-changing mutations so an idle
  * `wait_for_work` waiter re-checks authoritatively. The revision is
  * a hint only — it never grants eligibility — and legacy projects
- * never move (their wait maps are empty by construction, and legacy
- * automation transitions run without the project lock, so legacy
+ * never move (their wait maps are empty by construction, so legacy
  * rows must not take a project-row write here). The increment is
  * atomic (`queue_revision + 1` in SQL); callers that already hold
  * the project lock simply update the row they hold.
