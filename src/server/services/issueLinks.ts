@@ -143,20 +143,15 @@ export async function findLiveWorkOrderForIssue(
   return row;
 }
 
-/** True when either side of a scheduling edge (blocks or duplicate_of) names this issue. */
-export async function hasSchedulingLink(
+/** True when either side of any dependency link names this issue. */
+export async function hasDependencyLink(
   executor: Executor,
   issueId: number,
 ): Promise<boolean> {
   const [row] = await executor
     .select({ id: issueLinks.id })
     .from(issueLinks)
-    .where(
-      and(
-        or(eq(issueLinks.sourceId, issueId), eq(issueLinks.targetId, issueId)),
-        sql`${issueLinks.kind}::text in ('blocks', 'duplicate_of')`,
-      ),
-    )
+    .where(or(eq(issueLinks.sourceId, issueId), eq(issueLinks.targetId, issueId)))
     .limit(1);
   return row !== undefined;
 }
@@ -439,10 +434,10 @@ export function createIssueLinksService(db: Db, deps?: IssueLinksServiceDeps): I
           );
         }
 
-        if (canonical.kind === 'blocks' || canonical.kind === 'duplicate_of') {
-          await assertNotContainer(tx, source);
-          await assertNotContainer(tx, target);
-        }
+        // No dependency of any kind may involve a planning container:
+        // containers are unschedulable groupings, never graph endpoints.
+        await assertNotContainer(tx, source);
+        await assertNotContainer(tx, target);
 
         if (canonical.kind === 'blocks') {
           // Cycle check: traverse existing blocks edges from the proposed

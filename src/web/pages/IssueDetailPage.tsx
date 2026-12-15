@@ -610,8 +610,8 @@ export default function IssueDetailPage() {
                     {link.kind === 'related_to' && `is a related issue (${otherStatus}).`}
                     {link.kind === 'duplicate_of' &&
                       (isSource
-                        ? `is the canonical issue for a duplicate of this issue (${otherStatus}).`
-                        : `is a duplicate of this issue (${otherStatus}) — automatic selection is disabled until this link is resolved.`)}
+                        ? `is the canonical issue — this issue is marked a duplicate of it, so automatic selection of this issue is disabled until this link is resolved (${otherStatus}).`
+                        : `is a duplicate of this issue (${otherStatus}) — automatic selection of that duplicate is disabled until this link is resolved.`)}
                     {unmet &&
                       ' Unmet predecessor: this issue stays todo until the predecessor is done.'}
                   </span>

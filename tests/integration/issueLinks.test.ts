@@ -12,6 +12,7 @@ import {
   projects,
   users,
   workOrders,
+  workReceipts,
 } from '../../src/server/db/schema.js';
 import { createAgentsService } from '../../src/server/services/agents.js';
 import { createDeliveriesService } from '../../src/server/services/deliveries.js';
@@ -711,6 +712,15 @@ describe.skipIf(!url)('issue dependency links and readiness (5A)', () => {
       404,
     );
 
+    // Token owners can never take the confirmed-deletion path either.
+    await expectApiError(
+      links.deleteLink(c.id, blocksLink.id, 'token:7', randomUUID(), {
+        confirmUnresolved: true,
+      }),
+      403,
+    );
+    expect(await testDb.select().from(issueLinks)).toHaveLength(1);
+
     // Explicit confirmation erases the unresolved requirement (not silently).
     const deleteRequest = randomUUID();
     const deleted = await links.deleteLink(c.id, blocksLink.id, `user:${owner.id}`, deleteRequest, {
@@ -727,6 +737,17 @@ describe.skipIf(!url)('issue dependency links and readiness (5A)', () => {
       { confirmUnresolved: true },
     );
     expect(replay).toMatchObject({ deleted: true, linkId: blocksLink.id });
+    // The confirmed deletion is receipt-pinned to the owner + request UUID.
+    const deleteReceipts = await testDb
+      .select()
+      .from(workReceipts)
+      .where(eq(workReceipts.operation, 'delete_issue_link'));
+    expect(deleteReceipts).toHaveLength(1);
+    expect(deleteReceipts[0]).toMatchObject({
+      ownerKey: `user:${owner.id}`,
+      requestId: deleteRequest,
+      resultRef: `issue_link:${blocksLink.id}`,
+    });
 
     // A resolved requirement (predecessor done) deletes without confirmation.
     const b = await createIssue(project.id, 'B');
@@ -781,6 +802,51 @@ describe.skipIf(!url)('issue dependency links and readiness (5A)', () => {
     expect(await testDb.select().from(issueLinks)).toEqual([]);
   });
 
+  it('deleting a container is refused when a sub-issue is a predecessor or canonical duplicate elsewhere', async () => {
+    const owner = await seedUser();
+    const project = await seedProject('managed', 'EX');
+    const links = createIssueLinksService(testDb, { now });
+    const issuesSvc = createIssuesService(testDb, { now });
+
+    // Container -> sub blocks a dependent elsewhere: deleting the parent
+    // would cascade-delete the sub and silently erase the requirement.
+    const container = await createIssue(project.id, 'Container');
+    const sub = await createIssue(project.id, 'Sub predecessor', { parentId: container.id });
+    const dependent = await createIssue(project.id, 'Dependent');
+    const subLink = await links.createLink(sub.id, `user:${owner.id}`, randomUUID(), {
+      otherIssueId: dependent.id,
+      relation: 'blocks',
+    });
+    const refused = await expectApiError(issuesSvc.deleteIssue(container.id), 409);
+    expect(refused.message).toMatch(/unresolved|depend/i);
+    expect(refused.message).toContain(dependent.key);
+    expect((await issueRow(container.id)).key).toBe(container.key);
+    expect((await issueRow(sub.id)).key).toBe(sub.key);
+
+    // The confirmed link-deletion path still works from the sub anchor;
+    // afterwards the container (and its sub) can be deleted.
+    await links.deleteLink(sub.id, subLink.id, `user:${owner.id}`, randomUUID(), {
+      confirmUnresolved: true,
+    });
+    await issuesSvc.deleteIssue(container.id);
+    expect(
+      await testDb.select().from(issuesTable).where(eq(issuesTable.id, sub.id)),
+    ).toEqual([]);
+
+    // Same bypass via duplicate_of: sub is the canonical target.
+    const container2 = await createIssue(project.id, 'Container2');
+    const subCanon = await createIssue(project.id, 'Sub canonical', { parentId: container2.id });
+    const dup = await createIssue(project.id, 'Duplicate elsewhere');
+    await links.createLink(dup.id, `user:${owner.id}`, randomUUID(), {
+      otherIssueId: subCanon.id,
+      relation: 'duplicate_of',
+    });
+    const refused2 = await expectApiError(issuesSvc.deleteIssue(container2.id), 409);
+    expect(refused2.message).toMatch(/unresolved|duplicate/i);
+    expect(refused2.message).toContain(dup.key);
+    expect((await issueRow(subCanon.id)).key).toBe(subCanon.key);
+  });
+
   it('planning containers are rejected as dependency endpoints and cannot be created by attach', async () => {
     const owner = await seedUser();
     const project = await seedProject('managed', 'EX');
@@ -805,11 +871,30 @@ describe.skipIf(!url)('issue dependency links and readiness (5A)', () => {
       }),
       409,
     );
-    // related_to is informational and may involve a container.
-    await links.createLink(parent.id, `user:${owner.id}`, randomUUID(), {
+    // related_to is informational for scheduling, but containers are
+    // rejected as endpoints of every dependency kind.
+    await expectApiError(
+      links.createLink(parent.id, `user:${owner.id}`, randomUUID(), {
+        otherIssueId: leaf.id,
+        relation: 'related_to',
+      }),
+      409,
+    );
+    // A related_to-only endpoint likewise cannot later become a container.
+    const relLeaf = await createIssue(project.id, 'Related leaf');
+    await links.createLink(relLeaf.id, `user:${owner.id}`, randomUUID(), {
       otherIssueId: leaf.id,
       relation: 'related_to',
     });
+    const relContainer = await expectApiError(
+      createIssuesService(testDb, { now }).createIssue({
+        projectId: project.id,
+        title: 'Sub of related leaf',
+        parentId: relLeaf.id,
+      }),
+      409,
+    );
+    expect(relContainer.message).toMatch(/depend|container|sub-issue/i);
 
     // A dependency endpoint cannot later become a container: neither by
     // creating a sub-issue under it nor by attaching an issue under it.

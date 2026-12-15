@@ -29,7 +29,7 @@ import { insertIssueQuestionRow } from '../lib/questions.js';
 import { lockProjectRow, transitionIssue } from './issueTransitions.js';
 import {
   findLiveWorkOrderForIssue,
-  hasSchedulingLink,
+  hasDependencyLink,
   holdDependentsAfterPredecessorReopen,
 } from './issueLinks.js';
 import { countSubIssues, maybeCompleteParent, type SubIssueCounts } from '../lib/subIssues.js';
@@ -360,7 +360,7 @@ async function assertValidParent(
       `Issue ${parent.key} has a current approved work order (${parentLiveOrder.state}) and cannot become a planning container; stop, cancel or supersede it before attaching sub-issues`,
     );
   }
-  if (await hasSchedulingLink(executor, parent.id)) {
+  if (await hasDependencyLink(executor, parent.id)) {
     throw new ApiError(
       409,
       `Issue ${parent.key} is a dependency endpoint and cannot become a planning container; remove its scheduling dependency links before attaching sub-issues`,
@@ -1660,12 +1660,24 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       // Deleting a predecessor (or canonical duplicate target) would
       // cascade its scheduling links away and silently erase
       // requirements that dependents still carry (5A). Refuse while
-      // any affected dependent/duplicate is not terminal.
+      // any affected dependent/duplicate is not terminal. The guard
+      // set is this issue PLUS its sub-issues: deleting a container
+      // cascades to subs, so a sub that is a predecessor/canonical
+      // elsewhere must block the parent deletion exactly like a direct
+      // endpoint would — checking only `id` would let the cascade
+      // erase the requirement silently.
+      const subRows = await tx
+        .select({ id: issues.id })
+        .from(issues)
+        .where(eq(issues.parentId, id));
+      const affectedIds = [id, ...subRows.map((s) => s.id)];
       const dependentRows = await tx
         .select({ key: issues.key, status: issues.status })
         .from(issueLinks)
         .innerJoin(issues, eq(issues.id, issueLinks.targetId))
-        .where(and(eq(issueLinks.sourceId, id), eq(issueLinks.kind, 'blocks')));
+        .where(
+          and(inArray(issueLinks.sourceId, affectedIds), eq(issueLinks.kind, 'blocks')),
+        );
       const unresolvedDependents = dependentRows.filter(
         (r) => r.status !== 'done' && r.status !== 'cancelled',
       );
@@ -1681,7 +1693,9 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         .select({ key: issues.key, status: issues.status })
         .from(issueLinks)
         .innerJoin(issues, eq(issues.id, issueLinks.sourceId))
-        .where(and(eq(issueLinks.targetId, id), eq(issueLinks.kind, 'duplicate_of')));
+        .where(
+          and(inArray(issueLinks.targetId, affectedIds), eq(issueLinks.kind, 'duplicate_of')),
+        );
       const unresolvedDuplicates = duplicateRows.filter(
         (r) => r.status !== 'done' && r.status !== 'cancelled',
       );
@@ -1694,8 +1708,6 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         );
       }
       if ((await loadExecutionMode(tx, existing.projectId)) !== 'legacy') {
-        const subs = await tx.select({ id: issues.id }).from(issues).where(eq(issues.parentId, id));
-        const affectedIds = [id, ...subs.map((s) => s.id)];
         const [live] = await tx
           .select({ id: workOrders.id, issueId: workOrders.issueId })
           .from(workOrders)
