@@ -483,11 +483,26 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
             // project lock, and never take a second project lock
             // after the agent lock — either reintroduces inversion.
             // (Capacity is counted across projects under this lock.)
+            //
+            // The agent row is locked FOR NO KEY UPDATE, never
+            // FOR UPDATE (Fix B I2): NO KEY UPDATE still serializes
+            // acquirers against each other (it conflicts with
+            // itself), but it is FOR KEY SHARE-compatible — and
+            // project-first paths DO touch the agents row implicitly:
+            // review creation inserts review_requests.implementer_
+            // agent_id and verdict recording updates reviewer_agent_id
+            // (reviews.ts) under the project lock, and each FK check
+            // takes FOR KEY SHARE on the agents row. Against a
+            // FOR UPDATE acquirer lock that KEY SHARE would wait on
+            // the acquirer while the acquirer waits on the review's
+            // project lock — a deadlock cycle. NO KEY UPDATE lets the
+            // FK insert proceed and the project-first holder finish.
+            // INVARIANT: no path may take the agents row FOR UPDATE.
             const [lockedAgent] = await tx
               .select()
               .from(agents)
               .where(eq(agents.id, input.agentId))
-              .for('update')
+              .for('no key update')
               .limit(1);
             if (!lockedAgent) throw new ApiError(404, `Agent ${input.agentId} not found`, 'NOT_ELIGIBLE');
             await assertAgentUsable(tx, lockedAgent, normalized);
@@ -765,7 +780,7 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
               value: { work, retryAfterMs: 0 } satisfies Acquisition,
             };
           },
-          async (_executor: ReceiptExecutor, resultRef: string) => {
+          async (executor: ReceiptExecutor, resultRef: string) => {
             // Replay path: re-run the FULL acquisition gate under lock
             // before reconstructing any prompt. Identity failures
             // (disabled agent, revoked/mismatched token) refuse 403;
@@ -774,10 +789,18 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
             // capability, scope drift, expired or transferred lease —
             // refuses STALE_RUN. A de-scoped or revoked-mid-flight agent
             // replaying its UUID must never receive the prompt. The gate
-            // runs in its own transaction (agent lock first, then the
-            // single project lock — the same documented hierarchy
-            // exception as acquisition) because `withReceipt` may invoke
-            // this loader with a plain executor on the race-loser path.
+            // takes the agent lock first, then the single project lock
+            // — the same documented hierarchy exception as acquisition,
+            // including FOR NO KEY UPDATE on the agents row (Fix B I2:
+            // FK KEY SHARE from project-first review writes must stay
+            // compatible). Transaction participation (Fix B I3): when
+            // `withReceipt` invokes this loader inside its receipt
+            // transaction (recorded-receipt path), the gate runs on
+            // that same connection; only the plain-executor path
+            // (race loser outside any transaction) opens its own.
+            // Opening a nested top-level transaction on the recorded
+            // path would hold two pooled connections per replay and
+            // exhaust the pool under concurrent same-UUID replays.
             const match = /^agent_run:([1-9][0-9]*)$/.exec(resultRef);
             const stale = () =>
               new ApiError(
@@ -786,7 +809,7 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                 'STALE_RUN',
               );
             if (!match) throw stale();
-            return db.transaction(async (tx) => {
+            const runGate = async (tx: Executor): Promise<Acquisition> => {
               const [peek] = await tx
                 .select({
                   orderId: agentRuns.orderId,
@@ -805,7 +828,7 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                 .select()
                 .from(agents)
                 .where(eq(agents.id, peek.agentId))
-                .for('update')
+                .for('no key update')
                 .limit(1);
               if (!lockedAgent) throw stale();
               await assertAgentUsable(tx, lockedAgent, normalized);
@@ -893,7 +916,10 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
               }
               const work = await buildWork(tx, run, order, issue);
               return { work, retryAfterMs: 0 } satisfies Acquisition;
-            });
+            };
+            return executor === db
+              ? db.transaction((tx) => runGate(tx))
+              : runGate(executor as Executor);
           },
         );
         const acquisition = outcome.value;

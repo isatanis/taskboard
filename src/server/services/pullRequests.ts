@@ -114,6 +114,29 @@ type PullRequestRow = typeof pullRequests.$inferSelect;
 /** Minimal executor surface shared by the Db and a transaction handle. */
 type Executor = Pick<Db, 'select' | 'insert' | 'update' | 'delete'>;
 
+/** Internal control-flow signal: the PR's linked-project set grew while locking. */
+class LinkedProjectsChanged extends Error {}
+
+const MAX_LINKED_PROJECT_RETRIES = 10;
+
+/**
+ * Project ids of every issue currently linked to the PR, ascending.
+ * Plain (unlocked) read used to discover lock targets BEFORE taking
+ * any row lock; callers re-verify the set under their locks.
+ */
+async function loadLinkedProjectIds(executor: Executor, pullRequestId: number): Promise<number[]> {
+  const rows = await executor
+    .select({ projectId: issues.projectId })
+    .from(issuePullRequests)
+    .innerJoin(issues, eq(issues.id, issuePullRequests.issueId))
+    .where(eq(issuePullRequests.pullRequestId, pullRequestId));
+  return [...new Set(rows.map((row) => row.projectId))].sort((a, b) => a - b);
+}
+
+function sameProjectIds(a: readonly number[], b: readonly number[]): boolean {
+  return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+
 const positiveInt = (label: string) =>
   z.number().int(`${label} must be an integer`).positive(`${label} must be positive`);
 
@@ -464,94 +487,141 @@ export function createPullRequestsService(
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
     const data = parsed.data;
 
-    return db.transaction(async (tx) => {
-      await assertRepositoryExists(tx, data.repositoryId);
-      const values: PullRequestValues = {
-        repositoryId: data.repositoryId,
-        number: data.number,
-        title: data.title ?? null,
-        url: data.url,
-        state: data.state,
-        branch: data.branch ?? null,
-        authorLogin: data.authorLogin ?? null,
-      };
-      // Insert-do-nothing first so a concurrent first delivery of the same
-      // PR resolves through the unique index instead of racing the update
-      // below; the conflict branch then re-reads the row under lock.
-      const [inserted] = await tx
-        .insert(pullRequests)
-        .values(values)
-        .onConflictDoNothing({
-          target: [pullRequests.repositoryId, pullRequests.number],
-          where: sql`${pullRequests.number} IS NOT NULL`,
-        })
-        .returning();
-      if (inserted) return inserted;
+    for (let attempt = 0; attempt < MAX_LINKED_PROJECT_RETRIES; attempt += 1) {
+      try {
+        return await db.transaction(async (tx) => {
+          await assertRepositoryExists(tx, data.repositoryId);
+          const values: PullRequestValues = {
+            repositoryId: data.repositoryId,
+            number: data.number,
+            title: data.title ?? null,
+            url: data.url,
+            state: data.state,
+            branch: data.branch ?? null,
+            authorLogin: data.authorLogin ?? null,
+          };
+          // Lock order (Fix B I1): linked project rows ascending
+          // FIRST, then the PR row. Project-first writers (submission
+          // artifact binding, manual links) hold their project lock
+          // while their FK inserts take FOR KEY SHARE on the PR row;
+          // taking the PR row FOR UPDATE first and the project locks
+          // after would invert that order and deadlock. The linked
+          // set is discovered with plain reads before locking and
+          // re-verified under the PR lock below; a link committed in
+          // a not-yet-locked project during the wait rolls back and
+          // retries with the grown set. A brand-new PR has no links
+          // yet, so the peek finds nothing to lock.
+          const [peek] = await tx
+            .select({ id: pullRequests.id })
+            .from(pullRequests)
+            .where(
+              and(
+                eq(pullRequests.repositoryId, data.repositoryId),
+                eq(pullRequests.number, data.number),
+              ),
+            )
+            .limit(1);
+          const peekedProjectIds = peek ? await loadLinkedProjectIds(tx, peek.id) : [];
+          await lockProjectRows(tx, peekedProjectIds);
+          // Insert-do-nothing first so a concurrent first delivery of the same
+          // PR resolves through the unique index instead of racing the update
+          // below; the conflict branch then re-reads the row under lock.
+          const [inserted] = await tx
+            .insert(pullRequests)
+            .values(values)
+            .onConflictDoNothing({
+              target: [pullRequests.repositoryId, pullRequests.number],
+              where: sql`${pullRequests.number} IS NOT NULL`,
+            })
+            .returning();
+          if (inserted) return inserted;
 
-      const [existing] = await tx
-        .select()
-        .from(pullRequests)
-        .where(
-          and(
-            eq(pullRequests.repositoryId, data.repositoryId),
-            eq(pullRequests.number, data.number),
-          ),
-        )
-        .for('update')
-        .limit(1);
-      if (!existing) throw new ApiError(404, `Pull request ${data.number} not found`);
-      // `merged` is terminal for a GitHub PR: it can never legitimately
-      // return to open/closed. A non-merged payload arriving after the
-      // merge was stored is therefore stale by definition — a late
-      // open/synchronize delivery, or late enrichment fetched before the
-      // merge landed — and is ignored wholesale, leaving the stored row
-      // untouched. A merged redelivery still updates the row, which is
-      // what keeps sequential replay recovery between upsert and apply
-      // working.
-      if (existing.state === 'merged' && data.state !== 'merged') return existing;
-      const stateChanged = existing.state !== data.state;
-      // Prompt-rendered PR fields (gate I-1): the managed prompt line
-      // is `PR [<state>] <url> branch: <branch>`, so any change to
-      // state, url, or branch is context-visible. Title and author
-      // are not rendered and never bump (5B boundary preserved).
-      const renderedChanged =
-        stateChanged ||
-        existing.url !== data.url ||
-        existing.branch !== (data.branch ?? null);
-      const [updated] = await tx
-        .update(pullRequests)
-        .set({
-          title: data.title ?? null,
-          url: data.url,
-          state: data.state,
-          branch: data.branch ?? null,
-          authorLogin: data.authorLogin ?? null,
-        })
-        .where(eq(pullRequests.id, existing.id))
-        .returning();
-      // PR rendered fields are context-visible (5B, gate I-1): any
-      // rendered change advances every linked managed issue's
-      // contextVersion in this transaction (project locks ascending —
-      // the PR row lock already held here is the same first lock
-      // `applyPullRequestMerged` takes). A move to `merged` is NOT
-      // bumped here: the merge application below owns that single
-      // bump for eligible AND mention-only issues alike, so the pair
-      // stays exactly +1 per issue per webhook application.
-      if (renderedChanged && data.state !== 'merged') {
-        const linked = await tx
-          .select({ issueId: issuePullRequests.issueId, projectId: issues.projectId })
-          .from(issuePullRequests)
-          .innerJoin(issues, eq(issues.id, issuePullRequests.issueId))
-          .where(eq(issuePullRequests.pullRequestId, existing.id));
-        await lockProjectRows(tx, linked.map((row) => row.projectId));
-        for (const linkedIssueId of [...new Set(linked.map((row) => row.issueId))].sort(
-          (a, b) => a - b,
-        )) {
-          await bumpContext(tx, linkedIssueId);
+          const [existing] = await tx
+            .select()
+            .from(pullRequests)
+            .where(
+              and(
+                eq(pullRequests.repositoryId, data.repositoryId),
+                eq(pullRequests.number, data.number),
+              ),
+            )
+            .for('update')
+            .limit(1);
+          if (!existing) throw new ApiError(404, `Pull request ${data.number} not found`);
+          // Re-verify the linked-project set under the locks just
+          // taken: a link that committed in a new project while this
+          // transaction waited on its peeked projects is not covered
+          // by those locks, so roll back and retry locking the grown
+          // set (still before the PR row) instead of chasing it while
+          // holding the PR lock.
+          const currentProjectIds = await loadLinkedProjectIds(tx, existing.id);
+          if (!sameProjectIds(currentProjectIds, peekedProjectIds)) {
+            throw new LinkedProjectsChanged();
+          }
+          // `merged` is terminal for a GitHub PR: it can never legitimately
+          // return to open/closed. A non-merged payload arriving after the
+          // merge was stored is therefore stale by definition — a late
+          // open/synchronize delivery, or late enrichment fetched before the
+          // merge landed — and is ignored wholesale, leaving the stored row
+          // untouched. A merged redelivery still updates the row, which is
+          // what keeps sequential replay recovery between upsert and apply
+          // working.
+          if (existing.state === 'merged' && data.state !== 'merged') return existing;
+          const stateChanged = existing.state !== data.state;
+          // Prompt-rendered PR fields (gate I-1): the managed prompt line
+          // is `PR [<state>] <url> branch: <branch>`, so any change to
+          // state, url, or branch is context-visible. Title and author
+          // are not rendered and never bump (5B boundary preserved).
+          const renderedChanged =
+            stateChanged ||
+            existing.url !== data.url ||
+            existing.branch !== (data.branch ?? null);
+          const [updated] = await tx
+            .update(pullRequests)
+            .set({
+              title: data.title ?? null,
+              url: data.url,
+              state: data.state,
+              branch: data.branch ?? null,
+              authorLogin: data.authorLogin ?? null,
+            })
+            .where(eq(pullRequests.id, existing.id))
+            .returning();
+          // PR rendered fields are context-visible (5B, gate I-1): any
+          // rendered change advances every linked managed issue's
+          // contextVersion in this transaction. The linked project
+          // rows were locked ascending BEFORE the PR row above and
+          // re-verified unchanged, so the bumps below run under the
+          // already-held locks — the same canonical order
+          // `applyPullRequestMerged` takes. A move to `merged` is NOT
+          // bumped here: the merge application below owns that single
+          // bump for eligible AND mention-only issues alike, so the pair
+          // stays exactly +1 per issue per webhook application.
+          if (renderedChanged && data.state !== 'merged') {
+            const linked = await tx
+              .select({ issueId: issuePullRequests.issueId, projectId: issues.projectId })
+              .from(issuePullRequests)
+              .innerJoin(issues, eq(issues.id, issuePullRequests.issueId))
+              .where(eq(issuePullRequests.pullRequestId, existing.id));
+            for (const linkedIssueId of [...new Set(linked.map((row) => row.issueId))].sort(
+              (a, b) => a - b,
+            )) {
+              await bumpContext(tx, linkedIssueId);
+            }
+          }
+          return updated;
+        });
+      } catch (err) {
+        if (err instanceof LinkedProjectsChanged && attempt < MAX_LINKED_PROJECT_RETRIES - 1) {
+          continue;
         }
+        throw err;
       }
-      return updated;
-    });
+    }
+    throw new ApiError(
+      409,
+      `Pull request ${data.number} kept contending with newly linked issues; retry the delivery`,
+    );
   }
 
   async function applyPullRequestMerged(
@@ -562,123 +632,165 @@ export function createPullRequestsService(
       transitionIssueKeys === undefined
         ? null
         : new Set(transitionIssueKeys.map((key) => normalizeKey(key)));
-    const linkedIssueIds = await db.transaction(async (tx) => {
-      // Lock the stored PR row first and verify its state under the lock.
-      // The PR lock serializes concurrent identical deliveries for the
-      // whole per-(issue, PR) check/insert below: the second delivery
-      // waits here, then sees the first delivery's committed `pr_merged`
-      // activity, skips every pair, and returns no applied ids — so it
-      // cannot create a second merge activity, refire automations, or
-      // produce a second Inbox merge derived from one.
-      const [pr] = await tx
-        .select()
-        .from(pullRequests)
-        .where(eq(pullRequests.id, pullRequestId))
-        .for('update')
-        .limit(1);
-      if (!pr) throw new ApiError(404, `Pull request ${pullRequestId} not found`);
-      if (pr.state !== 'merged') return [];
+    let linkedIssueIds: number[] | undefined;
+    for (let attempt = 0; attempt < MAX_LINKED_PROJECT_RETRIES; attempt += 1) {
+      try {
+        linkedIssueIds = await db.transaction(async (tx) => {
+          // Lock order (Fix B I1): linked project rows ascending
+          // FIRST, then the stored PR row, verified under its lock.
+          // Project-first writers (submission artifact binding,
+          // manual links) hold their project lock while their FK
+          // inserts take FOR KEY SHARE on the PR row; locking the PR
+          // row first and the projects after would invert that order
+          // and deadlock against them. The linked set is discovered
+          // with a plain read before locking and re-verified under
+          // the PR lock below; a link that committed in a new project
+          // during the wait rolls back and retries with the grown
+          // set. The PR lock still serializes concurrent identical
+          // deliveries for the whole per-(issue, PR) check/insert
+          // below: the second delivery waits on the project/PR locks,
+          // then sees the first delivery's committed `pr_merged`
+          // activity, skips every pair, and returns no applied ids —
+          // so it cannot create a second merge activity, refire
+          // automations, or produce a second Inbox merge derived
+          // from one.
+          const peekedProjectIds = await loadLinkedProjectIds(tx, pullRequestId);
+          await lockProjectRows(tx, peekedProjectIds);
+          const [pr] = await tx
+            .select()
+            .from(pullRequests)
+            .where(eq(pullRequests.id, pullRequestId))
+            .for('update')
+            .limit(1);
+          if (!pr) throw new ApiError(404, `Pull request ${pullRequestId} not found`);
+          if (pr.state !== 'merged') return [];
 
-      const linked = await tx
-        .select({ issue: issues, onPrMerged: projects.onPrMerged })
-        .from(issuePullRequests)
-        .innerJoin(issues, eq(issuePullRequests.issueId, issues.id))
-        .innerJoin(projects, eq(projects.id, issues.projectId))
-        .where(eq(issuePullRequests.pullRequestId, pullRequestId))
-        .orderBy(asc(issues.id));
+          const linked = await tx
+            .select({ issue: issues, onPrMerged: projects.onPrMerged })
+            .from(issuePullRequests)
+            .innerJoin(issues, eq(issuePullRequests.issueId, issues.id))
+            .innerJoin(projects, eq(projects.id, issues.projectId))
+            .where(eq(issuePullRequests.pullRequestId, pullRequestId))
+            .orderBy(asc(issues.id));
 
-      // Project locks (ascending) before any issue row: a merge that
-      // completes a sub-issue rolls its parent up inside this transaction,
-      // and that hierarchy must serialize with competing completions.
-      await lockProjectRows(tx, linked.map((row) => row.issue.projectId));
+          // Re-verify the linked-project set under the locks just
+          // taken (peeked above, before the PR row): a link that
+          // committed in a new project while this transaction waited
+          // is not covered by those locks, so roll back and retry
+          // locking the grown set instead of chasing it while holding
+          // the PR lock. Project locks (ascending, already held)
+          // precede every issue row: a merge that completes a
+          // sub-issue rolls its parent up inside this transaction,
+          // and that hierarchy must serialize with competing
+          // completions.
+          const currentProjectIds = [
+            ...new Set(linked.map((row) => row.issue.projectId)),
+          ].sort((a, b) => a - b);
+          if (!sameProjectIds(currentProjectIds, peekedProjectIds)) {
+            throw new LinkedProjectsChanged();
+          }
 
-      const appliedIssueIds: number[] = [];
-      for (const linkedRow of linked) {
-        // Re-read under lock: the joined row above predates the project
-        // locks, and the merge rule must apply to current state.
-        const issue = await lockIssueRow(tx, linkedRow.issue.id);
-        const [projectRow] = await tx
-          .select({
-            onPrMerged: projects.onPrMerged,
-            executionMode: projects.executionMode,
-          })
-          .from(projects)
-          .where(eq(projects.id, issue.projectId))
-          .limit(1);
-        const onPrMerged = projectRow?.onPrMerged ?? linkedRow.onPrMerged;
-        // Managed merges are observations only until 4B (2B): record the
-        // pr_merged fact below, but never move the issue on the legacy
-        // onPrMerged rule — submission, not the webhook, moves managed
-        // work to review.
-        const managed = projectRow !== undefined && projectRow.executionMode !== 'legacy';
-        if (transitionKeySet !== null && !transitionKeySet.has(issue.key.toUpperCase())) {
-          // Mention-only link (gate I-1): the merged state is a
-          // rendered fact in this issue's managed context, so its
-          // version advances exactly once for this application —
-          // WITHOUT a `pr_merged` activity or any status change
-          // (1E activity semantics unchanged; the helper no-ops for
-          // legacy issues). Eligible issues bump through their own
-          // path below, never both: one linked row per issue here.
-          // Mention-only rows carry no `pr_merged` marker by design,
-          // so a redelivered application re-advances the version —
-          // a version-only effect with no activity/status consequence.
-          await bumpContext(tx, issue.id);
+          const appliedIssueIds: number[] = [];
+          for (const linkedRow of linked) {
+            // Re-read under lock: the joined row above predates the
+            // issue lock, and the merge rule must apply to current state.
+            const issue = await lockIssueRow(tx, linkedRow.issue.id);
+            const [projectRow] = await tx
+              .select({
+                onPrMerged: projects.onPrMerged,
+                executionMode: projects.executionMode,
+              })
+              .from(projects)
+              .where(eq(projects.id, issue.projectId))
+              .limit(1);
+            const onPrMerged = projectRow?.onPrMerged ?? linkedRow.onPrMerged;
+            // Managed merges are observations only until 4B (2B): record the
+            // pr_merged fact below, but never move the issue on the legacy
+            // onPrMerged rule — submission, not the webhook, moves managed
+            // work to review.
+            const managed = projectRow !== undefined && projectRow.executionMode !== 'legacy';
+            if (transitionKeySet !== null && !transitionKeySet.has(issue.key.toUpperCase())) {
+              // Mention-only link (gate I-1): the merged state is a
+              // rendered fact in this issue's managed context, so its
+              // version advances exactly once for this application —
+              // WITHOUT a `pr_merged` activity or any status change
+              // (1E activity semantics unchanged; the helper no-ops for
+              // legacy issues). Eligible issues bump through their own
+              // path below, never both: one linked row per issue here.
+              // Mention-only rows carry no `pr_merged` marker by design,
+              // so a redelivered application re-advances the version —
+              // a version-only effect with no activity/status consequence.
+              await bumpContext(tx, issue.id);
+              continue;
+            }
+            // Idempotent per (issue, pullRequestId): a prior application (e.g.
+            // a redelivered webhook after a crash between upsert and apply)
+            // already recorded `pr_merged` for this PR — skip it.
+            const [alreadyApplied] = await tx
+              .select({ id: activities.id })
+              .from(activities)
+              .where(
+                and(
+                  eq(activities.issueId, issue.id),
+                  eq(activities.kind, 'pr_merged'),
+                  sql`${activities.payload}->>'pullRequestId' = ${String(pr.id)}`,
+                ),
+              )
+              .limit(1);
+            if (alreadyApplied) continue;
+            // Terminal issues are never touched — no move, no activity.
+            if (issue.status === 'done' || issue.status === 'cancelled') continue;
+            // TB-12: `none` means "do not change status on merge", not "pretend
+            // the merge never happened". A non-terminal eligible issue under
+            // `none` gets no status move (target is null) but still records
+            // exactly one `pr_merged` activity below, so inbox/insights
+            // consumers can see the merge.
+            const target = managed ? null : targetStatusOnPrMerged(issue.status, onPrMerged);
+            if (target !== null && issue.status !== target) {
+              // Through the shared helper, so the move records the same
+              // {from,to} status_changed Insights derives durations from,
+              // clears any claim lease, and withdraws an open question when
+              // a merged-while-blocked issue leaves blocked. The pr_merged
+              // payload below is unchanged.
+              await transitionIssue(tx, issue, {
+                actor: { kind: null },
+                cause: 'pr_merge',
+                toStatus: target,
+                at: new Date(),
+              });
+            }
+            await tx.insert(activities).values({
+              issueId: issue.id,
+              kind: 'pr_merged',
+              actorKind: 'github',
+              payload: { pullRequestId: pr.id, url: pr.url },
+            });
+            // Merge sync is a context-visible writer (5B): the recorded
+            // merge advances the version in this transaction (no-op for
+            // legacy issues). Redeliveries skip above as already applied,
+            // so the bump fires exactly once per (issue, PR).
+            await bumpContext(tx, issue.id);
+            appliedIssueIds.push(issue.id);
+            // TB-3: a merged PR can move a sub-issue to a terminal state, which
+            // may complete its parent exactly like a REST/MCP status change.
+            await maybeCompleteParent(tx, issue.parentId);
+          }
+          return appliedIssueIds;
+        });
+        break;
+      } catch (err) {
+        if (err instanceof LinkedProjectsChanged && attempt < MAX_LINKED_PROJECT_RETRIES - 1) {
           continue;
         }
-        // Idempotent per (issue, pullRequestId): a prior application (e.g.
-        // a redelivered webhook after a crash between upsert and apply)
-        // already recorded `pr_merged` for this PR — skip it.
-        const [alreadyApplied] = await tx
-          .select({ id: activities.id })
-          .from(activities)
-          .where(
-            and(
-              eq(activities.issueId, issue.id),
-              eq(activities.kind, 'pr_merged'),
-              sql`${activities.payload}->>'pullRequestId' = ${String(pr.id)}`,
-            ),
-          )
-          .limit(1);
-        if (alreadyApplied) continue;
-        // Terminal issues are never touched — no move, no activity.
-        if (issue.status === 'done' || issue.status === 'cancelled') continue;
-        // TB-12: `none` means "do not change status on merge", not "pretend
-        // the merge never happened". A non-terminal eligible issue under
-        // `none` gets no status move (target is null) but still records
-        // exactly one `pr_merged` activity below, so inbox/insights
-        // consumers can see the merge.
-        const target = managed ? null : targetStatusOnPrMerged(issue.status, onPrMerged);
-        if (target !== null && issue.status !== target) {
-          // Through the shared helper, so the move records the same
-          // {from,to} status_changed Insights derives durations from,
-          // clears any claim lease, and withdraws an open question when
-          // a merged-while-blocked issue leaves blocked. The pr_merged
-          // payload below is unchanged.
-          await transitionIssue(tx, issue, {
-            actor: { kind: null },
-            cause: 'pr_merge',
-            toStatus: target,
-            at: new Date(),
-          });
-        }
-        await tx.insert(activities).values({
-          issueId: issue.id,
-          kind: 'pr_merged',
-          actorKind: 'github',
-          payload: { pullRequestId: pr.id, url: pr.url },
-        });
-        // Merge sync is a context-visible writer (5B): the recorded
-        // merge advances the version in this transaction (no-op for
-        // legacy issues). Redeliveries skip above as already applied,
-        // so the bump fires exactly once per (issue, PR).
-        await bumpContext(tx, issue.id);
-        appliedIssueIds.push(issue.id);
-        // TB-3: a merged PR can move a sub-issue to a terminal state, which
-        // may complete its parent exactly like a REST/MCP status change.
-        await maybeCompleteParent(tx, issue.parentId);
+        throw err;
       }
-      return appliedIssueIds;
-    });
+    }
+    if (linkedIssueIds === undefined) {
+      throw new ApiError(
+        409,
+        `Pull request ${pullRequestId} merge application kept contending with newly linked issues; retry the delivery`,
+      );
+    }
 
     // Precedence (TB-4): the per-project `onPrMerged` rule above commits
     // first; `pr_merged` automations then evaluate on the resulting
