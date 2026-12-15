@@ -25,6 +25,7 @@ import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import {
   assertSnapshotFitsBudget,
   endLiveWorkTx,
+  hasOtherAcceptedOrderTx,
   hasOtherLiveOrderTx,
   lockWorkOrderContext,
   repositoryLinesBytes,
@@ -626,11 +627,36 @@ export function createReviewsService(
         `Stale scope for ${issue.key}: order approved at ${order.scopeVersion}, current scope is ${issue.scopeVersion}; re-read the issue before requesting a review`,
       );
     }
-    const [reviewOfThis] = await tx
-      .select({ id: reviewRequests.id })
+    // Review-of-review guard, scoped to this order (Fix H): a
+    // historical binding for this issue blocks only when it concerns
+    // THIS source order, or when its review order is still live. A
+    // stale binding from a previous source order whose review order
+    // already ended — the issue since reused for replacement work
+    // (Fix F) — must not block reviewing the replacement delivery.
+    // Actual review orders are already rejected by the kind guard
+    // above, so this stays a defense for the binding itself.
+    const bindingsForIssue = await tx
+      .select({
+        sourceOrderId: reviewRequests.sourceOrderId,
+        reviewOrderId: reviewRequests.reviewOrderId,
+      })
       .from(reviewRequests)
-      .where(eq(reviewRequests.reviewIssueId, issue.id))
-      .limit(1);
+      .where(eq(reviewRequests.reviewIssueId, issue.id));
+    let reviewOfThis = bindingsForIssue.some((binding) => binding.sourceOrderId === order.id);
+    if (!reviewOfThis) {
+      const boundReviewOrderIds = bindingsForIssue.flatMap((binding) =>
+        binding.reviewOrderId === null ? [] : [binding.reviewOrderId],
+      );
+      if (boundReviewOrderIds.length > 0) {
+        const boundReviewOrders = await tx
+          .select({ state: workOrders.state })
+          .from(workOrders)
+          .where(inArray(workOrders.id, boundReviewOrderIds));
+        reviewOfThis = boundReviewOrders.some(
+          (bound) => !['accepted', 'superseded', 'cancelled'].includes(bound.state),
+        );
+      }
+    }
     if (reviewOfThis) {
       throw new ApiError(
         409,
@@ -1058,7 +1084,15 @@ export function createReviewsService(
           reviewIssue.id,
           row.reviewOrderId,
         );
-        if (!ownedByReplacement) {
+        // Fix H: an already-accepted replacement is ended, so the
+        // live check above misses it — but it completed the issue
+        // (`done`), and cancelling this historical request must not
+        // flip the issue out of that terminal state. The request
+        // still cancels above; only the issue transition is skipped.
+        const completedByReplacement =
+          reviewIssue.status === 'done' &&
+          (await hasOtherAcceptedOrderTx(tx, reviewIssue.id, row.reviewOrderId));
+        if (!ownedByReplacement && !completedByReplacement) {
           await transitionIssue(tx, reviewIssue, {
             actor: { kind: 'user' },
             cause: 'work_order',

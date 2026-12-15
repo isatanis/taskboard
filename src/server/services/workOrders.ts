@@ -149,6 +149,28 @@ export async function hasOtherLiveOrderTx(
   return row !== undefined;
 }
 
+/**
+ * Whether an accepted work order other than `excludeOrderId` exists
+ * for `issueId` (Fix H). An accepted order is ended, so the live
+ * ownership check above misses it — yet it is what completed the
+ * issue (`done`), and a stale review cancellation must not move the
+ * issue out of that terminal state.
+ */
+export async function hasOtherAcceptedOrderTx(
+  tx: Executor,
+  issueId: number,
+  excludeOrderId: number | null,
+): Promise<boolean> {
+  const conditions = [eq(workOrders.issueId, issueId), eq(workOrders.state, 'accepted')];
+  if (excludeOrderId !== null) conditions.push(ne(workOrders.id, excludeOrderId));
+  const [row] = await tx
+    .select({ id: workOrders.id })
+    .from(workOrders)
+    .where(and(...conditions))
+    .limit(1);
+  return row !== undefined;
+}
+
 function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
   return errorObj.issues[0]?.message ?? 'Invalid request';
 }
