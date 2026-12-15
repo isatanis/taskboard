@@ -148,9 +148,10 @@ function parseRef(ref: RunRef): RunRef {
 
 /**
  * Validate optional terminal usage (6B) at the boundary. Usage is
- * measurement only: a malformed payload is refused as invalid input,
- * but valid usage (or its absence) never influences the terminal
- * outcome the caller otherwise gets.
+ * self-reported and unverified (shape/ranges only; the claimed
+ * measurement source is taken as declared): a malformed payload is
+ * refused as invalid input, but valid usage (or its absence) never
+ * influences the terminal outcome the caller otherwise gets.
  */
 function parseUsage(usage: ObservedUsage | undefined): ObservedUsage | undefined {
   if (usage === undefined) return undefined;

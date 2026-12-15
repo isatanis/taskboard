@@ -576,8 +576,8 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
             }
             const work = await buildWork(tx, runRow, orderCheck, transition.after);
             // Acquisition context size, measured server-side from the
-            // built prompt (6B) — independent of provider-reported
-            // token estimates, which arrive only with terminal usage.
+            // built prompt (6B) — independent of the self-reported
+            // token estimates that arrive only with terminal usage.
             await tx
               .update(agentRuns)
               .set({ contextBytes: Buffer.byteLength(work.prompt, 'utf8') })

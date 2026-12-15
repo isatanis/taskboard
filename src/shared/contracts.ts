@@ -621,12 +621,14 @@ export const releaseReasonSchema = z.enum([
   'timeout',
 ]);
 
-// Optional observed usage for one run (6B). Reported only by the
-// typed provider wrapper at a terminal operation (submit / ask /
-// release); every field is optional and unknown stays null — the
-// server never estimates tokens or price, and usage never controls
-// acceptance. A priced measurement must name its currency and how it
-// was measured; cost is integer micros, currencies are never mixed.
+// Optional observed usage for one run (6B). SELF-REPORTED by the
+// reporting agent/runner and UNVERIFIED: the server validates shape
+// and ranges only, cannot verify values against any provider or
+// transport, and takes `measurementSource` as declarer-claimed. Every
+// field is optional and unknown stays null — the server never
+// estimates tokens or price, and usage never controls acceptance. A
+// priced measurement must name its currency and its claimed source;
+// cost is integer micros, currencies are never mixed.
 export const usageMeasurementSourceSchema = z.enum([
   'provider_reported',
   'runner_observed',
@@ -1742,12 +1744,19 @@ export const insightsResponseSchema = z.object({
   createdInRange: z.number().int().nonnegative(),
   completedInRange: z.number().int().nonnegative(),
   flow: z.array(insightsFlowBucketSchema),
-  leadTime: insightsDurationStatsSchema,
+  // Legacy proxy, labelled as such: first move to done per issue, not
+  // managed accepted-cycle facts. Prefer `managed` for outcomes.
+  leadTime: insightsDurationStatsSchema.extend({
+    basis: z.literal('legacy_proxy'),
+  }),
   timeInStatus: z.array(insightsTimeInStatusSchema),
   stuck: z.array(insightsStuckIssueSchema),
   stuckOlderThan3d: z.number().int().nonnegative(),
   stuckOlderThan7d: z.number().int().nonnegative(),
   prHandoff: z.object({
+    // Legacy proxy, labelled as such: merged→done on the first-done
+    // measure above, not managed acceptance facts.
+    basis: z.literal('legacy_proxy'),
     averageMergedToDoneMs: z.number().nullable(),
     sampleCount: z.number().int().nonnegative(),
     openLinkedOlderThan7dCount: z.number().int().nonnegative(),

@@ -423,14 +423,17 @@ export const agentRuns = pgTable(
     progressMd: text('progress_md'),
     agentDisplayName: text('agent_display_name').notNull(),
     runnerLabel: text('runner_label'),
-    // Optional observed usage (6B), reported by the typed provider
-    // wrapper for this attempt; every field is null when unreported —
-    // unknown usage is never estimated from timestamps or model names,
-    // and terminal usage never influences acceptance. Cost is integer
-    // micros plus an explicit currency; currencies are never mixed.
+    // Optional observed usage (6B): SELF-REPORTED by the reporting
+    // agent/runner and UNVERIFIED — the server validates shape and
+    // ranges only and cannot verify values against any provider or
+    // transport; `measurement_source` is likewise declarer-claimed.
+    // Every field is null when unreported — unknown usage is never
+    // estimated from timestamps or model names, and terminal usage
+    // never influences acceptance. Cost is integer micros plus an
+    // explicit currency; currencies are never mixed.
     // `contextBytes` is different in kind: it is measured server-side
     // at acquisition from the built prompt, independently of any
-    // provider-reported token estimate.
+    // self-reported token estimate.
     usageProvider: text('usage_provider'),
     usageModel: text('usage_model'),
     usageInputTokens: integer('usage_input_tokens'),

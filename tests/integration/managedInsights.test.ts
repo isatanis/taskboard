@@ -442,7 +442,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('managed insights (6B)', () => {
     const user = await seedUser();
     const issue = await makeIssue(project.id, 'Never started');
     atMin(0);
-    await approveIssue(issue, user.id);
+    const order = await approveIssue(issue, user.id);
     const insights = await createInsightsService(testDb).getInsights(
       'all',
       new Date(T0 + DAY),
@@ -450,6 +450,20 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('managed insights (6B)', () => {
     expect(insights.managed.openCycles).toBe(1);
     expect(insights.managed.acceptedCycles).toBe(0);
     expect(insights.managed.firstPass.denominator).toBe(0);
+
+    // M3: superseding with no successor ends the chain — the cycle is
+    // no longer open.
+    atMin(5);
+    await createWorkOrdersService(testDb, { now }).supersede(
+      order.id,
+      `user:${user.id}`,
+      randomUUID(),
+    );
+    const afterSupersede = await createInsightsService(testDb).getInsights(
+      'all',
+      new Date(T0 + DAY),
+    );
+    expect(afterSupersede.managed.openCycles).toBe(0);
 
     // The managed block also serializes over HTTP unchanged. Setup
     // requires an empty users table, so drop the approver row first.
@@ -479,7 +493,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('managed insights (6B)', () => {
     const body = await res.json();
     expect(body.agentThroughput.basis).toBe('legacy_proxy');
     expect(body.managed.acceptedCycles).toBe(0);
-    expect(body.managed.openCycles).toBe(1);
+    expect(body.managed.openCycles).toBe(0);
     expect(body.managed.firstPass).toEqual({
       numerator: 0,
       denominator: 0,

@@ -59,7 +59,7 @@ export type ManagedSubmitFn = (input: {
   runId: number;
   requestId: string;
   submission: CamelSubmission;
-  /** Optional observed usage from the child outcome (6B); measurement only. */
+  /** Optional self-reported (unverified) usage from the child outcome (6B). */
   usage?: CamelUsage;
 }) => Promise<unknown>;
 

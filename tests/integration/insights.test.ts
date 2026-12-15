@@ -305,6 +305,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('insights (TB-5)', () => {
 
     // Lead durations 10d, 4d, 1d: mean 5d, median 4d (distinct on purpose).
     expect(insights.leadTime).toEqual({
+      basis: 'legacy_proxy',
       averageMs: 5 * DAY_MS,
       medianMs: 4 * DAY_MS,
       sampleCount: 3,
@@ -338,6 +339,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('insights (TB-5)', () => {
     expect(insights.stuckOlderThan7d).toBe(1);
 
     expect(insights.prHandoff).toEqual({
+      basis: 'legacy_proxy',
       averageMergedToDoneMs: DAY_MS,
       sampleCount: 1,
       openLinkedOlderThan7dCount: 1,
@@ -428,6 +430,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('insights (TB-5)', () => {
     expect(insights.completedInRange).toBe(0);
     expect(insights.flow).toEqual([]);
     expect(insights.leadTime).toEqual({
+      basis: 'legacy_proxy',
       averageMs: null, medianMs: null, sampleCount: 0,
     });
     expect(insights.timeInStatus).toEqual(
@@ -439,6 +442,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('insights (TB-5)', () => {
     expect(insights.stuckOlderThan3d).toBe(0);
     expect(insights.stuckOlderThan7d).toBe(0);
     expect(insights.prHandoff).toEqual({
+      basis: 'legacy_proxy',
       averageMergedToDoneMs: null, sampleCount: 0, openLinkedOlderThan7dCount: 0,
     });
     expect(insights.agentThroughput).toEqual({
@@ -510,6 +514,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('insights (TB-5)', () => {
     expect(emptyRes.status).toBe(200);
     const empty = await emptyRes.json();
     expect(empty.leadTime).toEqual({
+      basis: 'legacy_proxy',
       averageMs: null, medianMs: null, sampleCount: 0,
     });
     expect(empty.flow).toEqual([]);
@@ -550,6 +555,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('insights (TB-5)', () => {
     expect(body.createdInRange).toBe(1);
     expect(body.completedInRange).toBe(1);
     expect(body.leadTime).toEqual({
+      basis: 'legacy_proxy',
       averageMs: 2 * DAY_MS, medianMs: 2 * DAY_MS, sampleCount: 1,
     });
     expect(body.agentThroughput.completedInRange).toBe(1);

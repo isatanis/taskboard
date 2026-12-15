@@ -77,12 +77,15 @@ export interface CamelFollowup {
 export const MAX_FOLLOWUPS = 5;
 
 /**
- * Optional observed usage a typed provider wrapper may attach to a
- * question/submission outcome (6B). Every field is optional; unknown
- * measurements are simply absent (stored null server-side) — the
- * supervisor never estimates tokens or price, and usage never
- * influences whether the outcome is accepted. A priced measurement
- * (costMicros) must name its currency and measurement source.
+ * Optional observed usage a child may attach to a question/submission
+ * outcome (6B). SELF-REPORTED by the reporting agent/runner and
+ * UNVERIFIED: the server shape-validates it but cannot verify values
+ * against any provider or transport, and `measurementSource` is
+ * declarer-claimed. Every field is optional; unknown measurements are
+ * simply absent (stored null server-side) — the supervisor never
+ * estimates tokens or price, and usage never influences whether the
+ * outcome is accepted. A priced measurement (costMicros) must name
+ * its currency and claimed measurement source.
  */
 export interface CamelUsage {
   provider?: string;
@@ -616,7 +619,7 @@ export function buildOutcomeInstructions(input: {
     `A question document has the shape {"run_id":${input.runId},"type":"question","question_md":"...","options":["..."],"recommended_default_md":"...","handoff_md":"..."}.`,
     `A submission document has the shape {"run_id":${input.runId},"type":"submission","submission":{"summary":"...","checks":[{"criterion_id":"C1","result":"pass","evidence":"..."}],"artifacts":[{"role":"...","kind":"report","value":"..."}]}}.`,
     'Either document may carry an optional "followups" array (at most 5 entries, each {"title":"...","description_md":"...","repository_ids":[1]} with description_md and repository_ids optional) proposing unrelated defects found while working; the supervisor captures them as linked backlog issues before acting on the outcome, and a malformed followups array invalidates the whole document.',
-    'Either document may also carry an optional "usage" object reporting only measurements your provider wrapper actually observed — {"provider":"...","model":"...","input_tokens":1,"output_tokens":1,"prompt_bytes":1,"duration_ms":1,"cost_micros":1,"currency":"USD","measurement_source":"provider_reported"} with every field optional except that a priced measurement requires currency and measurement_source; never estimate values you did not observe, and usage never affects whether the outcome is accepted.',
+    'Either document may also carry an optional "usage" object reporting only measurements you actually observed — {"provider":"...","model":"...","input_tokens":1,"output_tokens":1,"prompt_bytes":1,"duration_ms":1,"cost_micros":1,"currency":"USD","measurement_source":"provider_reported"} with every field optional except that a priced measurement requires currency and measurement_source; usage is self-reported and unverified (the server validates its shape only and cannot check it against your provider), never estimate values you did not observe, and usage never affects whether the outcome is accepted.',
     'Write the document once, then exit. Anything else in that file — missing, malformed, or multiple documents — is treated as an invalid result.',
   ].join('\n');
 }

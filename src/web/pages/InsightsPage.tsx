@@ -3,8 +3,8 @@ import { Link } from 'react-router-dom';
 import type {
   InsightsRange,
   InsightsResponse,
-  ManagedRate,
 } from '../../shared/contracts.js';
+import { formatRate } from '../lib/managedMetrics.js';
 import { api, ApiError } from '../api/client.js';
 import PriorityPill from '../components/PriorityPill.js';
 import StatusPill, { statusLabel } from '../components/StatusPill.js';
@@ -35,18 +35,6 @@ function formatDuration(ms: number | null): string {
 
 function weekLabel(iso: string): string {
   return iso.slice(0, 10);
-}
-
-/**
- * Rate display with its counts always attached. A zero denominator
- * shows no number at all (never 0%/100%), and a denominator of one
- * shows the bare count — a single cycle is not a percentage.
- */
-function formatRate(rate: ManagedRate): string {
-  if (rate.denominator === 0 || rate.rate === null) return 'Not enough data yet';
-  const counts = `${rate.numerator} of ${rate.denominator}`;
-  if (rate.denominator < 2) return counts;
-  return `${counts} (${Math.round(rate.rate * 100)}%)`;
 }
 
 /** Exact micros formatting (per-cycle averages may be fractional). */
@@ -212,7 +200,10 @@ export default function InsightsPage() {
 
           <section aria-labelledby="insights-lead-title">
             <h2 id="insights-lead-title" className="section-heading">
-              Lead time
+              Lead time{' '}
+              {data.leadTime.basis === 'legacy_proxy' && (
+                <span className="insights-tag">Legacy proxy</span>
+              )}
             </h2>
             <div className="insights-body">
               {data.leadTime.sampleCount === 0 ? (
@@ -317,7 +308,10 @@ export default function InsightsPage() {
 
           <section aria-labelledby="insights-pr-title">
             <h2 id="insights-pr-title" className="section-heading">
-              GitHub handoff
+              GitHub handoff{' '}
+              {data.prHandoff.basis === 'legacy_proxy' && (
+                <span className="insights-tag">Legacy proxy</span>
+              )}
             </h2>
             <div className="insights-body">
               <div className="insights-stat-row">
@@ -489,12 +483,15 @@ export default function InsightsPage() {
                         <span className="insights-stat-value">
                           {formatMicros(row.costPerAcceptedCycleMicros)} micros
                           per cycle · {formatMicros(row.totalCostMicros)} total
+                          · agent-reported, unverified
                         </span>
                       </div>
                     ))
                   )}
                   <p className="insights-note">
-                    Fully priced:{' '}
+                    Costs are agent-reported and unverified — the server
+                    validates their shape only and cannot check them against
+                    any provider. Fully priced:{' '}
                     {data.managed.costCoverage.fullyPricedAcceptedCycles} of{' '}
                     {data.managed.costCoverage.acceptedCycles} accepted
                     cycles (all attempts priced, one currency).

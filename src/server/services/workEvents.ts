@@ -53,7 +53,8 @@ export async function insertWorkEvent(
 
 /**
  * Column values for an attempt's optional observed usage (6B).
- * Absent usage stores nulls — unknown is null, never estimated.
+ * Self-reported by the reporting agent/runner and unverified;
+ * absent usage stores nulls — unknown is null, never estimated.
  */
 export function runUsageColumns(usage: ObservedUsage | undefined): {
   usageProvider: string | null;

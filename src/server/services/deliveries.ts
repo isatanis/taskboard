@@ -320,8 +320,9 @@ export function createDeliveriesService(
       throw new ApiError(400, firstIssueMessage(parsedSubmission.error), 'INVALID_RESULT');
     }
     const submission = parsedSubmission.data;
-    // Optional observed usage (6B): measurement only — validated at
-    // the boundary, stored on the run, never consulted by any gate.
+    // Optional observed usage (6B): self-reported and unverified —
+    // shape-validated at the boundary, stored on the run, never
+    // consulted by any gate.
     const parsedUsage =
       usage === undefined ? undefined : observedUsageSchema.safeParse(usage);
     if (parsedUsage && !parsedUsage.success) {

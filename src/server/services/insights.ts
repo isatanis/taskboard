@@ -92,8 +92,10 @@ export interface InsightsService {
 //   (min(finished, expiresAt)-started), flagged as estimated. Null
 //   while any attempt is still running.
 // - queue wait: initial approval -> first run start.
-// - answer wait: question_opened -> question_answered, summed over
-//   the cycle's answered questions (null when none were answered).
+// - answer wait: per answered question, question_opened ->
+//   question_answered when both events exist, else that question's
+//   createdAt -> answeredAt; summed over the cycle (null when no
+//   question was answered).
 // - review wait: delivery_submitted -> order_accepted on the
 //   accepted order (null unless accepted).
 // - first pass: accepted, exactly one attempt, it succeeded, no
@@ -170,6 +172,8 @@ export interface ManagedCycleSample {
   orderIds: number[];
   acceptedAtMs: number | null;
   cancelledAtMs: number | null;
+  /** Last order superseded with no successor: the chain has ended. */
+  endedBySupersession: boolean;
   attemptCount: number;
   successfulAttemptCount: number;
   expiredRunCount: number;
@@ -286,7 +290,10 @@ export function summarizeManagedCycle(
     queueWaitMs = nonNegativeMs((startEvent?.atMs ?? firstRunStart) - base);
   }
 
-  // Answer wait: paired events per question, timestamp fallback.
+  // Answer wait, per question: the paired-event interval when both
+  // events exist for that question, otherwise that question's
+  // persisted createdAt -> answeredAt timestamps. Mixed cycles sum
+  // each question by whichever facts it actually has.
   let answerWaitMs: number | null = null;
   const openedByQuestion = new Map<number, number>();
   const answeredByQuestion = new Map<number, number>();
@@ -295,22 +302,30 @@ export function summarizeManagedCycle(
     if (e.kind === 'question_opened') openedByQuestion.set(e.questionId, e.atMs);
     if (e.kind === 'question_answered') answeredByQuestion.set(e.questionId, e.atMs);
   }
-  const pairedWaits: number[] = [];
-  for (const [questionId, answeredAt] of answeredByQuestion) {
-    const openedAt = openedByQuestion.get(questionId);
-    if (openedAt !== undefined && answeredAt >= openedAt) {
-      pairedWaits.push(answeredAt - openedAt);
+  const answerWaits: number[] = [];
+  for (const question of facts.questions) {
+    const openedAt = openedByQuestion.get(question.id);
+    const answeredAt = answeredByQuestion.get(question.id);
+    if (openedAt !== undefined && answeredAt !== undefined) {
+      if (answeredAt >= openedAt) answerWaits.push(answeredAt - openedAt);
+    } else if (question.answeredAtMs !== null) {
+      const wait = question.answeredAtMs - question.createdAtMs;
+      if (wait >= 0) answerWaits.push(wait);
     }
   }
-  if (pairedWaits.length > 0) {
-    answerWaitMs = pairedWaits.reduce((sum, v) => sum + v, 0);
-  } else {
-    const waits = facts.questions
-      .filter((q) => q.answeredAtMs !== null)
-      .map((q) => q.answeredAtMs! - q.createdAtMs)
-      .filter((d) => d >= 0);
-    answerWaitMs = waits.length > 0 ? waits.reduce((sum, v) => sum + v, 0) : null;
+  // Event pairs whose question row was not supplied still count.
+  const knownQuestionIds = new Set(facts.questions.map((q) => q.id));
+  for (const [questionId, answeredAt] of answeredByQuestion) {
+    if (knownQuestionIds.has(questionId)) continue;
+    const openedAt = openedByQuestion.get(questionId);
+    if (openedAt !== undefined && answeredAt >= openedAt) {
+      answerWaits.push(answeredAt - openedAt);
+    }
   }
+  answerWaitMs =
+    answerWaits.length > 0
+      ? answerWaits.reduce((sum, v) => sum + v, 0)
+      : null;
 
   // Review wait: submission -> acceptance on the accepted order.
   let reviewWaitMs: number | null = null;
@@ -367,6 +382,7 @@ export function summarizeManagedCycle(
     orderIds: orders.map((o) => o.id),
     acceptedAtMs,
     cancelledAtMs,
+    endedBySupersession: lastOrder !== null && lastOrder.state === 'superseded',
     attemptCount: runs.length,
     successfulAttemptCount,
     expiredRunCount,
@@ -820,8 +836,13 @@ async function loadManagedInsights(
         c.sample.cancelledAtMs !== null && inWindow(c.sample.cancelledAtMs),
     ).length,
     runOutcomes,
+    // Open = neither accepted nor cancelled, and not a superseded
+    // chain that ended with no successor order.
     openCycles: cycles.filter(
-      (c) => c.sample.acceptedAtMs === null && c.sample.cancelledAtMs === null,
+      (c) =>
+        c.sample.acceptedAtMs === null &&
+        c.sample.cancelledAtMs === null &&
+        !c.sample.endedBySupersession,
     ).length,
     byAgent: [...agentCounts.entries()]
       .map(([agentId, v]) => ({
@@ -1127,6 +1148,7 @@ export function createInsightsService(db: Db): InsightsService {
       completedInRange,
       flow,
       leadTime: {
+        basis: 'legacy_proxy' as const,
         averageMs: averageDurationMs(leadDurations),
         medianMs: medianDurationMs(leadDurations),
         sampleCount: leadDurations.length,
@@ -1140,6 +1162,7 @@ export function createInsightsService(db: Db): InsightsService {
       stuckOlderThan3d: stuck.length,
       stuckOlderThan7d: stuck.filter((issue) => issue.olderThan7d).length,
       prHandoff: {
+        basis: 'legacy_proxy' as const,
         averageMergedToDoneMs: averageDurationMs(prLatencies),
         sampleCount: prLatencies.length,
         openLinkedOlderThan7dCount: openPrRows[0]?.value ?? 0,

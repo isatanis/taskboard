@@ -192,6 +192,19 @@ describe('summarizeManagedCycle', () => {
     ).toBe(true);
   });
 
+  it('answer wait falls back per question: paired events for one, timestamps for an unpaired one (M1)', () => {
+    const facts = briefFixture();
+    // Second answered question with NO paired events: its wait must
+    // come from createdAt -> answeredAt (15m) and ADD to the paired
+    // 20m wait, not be dropped because a pair exists elsewhere.
+    facts.questions.push({
+      id: 10, runId: 2, createdAtMs: T0 + 100 * MIN,
+      answeredAtMs: T0 + 115 * MIN, answeredByKind: 'user', status: 'answered',
+    });
+    const sample = summarizeManagedCycle(facts, T0 + 8 * DAY);
+    expect(sample.answerWaitMs).toBe(35 * MIN);
+  });
+
   it('a cycle with a still-running attempt has no active-time sample', () => {
     const facts = briefFixture();
     facts.runs[1] = { ...facts.runs[1], state: 'running', finishedAtMs: null };
