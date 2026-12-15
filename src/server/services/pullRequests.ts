@@ -479,11 +479,19 @@ export function createPullRequestsService(
         // locks, and the merge rule must apply to current state.
         const issue = await lockIssueRow(tx, linkedRow.issue.id);
         const [projectRow] = await tx
-          .select({ onPrMerged: projects.onPrMerged })
+          .select({
+            onPrMerged: projects.onPrMerged,
+            executionMode: projects.executionMode,
+          })
           .from(projects)
           .where(eq(projects.id, issue.projectId))
           .limit(1);
         const onPrMerged = projectRow?.onPrMerged ?? linkedRow.onPrMerged;
+        // Managed merges are observations only until 4B (2B): record the
+        // pr_merged fact below, but never move the issue on the legacy
+        // onPrMerged rule — submission, not the webhook, moves managed
+        // work to review.
+        const managed = projectRow !== undefined && projectRow.executionMode !== 'legacy';
         if (transitionKeySet !== null && !transitionKeySet.has(issue.key.toUpperCase())) {
           continue;
         }
@@ -509,7 +517,7 @@ export function createPullRequestsService(
         // `none` gets no status move (target is null) but still records
         // exactly one `pr_merged` activity below, so inbox/insights
         // consumers can see the merge.
-        const target = targetStatusOnPrMerged(issue.status, onPrMerged);
+        const target = managed ? null : targetStatusOnPrMerged(issue.status, onPrMerged);
         if (target !== null && issue.status !== target) {
           // Through the shared helper, so the move records the same
           // {from,to} status_changed Insights derives durations from,

@@ -1,6 +1,6 @@
 import { eq } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
-import { issues } from '../db/schema.js';
+import { issues, projects } from '../db/schema.js';
 import {
   lockIssueRow,
   lockProjectRow,
@@ -51,6 +51,14 @@ export async function maybeCompleteParent(
     .where(eq(issues.id, parentId))
     .limit(1);
   if (!peek || peek.status === 'done' || peek.status === 'cancelled') return;
+  // Managed parents complete only by explicit human acknowledgment (4C):
+  // automatic rollup is disabled for managed-family projects (2B).
+  const [modeRow] = await executor
+    .select({ executionMode: projects.executionMode })
+    .from(projects)
+    .where(eq(projects.id, peek.projectId))
+    .limit(1);
+  if (modeRow !== undefined && modeRow.executionMode !== 'legacy') return;
 
   await lockProjectRow(executor, peek.projectId);
   const parent = await lockIssueRow(executor, parentId);

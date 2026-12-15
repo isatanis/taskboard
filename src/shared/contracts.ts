@@ -444,6 +444,24 @@ export const agentResponseSchema = z.object({
   updatedAt: z.string(),
 });
 
+// Service-level agent registration (2B). No REST/MCP surface accepts this
+// yet (activation is 4C); the schema lives here so the agents service and
+// future adapters share one validation. Allowlist ids are deduped and
+// reference-checked by the service; an empty allowlist allows nothing.
+export const registerAgentRequestSchema = z.object({
+  tokenId: positiveIntSchema('Token id'),
+  displayName: z.string().trim().min(1, 'Display name is required'),
+  enabled: z.boolean().optional(),
+  kind: agentKindSchema,
+  capacity: z.number().int('Capacity must be an integer').min(1).max(16).optional(),
+  allowedProjectIds: z.array(positiveIntSchema('Project id')).optional(),
+  allowedRepositoryIds: z.array(positiveIntSchema('Repository id')).optional(),
+  capabilityLabels: z.array(z.string().trim().min(1)).optional(),
+  runnerLabel: z.string().trim().min(1).nullable().optional(),
+});
+
+export type RegisterAgentRequest = z.infer<typeof registerAgentRequestSchema>;
+
 export const workOrderResponseSchema = z.object({
   id: z.number(),
   issueId: z.number(),

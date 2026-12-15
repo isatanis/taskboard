@@ -277,13 +277,28 @@ export function createAutomationsService(
 
         ctx.appliedAutomationIds.add(rule.id);
         const secondary: AutomationEvent[] = [];
+        const skippedActionTypes: string[] = [];
         let current: IssueRow = issue;
+        // Managed projects (2B): rules may only add labels, set priority,
+        // and post system notes. Status/assignment actions are skipped —
+        // never silently: they are recorded in `skippedActionTypes` on
+        // the automation_applied activity below.
+        const [modeRow] = await db
+          .select({ executionMode: projects.executionMode })
+          .from(projects)
+          .where(eq(projects.id, issue.projectId))
+          .limit(1);
+        const managed = modeRow !== undefined && modeRow.executionMode !== 'legacy';
 
         for (const action of rule.actions) {
           if (ctx.actionCount >= MAX_AUTOMATION_ACTIONS_PER_EVENT) break;
           ctx.actionCount += 1;
           switch (action.type) {
             case 'set_status': {
+              if (managed) {
+                skippedActionTypes.push(action.type);
+                break;
+              }
               if (current.status !== action.status) {
                 const from = current.status;
                 const result = await applyTransition(current.id, { toStatus: action.status });
@@ -322,6 +337,10 @@ export function createAutomationsService(
               break;
             }
             case 'set_assignee_kind': {
+              if (managed) {
+                skippedActionTypes.push(action.type);
+                break;
+              }
               if (current.assigneeKind !== action.assigneeKind) {
                 const result = await applyTransition(current.id, {
                   toAssigneeKind: action.assigneeKind,
@@ -356,6 +375,7 @@ export function createAutomationsService(
           actionTypes: rule.actions.map((a) => a.type),
         };
         if (event.type === 'pr_merged') payload.pullRequestId = event.pullRequestId;
+        if (skippedActionTypes.length > 0) payload.skippedActionTypes = skippedActionTypes;
         await db.insert(activities).values({
           issueId: event.issueId,
           kind: 'automation_applied',

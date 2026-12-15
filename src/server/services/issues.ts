@@ -11,6 +11,7 @@ import {
   projects,
   pullRequests,
   repositories,
+  workOrders,
 } from '../db/schema.js';
 import type { GitHubAppClient } from '../github/client.js';
 import { agentTokenAttribution, type AgentTokenActor } from '../lib/attribution.js';
@@ -407,6 +408,37 @@ async function findIssueById(executor: Executor, id: number): Promise<IssueRow> 
   return row;
 }
 
+/** Current project execution mode; `paused` counts as managed-family throughout. */
+async function loadExecutionMode(executor: Executor, projectId: number): Promise<string> {
+  const [row] = await executor
+    .select({ executionMode: projects.executionMode })
+    .from(projects)
+    .where(eq(projects.id, projectId))
+    .limit(1);
+  return row?.executionMode ?? 'legacy';
+}
+
+async function findLiveWorkOrder(executor: Executor, issueId: number) {
+  const [row] = await executor
+    .select()
+    .from(workOrders)
+    .where(
+      and(
+        eq(workOrders.issueId, issueId),
+        sql`${workOrders.state} NOT IN ('accepted', 'superseded', 'cancelled')`,
+      ),
+    )
+    .limit(1);
+  return row;
+}
+
+function managedDenied(key: string, detail: string): ApiError {
+  return new ApiError(
+    409,
+    `Issue ${key} is in a managed project: ${detail}. Use the managed work-order operations (approve/stop/cancel/supersede) instead of legacy tools`,
+  );
+}
+
 /** `findIssueById` under a row lock (conditional-release matching). */
 async function findIssueByIdLocked(tx: Executor, id: number): Promise<IssueRow> {
   const [row] = await tx.select().from(issues).where(eq(issues.id, id)).for('update').limit(1);
@@ -783,6 +815,38 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       const existing = await findIssueByIdLocked(tx, id);
       beforeStatus = existing.status;
       beforeAssigneeKind = existing.assigneeKind;
+      // Managed guards (2B): while a live work order exists, protected
+      // scope/status/assignment fields are frozen — priority and labels
+      // stay editable. Without an order, managed issues still refuse
+      // completion-like moves and conditional release; scope edits bump
+      // scopeVersion below. Legacy projects are untouched by all of this.
+      const mode = await loadExecutionMode(tx, existing.projectId);
+      const managed = mode !== 'legacy';
+      const liveOrder = managed ? await findLiveWorkOrder(tx, id) : undefined;
+      if (managed) {
+        const protectedPresent =
+          data.title !== undefined ||
+          data.descriptionMd !== undefined ||
+          data.acceptanceCriteriaMd !== undefined ||
+          data.status !== undefined ||
+          data.assigneeKind !== undefined ||
+          data.parentId !== undefined;
+        if (liveOrder && protectedPresent) {
+          throw managedDenied(
+            existing.key,
+            `work order ${liveOrder.id} (${liveOrder.state}) is current, so scope, status and assignment edits are refused; stop, cancel or supersede the order first`,
+          );
+        }
+        if (!liveOrder && (data.status === 'done' || data.status === 'review')) {
+          throw managedDenied(
+            existing.key,
+            'generic completion-like status moves are refused; managed completion requires a submitted delivery and human acceptance',
+          );
+        }
+        if (!liveOrder && ifClaimedAtRaw !== undefined) {
+          throw managedDenied(existing.key, 'conditional release is a legacy-claim operation and is unavailable');
+        }
+      }
       if (ifClaimedAtRaw !== undefined) {
         await assertConditionalRelease(tx, existing, data, ifClaimedAtRaw);
       }
@@ -800,6 +864,26 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           await assertValidParent(tx, data.parentId, existing.projectId, id);
         }
         updates.parentId = data.parentId;
+      }
+
+      // A real scope change (title/description/criteria) advances the
+      // scope revision so a stale approval conflicts instead of silently
+      // approving different work; family moves advance only the context
+      // revision. No-ops and legacy projects never bump.
+      if (managed && !liveOrder) {
+        const scopeChanged =
+          (data.title !== undefined && data.title !== existing.title) ||
+          (data.descriptionMd !== undefined && data.descriptionMd !== existing.descriptionMd) ||
+          (data.acceptanceCriteriaMd !== undefined &&
+            data.acceptanceCriteriaMd !== existing.acceptanceCriteriaMd);
+        const familyChanged =
+          data.parentId !== undefined && data.parentId !== existing.parentId;
+        if (scopeChanged) {
+          updates.scopeVersion = existing.scopeVersion + 1;
+          updates.contextVersion = existing.contextVersion + 1;
+        } else if (familyChanged) {
+          updates.contextVersion = existing.contextVersion + 1;
+        }
       }
 
       let current = existing;
@@ -858,8 +942,41 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     const ids = dedupe(parsed.data.repositoryIds);
 
     const row = await db.transaction(async (tx) => {
-      const existing = await findIssueById(tx, issueId);
+      const peek = await findIssueById(tx, issueId);
+      await lockProjectRow(tx, peek.projectId);
+      const existing = await findIssueByIdLocked(tx, issueId);
       await assertRepositoriesExist(tx, ids);
+      // Repository links are approved scope in managed mode: frozen while
+      // a live order exists, and a real change without one bumps the
+      // scope revision like any other scope edit (2B).
+      const mode = await loadExecutionMode(tx, existing.projectId);
+      let resultRow = existing;
+      if (mode !== 'legacy') {
+        const liveOrder = await findLiveWorkOrder(tx, issueId);
+        if (liveOrder) {
+          throw managedDenied(
+            existing.key,
+            `work order ${liveOrder.id} (${liveOrder.state}) is current, so repository changes are refused; stop, cancel or supersede the order first`,
+          );
+        }
+        const currentLinks = await tx
+          .select({ repositoryId: issueRepositories.repositoryId })
+          .from(issueRepositories)
+          .where(eq(issueRepositories.issueId, issueId));
+        const currentIds = currentLinks.map((l) => l.repositoryId).sort((a, b) => a - b);
+        const nextIds = [...ids].sort((a, b) => a - b);
+        if (JSON.stringify(currentIds) !== JSON.stringify(nextIds)) {
+          const [bumped] = await tx
+            .update(issues)
+            .set({
+              scopeVersion: existing.scopeVersion + 1,
+              contextVersion: existing.contextVersion + 1,
+            })
+            .where(eq(issues.id, issueId))
+            .returning();
+          resultRow = bumped;
+        }
+      }
       await tx.delete(issueRepositories).where(eq(issueRepositories.issueId, issueId));
       if (ids.length > 0) {
         await tx
@@ -867,7 +984,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           .values(ids.map((repositoryId) => ({ issueId, repositoryId })));
       }
       await insertActivity(tx, issueId, 'repo_linked', { repositoryIds: ids }, 'user');
-      return existing;
+      return resultRow;
     });
 
     return toDetail(db, row);
@@ -924,6 +1041,20 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     const normalized = normalizeKey(key);
     let beforeStatus: IssueStatus | undefined;
     const row = await db.transaction(async (tx) => {
+      // Managed projects refuse legacy claims outright (2B) — even
+      // without a current order, an old claim must never start managed
+      // work. Peek only for the project lock/mode; the locked re-read
+      // below remains authoritative for the transition itself.
+      const [peek] = normalized
+        ? await tx
+            .select({ projectId: issues.projectId })
+            .from(issues)
+            .where(eq(issues.key, normalized))
+            .limit(1)
+        : [];
+      if (peek) {
+        await lockProjectRow(tx, peek.projectId);
+      }
       // Lock the row so `existing.status` below is the status this claim
       // actually transitions from (activity payload + 409 message), not a
       // stale read taken before a concurrent status change.
@@ -939,6 +1070,9 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         throw new ApiError(404, `Issue ${normalized || key} not found`);
       }
       beforeStatus = existing.status;
+      if ((await loadExecutionMode(tx, existing.projectId)) !== 'legacy') {
+        throw managedDenied(normalized, 'legacy claims cannot start managed work');
+      }
       // An open question refuses the claim even when the status was moved
       // to todo/backlog manually: only answering the structured question
       // (which returns a question-blocked issue to todo) reopens claiming.
@@ -1018,6 +1152,9 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       // in_progress, agent-assigned, and stamped. Manual in_progress work
       // has no claim to extend and conflicts instead of growing a lease.
       const existing = await findIssueByKeyLocked(tx, normalized);
+      if ((await loadExecutionMode(tx, existing.projectId)) !== 'legacy') {
+        throw managedDenied(normalized, 'legacy heartbeats do not extend managed runs; use the managed run heartbeat');
+      }
       if (
         existing.status !== 'in_progress' ||
         existing.assigneeKind !== 'agent' ||
@@ -1048,6 +1185,12 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
     const normalized = normalizeKey(key);
     const existing = await findIssueByKey(db, normalized);
+    // Managed completion is a submitted delivery, never this legacy
+    // summary-completion — refused (before any PR linking) even when no
+    // work order is current.
+    if ((await loadExecutionMode(db, existing.projectId)) !== 'legacy') {
+      throw managedDenied(normalized, 'legacy completion cannot complete managed work');
+    }
 
     // URLs link first: linking is idempotent (upsert + PK-ignore link +
     // activity only on a new link), so a failed link persists no summary
@@ -1094,6 +1237,11 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
 
     return db.transaction(async (tx) => {
       const existing = await findIssueByKeyLocked(tx, normalized);
+      // Unscoped legacy questions cannot drive managed work (2B); the
+      // run-scoped question path arrives with managed runs.
+      if ((await loadExecutionMode(tx, existing.projectId)) !== 'legacy') {
+        throw managedDenied(normalized, 'unscoped legacy questions are unavailable for managed issues');
+      }
       if (existing.status === 'done' || existing.status === 'cancelled') {
         throw new ApiError(
           409,
@@ -1233,8 +1381,33 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
   async function deleteIssue(id: number): Promise<void> {
     // The parent_id self-FK cascades, so deleting a parent deletes its
     // sub-issues (and their comments/activities via their own cascades).
+    // Managed guard (2B): deleting an issue (or a parent whose sub-issue
+    // is affected) is refused while any current work order exists under
+    // the project lock; ended orders still cascade away with the issue.
     await db.transaction(async (tx) => {
-      await findIssueById(tx, id);
+      const peek = await findIssueById(tx, id);
+      await lockProjectRow(tx, peek.projectId);
+      const existing = await findIssueByIdLocked(tx, id);
+      if ((await loadExecutionMode(tx, existing.projectId)) !== 'legacy') {
+        const subs = await tx.select({ id: issues.id }).from(issues).where(eq(issues.parentId, id));
+        const affectedIds = [id, ...subs.map((s) => s.id)];
+        const [live] = await tx
+          .select({ id: workOrders.id, issueId: workOrders.issueId })
+          .from(workOrders)
+          .where(
+            and(
+              sql`${workOrders.issueId} IN (${sql.join(affectedIds.map((x) => sql`${x}`), sql`, `)})`,
+              sql`${workOrders.state} NOT IN ('accepted', 'superseded', 'cancelled')`,
+            ),
+          )
+          .limit(1);
+        if (live) {
+          throw managedDenied(
+            existing.key,
+            `work order ${live.id} is current on an affected issue, so deletion is refused; cancel or supersede all current work first`,
+          );
+        }
+      }
       await tx.delete(issues).where(eq(issues.id, id));
     });
   }

@@ -34,7 +34,12 @@ export type IssueTransitionCause =
   | 'pr_merge'
   | 'sub_issue_rollup'
   | 'question_block'
-  | 'question_answer';
+  | 'question_answer'
+  // Managed work-order lifecycle moves (2B: approve/stop/retry/cancel/
+  // supersede). Like `manual`, only a terminal move withdraws an open
+  // question inside the helper; callers that must retire a question on a
+  // non-terminal stop/supersede do so explicitly under their own locks.
+  | 'work_order';
 
 export interface IssueTransitionRequest {
   actor: IssueTransitionActor;
@@ -208,7 +213,7 @@ export async function transitionIssue(
     const withdraws =
       request.cause === 'pr_merge' ||
       request.cause === 'sub_issue_rollup' ||
-      (request.cause === 'manual' &&
+      ((request.cause === 'manual' || request.cause === 'work_order') &&
         (TERMINAL_STATUSES as readonly string[]).includes(toStatus));
     if (withdraws) {
       const [withdrawn] = await executor
