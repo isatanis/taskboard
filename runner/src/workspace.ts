@@ -66,6 +66,13 @@ export interface PrepareWorkspaceOptions {
   homeDir?: string;
   cwd?: string;
   resume?: ResumeRef[];
+  /**
+   * Read-only provisioning (7C review runs): each repository is
+   * checked out detached at its exact revision with no new branch,
+   * so a review child physically cannot land work on a branch — the
+   * verdict outcome is its only output.
+   */
+  readOnly?: boolean;
 }
 
 export interface CleanupResult {
@@ -287,7 +294,10 @@ async function cleanupWorktrees(
     }
     removedPaths.push(item.dest);
     // Plain `-d` only: a branch git refuses to delete stays for the operator.
-    await gitMaybe(item.source, ['branch', '-d', item.branch]);
+    // Read-only (detached) worktrees recorded no branch to delete.
+    if (item.branch !== '') {
+      await gitMaybe(item.source, ['branch', '-d', item.branch]);
+    }
   }
   // Remove the run directory only once it is actually empty (never forced).
   await rmdir(runDir).catch(() => undefined);
@@ -550,6 +560,7 @@ export async function prepareWorkspace(
         .then(() => true)
         .catch(() => false);
       const branchExists =
+        candidate.branch !== '' &&
         !destExists &&
         (await gitMaybe(plan.source, [
           'rev-parse',
@@ -568,7 +579,9 @@ export async function prepareWorkspace(
     for (const plan of plans) {
       const slugPart = slugifyRepoName(plan.repo.slug) || `repo-${plan.repo.id}`;
       const dest = join(runDir, `${plan.repo.id}-${slugPart}`);
-      const branch = `${work.issueKey}-r${work.runId}-${plan.repo.id}`;
+      // Read-only review provisioning (7C) checks out detached at the
+      // exact revision and creates no branch at all.
+      const branch = options.readOnly ? '' : `${work.issueKey}-r${work.runId}-${plan.repo.id}`;
       // Candidate recorded BEFORE the call, so any residue it leaves behind
       // (partial directory, created branch) is owned and reported.
       const candidate: CreatedWorktree = {
@@ -608,7 +621,12 @@ export async function prepareWorkspace(
         );
       }
       try {
-        await git(plan.source, ['worktree', 'add', '-b', branch, dest, plan.revision]);
+        await git(
+          plan.source,
+          options.readOnly
+            ? ['worktree', 'add', '--detach', dest, plan.revision]
+            : ['worktree', 'add', '-b', branch, dest, plan.revision],
+        );
       } catch (err) {
         throw await unwindForFailure(
           plan,

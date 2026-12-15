@@ -27,6 +27,10 @@ import {
   createProposalsService,
   type ProposalRecord,
 } from '../services/proposals.js';
+import {
+  createReviewsService,
+  type ReviewRecord,
+} from '../services/reviews.js';
 import type { agentRuns } from '../db/schema.js';
 import {
   acknowledgeChildrenRequestSchema,
@@ -35,12 +39,14 @@ import {
   appendProjectGuidanceRequestSchema,
   applyWorkProposalRequestSchema,
   approveWorkOrderRequestSchema,
+  cancelReviewRequestSchema,
   createIssueLinkRequestSchema,
   deleteIssueLinkRequestSchema,
   editWorkProposalRequestSchema,
   reconcileProjectWorkRequestSchema,
   registerAgentRequestSchema,
   rejectWorkProposalRequestSchema,
+  requestReviewRequestSchema,
   reviseDeliveryRequestSchema,
   setProjectExecutionModeRequestSchema,
   workOrderActionRequestSchema,
@@ -214,6 +220,8 @@ function issueViewOut(view: WorkIssueView) {
     availableActions: view.availableActions,
     children: view.children,
     subIssueCounts: view.subIssueCounts,
+    independentReview: view.independentReview ? reviewOut(view.independentReview) : null,
+    independentReviewManualRequired: view.independentReviewManualRequired,
   };
 }
 
@@ -254,6 +262,30 @@ function decisionOut(decision: IssueDecisionRow) {
     bodyMd: decision.bodyMd,
     supersedesId: decision.supersedesId,
     createdAt: decision.createdAt.toISOString(),
+  };
+}
+
+function reviewOut(record: ReviewRecord) {
+  return {
+    id: record.id,
+    deliveryId: record.deliveryId,
+    revisionDigest: record.revisionDigest,
+    sourceIssueId: record.sourceIssueId,
+    sourceKey: record.sourceKey,
+    sourceOrderId: record.sourceOrderId,
+    reviewIssueId: record.reviewIssueId,
+    reviewKey: record.reviewKey,
+    reviewOrderId: record.reviewOrderId,
+    implementerAgentId: record.implementerAgentId,
+    reviewerAgentId: record.reviewerAgentId,
+    state: record.state,
+    verdict: record.verdict,
+    summary: record.summary,
+    findings: record.findings,
+    authorization: record.authorization,
+    decidedAt: iso(record.decidedAt),
+    createdAt: record.createdAt.toISOString(),
+    updatedAt: record.updatedAt.toISOString(),
   };
 }
 
@@ -805,6 +837,54 @@ export function createWorkRoutes(): Hono<AuthEnv> {
         { expectedRevision: parsed.data.expectedRevision },
       );
       return c.json(result);
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  // Independent review requests (7C): owner authorization at
+  // submission review (or the snapshotted preapproval) creates the
+  // distinct review issue/order bound to the exact revision digest.
+  // Cancellation is likewise owner-only and receipted; the recorded
+  // verdict itself arrives through the review run's submit_work.
+  routes.post('/deliveries/:id/review-requests', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = requestReviewRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const record = await createReviewsService(db).requestReview(
+        id,
+        ownerKeyOf(c),
+        parsed.data.requestId,
+        { modelPolicy: parsed.data.modelPolicy },
+      );
+      return c.json(reviewOut(record), 201);
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.post('/review-requests/:id/cancel', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = cancelReviewRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const record = await createReviewsService(db).cancelReview(
+        id,
+        ownerKeyOf(c),
+        parsed.data.requestId,
+      );
+      return c.json(reviewOut(record));
     } catch (err) {
       const response = apiErrorResponse(c, err);
       if (response) return response;

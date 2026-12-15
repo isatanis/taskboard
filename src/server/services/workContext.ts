@@ -30,6 +30,8 @@ import {
   buildInteractiveWorkInstructions,
   buildRefineInteractiveWorkInstructions,
   buildRefineRunnerWorkInstructions,
+  buildReviewInteractiveWorkInstructions,
+  buildReviewRunnerWorkInstructions,
   buildRunnerWorkInstructions,
 } from '../lib/instructions.js';
 import { countSubIssues } from '../lib/subIssues.js';
@@ -372,12 +374,15 @@ function buildMandatorySections(inputs: MandatorySectionInputs): {
     mandatory: true,
     items: [
       {
-        // Refine orders are read-only (7B): no branches, no code
-        // changes, no PRs — the single proposal artifact is the output.
+        // Refine and review orders are read-only (7B/7C): no branches,
+        // no code changes, no PRs — the single proposal/verdict
+        // artifact is the output.
         text:
-          kind === 'refine'
-            ? `This refinement order is read-only for ${issue.key}: inspect only; do not change code, create branches or pull requests.`
-            : `Work only in the repositories listed above; create a branch named ${issue.key}-<slug> in each repository you change and mention ${issue.key} in the PR description.`,
+          kind === 'review'
+            ? `This independent review order is read-only for ${issue.key}: inspect the exact delivered revision named above; do not change code, create branches or pull requests, modify the delivery, or accept the source.`
+            : kind === 'refine'
+              ? `This refinement order is read-only for ${issue.key}: inspect only; do not change code, create branches or pull requests.`
+              : `Work only in the repositories listed above; create a branch named ${issue.key}-<slug> in each repository you change and mention ${issue.key} in the PR description.`,
         mandatory: true,
       },
       { text: instructions, mandatory: true },
@@ -496,13 +501,17 @@ export async function probeMandatoryContextBudget(
       : null;
 
   const runnerInstructions =
-    order.kind === 'refine'
-      ? buildRefineRunnerWorkInstructions(issue.key)
-      : buildRunnerWorkInstructions(issue.key);
+    order.kind === 'review'
+      ? buildReviewRunnerWorkInstructions(issue.key)
+      : order.kind === 'refine'
+        ? buildRefineRunnerWorkInstructions(issue.key)
+        : buildRunnerWorkInstructions(issue.key);
   const interactiveInstructions =
-    order.kind === 'refine'
-      ? buildRefineInteractiveWorkInstructions(issue.key)
-      : buildInteractiveWorkInstructions(issue.key);
+    order.kind === 'review'
+      ? buildReviewInteractiveWorkInstructions(issue.key)
+      : order.kind === 'refine'
+        ? buildRefineInteractiveWorkInstructions(issue.key)
+        : buildInteractiveWorkInstructions(issue.key);
   const instructions =
     utf8ByteLength(runnerInstructions) >= utf8ByteLength(interactiveInstructions)
       ? runnerInstructions
@@ -612,13 +621,17 @@ export async function buildWorkContext(
     .where(eq(agents.id, run.agentId))
     .limit(1);
   const instructions =
-    order.kind === 'refine'
+    order.kind === 'review'
       ? agentRow?.kind === 'runner'
-        ? buildRefineRunnerWorkInstructions(issue.key)
-        : buildRefineInteractiveWorkInstructions(issue.key)
-      : agentRow?.kind === 'runner'
-        ? buildRunnerWorkInstructions(issue.key)
-        : buildInteractiveWorkInstructions(issue.key);
+        ? buildReviewRunnerWorkInstructions(issue.key)
+        : buildReviewInteractiveWorkInstructions(issue.key)
+      : order.kind === 'refine'
+        ? agentRow?.kind === 'runner'
+          ? buildRefineRunnerWorkInstructions(issue.key)
+          : buildRefineInteractiveWorkInstructions(issue.key)
+        : agentRow?.kind === 'runner'
+          ? buildRunnerWorkInstructions(issue.key)
+          : buildInteractiveWorkInstructions(issue.key);
 
   const [openQuestion] = await executor
     .select()
@@ -966,6 +979,7 @@ export async function buildWorkContext(
       expiresAt: (run.expiresAt ?? run.startedAt).toISOString(),
       scopeVersion: order.scopeVersion,
       contextVersion: issue.contextVersion,
+      kind: order.kind,
       prompt: assembled.prompt,
       repositories: workRepos,
       // Strict model policy carried in the work (7A): the runner

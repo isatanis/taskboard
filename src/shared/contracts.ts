@@ -322,8 +322,11 @@ export const workOrderStateSchema = z.enum([
 // 2A persisted implement/research; 7B adds `refine` (a read-only
 // proposal-producing order — its delivery carries a proposal, never
 // implementation evidence, and applying that proposal is an owner act,
-// not acceptance). Later phases add kinds (`review` in 7C).
-export const workOrderKindSchema = z.enum(['implement', 'research', 'refine']);
+// not acceptance). 7C adds `review` (an independent read-only verdict
+// order on a distinctive review issue — its delivery records a verdict,
+// never source acceptance; review orders are created only by the
+// reviews service, never by generic approval).
+export const workOrderKindSchema = z.enum(['implement', 'research', 'refine', 'review']);
 
 export const agentKindSchema = z.enum(['runner', 'interactive']);
 
@@ -541,6 +544,16 @@ export const workOrderSnapshotSchema = z
       .array(workArtifactRoleSchema)
       .min(1, 'At least one required artifact role is required'),
     requiresHumanReview: z.boolean().default(true),
+    // Independent-review gate (7C), preapproved at approval: when true,
+    // neither auto-acceptance nor manual owner acceptance may complete
+    // this order until an independent reviewer records a passing
+    // verdict bound to the exact delivered revision digest. A pass
+    // meets only this gate — it never bypasses `requiresHumanReview`,
+    // the snapshotted merge policy, or verified-PR evidence. Default
+    // (absent/false) is manual: an owner may still request a review at
+    // submission review, which then gates that delivery until a pass
+    // or an owner cancellation. Optional so pre-7C snapshots parse.
+    requiresIndependentReview: z.boolean().optional(),
     // The `onPrMerged` policy in force at approval (4B). Optional on
     // input for pre-existing snapshots; the work-orders service fills
     // it from the project at approval time and never updates it after.
@@ -775,6 +788,9 @@ export const workSchema = z.object({
   expiresAt: z.string(),
   scopeVersion: z.number().int().min(1),
   contextVersion: z.number().int().min(1),
+  // Order kind (7C): additive so runner provisioning can treat review
+  // runs as read-only detached checkouts. Absent on pre-7C payloads.
+  kind: workOrderKindSchema.optional(),
   prompt: z.string(),
   repositories: z.array(workRepositorySchema),
   // Strict model policy carried to the runner (7A). Optional for
@@ -2094,6 +2110,9 @@ export const workActionSchema = z.enum([
   'accept',
   'revise',
   'acknowledge_children',
+  // Independent review (7C): owner actions on a submitted delivery.
+  'request_review',
+  'cancel_review',
 ]);
 
 export const setProjectExecutionModeRequestSchema = z.object({
@@ -2208,6 +2227,103 @@ export const workIssueChildViewSchema = z.object({
   status: issueStatusSchema,
 });
 
+// Independent review (Phase 7, 7C). A review request binds one
+// immutable delivered revision (delivery + revision digest: delivery
+// identity, scope version, implementer run/agent/token, checks and
+// artifacts including claimed head SHAs) to a distinct review issue
+// linked `related_to` the source — never a sub-issue, so the review
+// can never roll up into source completion. The reviewer must be a
+// different registered agent (and token) than the implementer, on a
+// fresh run, under the same exact profile for strict work; the
+// verdict is a recorded fact (`pass | changes_requested |
+// inconclusive`) carried by the review order's `verdict` report
+// artifact — it is explicitly not source acceptance.
+export const reviewVerdictSchema = z.enum(['pass', 'changes_requested', 'inconclusive']);
+
+export const reviewRequestStateSchema = z.enum([
+  'pending',
+  'decided',
+  'invalidated',
+  'cancelled',
+]);
+
+export const reviewAuthorizationSchema = z.enum(['preapproved', 'owner_at_review']);
+
+export const reviewFindingSchema = z
+  .object({
+    criterionId: z.string().trim().min(1, 'Finding criterion id is required').max(64).optional(),
+    path: z.string().trim().min(1, 'Finding path is required').max(500).optional(),
+    message: z.string().trim().min(1, 'Finding message is required').max(2000),
+  })
+  .superRefine((finding, ctx) => {
+    if (finding.criterionId === undefined && finding.path === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['criterionId'],
+        message: 'A finding must reference a criterion id and/or a path',
+      });
+    }
+  });
+
+export const reviewVerdictDocumentSchema = z
+  .object({
+    verdict: reviewVerdictSchema,
+    summary: z.string().trim().min(1, 'Verdict summary is required').max(4000),
+    findings: z.array(reviewFindingSchema).max(32).default([]),
+  })
+  .superRefine((doc, ctx) => {
+    if (doc.verdict === 'changes_requested' && doc.findings.length === 0) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['findings'],
+        message: 'A changes_requested verdict requires at least one finding',
+      });
+    }
+  });
+
+export const reviewRequestResponseSchema = z.object({
+  id: z.number(),
+  deliveryId: z.number(),
+  revisionDigest: z.string(),
+  sourceIssueId: z.number(),
+  sourceKey: z.string(),
+  sourceOrderId: z.number(),
+  reviewIssueId: z.number(),
+  reviewKey: z.string(),
+  reviewOrderId: z.number().nullable(),
+  implementerAgentId: z.number(),
+  reviewerAgentId: z.number().nullable(),
+  state: reviewRequestStateSchema,
+  verdict: reviewVerdictSchema.nullable(),
+  summary: z.string().nullable(),
+  findings: z.array(reviewFindingSchema),
+  authorization: reviewAuthorizationSchema,
+  decidedAt: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const requestReviewRequestSchema = z.object({
+  requestId: z.uuid(),
+  // Explicit exact/inherit policy for the review order when the source
+  // snapshot cannot supply one (allowed/none). Approval-time strict
+  // resolution still applies: a review order never snapshots `allowed`.
+  modelPolicy: modelPolicySchema.optional(),
+});
+
+export const cancelReviewRequestSchema = z.object({
+  requestId: z.uuid(),
+});
+
+export type ReviewVerdict = z.infer<typeof reviewVerdictSchema>;
+export type ReviewRequestState = z.infer<typeof reviewRequestStateSchema>;
+export type ReviewAuthorization = z.infer<typeof reviewAuthorizationSchema>;
+export type ReviewFinding = z.infer<typeof reviewFindingSchema>;
+export type ReviewVerdictDocument = z.infer<typeof reviewVerdictDocumentSchema>;
+export type ReviewRequestResponse = z.infer<typeof reviewRequestResponseSchema>;
+export type RequestReviewRequest = z.infer<typeof requestReviewRequestSchema>;
+export type CancelReviewRequest = z.infer<typeof cancelReviewRequestSchema>;
+
 // The owner issue view behind GET /work/issues/:id: current order and
 // its immutable scope, last run, the delivery under review, the gate
 // verdicts (automatic vs manual acceptance), and the actions the
@@ -2243,6 +2359,13 @@ export const workIssueViewResponseSchema = z.object({
   availableActions: z.array(workActionSchema),
   children: z.array(workIssueChildViewSchema),
   subIssueCounts: subIssueCountsSchema,
+  // Independent review of the delivery under review (7C): the request
+  // bound to the exact current revision digest, or null. The manual
+  // flag is true when the gate is unmet and no eligible independent
+  // reviewer is currently registered — the work waits for manual
+  // review, never a lowered policy.
+  independentReview: reviewRequestResponseSchema.nullable(),
+  independentReviewManualRequired: z.boolean(),
 });
 
 export type WorkAction = z.infer<typeof workActionSchema>;

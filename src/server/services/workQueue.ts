@@ -8,6 +8,7 @@ import {
   issueQuestions,
   projects,
   repositories,
+  reviewRequests,
   workOrders,
 } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
@@ -183,6 +184,10 @@ async function peekCandidates(
     // duplicate issue is never automatically selected.
     sql`not exists (select 1 from "issue_links" "l" inner join "issues" "p" on "p"."id" = "l"."source_id" where "l"."target_id" = ${issues.id} and "l"."kind" = 'blocks' and "p"."status"::text <> 'done')`,
     sql`not exists (select 1 from "issue_links" "l" where "l"."source_id" = ${issues.id} and "l"."kind" = 'duplicate_of')`,
+    // Independent review (7C): the delivering agent/token is never
+    // even a candidate for its own review order, however its profile
+    // would otherwise match.
+    sql`not exists (select 1 from "review_requests" "rr" where "rr"."review_order_id" = ${workOrders.id} and ("rr"."implementer_agent_id" = ${agent.id} or "rr"."implementer_token_id" = ${agent.tokenId}))`,
   ];
   if (resolvedProjectId !== undefined) conditions.push(eq(projects.id, resolvedProjectId));
   if (input.issueKey !== undefined) conditions.push(eq(issues.key, input.issueKey));
@@ -341,7 +346,7 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                 // agent's registered profile is why the named work
                 // waits — a different profile is never substituted.
                 const [namedOrder] = await tx
-                  .select({ snapshot: workOrders.snapshot, kind: workOrders.kind })
+                  .select({ id: workOrders.id, snapshot: workOrders.snapshot, kind: workOrders.kind })
                   .from(workOrders)
                   .where(
                     and(
@@ -351,6 +356,36 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                   )
                   .orderBy(desc(workOrders.id))
                   .limit(1);
+                // Independent review (7C): name the same-agent refusal
+                // explicitly when this agent delivered the revision
+                // under review — independence is never waived by a
+                // matching profile.
+                if (namedOrder && namedOrder.kind === 'review') {
+                  const [namedReview] = await tx
+                    .select({
+                      implementerAgentId: reviewRequests.implementerAgentId,
+                      implementerTokenId: reviewRequests.implementerTokenId,
+                    })
+                    .from(reviewRequests)
+                    .where(eq(reviewRequests.reviewOrderId, namedOrder.id))
+                    .limit(1);
+                  const namedAgentRow = await tx
+                    .select({ tokenId: agents.tokenId })
+                    .from(agents)
+                    .where(eq(agents.id, input.agentId))
+                    .limit(1);
+                  if (
+                    namedReview &&
+                    (namedReview.implementerAgentId === input.agentId ||
+                      namedReview.implementerTokenId === namedAgentRow[0]?.tokenId)
+                  ) {
+                    throw new ApiError(
+                      409,
+                      `Issue ${input.issueKey} is an independent review of a delivery by this same agent (implementer agent ${namedReview.implementerAgentId}); self-review is forbidden — a different registered agent must review it`,
+                      'NOT_ELIGIBLE',
+                    );
+                  }
+                }
                 const namedRow = await tx
                   .select({ modelProfile: agents.modelProfile })
                   .from(agents)
@@ -532,6 +567,28 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
               failCandidate(
                 `Agent ${agent.id} model profile ${agent.modelProfile?.profileId ?? 'none declared'} does not match the strict model policy for ${issue.key} (required: ${describeModelPolicyRequirement(snapshot.modelPolicy)}); a different model profile is never substituted`,
               );
+            }
+            // Independence rechecked under lock (7C): the peek is only
+            // a hint, and the implementer must never acquire its own
+            // review even when its profile matches exactly.
+            if (order.kind === 'review') {
+              const [reviewBinding] = await tx
+                .select({
+                  implementerAgentId: reviewRequests.implementerAgentId,
+                  implementerTokenId: reviewRequests.implementerTokenId,
+                })
+                .from(reviewRequests)
+                .where(eq(reviewRequests.reviewOrderId, order.id))
+                .limit(1);
+              if (
+                !reviewBinding ||
+                reviewBinding.implementerAgentId === agent.id ||
+                reviewBinding.implementerTokenId === agent.tokenId
+              ) {
+                failCandidate(
+                  `Agent ${agent.id} is the implementer of the delivery under review in ${issue.key} (or the order has no independent review binding); self-review is forbidden — a different registered agent must review it`,
+                );
+              }
             }
             const [slotRow] = await tx
               .select({ value: sql<number>`count(*)::int` })
@@ -738,6 +795,23 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
               }
               const replayUnmet = await loadUnmetPredecessors(tx, issue.id);
               const replayDuplicate = await loadDuplicateCanonical(tx, issue.id);
+              // Independence drift (7C): a replayed review lease whose
+              // agent/token is the implementer is stale, never re-served.
+              let replaySelfReview = false;
+              if (order.kind === 'review') {
+                const [replayBinding] = await tx
+                  .select({
+                    implementerAgentId: reviewRequests.implementerAgentId,
+                    implementerTokenId: reviewRequests.implementerTokenId,
+                  })
+                  .from(reviewRequests)
+                  .where(eq(reviewRequests.reviewOrderId, order.id))
+                  .limit(1);
+                replaySelfReview =
+                  !replayBinding ||
+                  replayBinding.implementerAgentId === lockedAgent.id ||
+                  replayBinding.implementerTokenId === lockedAgent.tokenId;
+              }
               if (
                 project.executionMode !== 'managed' ||
                 !lockedAgent.allowedProjectIds.includes(project.id) ||
@@ -745,6 +819,7 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                 order.state !== 'running' ||
                 order.scopeVersion !== issue.scopeVersion ||
                 replayUnmet.length > 0 ||
+                replaySelfReview ||
                 replayDuplicate !== null ||
                 isExpiredByClock(run, at) ||
                 !allowedRepoIds.every((id) => lockedAgent.allowedRepositoryIds.includes(id)) ||

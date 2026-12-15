@@ -765,6 +765,10 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           root: config.managedWorkspaceRoot,
           homeDir: deps.homeDir,
           cwd: deps.cwd,
+          // Review runs (7C) inspect the exact delivered revision in
+          // a detached, branch-less checkout — read-only by
+          // construction on the runner side too.
+          readOnly: claimedWork.kind === 'review',
           ...(resumeRefs !== undefined ? { resume: resumeRefs } : {}),
         });
       } catch (err) {
@@ -963,7 +967,10 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           repositoryId: repo.id,
           slug: repo.slug,
           path: workspace!.pathsByRepositoryId[repo.id]!,
-          branch: `${freshWork.issueKey}-r${freshWork.runId}-${repo.id}`,
+          branch:
+            freshWork.kind === 'review'
+              ? '(detached read-only checkout, no branch)'
+              : `${freshWork.issueKey}-r${freshWork.runId}-${repo.id}`,
           revision: workspace!.revisions[repo.id] ?? repo.baseSha ?? '',
         }));
       const prompt = `${withWorkspaceAppendix(freshWork.prompt, appendixEntries)}\n${buildOutcomeInstructions({ runId: freshWork.runId, resultPath })}\n`;

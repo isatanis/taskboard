@@ -24,6 +24,8 @@ import {
   buildInteractiveWorkInstructions,
   buildRefineInteractiveWorkInstructions,
   buildRefineRunnerWorkInstructions,
+  buildReviewInteractiveWorkInstructions,
+  buildReviewRunnerWorkInstructions,
   buildRunnerWorkInstructions,
 } from '../lib/instructions.js';
 import { loadLatestGuidance } from './projects.js';
@@ -180,7 +182,7 @@ export async function lockWorkOrderContext(
  * The builder remains authoritative at run time (decisions and handoff
  * can only grow after approval, and those take the typed-hold path).
  */
-function assertSnapshotFitsBudget(args: {
+export function assertSnapshotFitsBudget(args: {
   snapshot: WorkOrderSnapshot;
   issueKey: string;
   issueTitle: string;
@@ -196,19 +198,24 @@ function assertSnapshotFitsBudget(args: {
     projectGuidanceBodyMd: args.snapshot.projectGuidanceBodyMd ?? '',
   });
   const fieldTotal = fields.reduce((sum, field) => sum + field.bytes, 0);
-  // Refine orders carry the longer read-only proposal instructions
-  // (7B); the acquiring agent kind is unknown at approval, so the
+  // Refine and review orders carry the longer read-only instructions
+  // (7B/7C); the acquiring agent kind is unknown at approval, so the
   // kind-appropriate pair is measured, mirroring the context probe.
   const instructionsBytes =
-    args.kind === 'refine'
+    args.kind === 'review'
       ? Math.max(
-          utf8ByteLength(buildRefineRunnerWorkInstructions(args.issueKey)),
-          utf8ByteLength(buildRefineInteractiveWorkInstructions(args.issueKey)),
+          utf8ByteLength(buildReviewRunnerWorkInstructions(args.issueKey)),
+          utf8ByteLength(buildReviewInteractiveWorkInstructions(args.issueKey)),
         )
-      : Math.max(
-          utf8ByteLength(buildRunnerWorkInstructions(args.issueKey)),
-          utf8ByteLength(buildInteractiveWorkInstructions(args.issueKey)),
-        );
+      : args.kind === 'refine'
+        ? Math.max(
+            utf8ByteLength(buildRefineRunnerWorkInstructions(args.issueKey)),
+            utf8ByteLength(buildRefineInteractiveWorkInstructions(args.issueKey)),
+          )
+        : Math.max(
+            utf8ByteLength(buildRunnerWorkInstructions(args.issueKey)),
+            utf8ByteLength(buildInteractiveWorkInstructions(args.issueKey)),
+          );
   const skeletonBytes =
     utf8ByteLength(
       `Approved scope for ${args.issueKey}\nObjective: \n${args.snapshot.description ? 'Description: \n' : ''}Criteria:\nRequired artifacts:\nIssue ${args.issueKey}: ${args.issueTitle}\nStatus: in_progress | Priority: none\nRepositories:\nInstructions:\nWork only in the repositories listed above; create a branch named ${args.issueKey}-<slug> in each repository you change and mention ${args.issueKey} in the PR description.\n`,
@@ -301,7 +308,7 @@ function assertCeilingAssertions(args: {
  * Runs inside the approval transaction before anything is inserted,
  * so a refusal leaves the issue exactly as it was.
  */
-async function resolveModelPolicyForApproval(
+export async function resolveModelPolicyForApproval(
   executor: Executor,
   args: {
     issueKey: string;
@@ -426,7 +433,7 @@ async function resolveModelPolicyForApproval(
 }
 
 /** Rendered repository-line bytes for the approval estimate (builder format). */
-function repositoryLinesBytes(
+export function repositoryLinesBytes(
   rows: { slug: string; folderHint: string | null; defaultBranch: string; id: number }[],
   snapshot: WorkOrderSnapshot,
 ): number {
@@ -614,6 +621,15 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
     const parsedSnapshot = parsed.data;
     const resolvedKind: WorkOrderKind =
       kind ?? (parsedSnapshot.allowedRepositoryIds.length > 0 ? 'implement' : 'research');
+    // Review orders (7C) are created only by the reviews service from a
+    // submitted delivery binding — generic approval must never mint one
+    // (that would let an implementer approve their own review).
+    if (resolvedKind === 'review') {
+      throw new ApiError(
+        409,
+        'Review orders are created by an independent review request on a submitted delivery, not by generic approval',
+      );
+    }
 
     const outcome = await withReceipt(
       db,
@@ -1054,6 +1070,21 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           throw new ApiError(
             409,
             'A revision cannot approve a refine order; approve refinement separately on an unscheduled backlog draft',
+          );
+        }
+        // A review verdict is a fact, not revisable implementation
+        // evidence (7C): the source order is revised with the findings
+        // as feedback instead. Replacement orders are never reviews.
+        if (order.kind === 'review') {
+          throw new ApiError(
+            409,
+            `Work order ${orderId} is an independent review order; its verdict is recorded as a fact — revise the source order with the findings instead`,
+          );
+        }
+        if (resolvedKind === 'review') {
+          throw new ApiError(
+            409,
+            'A revision cannot approve a review order; independent reviews are requested on a submitted delivery',
           );
         }
         if (input.expectedScopeVersion !== issue.scopeVersion) {

@@ -238,6 +238,8 @@ export interface ManagedWorkPayload {
   orderId: number;
   issueKey: string;
   attempt: number;
+  /** Order kind when the server sends it (7C); `review` runs provision read-only. */
+  kind?: string;
   expiresAt: string;
   scopeVersion: number;
   contextVersion: number;
@@ -448,6 +450,13 @@ function validWorkPayload(value: unknown, tool: string): ManagedWorkPayload {
     ) {
       throw bad('requiredModelProfile tuple fields are malformed');
     }
+  }
+  if (
+    value.kind !== undefined &&
+    (typeof value.kind !== 'string' ||
+      !['implement', 'research', 'refine', 'review'].includes(value.kind))
+  ) {
+    throw bad('kind is malformed');
   }
   if (value.cycleLimits !== undefined && value.cycleLimits !== null) {
     if (!isRecord(value.cycleLimits)) throw bad('cycleLimits is malformed');

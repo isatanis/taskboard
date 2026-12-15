@@ -22,6 +22,7 @@ import type {
   AutomationConditions,
   AutomationTrigger,
   DeliveryCheck,
+  ReviewFinding,
   WorkOrderSnapshot,
   WorkProposalContent,
 } from '../../shared/contracts.js';
@@ -89,7 +90,7 @@ export const inboxSourceKindEnum = pgEnum('inbox_source_kind', ['comment', 'acti
 // Managed execution (Phase 2, 2A). Exact literals come from CONTRACT.md;
 // `paused` is managed mode with admission disabled, never a legacy
 // fallback. `refine` joins in 7B (read-only proposal orders); `review`
-// arrives in 7C.
+// joins in 7C (independent verdict orders on distinct review issues).
 export const executionModeEnum = pgEnum('execution_mode', ['legacy', 'managed', 'paused']);
 
 export const workOrderStateEnum = pgEnum('work_order_state', [
@@ -104,7 +105,12 @@ export const workOrderStateEnum = pgEnum('work_order_state', [
   'cancelled',
 ]);
 
-export const workOrderKindEnum = pgEnum('work_order_kind', ['implement', 'research', 'refine']);
+export const workOrderKindEnum = pgEnum('work_order_kind', [
+  'implement',
+  'research',
+  'refine',
+  'review',
+]);
 
 export const agentKindEnum = pgEnum('agent_kind', ['runner', 'interactive']);
 
@@ -137,6 +143,11 @@ export const workEventKindEnum = pgEnum('work_event_kind', [
   'run_expired',
   'run_released',
   'run_cancelled',
+  // Independent review facts (7C), recorded against the review
+  // issue/order — never as source acceptance.
+  'review_requested',
+  'review_decided',
+  'review_invalidated',
   'question_opened',
   'question_answered',
   'delivery_submitted',
@@ -672,6 +683,103 @@ export const workProposals = pgTable(
     check(
       'work_proposals_applied_shape',
       sql`${table.state}::text <> 'applied' OR ${table.appliedAt} IS NOT NULL`,
+    ),
+  ],
+);
+
+// Independent review requests (7C): one row binds an immutable
+// delivered revision — `deliveryId` + `revisionDigest` (unique pair:
+// the digest covers delivery identity, scope version, the implementer
+// run/agent/token, checks and artifacts including claimed head SHAs,
+// so a changed head or a replacement delivery can never reuse it) —
+// to a distinct review issue (`reviewIssueId`, top-level, linked
+// `related_to` the source, never a sub-issue whose rollup could
+// complete the source) carrying the `review` work order that records
+// the verdict. The implementer identity is snapshotted from the
+// delivery run; the reviewer identity is written only when a verdict
+// from a different agent/token on a fresh run is recorded. A pass is
+// a fact meeting only the independent-review gate — never source
+// acceptance. Re-requesting after an owner cancellation or a derived
+// invalidation reopens the same row with a fresh review issue (prior
+// verdict deliveries remain as evidence); the binding columns
+// (delivery, digest, implementer) never change.
+export const reviewRequestStateEnum = pgEnum('review_request_state', [
+  'pending',
+  'decided',
+  'invalidated',
+  'cancelled',
+]);
+
+export const reviewVerdictEnum = pgEnum('review_verdict', [
+  'pass',
+  'changes_requested',
+  'inconclusive',
+]);
+
+export const reviewAuthorizationEnum = pgEnum('review_authorization', [
+  'preapproved',
+  'owner_at_review',
+]);
+
+export const reviewRequests = pgTable(
+  'review_requests',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    deliveryId: integer('delivery_id')
+      .notNull()
+      .references(() => deliveries.id, { onDelete: 'cascade' }),
+    revisionDigest: text('revision_digest').notNull(),
+    sourceIssueId: integer('source_issue_id')
+      .notNull()
+      .references(() => issues.id, { onDelete: 'cascade' }),
+    sourceOrderId: integer('source_order_id')
+      .notNull()
+      .references(() => workOrders.id, { onDelete: 'cascade' }),
+    reviewIssueId: integer('review_issue_id')
+      .notNull()
+      .unique()
+      .references(() => issues.id, { onDelete: 'cascade' }),
+    reviewOrderId: integer('review_order_id').references(() => workOrders.id, {
+      onDelete: 'set null',
+    }),
+    implementerAgentId: integer('implementer_agent_id')
+      .notNull()
+      .references(() => agents.id),
+    implementerTokenId: integer('implementer_token_id')
+      .notNull()
+      .references(() => apiTokens.id),
+    reviewerAgentId: integer('reviewer_agent_id').references(() => agents.id, {
+      onDelete: 'set null',
+    }),
+    reviewerTokenId: integer('reviewer_token_id').references(() => apiTokens.id, {
+      onDelete: 'set null',
+    }),
+    reviewerRunId: integer('reviewer_run_id').references(() => agentRuns.id, {
+      onDelete: 'set null',
+    }),
+    state: reviewRequestStateEnum('state').notNull().default('pending'),
+    verdict: reviewVerdictEnum('verdict'),
+    summary: text('summary'),
+    findings: jsonb('findings').$type<ReviewFinding[]>().notNull().default(sql`'[]'::jsonb`),
+    authorization: reviewAuthorizationEnum('authorization').notNull(),
+    decidedAt: timestamp('decided_at', { withTimezone: true }),
+    ...timestamps,
+  },
+  (table) => [
+    unique('review_requests_delivery_digest_unique').on(
+      table.deliveryId,
+      table.revisionDigest,
+    ),
+    index('review_requests_source_issue_idx').on(table.sourceIssueId),
+    index('review_requests_state_idx').on(table.state),
+    index('review_requests_review_order_idx').on(table.reviewOrderId),
+    check(
+      'review_requests_digest_format',
+      sql`${table.revisionDigest} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      'review_requests_decided_shape',
+      sql`${table.state}::text <> 'decided' OR (${table.verdict} IS NOT NULL AND ${table.decidedAt} IS NOT NULL AND ${table.reviewerAgentId} IS NOT NULL)`,
     ),
   ],
 );

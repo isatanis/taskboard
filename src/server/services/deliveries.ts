@@ -45,6 +45,13 @@ import {
   PROPOSAL_ARTIFACT_ROLE,
 } from './proposals.js';
 import {
+  assertReviewVerdictAllowedTx,
+  createReviewsService,
+  parseReviewVerdictArtifactValue,
+  recordReviewVerdictTx,
+  REVIEW_VERDICT_ARTIFACT_ROLE,
+} from './reviews.js';
+import {
   deliverySubmissionSchema,
   observedUsageSchema,
   runRefSchema,
@@ -353,6 +360,7 @@ export function createDeliveriesService(
     let submittedIssueId: number | undefined;
     let submittedFromStatus: string | undefined;
     let submittedOrderId: number | undefined;
+    let submittedRequiresIndependentReview = false;
 
     type SubmitOutcome = SubmitWorkResponse | { expired: true };
     const outcome = await withReceipt<SubmitOutcome>(
@@ -437,6 +445,28 @@ export function createDeliveriesService(
               )
             : undefined;
 
+        // Independent-review deliveries (7C) carry their own result
+        // format: the required `verdict` report artifact holds one
+        // bounded JSON verdict document. Independence (different
+        // agent/token than the implementer), fresh-session, parent
+        // state and the exact revision digest are verified inside
+        // this transaction before anything is recorded; a refusal
+        // leaves the review run live with no verdict fact.
+        const reviewVerdict =
+          ctx.order.kind === 'review'
+            ? parseReviewVerdictArtifactValue(
+                submission.artifacts.find((a) => a.role === REVIEW_VERDICT_ARTIFACT_ROLE)
+                  ?.value ?? '',
+                new Set(ctx.order.snapshot.criteria.map((c) => c.id)),
+              )
+            : undefined;
+        if (reviewVerdict !== undefined) {
+          await assertReviewVerdictAllowedTx(tx, {
+            reviewOrderId: ctx.order.id,
+            run: ctx.run,
+          });
+        }
+
         // PR artifacts bind by repository + number inside this
         // transaction (no network): the shared helper returns any
         // existing row untouched, preserving observed merged state.
@@ -518,6 +548,17 @@ export function createDeliveriesService(
             content: proposalContent,
           });
         }
+        if (reviewVerdict !== undefined) {
+          // Same transaction as the review delivery: the verdict fact
+          // and its delivery commit (or roll back) together. The
+          // source order is never transitioned by recording it.
+          await recordReviewVerdictTx(tx, {
+            reviewOrderId: ctx.order.id,
+            run: ctx.run,
+            verdict: reviewVerdict,
+            at,
+          });
+        }
 
         await tx
           .update(agentRuns)
@@ -562,6 +603,9 @@ export function createDeliveriesService(
         submittedIssueId = ctx.issue.id;
         submittedFromStatus = ctx.issue.status;
         submittedOrderId = ctx.order.id;
+        submittedRequiresIndependentReview =
+          ctx.order.kind !== 'review' &&
+          ctx.order.snapshot.requiresIndependentReview === true;
         await transitionIssue(tx, ctx.issue, {
           actor: transitionActor,
           cause: 'work_order',
@@ -675,6 +719,23 @@ export function createDeliveriesService(
         await reconcileDeliveryService.reconcileDelivery(orderIdToReconcile);
       } catch (err) {
         console.error('Delivery reconciliation failed', err);
+      }
+    }
+
+    // Preapproved independent review (7C): the snapshotted owner
+    // authorization lets this fresh submission spawn its distinct
+    // review issue/order post-commit. Best-effort like reconciliation:
+    // when no strict profile can be snapshotted the delivery stays
+    // submitted behind the gate as a manual review requirement (the
+    // owner can request it explicitly with a profile), and the
+    // submission itself never fails for review setup.
+    if (!outcome.replayed && submittedRequiresIndependentReview) {
+      try {
+        await createReviewsService(db, { now }).createForPreapprovedDelivery(
+          outcome.value.deliveryId,
+        );
+      } catch (err) {
+        console.error('Independent review creation failed', err);
       }
     }
     return outcome.value;

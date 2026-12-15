@@ -39,6 +39,7 @@ interface SnapshotFormState {
   rolesText: string;
   repositoryIds: number[];
   requiresHumanReview: boolean;
+  requiresIndependentReview: boolean;
   kind: WorkOrderKind;
   // Strict model policy (7A): none | inherit(parent) | exact | allowed(list).
   modelPolicyMode: ModelPolicyMode;
@@ -269,6 +270,7 @@ function parseSnapshotForm(form: SnapshotFormState): WorkOrderSnapshot {
     requiredCapabilities: [],
     requiredArtifactRoles,
     requiresHumanReview: form.requiresHumanReview,
+    requiresIndependentReview: form.requiresIndependentReview,
     maxAttempts: 3,
     initialBaseCommits: [],
     ...(modelPolicy !== undefined ? { modelPolicy } : {}),
@@ -339,6 +341,7 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
       rolesText: 'report: report',
       repositoryIds: [],
       requiresHumanReview: true,
+      requiresIndependentReview: false,
       kind: 'research',
       ...emptyPolicyForm(),
     });
@@ -447,6 +450,40 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
     );
   }
 
+  function requestIndependentReview() {
+    if (view === null || view.delivery === null) return;
+    if (
+      !window.confirm(
+        `Request an independent review of delivery #${String(view.delivery.id)} for ${view.issue.key}? This creates a distinct review issue for a different agent; the verdict never accepts the delivery by itself.`,
+      )
+    ) {
+      return;
+    }
+    const deliveryId = view.delivery.id;
+    void act(() =>
+      api(`/api/v1/work/deliveries/${String(deliveryId)}/review-requests`, jsonInit('POST', {
+        requestId: newRequestId(),
+      })),
+    );
+  }
+
+  function cancelIndependentReview() {
+    if (view === null || view.independentReview === null) return;
+    if (
+      !window.confirm(
+        `Cancel the independent review request for ${view.issue.key} (${view.independentReview.reviewKey})? A snapshotted independent-review requirement remains gated until a passing verdict.`,
+      )
+    ) {
+      return;
+    }
+    const reviewId = view.independentReview.id;
+    void act(() =>
+      api(`/api/v1/work/review-requests/${String(reviewId)}/cancel`, jsonInit('POST', {
+        requestId: newRequestId(),
+      })),
+    );
+  }
+
   function acknowledgeChildren() {
     if (view === null) return;
     const childIds = view.children.map((c) => c.id);
@@ -480,6 +517,7 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
       rolesText: rolesToText(snapshot),
       repositoryIds: [...snapshot.allowedRepositoryIds],
       requiresHumanReview: snapshot.requiresHumanReview,
+      requiresIndependentReview: snapshot.requiresIndependentReview ?? false,
       kind: view.currentOrder.kind,
       ...emptyPolicyForm(),
       ...policyToForm(snapshot),
@@ -600,6 +638,17 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
               onChange={(e) => setForm({ ...form, requiresHumanReview: e.target.checked })}
             />
             <span>Requires human review</span>
+          </label>
+          <label className="repo-check work-review-check" htmlFor={`${idPrefix}-indep-review`}>
+            <input
+              id={`${idPrefix}-indep-review`}
+              type="checkbox"
+              checked={form.requiresIndependentReview}
+              onChange={(e) =>
+                setForm({ ...form, requiresIndependentReview: e.target.checked })
+              }
+            />
+            <span>Requires independent review before acceptance</span>
           </label>
         </div>
         <div className="field-row">
@@ -814,6 +863,16 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
         <span className="chip">Scope v{String(view.issue.scopeVersion)}</span>
         {view.openQuestion !== null && <span className="chip">Waiting on an answer</span>}
         {order?.state === 'submitted' && <span className="chip">Delivery awaiting review</span>}
+        {view.independentReview !== null && (
+          <span className="chip">
+            Independent review: {view.independentReview.state}
+            {view.independentReview.verdict !== null
+              ? ` (${view.independentReview.verdict})`
+              : ''}
+            {' '}
+            ({view.independentReview.reviewKey})
+          </span>
+        )}
       </div>
 
       {actionError !== null && (
@@ -861,6 +920,10 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
               .join('; ')}
             {' · '}
             {order.snapshot.requiresHumanReview ? 'human review required' : 'no human review required'}
+            {' · '}
+            {order.snapshot.requiresIndependentReview
+              ? 'independent review required before acceptance'
+              : 'no independent review required'}
             {' · '}
             merge policy at approval: {order.snapshot.onPrMerged ?? view.project.onPrMerged}
             {' · '}
@@ -938,6 +1001,84 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
               verified merge facts).
             </p>
           )}
+        </div>
+      )}
+
+      {(view.independentReview !== null ||
+        actions.has('request_review') ||
+        view.independentReviewManualRequired) && (
+        <div className="work-subsection">
+          <h3>Independent review</h3>
+          {view.independentReview !== null ? (
+            <>
+              <p className="state-message">
+                Review issue {view.independentReview.reviewKey} · state{' '}
+                {view.independentReview.state}
+                {view.independentReview.verdict !== null &&
+                  ` · verdict ${view.independentReview.verdict}`}
+                {' · '}
+                authorized:{' '}
+                {view.independentReview.authorization === 'preapproved'
+                  ? 'preapproved in the approved scope'
+                  : 'owner requested at submission review'}{' '}
+                · revision <code className="mono-input">{view.independentReview.revisionDigest.slice(0, 12)}…</code>
+              </p>
+              {view.independentReview.summary !== null && (
+                <Markdown>{view.independentReview.summary}</Markdown>
+              )}
+              {view.independentReview.findings.length > 0 && (
+                <ul className="work-scope-list">
+                  {view.independentReview.findings.map((finding, index) => (
+                    <li key={index}>
+                      {finding.criterionId !== undefined && (
+                        <strong>{finding.criterionId}</strong>
+                      )}{' '}
+                      {finding.path !== undefined && <code className="mono-input">{finding.path}</code>}{' '}
+                      {finding.message}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <p className="state-message">
+                A verdict is a recorded fact about this exact revision — it never accepts the
+                delivery by itself, and acceptance still needs every other gate.
+              </p>
+            </>
+          ) : (
+            <p className="state-message">
+              No independent review has been requested for this delivery yet.
+            </p>
+          )}
+          {view.independentReviewManualRequired && (
+            <p className="inline-error" role="alert">
+              Manual review required: the independent-review gate is unmet and no eligible
+              independent reviewer (different agent, matching exact profile with the review
+              kind) is currently registered. The requirement is never lowered — register a
+              matching reviewer or review manually outside the automated path.
+            </p>
+          )}
+          <div className="work-actions">
+            {actions.has('request_review') && view.delivery !== null && (
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={busy}
+                onClick={requestIndependentReview}
+              >
+                Request independent review
+              </button>
+            )}
+            {actions.has('cancel_review') && (
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={busy}
+                onClick={cancelIndependentReview}
+              >
+                Cancel review request
+              </button>
+            )}
+          </div>
         </div>
       )}
 
