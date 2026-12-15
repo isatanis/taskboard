@@ -22,6 +22,16 @@ export interface SpawnRequest {
   env: Record<string, string>;
   timeoutMs: number;
   killGraceMs: number;
+  /**
+   * Managed-run abort signal (3C): aborting terminates the child's whole
+   * process group with SIGTERM, escalating to SIGKILL after `killGraceMs`.
+   * Legacy spawns may omit it.
+   */
+  signal?: AbortSignal;
+  /** Managed outcome file path, substitutable as `{result_path}`. */
+  resultPath?: string;
+  /** Managed run id, substitutable as `{run_id}`. */
+  runId?: number;
 }
 
 export interface SpawnOutcome {
@@ -32,6 +42,8 @@ export interface SpawnOutcome {
   stderrTail: string;
   /** Spawn-level failure (ENOENT, bad template, …); counts as a crash. */
   error?: string;
+  /** The spawn was terminated through `SpawnRequest.signal`. */
+  aborted?: boolean;
 }
 
 export interface AgentSpawner {
@@ -42,6 +54,8 @@ export interface CommandSubstitutions {
   prompt: string;
   issueKey: string;
   folder: string;
+  resultPath?: string;
+  runId?: number;
 }
 
 /**
@@ -107,9 +121,14 @@ export function parseCommandTemplate(
     prompt: substitutions.prompt,
     issue_key: substitutions.issueKey,
     folder: substitutions.folder,
+    result_path: substitutions.resultPath ?? '',
+    run_id: substitutions.runId !== undefined ? String(substitutions.runId) : '',
   };
   return rawTokens.map((token) =>
-    token.replace(/\{(prompt|issue_key|folder)\}/g, (_match, name: string) => values[name]!),
+    token.replace(
+      /\{(prompt|issue_key|folder|result_path|run_id)\}/g,
+      (_match, name: string) => values[name]!,
+    ),
   );
 }
 
@@ -123,12 +142,28 @@ function appendTail(tail: string, chunk: string): string {
 export class NodeAgentSpawner implements AgentSpawner {
   spawn(request: SpawnRequest): Promise<SpawnOutcome> {
     return new Promise<SpawnOutcome>((resolve) => {
+      // An already-aborted managed signal must never start a child at all.
+      if (request.signal?.aborted) {
+        resolve({
+          exitCode: null,
+          timedOut: false,
+          signal: 'SIGTERM',
+          stdoutTail: '',
+          stderrTail: '',
+          error: 'aborted before spawn',
+          aborted: true,
+        });
+        return;
+      }
+
       let argv: string[];
       try {
         argv = parseCommandTemplate(request.commandTemplate, {
           prompt: request.prompt,
           issueKey: request.issueKey,
           folder: request.folder,
+          resultPath: request.resultPath,
+          runId: request.runId,
         });
       } catch (err) {
         resolve({
@@ -146,18 +181,29 @@ export class NodeAgentSpawner implements AgentSpawner {
       let stdoutTail = '';
       let stderrTail = '';
       let timedOut = false;
+      let aborted = false;
       let settled = false;
       let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
       let killTimer: ReturnType<typeof setTimeout> | undefined;
+      let onAbort: (() => void) | undefined;
 
       const finish = (outcome: SpawnOutcome): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timeoutTimer);
         clearTimeout(killTimer);
+        if (onAbort && request.signal) {
+          request.signal.removeEventListener('abort', onAbort);
+        }
         resolve(outcome);
       };
 
+      // Managed spawns (those carrying an abort signal) become their own
+      // POSIX process-group leaders so timeout/abort can signal the whole
+      // group (agent CLI plus grandchildren) instead of orphaning them.
+      // Legacy spawns carry no signal and keep the shared group, so a
+      // terminal SIGINT still reaches them exactly as before.
+      const useProcessGroup = process.platform !== 'win32' && request.signal !== undefined;
       let child;
       try {
         child = spawn(command, args, {
@@ -165,6 +211,7 @@ export class NodeAgentSpawner implements AgentSpawner {
           env: request.env,
           shell: false,
           stdio: ['pipe', 'pipe', 'pipe'],
+          detached: useProcessGroup,
         });
       } catch (err) {
         finish({
@@ -178,15 +225,44 @@ export class NodeAgentSpawner implements AgentSpawner {
         return;
       }
 
-      timeoutTimer = setTimeout(() => {
-        timedOut = true;
-        child.kill('SIGTERM');
+      const signalGroup = (signal: NodeJS.Signals): void => {
+        if (useProcessGroup && child.pid !== undefined) {
+          try {
+            process.kill(-child.pid, signal);
+            return;
+          } catch {
+            // Group already gone (or never created): fall through.
+          }
+        }
+        try {
+          child.kill(signal);
+        } catch {
+          // Already exited; the close/error path settles the outcome.
+        }
+      };
+
+      const terminate = (): void => {
+        signalGroup('SIGTERM');
+        if (killTimer !== undefined) clearTimeout(killTimer);
         killTimer = setTimeout(() => {
-          child.kill('SIGKILL');
+          signalGroup('SIGKILL');
         }, Math.max(0, request.killGraceMs));
         killTimer.unref?.();
+      };
+
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        terminate();
       }, Math.max(0, request.timeoutMs));
       timeoutTimer.unref?.();
+
+      if (request.signal) {
+        onAbort = () => {
+          aborted = true;
+          terminate();
+        };
+        request.signal.addEventListener('abort', onAbort, { once: true });
+      }
 
       child.stdout?.on('data', (chunk: Buffer) => {
         stdoutTail = appendTail(stdoutTail, chunk.toString('utf8'));
@@ -211,6 +287,7 @@ export class NodeAgentSpawner implements AgentSpawner {
           stdoutTail,
           stderrTail,
           error: err.message,
+          ...(aborted ? { aborted: true } : {}),
         });
       });
       child.on('close', (code, signal) => {
@@ -220,6 +297,7 @@ export class NodeAgentSpawner implements AgentSpawner {
           signal: signal ?? null,
           stdoutTail,
           stderrTail,
+          ...(aborted ? { aborted: true } : {}),
         });
       });
     });

@@ -106,6 +106,41 @@ Local allowlist (`RUNNER_REPOSITORIES`, parsed in `config.ts`): a JSON array of 
 
 Worktrees isolate files, **not** OS permissions: the agent still runs with your ordinary user rights inside its worktree (see [No sandboxing in v1](#no-sandboxing-in-v1)).
 
+## Managed supervisor and child outcome protocol (test-only until 4C)
+
+`runner/src/managedRunner.ts` (`createManagedRunner`) is the single supervisor process that owns managed attempts in this packet — callable with injected fakes in tests only. It is **not** wired into the runner entrypoint, does not advertise or require a `managed_v2` feature, and never enables a project; production managed spawning arrives in 4A–4C. The legacy runner above (`npm run runner -- --once`, `dist-runner/index.js`) is unchanged and never uses it.
+
+**Capability gate first.** Before any claim the supervisor discovers tools (`tools/list`) and reads `get_capabilities`, requiring protocol version 1 plus the managed tools (`claim_next_issue`, `get_work_context`, `heartbeat_run`, `report_progress`, `release_work`, `ask_question`) in both listings. Discovery runs once per supervisor process; a refusal claims nothing. Managed payloads are validated at runtime in `taskboardClient.ts` (malformed work, heartbeat, release, or question responses are rejected, never spawned or acted on blindly).
+
+**One acquisition per free slot, independent refill.** The supervisor discovers capacity once on startup, then while slots are free requests one work item at a time and stops filling on the first `work: null` (an idle board — however many blocked cards it holds — is exactly one null poll). It waits `retryAfterMs` plus bounded jitter (< 1 s) before polling again, and refills a slot as soon as that run finishes rather than waiting for the slowest child (`Promise.all` is never the refill trigger). `--once` semantics (`pollOnce`) fill up to the initial capacity, then drain and return a summary. Duplicate or replayed run ids are rejected for the life of the process — a replayed acquisition never spawns a second local process. The supervisor never lists blocked cards, reads timelines, or patches issue status directly.
+
+**Requests, replay, and uncertain claims.** Every logical mutation gets one UUID `request_id`, generated once and retained across bounded retries (3 attempts, each bounded by `RUNNER_MANAGED_REQUEST_TIMEOUT_MS`, default 30 s, always before lease expiry). If a claim's outcome is uncertain after those retries, no process is started for it: the lease is recovered or left to expire, and the next poll uses a fresh claim. A lost acknowledgement for an outcome operation replays the same operation id only — the supervisor never switches to a contradictory failure action after a possible success.
+
+**Lease renewal and child termination.** Renewal (`heartbeat_run`) starts at acquisition — including workspace setup — and repeats every 3 minutes (`RUNNER_MANAGED_HEARTBEAT_INTERVAL_MS`), non-overlapping, using server deadlines with a conservative local cutoff at expiry minus the request timeout. Renewal stops after the outcome is acknowledged, the lease is definitely lost, or the deadline passes — or when the run's execution itself ends uncertain (for example retries exhausted after a lost acknowledgement), in which case the lease is simply left to expire rather than renewed for a child that no longer exists. On definite loss (stale/not-owner/scope refusal), expiry, or the cutoff, the child is stopped through `SpawnRequest.signal`: managed children run in their own POSIX process group, so SIGTERM then SIGKILL (after `RUNNER_KILL_GRACE_MS`) takes down grandchildren too — no orphan agents. A lost lease is never released. Stopping the supervisor stops polling and drains accepted runs with renewal until they exit or time out; it does not abort a child mid-write by itself.
+
+**Workspace before spawn, cleanup after outcome.** Per attempt: claim → renewal starts → `prepareWorkspace` (above) → lease revalidation via `get_work_context` (a stale, scope-changed, or mismatched revalidation spawns nothing) → spawn in the provisioned worktree. The outcome is dispatched first, then the workspace is cleaned per the 3B rules: clean worktrees are removed, while dirty, unpushed, or uncertain worktrees are retained and reported (`retainedWorkspacePaths` in the poll summary and the local log) as the recovery location. A typed setup block before any child (missing mapping/folder) goes through the managed structured question instead of spawning; a held workspace (previous work only in a retained worktree) releases as `workspace_uncertain` (non-retryable).
+
+**Child outcome file.** The child receives a per-run result path outside the tracked worktrees (`TASKBOARD_RESULT_PATH`, in a private `0700` directory under `RUNNER_OUTCOME_ROOT` or the managed root's `.outcomes/`) and writes exactly one JSON document there, then exits. The supervisor accepts only that file — never a stdout substring — up to 64 KiB, rejecting a missing file, malformed shape, multiple documents, wrong `run_id`, unknown fields/types, duplicate criteria/roles, a `pr` artifact without `repository_id` + `head_sha`, or a symlink (opened with `O_NOFOLLOW`). Wire fields are snake_case (`criterion_id`, `repository_id`, `head_sha`); the supervisor maps them to camelCase internals and the server revalidates everything again.
+
+```json
+{"run_id":42,"type":"question","question_md":"Which timezone?","options":["UTC","Local"],"recommended_default_md":"UTC","handoff_md":"Formatter committed; timezone unresolved."}
+```
+
+```json
+{"run_id":42,"type":"submission","submission":{"summary":"Report ready","checks":[{"criterion_id":"C1","result":"pass","evidence":"Compared both flows"}],"artifacts":[{"role":"analysis","kind":"report","value":"Findings and decision"}]}}
+```
+
+| Child/run result | Supervisor reaction |
+|---|---|
+| Clean exit + valid `question` | Managed `ask_question` (`run_id` + `request_id` + `handoff_md`, never `issue_key`) |
+| Clean exit + valid `submission` | Injected submit adapter only (fake in 3C tests; real `submit_work` in 4A). With no adapter configured the run is held via `release_work` `invalid_result` — never half-submitted |
+| Clean exit + missing/malformed/wrong-run/oversized result | `release_work` `invalid_result`, non-retryable (held for a human) |
+| Nonzero exit, spawn error, or timeout before a confirmed outcome | `release_work` `crash`/`timeout`, retryable — bounded reason codes only, no raw stderr is sent anywhere |
+| Lease lost (stale/not-owner/expiry) at any point | Child aborted via signal; **no** outcome action, never release a lost lease |
+| Outcome acknowledgement lost | Same operation id replayed (bounded); exhausted retries take no contradictory action and the lease expires |
+
+**Child credentials.** Managed children get an allowlisted environment only (PATH/HOME/locale/TMPDIR-style system variables plus `TASKBOARD_ISSUE_KEY`, `TASKBOARD_RUN_ID`, and `TASKBOARD_RESULT_PATH`). `RUNNER_API_TOKEN` and every other secret in the supervisor's environment are stripped — the prompt appendix carries the file protocol and no credentials, and the token never appears in argv or logs (logs carry run/op event ids, not prompts or output tails). Provider CLIs authenticate from their own on-disk config under `HOME`; the child writes the outcome file and nothing else to Taskboard.
+
 ## Outcomes
 
 | Agent/run result | Runner reaction |
@@ -158,6 +193,7 @@ The runner, and every agent it spawns, runs **with your ordinary user permission
 - **Issue sits `blocked` with an open runner question** — the repository folder could not be resolved on this machine. Fix `folder_hint`/`RUNNER_WORKSPACE_ROOT` (or create the folder), then answer the structured question on the issue; answering returns it to `todo` and the runner claims it afresh. Replying with an ordinary comment does not resume it.
 - **Issue stuck `blocked` with no open question** — a free-form block (old `Question:` comment, manual status change, or a question asked while already blocked). Comments never resume it: move it explicitly to `todo` when it should be picked up again.
 - **Issue stuck `in_progress` after failures** — either the retry cap was reached, or the conditional release was refused/skipped (claim changed or cancelled, completion/open PR/open question since the claim, missing stamp/capability). The last runner comment and log lines explain; review, fix the cause, move the issue to `todo`, and the runner picks it up again (the explicit reset also clears its local capped entry).
+- **Managed supervisor refuses to claim / outcome uncertain** — the capability gate found a missing managed tool or a non-v1 protocol (upgrade the server first), or a claim/outcome reply was lost beyond the bounded same-request-id retries. No second process is started for an uncertain claim and no contradictory action follows an uncertain outcome; check the run id in the log, recover the lease state, or let the lease expire. A valid submission with no submit adapter configured (pre-4A) is held as `invalid_result`, never submitted.
 - **Managed provisioning reports `WORKSPACE_SETUP_BLOCKED` / `WORKSPACE_HELD`** — a repository has no `RUNNER_REPOSITORIES` mapping, the mapped checkout's `origin` differs from `expectedRemote`, a base/handoff SHA is unknown in that repository, or `origin/<defaultBranch>` cannot be verified. Fix the mapping/checkout or run a local sync (`git fetch`) and retry; for `WORKSPACE_HELD`, save the retained worktree's uncommitted work (commit/push) first. No child was started.
 - **Agent exits cleanly but the issue never completes** — completion is the agent's job (`complete_issue` with its PR links). The runner deliberately does not infer it; check the agent's own MCP configuration if it did not report back.
 

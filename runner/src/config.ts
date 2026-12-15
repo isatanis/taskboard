@@ -37,6 +37,24 @@ export interface RunnerConfig {
   retryMaxBackoffMs: number;
   /** Grace between SIGTERM and SIGKILL when a run times out. */
   killGraceMs: number;
+  /**
+   * Managed supervisor (3C, test-only until 4C): server agent profile id
+   * sent on `claim_next_issue`. Optional so legacy setups parse unchanged;
+   * the managed supervisor refuses to claim without it.
+   */
+  managedAgentId?: number;
+  /** Managed supervisor: optional project-key scope for claims. */
+  managedProjectKey?: string;
+  /**
+   * Managed supervisor: dedicated root for per-run outcome directories
+   * (one private directory per run holding `TASKBOARD_RESULT_PATH`).
+   * Defaults inside the supervisor when unset.
+   */
+  managedOutcomeRoot?: string;
+  /** Managed lease renewal cadence; the supervisor defaults to 3 minutes. */
+  managedHeartbeatIntervalMs?: number;
+  /** Per-request deadline for managed calls, always before lease expiry. */
+  managedRequestTimeoutMs?: number;
 }
 
 /**
@@ -227,5 +245,29 @@ export function parseRunnerConfig(
       { min: 0 },
     ),
     killGraceMs: intEnv(env, 'RUNNER_KILL_GRACE_MS', RUNNER_DEFAULTS.killGraceMs, { min: 0 }),
+    managedAgentId: (() => {
+      const raw = clean(env.RUNNER_AGENT_ID);
+      if (raw === undefined) return undefined;
+      if (!/^\d+$/.test(raw) || Number(raw) < 1) {
+        throw new RunnerConfigError(
+          `RUNNER_AGENT_ID must be a positive integer (got "${raw}")`,
+        );
+      }
+      return Number(raw);
+    })(),
+    managedProjectKey: clean(env.RUNNER_PROJECT_KEY),
+    managedOutcomeRoot: clean(env.RUNNER_OUTCOME_ROOT),
+    managedHeartbeatIntervalMs: intEnv(
+      env,
+      'RUNNER_MANAGED_HEARTBEAT_INTERVAL_MS',
+      180_000,
+      { min: 1_000 },
+    ),
+    managedRequestTimeoutMs: intEnv(
+      env,
+      'RUNNER_MANAGED_REQUEST_TIMEOUT_MS',
+      30_000,
+      { min: 1_000 },
+    ),
   };
 }

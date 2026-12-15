@@ -148,10 +148,16 @@ export class ClaimConflictError extends Error {
 
 export class TaskboardToolError extends Error {
   readonly code = 'TOOL_ERROR';
+  /** Machine-readable managed error code from result `_meta.errorCode`, when present. */
+  readonly errorCode?: string;
+  /** True when the failure may be a lost acknowledgement (safe to replay the same requestId). */
+  readonly transient?: boolean;
 
-  constructor(message: string) {
+  constructor(message: string, opts: { errorCode?: string; transient?: boolean } = {}) {
     super(message);
     this.name = 'TaskboardToolError';
+    this.errorCode = opts.errorCode;
+    this.transient = opts.transient;
   }
 }
 
@@ -165,6 +171,141 @@ export class TaskboardHttpError extends Error {
     super(message);
     this.name = 'TaskboardHttpError';
   }
+}
+
+/** Reads a machine-readable managed error code off any thrown value. */
+export function managedErrorCodeOf(err: unknown): string | undefined {
+  if (typeof err !== 'object' || err === null) return undefined;
+  const carrier = err as { errorCode?: unknown; code?: unknown };
+  if (typeof carrier.errorCode === 'string' && carrier.errorCode !== '') return carrier.errorCode;
+  if (typeof carrier.code === 'string' && carrier.code !== '') return carrier.code;
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Managed work operations (3A surface, consumed by the 3C supervisor).
+// Snake_case on the wire, camelCase payloads here. `submit_work` is
+// deliberately absent: it arrives with 4A and the 3C supervisor takes
+// an injected submit adapter instead. The runner never imports
+// `src/server`/`src/shared` — these shapes are validated by hand.
+// ---------------------------------------------------------------------------
+
+export interface ManagedWorkRepositoryPayload {
+  id: number;
+  slug: string;
+  defaultBranch: string;
+  baseSha: string | null;
+}
+
+export interface ManagedWorkPayload {
+  runId: number;
+  orderId: number;
+  issueKey: string;
+  attempt: number;
+  expiresAt: string;
+  scopeVersion: number;
+  contextVersion: number;
+  prompt: string;
+  repositories: ManagedWorkRepositoryPayload[];
+}
+
+export interface ManagedAcquisitionPayload {
+  work: ManagedWorkPayload | null;
+  retryAfterMs: number;
+}
+
+export type ManagedReleaseReason =
+  | 'voluntary'
+  | 'invalid_result'
+  | 'workspace_uncertain'
+  | 'crash'
+  | 'timeout';
+
+export interface ManagedAskQuestionInput {
+  questionMd: string;
+  options?: string[];
+  recommendedDefaultMd?: string | null;
+  handoffMd: string;
+}
+
+/** The managed surface the 3C supervisor depends on. Tests inject fakes. */
+export interface ManagedTaskboardClient {
+  listTools(): Promise<string[]>;
+  getCapabilities(): Promise<CapabilitiesPayload>;
+  claimNextIssue(input: {
+    agentId: number;
+    projectKey?: string;
+    requestId: string;
+  }): Promise<ManagedAcquisitionPayload>;
+  getWorkContext(runId: number): Promise<ManagedWorkPayload>;
+  heartbeatRun(
+    runId: number,
+    requestId: string,
+  ): Promise<{ expiresAt: string; contextVersion: number }>;
+  reportProgress(
+    runId: number,
+    requestId: string,
+    summary: string,
+  ): Promise<{ contextVersion: number }>;
+  releaseWork(
+    runId: number,
+    requestId: string,
+    reason: ManagedReleaseReason,
+    retryable: boolean,
+  ): Promise<{ orderState: string }>;
+  askRunQuestion(
+    runId: number,
+    requestId: string,
+    input: ManagedAskQuestionInput,
+  ): Promise<QuestionPayload>;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function validWorkPayload(value: unknown, tool: string): ManagedWorkPayload {
+  const bad = (detail: string): TaskboardToolError =>
+    new TaskboardToolError(`Malformed ${tool} response: ${detail}`);
+  if (!isRecord(value)) throw bad('work is not an object');
+  const repos = value.repositories;
+  if (!Array.isArray(repos)) throw bad('repositories must be an array');
+  for (const repo of repos) {
+    if (
+      !isRecord(repo) ||
+      typeof repo.id !== 'number' ||
+      !Number.isInteger(repo.id) ||
+      repo.id < 1 ||
+      typeof repo.slug !== 'string' ||
+      repo.slug.trim() === '' ||
+      typeof repo.defaultBranch !== 'string' ||
+      !(repo.baseSha === null || typeof repo.baseSha === 'string')
+    ) {
+      throw bad('repository entries are malformed');
+    }
+  }
+  if (
+    typeof value.runId !== 'number' ||
+    !Number.isInteger(value.runId) ||
+    value.runId < 1 ||
+    typeof value.orderId !== 'number' ||
+    !Number.isInteger(value.orderId) ||
+    value.orderId < 1 ||
+    typeof value.issueKey !== 'string' ||
+    value.issueKey.trim() === '' ||
+    typeof value.attempt !== 'number' ||
+    !Number.isInteger(value.attempt) ||
+    value.attempt < 1 ||
+    typeof value.expiresAt !== 'string' ||
+    Number.isNaN(Date.parse(value.expiresAt)) ||
+    typeof value.scopeVersion !== 'number' ||
+    typeof value.contextVersion !== 'number' ||
+    typeof value.prompt !== 'string' ||
+    value.prompt.trim() === ''
+  ) {
+    throw bad('work fields are malformed');
+  }
+  return value as unknown as ManagedWorkPayload;
 }
 
 /** True for errors that mean "another runner won this issue; skip it". */
@@ -185,6 +326,7 @@ interface JsonRpcMessage {
     structuredContent?: Record<string, unknown>;
     isError?: boolean;
     tools?: unknown;
+    _meta?: { errorCode?: unknown; [key: string]: unknown };
     [key: string]: unknown;
   };
   error?: { code?: number; message?: string };
@@ -215,18 +357,22 @@ export interface HttpMcpClientOptions {
   baseUrl: string;
   token: string;
   fetchFn?: typeof fetch;
+  /** Per-request deadline; 0/unset disables (legacy default). */
+  requestTimeoutMs?: number;
 }
 
-export class HttpMcpClient implements TaskboardClient {
+export class HttpMcpClient implements TaskboardClient, ManagedTaskboardClient {
   readonly #endpoint: string;
   readonly #token: string;
   readonly #fetchFn: typeof fetch;
+  readonly #requestTimeoutMs: number;
   #nextId = 1;
 
   constructor(options: HttpMcpClientOptions) {
     this.#endpoint = `${options.baseUrl.replace(/\/+$/, '')}/mcp`;
     this.#token = options.token;
     this.#fetchFn = options.fetchFn ?? fetch;
+    this.#requestTimeoutMs = options.requestTimeoutMs ?? 0;
   }
 
   async listIssues(filter: {
@@ -365,6 +511,108 @@ export class HttpMcpClient implements TaskboardClient {
     return structured as unknown as IssueDetailPayload;
   }
 
+  async claimNextIssue(input: {
+    agentId: number;
+    projectKey?: string;
+    requestId: string;
+  }): Promise<ManagedAcquisitionPayload> {
+    const args: Record<string, unknown> = {
+      agent_id: input.agentId,
+      request_id: input.requestId,
+    };
+    if (input.projectKey !== undefined) args.project_key = input.projectKey;
+    const structured = await this.callTool('claim_next_issue', args);
+    const retryAfterMs = structured.retryAfterMs;
+    if (typeof retryAfterMs !== 'number' || !Number.isInteger(retryAfterMs) || retryAfterMs < 0) {
+      throw new TaskboardToolError('Malformed claim_next_issue response: bad retryAfterMs');
+    }
+    if (structured.work === null) return { work: null, retryAfterMs };
+    return { work: validWorkPayload(structured.work, 'claim_next_issue'), retryAfterMs };
+  }
+
+  async getWorkContext(runId: number): Promise<ManagedWorkPayload> {
+    const structured = await this.callTool('get_work_context', { run_id: runId });
+    return validWorkPayload(structured, 'get_work_context');
+  }
+
+  async heartbeatRun(
+    runId: number,
+    requestId: string,
+  ): Promise<{ expiresAt: string; contextVersion: number }> {
+    const structured = await this.callTool('heartbeat_run', {
+      run_id: runId,
+      request_id: requestId,
+    });
+    if (
+      typeof structured.expiresAt !== 'string' ||
+      Number.isNaN(Date.parse(structured.expiresAt)) ||
+      typeof structured.contextVersion !== 'number' ||
+      !Number.isInteger(structured.contextVersion)
+    ) {
+      throw new TaskboardToolError('Malformed heartbeat_run response');
+    }
+    return {
+      expiresAt: structured.expiresAt,
+      contextVersion: structured.contextVersion,
+    };
+  }
+
+  async reportProgress(
+    runId: number,
+    requestId: string,
+    summary: string,
+  ): Promise<{ contextVersion: number }> {
+    const structured = await this.callTool('report_progress', {
+      run_id: runId,
+      request_id: requestId,
+      summary,
+    });
+    if (typeof structured.contextVersion !== 'number' || !Number.isInteger(structured.contextVersion)) {
+      throw new TaskboardToolError('Malformed report_progress response');
+    }
+    return { contextVersion: structured.contextVersion };
+  }
+
+  async releaseWork(
+    runId: number,
+    requestId: string,
+    reason: ManagedReleaseReason,
+    retryable: boolean,
+  ): Promise<{ orderState: string }> {
+    const structured = await this.callTool('release_work', {
+      run_id: runId,
+      request_id: requestId,
+      reason,
+      retryable,
+    });
+    if (typeof structured.orderState !== 'string' || structured.orderState === '') {
+      throw new TaskboardToolError('Malformed release_work response');
+    }
+    return { orderState: structured.orderState };
+  }
+
+  async askRunQuestion(
+    runId: number,
+    requestId: string,
+    input: ManagedAskQuestionInput,
+  ): Promise<QuestionPayload> {
+    const args: Record<string, unknown> = {
+      run_id: runId,
+      request_id: requestId,
+      question_md: input.questionMd,
+      handoff_md: input.handoffMd,
+    };
+    if (input.options !== undefined) args.options = input.options;
+    if (input.recommendedDefaultMd !== undefined) {
+      args.recommended_default_md = input.recommendedDefaultMd;
+    }
+    const structured = await this.callTool('ask_question', args);
+    if (typeof structured.id !== 'number') {
+      throw new TaskboardToolError('Malformed ask_question response: missing question id');
+    }
+    return structured as unknown as QuestionPayload;
+  }
+
   /** One JSON-RPC round trip; returns the `result` object. */
   private async sendRpc(
     method: string,
@@ -380,45 +628,62 @@ export class HttpMcpClient implements TaskboardClient {
       authorization: `Bearer ${this.#token}`,
     };
 
-    let res: Response;
+    const controller =
+      this.#requestTimeoutMs > 0 ? new AbortController() : undefined;
+    const timer = controller
+      ? setTimeout(() => controller.abort(), this.#requestTimeoutMs)
+      : undefined;
+    timer?.unref?.();
     try {
-      res = await this.#fetchFn(this.#endpoint, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
-      });
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      throw new TaskboardToolError(
-        `Failed to reach Taskboard MCP at ${this.#endpoint}: ${detail}`,
-      );
-    }
+      let res: Response;
+      try {
+        res = await this.#fetchFn(this.#endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+          signal: controller?.signal,
+        });
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        // Network/abort failures are the lost-acknowledgement case: the
+        // server may have recorded the mutation, so managed callers
+        // replay the same requestId rather than inventing a new one.
+        throw new TaskboardToolError(
+          controller?.signal.aborted
+            ? `Taskboard MCP ${method} timed out`
+            : `Failed to reach Taskboard MCP at ${this.#endpoint}: ${detail}`,
+          { transient: true },
+        );
+      }
 
-    if (res.status === 401 || res.status === 403) {
-      throw new TaskboardHttpError(
-        res.status,
-        'Taskboard rejected the runner API token (unauthorized). Check RUNNER_API_TOKEN.',
-      );
-    }
-    if (res.status === 409 && claimKey !== undefined) {
-      throw new ClaimConflictError(claimKey, `Issue ${claimKey} cannot be claimed (HTTP 409)`);
-    }
-    if (!res.ok) {
-      const body = await res.text().catch(() => '');
-      throw new TaskboardHttpError(
-        res.status,
-        `Taskboard MCP ${method} failed with HTTP ${res.status}: ${body.slice(0, 300)}`,
-      );
-    }
+      if (res.status === 401 || res.status === 403) {
+        throw new TaskboardHttpError(
+          res.status,
+          'Taskboard rejected the runner API token (unauthorized). Check RUNNER_API_TOKEN.',
+        );
+      }
+      if (res.status === 409 && claimKey !== undefined) {
+        throw new ClaimConflictError(claimKey, `Issue ${claimKey} cannot be claimed (HTTP 409)`);
+      }
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        throw new TaskboardHttpError(
+          res.status,
+          `Taskboard MCP ${method} failed with HTTP ${res.status}: ${body.slice(0, 300)}`,
+        );
+      }
 
-    const text = await res.text();
-    const message = parseJsonRpcBody(text, res.headers.get('content-type') ?? '', id);
-    if (message.error) {
-      throw new TaskboardToolError(
-        `Taskboard MCP ${method} error ${message.error.code ?? ''}: ${message.error.message ?? 'unknown error'}`.trim(),
-      );
+      const text = await res.text();
+      const message = parseJsonRpcBody(text, res.headers.get('content-type') ?? '', id);
+      if (message.error) {
+        throw new TaskboardToolError(
+          `Taskboard MCP ${method} error ${message.error.code ?? ''}: ${message.error.message ?? 'unknown error'}`.trim(),
+        );
+      }
+      return message.result ?? {};
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
-    return message.result ?? {};
   }
 
   private async callTool(
@@ -434,7 +699,13 @@ export class HttpMcpClient implements TaskboardClient {
       if (claimKey !== undefined && /cannot be claimed/i.test(textContent)) {
         throw new ClaimConflictError(claimKey, textContent);
       }
-      throw new TaskboardToolError(textContent || `Taskboard MCP ${name} failed`);
+      const errorCode =
+        typeof result._meta?.errorCode === 'string' && result._meta.errorCode !== ''
+          ? result._meta.errorCode
+          : undefined;
+      throw new TaskboardToolError(textContent || `Taskboard MCP ${name} failed`, {
+        errorCode,
+      });
     }
     if (result.structuredContent && typeof result.structuredContent === 'object') {
       return result.structuredContent;

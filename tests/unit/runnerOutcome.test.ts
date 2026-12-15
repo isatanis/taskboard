@@ -1,0 +1,261 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  MAX_OUTCOME_BYTES,
+  OutcomeError,
+  buildOutcomeInstructions,
+  parseOutcomeText,
+  readOutcomeFile,
+} from '../../runner/src/outcome.js';
+
+function errorCode(fn: () => unknown): string {
+  try {
+    fn();
+  } catch (err) {
+    if (err instanceof OutcomeError) return err.code;
+    throw err;
+  }
+  throw new Error('expected OutcomeError');
+}
+
+async function fileErrorCode(path: string, runId: number): Promise<string> {
+  try {
+    await readOutcomeFile(path, runId);
+  } catch (err) {
+    if (err instanceof OutcomeError) return err.code;
+    throw err;
+  }
+  throw new Error('expected OutcomeError');
+}
+
+describe('parseOutcomeText', () => {
+  it('maps a valid question document to camelCase internals', () => {
+    const parsed = parseOutcomeText(
+      JSON.stringify({
+        run_id: 42,
+        type: 'question',
+        question_md: 'Which timezone?',
+        options: ['UTC', 'Local'],
+        recommended_default_md: 'UTC',
+        handoff_md: 'Formatter committed; timezone unresolved.',
+      }),
+      42,
+    );
+    expect(parsed).toEqual({
+      type: 'question',
+      runId: 42,
+      questionMd: 'Which timezone?',
+      options: ['UTC', 'Local'],
+      recommendedDefaultMd: 'UTC',
+      handoffMd: 'Formatter committed; timezone unresolved.',
+    });
+  });
+
+  it('maps a valid submission document (criterion_id/repository_id/head_sha)', () => {
+    const parsed = parseOutcomeText(
+      JSON.stringify({
+        run_id: 42,
+        type: 'submission',
+        submission: {
+          summary: 'Report ready',
+          checks: [{ criterion_id: 'C1', result: 'pass', evidence: 'Compared both flows' }],
+          artifacts: [
+            {
+              role: 'analysis',
+              kind: 'report',
+              value: 'Findings and decision',
+            },
+            {
+              role: 'patch',
+              kind: 'pr',
+              value: 'owner/repo#7',
+              repository_id: 7,
+              head_sha: 'a'.repeat(40),
+            },
+          ],
+        },
+      }),
+      42,
+    );
+    expect(parsed).toEqual({
+      type: 'submission',
+      runId: 42,
+      submission: {
+        summary: 'Report ready',
+        checks: [{ criterionId: 'C1', result: 'pass', evidence: 'Compared both flows' }],
+        artifacts: [
+          { role: 'analysis', kind: 'report', value: 'Findings and decision' },
+          {
+            role: 'patch',
+            kind: 'pr',
+            value: 'owner/repo#7',
+            repositoryId: 7,
+            headSha: 'a'.repeat(40),
+          },
+        ],
+      },
+    });
+  });
+
+  it('rejects wrong run id, unknown type and unknown keys', () => {
+    expect(
+      errorCode(() =>
+        parseOutcomeText(
+          JSON.stringify({ run_id: 7, type: 'question', question_md: 'Q?', handoff_md: 'H' }),
+          42,
+        ),
+      ),
+    ).toBe('wrong_run_id');
+    expect(
+      errorCode(() => parseOutcomeText(JSON.stringify({ run_id: 42, type: 'done' }), 42)),
+    ).toBe('malformed');
+    expect(
+      errorCode(() =>
+        parseOutcomeText(
+          JSON.stringify({
+            run_id: 42,
+            type: 'question',
+            question_md: 'Q?',
+            handoff_md: 'H',
+            extra: true,
+          }),
+          42,
+        ),
+      ),
+    ).toBe('malformed');
+  });
+
+  it('rejects malformed JSON, empty text and multiple documents', () => {
+    expect(errorCode(() => parseOutcomeText('{nope', 42))).toBe('malformed');
+    expect(errorCode(() => parseOutcomeText('  \n', 42))).toBe('malformed');
+    const doc = JSON.stringify({ run_id: 42, type: 'question', question_md: 'Q?', handoff_md: 'H' });
+    expect(errorCode(() => parseOutcomeText(`${doc}\n${doc}`, 42))).toBe('multiple_documents');
+    expect(errorCode(() => parseOutcomeText(`${doc} trailing`, 42))).toBe('multiple_documents');
+  });
+
+  it('rejects oversized documents but accepts exactly 64 KiB', () => {
+    const base = { run_id: 42, type: 'question', question_md: '', handoff_md: 'H' };
+    const overhead = Buffer.byteLength(JSON.stringify(base), 'utf8');
+    const exact = JSON.stringify({ ...base, question_md: 'x'.repeat(MAX_OUTCOME_BYTES - overhead) });
+    expect(Buffer.byteLength(exact, 'utf8')).toBe(MAX_OUTCOME_BYTES);
+    expect(parseOutcomeText(exact, 42).type).toBe('question');
+    expect(errorCode(() => parseOutcomeText(`${exact}x`, 42))).toBe('oversized');
+  });
+
+  it('strictly validates question fields', () => {
+    const q = (over: Record<string, unknown>) =>
+      JSON.stringify({ run_id: 42, type: 'question', question_md: 'Q?', handoff_md: 'H', ...over });
+    expect(errorCode(() => parseOutcomeText(q({ handoff_md: undefined }), 42))).toBe('malformed');
+    expect(errorCode(() => parseOutcomeText(q({ question_md: '  ' }), 42))).toBe('malformed');
+    expect(errorCode(() => parseOutcomeText(q({ options: [''] }), 42))).toBe('malformed');
+    expect(errorCode(() => parseOutcomeText(q({ options: 'UTC' }), 42))).toBe('malformed');
+    expect(errorCode(() => parseOutcomeText(q({ recommended_default_md: '' }), 42))).toBe('malformed');
+    expect(errorCode(() => parseOutcomeText(q({ handoff_md: 'h'.repeat(4001) }), 42))).toBe('malformed');
+  });
+
+  it('strictly validates submission fields', () => {
+    const sub = (submission: unknown) =>
+      JSON.stringify({ run_id: 42, type: 'submission', submission });
+    const good = {
+      summary: 'S',
+      checks: [{ criterion_id: 'C1', result: 'pass', evidence: 'E' }],
+      artifacts: [{ role: 'r', kind: 'report', value: 'V' }],
+    };
+    expect(errorCode(() => parseOutcomeText(sub({ ...good, summary: ' ' }), 42))).toBe('malformed');
+    expect(
+      errorCode(() =>
+        parseOutcomeText(sub({ ...good, checks: [{ criterion_id: 'C1', result: 'maybe', evidence: 'E' }] }), 42)),
+    ).toBe('malformed');
+    expect(
+      errorCode(() =>
+        parseOutcomeText(
+          sub({
+            ...good,
+            checks: [
+              { criterion_id: 'C1', result: 'pass', evidence: 'E' },
+              { criterion_id: 'C1', result: 'fail', evidence: 'E2' },
+            ],
+          }), 42),
+      ),
+    ).toBe('malformed');
+    // A pr artifact needs repository_id + head_sha (CONTRACT).
+    expect(
+      errorCode(() =>
+        parseOutcomeText(
+          sub({ ...good, artifacts: [{ role: 'patch', kind: 'pr', value: 'owner/repo#7' }] }), 42),
+      ),
+    ).toBe('malformed');
+    expect(
+      errorCode(() =>
+        parseOutcomeText(
+          sub({
+            ...good,
+            artifacts: [
+              { role: 'r', kind: 'report', value: 'V1' },
+              { role: 'r', kind: 'report', value: 'V2' },
+            ],
+          }), 42),
+      ),
+    ).toBe('malformed');
+    expect(errorCode(() => parseOutcomeText(sub({ ...good, bogus: 1 }), 42))).toBe('malformed');
+  });
+});
+
+describe('readOutcomeFile', () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+  function tempDir(): string {
+    const d = mkdtempSync(join(tmpdir(), 'tb-outcome-test-'));
+    dirs.push(d);
+    return d;
+  }
+
+  it('reports a missing file distinctly and reads a valid one', async () => {
+    const dir = tempDir();
+    const path = join(dir, 'result.json');
+    expect(await fileErrorCode(path, 42)).toBe('missing');
+    writeFileSync(
+      path,
+      JSON.stringify({ run_id: 42, type: 'question', question_md: 'Q?', handoff_md: 'H' }),
+    );
+    expect((await readOutcomeFile(path, 42)).type).toBe('question');
+  });
+
+  it('rejects a symlinked result file without following it', async () => {
+    const dir = tempDir();
+    const target = join(dir, 'target.json');
+    writeFileSync(
+      target,
+      JSON.stringify({ run_id: 42, type: 'question', question_md: 'Q?', handoff_md: 'H' }),
+    );
+    const link = join(dir, 'result.json');
+    symlinkSync(target, link);
+    expect(await fileErrorCode(link, 42)).toBe('symlink');
+  });
+
+  it('rejects an oversized file by size before parsing', async () => {
+    const dir = tempDir();
+    const path = join(dir, 'result.json');
+    writeFileSync(path, 'x'.repeat(MAX_OUTCOME_BYTES + 1));
+    expect(await fileErrorCode(path, 42)).toBe('oversized');
+  });
+});
+
+describe('buildOutcomeInstructions', () => {
+  it('describes the file protocol with the run id and no credentials', () => {
+    const text = buildOutcomeInstructions({
+      runId: 42,
+      resultPath: '/private/outcomes/run-42/result.json',
+    });
+    expect(text).toContain('TASKBOARD_RESULT_PATH');
+    expect(text).toContain('/private/outcomes/run-42/result.json');
+    expect(text).toContain('"run_id":42');
+    expect(text).toContain('exactly one');
+    expect(text).not.toContain('RUNNER_API_TOKEN');
+    expect(text).not.toContain('tb_');
+  });
+});

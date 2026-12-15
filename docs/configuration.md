@@ -61,6 +61,11 @@ The standalone runner (`runner/`) reads its own `RUNNER_*` variables — none of
 | `RUNNER_WORKSPACE_ROOT` | No | Runner's working directory | Base for relative `folder_hint`s and the workspace fallback folder. |
 | `RUNNER_MANAGED_WORKSPACE_ROOT` | No (managed runs require it) | None | Dedicated local root under which per-run managed worktrees are created (never a checkout you work in). Managed provisioning refuses to start without it. See [Agent runner](runner.md#managed-workspaces-test-only-until-4c). |
 | `RUNNER_REPOSITORIES` | No (managed runs require a mapping per repository) | `[]` | JSON array of `{id, path, expectedRemote}` mapping server repository ids to local checkouts. Malformed JSON, duplicate ids, or repeated paths fail runner config parsing. See [Agent runner](runner.md#managed-workspaces-test-only-until-4c). |
+| `RUNNER_AGENT_ID` | No (managed supervisor requires it) | None | Server agent profile id sent on managed `claim_next_issue`. Test-only until 4C. See [Agent runner](runner.md#managed-supervisor-and-child-outcome-protocol-test-only-until-4c). |
+| `RUNNER_PROJECT_KEY` | No | None | Optional project-key scope for managed claims. |
+| `RUNNER_OUTCOME_ROOT` | No | Managed root's `.outcomes/` | Root for per-run private outcome directories (`TASKBOARD_RESULT_PATH`). |
+| `RUNNER_MANAGED_HEARTBEAT_INTERVAL_MS` | No | `180000` | Managed lease renewal cadence (3 minutes). Minimum `1000`. |
+| `RUNNER_MANAGED_REQUEST_TIMEOUT_MS` | No | `30000` | Per-request deadline for managed calls, always before lease expiry. Minimum `1000`. |
 | `RUNNER_MAX_RETRIES` | No | `3` | Consecutive crash/timeout attempts before retrying stops. |
 | `RUNNER_RETRY_BACKOFF_MS` / `RUNNER_RETRY_MAX_BACKOFF_MS` | No | `60000` / `900000` | Exponential retry backoff and its cap. |
 
