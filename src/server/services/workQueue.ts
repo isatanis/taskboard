@@ -219,9 +219,14 @@ async function buildWork(
   executor: Pick<Db, 'select' | 'insert' | 'update' | 'delete'>,
   run: RunRow,
   order: WorkOrderRow,
-  _issue: IssueRow,
+  issue: IssueRow,
 ): Promise<Work> {
-  const built = await buildWorkContext(executor, order.id, run.id);
+  // The caller states the rendered status explicitly (acquisition
+  // passes its post-transition `in_progress` row), keeping this path
+  // on the same render input the budget probe projects (Fix G).
+  const built = await buildWorkContext(executor, order.id, run.id, {
+    renderedStatus: issue.status,
+  });
   return built.work;
 }
 
@@ -356,7 +361,8 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
    * `blocked`, one `order_held` work event, receipted under a
    * deterministic child request id (see
    * `derivedContextBudgetHoldRequestId`). The budget is re-probed
-   * under the locks with the builder's own mandatory sections, so a
+   * under the locks with the builder's own mandatory sections at the
+   * projected `in_progress` status acquisition renders (Fix G), so a
    * head consolidated in the meantime — or one that already left
    * `queued`/`retry_wait` — is left untouched and the next attempt
    * simply re-selects. The order returns to `queued` only through
@@ -463,6 +469,13 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
     // (an already-running lease) must never quarantine anything.
     let attemptedOrderId: number | undefined;
     let quarantinesThisPoll = 0;
+    // Defense-in-depth (Fix G): an order whose acquisition just failed
+    // the context budget is never reselected within the same poll.
+    // Quarantine normally holds it, removing it from candidacy; this
+    // set guarantees the loop still moves on if the quarantine
+    // re-probe ever disagrees with the builder — the exact shape of
+    // the boundary starvation this guards against.
+    const budgetExcludedOrderIds = new Set<number>();
 
     for (let attemptIndex = 0; attemptIndex < MAX_ACQUIRE_ATTEMPTS; attemptIndex += 1) {
       attemptedOrderId = undefined;
@@ -501,7 +514,9 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
             // is detected by withReceipt before any candidate scan: an
             // empty poll throws EmptyPoll, rolling the reservation back
             // (empty polls create no receipts) and returning no work.
-            const hints = await peekCandidates(tx, prelimAgent, input, resolvedProjectId, now());
+            const hints = (
+              await peekCandidates(tx, prelimAgent, input, resolvedProjectId, now())
+            ).filter((hint) => !budgetExcludedOrderIds.has(hint.orderId));
             if (hints.length === 0) {
               if (input.issueKey !== undefined) {
                 const [namedIssue] = await tx
@@ -1203,6 +1218,7 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
             return { work: null, retryAfterMs: EMPTY_ACQUISITION_RETRY_AFTER_MS };
           }
           quarantinesThisPoll += 1;
+          budgetExcludedOrderIds.add(attemptedOrderId);
           await quarantineContextBudgetOrder({
             orderId: attemptedOrderId,
             ownerKey: normalized.ownerKey,

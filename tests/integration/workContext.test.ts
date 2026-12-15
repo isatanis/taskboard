@@ -25,12 +25,20 @@ import { createProjectsService } from '../../src/server/services/projects.js';
 import { createPullRequestsService } from '../../src/server/services/pullRequests.js';
 import { createRepositoriesService } from '../../src/server/services/repositories.js';
 import { createRunsService } from '../../src/server/services/runs.js';
-import { createWorkContextService } from '../../src/server/services/workContext.js';
+import {
+  createWorkContextService,
+  probeMandatoryContextBudget,
+} from '../../src/server/services/workContext.js';
+import { WORK_PROMPT_BUDGET_BYTES } from '../../src/server/lib/contextBudget.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
 import { createWorkQueueService } from '../../src/server/services/workQueue.js';
 import { createWorkOverviewService } from '../../src/server/services/workOverview.js';
 import { ApiError } from '../../src/server/lib/errors.js';
-import type { AgentModelProfile, WorkOrderSnapshot } from '../../src/shared/contracts.js';
+import type {
+  AgentModelProfile,
+  IssueStatus,
+  WorkOrderSnapshot,
+} from '../../src/shared/contracts.js';
 
 const url = process.env.TEST_DATABASE_URL;
 const BASE_MS = Date.parse('2026-01-01T00:00:00.000Z');
@@ -142,12 +150,13 @@ async function seedAgent(
   projectIds: number[],
   repoIds: number[] = [],
   modelProfile?: AgentModelProfile,
+  kind: 'runner' | 'interactive' = 'runner',
 ) {
   const token = await seedToken(`runner-${randomUUID()}`);
   const agent = await createAgentsService(testDb).registerAgent({
     tokenId: token.id,
     displayName: 'Runner',
-    kind: 'runner',
+    kind,
     capacity: 1,
     allowedProjectIds: projectIds,
     allowedRepositoryIds: repoIds,
@@ -844,6 +853,148 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
     expect(second.work?.orderId).toBe(healthyOrder.id);
     const statesAfterSecond = await Promise.all(overflowing.map((o) => orderRow(o.id)));
     expect(statesAfterSecond.every((o) => o.state === 'held')).toBe(true);
+  });
+
+  it('Fix G (I4 boundary): unnamed poll quarantines a head that fits as todo but not as in_progress and claims the next order in the same poll', async () => {
+    // Regression for the probe/acquisition status drift: acquisition
+    // transitions todo -> in_progress BEFORE rendering, and the status
+    // is mandatory prompt content (7 UTF-8 bytes longer). A prompt at
+    // 24570-24576 bytes as todo therefore exceeds the 24576 budget as
+    // in_progress; the quarantine probe must project in_progress or
+    // the head passes the probe, fails acquisition, and starves the
+    // queue forever. Padding grows post-approval owner decisions
+    // (mandatory, 4 KiB cap each) titrated against the builder's own
+    // probe byte counts in both statuses.
+    const TARGET_TODO_BYTES = WORK_PROMPT_BUDGET_BYTES - 3;
+    const project = await seedProject('managed');
+    const user = await seedUser(`approver-${randomUUID()}@example.com`);
+    const issuesSvc = createIssuesService(testDb, { now });
+    const ordersSvc = createWorkOrdersService(testDb, { now });
+    const boundary = await issuesSvc.createIssue({
+      projectId: project.id,
+      title: 'Boundary head',
+      priority: 'urgent',
+    });
+    const healthy = await issuesSvc.createIssue({
+      projectId: project.id,
+      title: 'Healthy second',
+      priority: 'none',
+    });
+    const boundaryOrder = await ordersSvc.approve(
+      boundary.id,
+      (await issueRow(boundary.id)).scopeVersion,
+      researchSnapshot(),
+      `user:${user.id}`,
+      randomUUID(),
+    );
+    const healthyOrder = await ordersSvc.approve(
+      healthy.id,
+      (await issueRow(healthy.id)).scopeVersion,
+      researchSnapshot(),
+      `user:${user.id}`,
+      randomUUID(),
+    );
+
+    // An interactive agent: its instruction variant is the longer one
+    // the probe budgets for, so probe bytes and acquisition bytes
+    // differ only by the status word.
+    const { agent, owner } = await seedAgent([project.id], [], undefined, 'interactive');
+    await testDb.update(agents).set({ capacity: 4 }).where(eq(agents.id, agent.id));
+    const queue = createWorkQueueService(testDb, { now });
+
+    const decisionsSvc = createWorkContextService(testDb, { now });
+    const probeAt = (projectedStatus: IssueStatus) =>
+      probeMandatoryContextBudget(testDb, boundaryOrder.id, { projectedStatus });
+    let probeTodo = await probeAt('todo');
+    // Filler decisions (4000-byte bodies, ~4024 rendered bytes each)
+    // until the remaining gap fits one sized decision.
+    while (TARGET_TODO_BYTES - probeTodo.mandatoryBytes > 4024) {
+      await decisionsSvc.appendDecision(boundary.id, `user:${user.id}`, randomUUID(), {
+        bodyMd: 'x'.repeat(4000),
+        workOrderId: boundaryOrder.id,
+      });
+      probeTodo = await probeAt('todo');
+    }
+    const remaining = TARGET_TODO_BYTES - probeTodo.mandatoryBytes;
+    if (remaining <= 0) {
+      throw new Error(
+        `titration overshot before the adjustable decision: probeTodo=${probeTodo.mandatoryBytes} target=${TARGET_TODO_BYTES}`,
+      );
+    }
+    // One adjustable decision sized to the remaining gap, then
+    // supersede-corrected to the exact target: the superseded body
+    // leaves the mandatory set, and the successor's rendered line
+    // differs from its predecessor's only in body length and
+    // decision-id digits, so one correction lands exactly (the loop
+    // re-probes and guards the claim anyway).
+    let adjustableBodyLength = Math.min(4000, remaining);
+    let adjustable = await decisionsSvc.appendDecision(
+      boundary.id,
+      `user:${user.id}`,
+      randomUUID(),
+      { bodyMd: 'x'.repeat(adjustableBodyLength), workOrderId: boundaryOrder.id },
+    );
+    probeTodo = await probeAt('todo');
+    for (let attempt = 0; attempt < 3 && probeTodo.mandatoryBytes !== TARGET_TODO_BYTES; attempt += 1) {
+      const nextId = adjustable.id + 1;
+      const digitDelta = String(nextId).length - String(adjustable.id).length;
+      const bodyLength =
+        adjustableBodyLength + (TARGET_TODO_BYTES - probeTodo.mandatoryBytes) - digitDelta;
+      if (bodyLength < 1 || bodyLength > 4000) {
+        throw new Error(
+          `titration correction out of range: body=${bodyLength} probeTodo=${probeTodo.mandatoryBytes} target=${TARGET_TODO_BYTES}`,
+        );
+      }
+      adjustable = await decisionsSvc.appendDecision(boundary.id, `user:${user.id}`, randomUUID(), {
+        bodyMd: 'x'.repeat(bodyLength),
+        workOrderId: boundaryOrder.id,
+        supersedesId: adjustable.id,
+      });
+      adjustableBodyLength = bodyLength;
+      probeTodo = await probeAt('todo');
+    }
+    const probeInProgress = await probeAt('in_progress');
+    expect(probeTodo.mandatoryBytes).toBe(TARGET_TODO_BYTES);
+    expect(probeTodo.mandatoryBytes).toBeGreaterThanOrEqual(WORK_PROMPT_BUDGET_BYTES - 6);
+    expect(probeTodo.mandatoryBytes).toBeLessThanOrEqual(WORK_PROMPT_BUDGET_BYTES);
+    expect(probeTodo.exceeds).toBe(false);
+    expect(probeInProgress.mandatoryBytes).toBe(probeTodo.mandatoryBytes + 7);
+    expect(probeInProgress.mandatoryBytes).toBeGreaterThan(WORK_PROMPT_BUDGET_BYTES);
+    expect(probeInProgress.exceeds).toBe(true);
+
+    // A NAMED start on the boundary head still refuses typed and does
+    // NOT hold it (owner-initiated): no quarantine from this path.
+    const named = await queue
+      .acquire(owner, { agentId: agent.id, issueKey: boundary.key, requestId: randomUUID() })
+      .catch((e) => e);
+    expect(named).toBeInstanceOf(ApiError);
+    expect((named as ApiError).status).toBe(409);
+    expect((named as ApiError).code).toBe('CONTEXT_BUDGET_EXCEEDED');
+    expect((await orderRow(boundaryOrder.id)).state).toBe('queued');
+
+    // The UNNAMED poll quarantines the boundary head durably and
+    // claims the healthy second order in the same poll.
+    const acq = await queue.acquire(owner, { agentId: agent.id, requestId: randomUUID() });
+    expect(acq.work?.orderId).toBe(healthyOrder.id);
+    expect(acq.work?.issueKey).toBe(healthy.key);
+
+    const held = await orderRow(boundaryOrder.id);
+    expect(held.state).toBe('held');
+    expect(held.holdReason).toBe('context_budget_exceeded');
+    expect(held.retryAt).toBeNull();
+    expect((await issueRow(boundary.id)).status).toBe('blocked');
+    expect(
+      await testDb.select().from(agentRuns).where(eq(agentRuns.orderId, boundaryOrder.id)),
+    ).toHaveLength(0);
+    const heldEvents = (
+      await testDb.select().from(workEvents).where(eq(workEvents.orderId, boundaryOrder.id))
+    ).filter((e) => e.kind === 'order_held');
+    expect(heldEvents).toHaveLength(1);
+    expect(heldEvents[0]).toMatchObject({
+      reason: 'context_budget_exceeded',
+      fromState: 'queued',
+      toState: 'held',
+    });
   });
 
   it('PR state-only updates advance contextVersion; unchanged redeliveries do not', async () => {

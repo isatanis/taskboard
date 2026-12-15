@@ -165,7 +165,18 @@ async function loadKnownGoodCommits(
 }
 
 interface MandatorySectionInputs {
-  issue: Pick<(typeof issues.$inferSelect), 'key' | 'title' | 'status' | 'priority'>;
+  issue: Pick<(typeof issues.$inferSelect), 'key' | 'title' | 'priority'>;
+  /**
+   * The status rendered into the mandatory Status line. Callers must
+   * state it explicitly: acquisition transitions `todo` ->
+   * `in_progress` before building, so its render carries
+   * `in_progress`, and the budget probe projects that same
+   * post-transition status instead of reading the stored `todo`.
+   * The two renders differ by 7 bytes — enough to pass a probe and
+   * fail acquisition at the 24 KiB boundary (Fix G), which is why
+   * this input is required rather than derived from the stored row.
+   */
+  renderedStatus: IssueStatus;
   snapshot: WorkOrderSnapshot;
   guidance: { revision: number; bodyMd: string } | null;
   orderedRepos: Pick<(typeof repositories.$inferSelect), 'id' | 'slug' | 'folderHint' | 'defaultBranch'>[];
@@ -199,6 +210,7 @@ function buildMandatorySections(inputs: MandatorySectionInputs): {
 } {
   const {
     issue,
+    renderedStatus,
     snapshot,
     guidance,
     orderedRepos,
@@ -241,7 +253,7 @@ function buildMandatorySections(inputs: MandatorySectionInputs): {
   }
   scopeItems.push(
     { text: `Issue ${issue.key}: ${issue.title}`, mandatory: true },
-    { text: `Status: ${issue.status} | Priority: ${issue.priority}`, mandatory: true },
+    { text: `Status: ${renderedStatus} | Priority: ${issue.priority}`, mandatory: true },
   );
   sections.push({
     id: 'scope',
@@ -407,12 +419,21 @@ export interface ContextBudgetProbeResult {
  * acquisition with `CONTEXT_BUDGET_EXCEEDED` forever is detected here
  * without a run row. Instructions use the longer of the runner and
  * interactive texts, mirroring the approval-time budget guard, since
- * the future acquiring agent's kind is not known yet.
+ * the future acquiring agent's kind is not known yet. The probe
+ * measures the render acquisition will produce: acquisition moves
+ * the issue to `in_progress` before building, and the status is
+ * mandatory content (7 bytes longer than the stored `todo`), so the
+ * default projection is `in_progress` — measuring the stored status
+ * would pass a boundary prompt that then fails every acquisition
+ * (Fix G). Projecting another status measures that exact render
+ * only (tests titrate on the `todo` measurement).
  */
 export async function probeMandatoryContextBudget(
   executor: Executor,
   orderId: number,
+  options: { projectedStatus?: IssueStatus } = {},
 ): Promise<ContextBudgetProbeResult> {
+  const projectedStatus = options.projectedStatus ?? 'in_progress';
   const [order] = await executor.select().from(workOrders).where(eq(workOrders.id, orderId)).limit(1);
   if (!order) throw new ApiError(404, `Work order ${orderId} not found`, 'STALE_RUN');
   const [issue] = await executor.select().from(issues).where(eq(issues.id, order.issueId)).limit(1);
@@ -519,6 +540,7 @@ export async function probeMandatoryContextBudget(
 
   const mandatory = buildMandatorySections({
     issue,
+    renderedStatus: projectedStatus,
     snapshot,
     guidance,
     orderedRepos,
@@ -585,6 +607,7 @@ export async function buildWorkContext(
   executor: Executor,
   orderId: number,
   runId: number,
+  options: { renderedStatus?: IssueStatus } = {},
 ): Promise<BuiltWorkContext> {
   const [order] = await executor.select().from(workOrders).where(eq(workOrders.id, orderId)).limit(1);
   if (!order) throw new ApiError(404, `Work order ${orderId} not found`, 'STALE_RUN');
@@ -816,6 +839,7 @@ export async function buildWorkContext(
   // budget probe; optional sections below interleave by render order.
   const mandatory = buildMandatorySections({
     issue,
+    renderedStatus: options.renderedStatus ?? issue.status,
     snapshot,
     guidance,
     orderedRepos,
