@@ -77,6 +77,8 @@ export function workItemKindLabel(item: WorkOverviewItem): string {
       return 'Repository missing';
     case 'retry_cooldown':
       return 'Retry scheduled';
+    case 'context_budget_hold':
+      return 'Context too large — consolidate with owner';
     case null:
       return item.section === 'running'
         ? 'Running'

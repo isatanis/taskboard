@@ -13,6 +13,10 @@ import {
 } from '../db/schema.js';
 import { isExpiredByClock } from './runs.js';
 import { createReconcileDeliveryService, manualAcceptBlockedReasons } from './reconcileDelivery.js';
+import {
+  probeMandatoryContextBudget,
+  type ContextBudgetProbeResult,
+} from './workContext.js';
 import type {
   AgentRunState,
   DeliveryCheck,
@@ -32,6 +36,16 @@ import type {
 export const WORK_OVERVIEW_SECTION_LIMIT = 25;
 /** How long an accepted order stays in `recentlyAccepted`. */
 export const RECENTLY_ACCEPTED_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+/**
+ * Bound on side-effect-free budget probes per overview request (6A
+ * review fix): only otherwise-ready candidates are probed, in
+ * deterministic ready order (priority, approval, order id), so the
+ * most urgent candidates are verified first and the cost of the
+ * extra per-order mandatory assembly stays capped. Candidates past
+ * the cap keep their structural `ready` label unprobed — the seam to
+ * raise is this constant (or pushing the probe into the load batch).
+ */
+export const CONTEXT_BUDGET_PROBE_CAP = 25;
 
 export const WORK_OVERVIEW_SECTIONS: readonly WorkOverviewSection[] = [
   'needsAttention',
@@ -124,6 +138,12 @@ export interface WorkOverviewFacts {
   unmetPredecessors: { id: number; key: string; title: string; status: IssueStatus }[];
   duplicateOf: { id: number; key: string; title: string; status: IssueStatus } | null;
   missingRepositoryIds: number[];
+  /**
+   * Mandatory-context budget probe result (6A review fix), filled only
+   * for otherwise-ready candidates. Absent/null means unprobed — the
+   * classifier must not invent a hold (or clear one) from no fact.
+   */
+  contextBudget?: ContextBudgetProbeResult | null;
 }
 
 export interface WorkOverviewClassification {
@@ -377,6 +397,18 @@ export function classifyWorkOverviewItem(
       blocker: `Retry at ${order.retryAt.toISOString()}`,
     };
   }
+  if (facts.contextBudget?.exceeds === true) {
+    // Acquisition would fail this order with CONTEXT_BUDGET_EXCEEDED
+    // on every attempt (mandatory decisions/handoff outgrew the
+    // prompt budget after approval) — surface the hold instead of
+    // labelling it ready for an agent that can never start.
+    return {
+      section: 'needsAttention',
+      attentionKind: 'context_budget_hold',
+      summary: `Required context is ${String(facts.contextBudget.mandatoryBytes)} bytes, over the 24 KiB budget — consolidate with owner`,
+      blocker: `Mandatory context ${String(facts.contextBudget.mandatoryBytes)} bytes over ${String(facts.contextBudget.budgetBytes)}-byte budget`,
+    };
+  }
   return {
     section: 'ready',
     attentionKind: null,
@@ -416,11 +448,12 @@ const ATTENTION_RANK: Record<WorkOverviewAttentionKind, number> = {
   expired_run: 2,
   failed_evidence: 3,
   owner_review: 4,
-  scope_changed: 5,
-  dependency_waiting: 6,
-  duplicate_of: 7,
-  missing_repository: 8,
-  retry_cooldown: 9,
+  context_budget_hold: 5,
+  scope_changed: 6,
+  dependency_waiting: 7,
+  duplicate_of: 8,
+  missing_repository: 9,
+  retry_cooldown: 10,
 };
 
 function byPriorityThenId(
@@ -591,7 +624,10 @@ export function createWorkOverviewService(
       }
     }
 
-    const items: WorkOverviewItem[] = [];
+    const records: {
+      facts: WorkOverviewFacts;
+      buildItem: (classification: WorkOverviewClassification) => WorkOverviewItem;
+    }[] = [];
     for (const issue of issueRows) {
       const project = projectById.get(issue.projectId);
       if (!project) continue;
@@ -690,13 +726,13 @@ export function createWorkOverviewService(
         missingRepositoryIds,
       };
 
-      const classification = classifyWorkOverviewItem(facts);
-      if (classification === null) continue;
-
-      const checkByCriterion = new Map(
-        (deliveryRow?.checks ?? []).map((check) => [check.criterionId, check.result]),
-      );
-      items.push({
+      records.push({
+        facts,
+        buildItem: (classification) => {
+          const checkByCriterion = new Map(
+            (deliveryRow?.checks ?? []).map((check) => [check.criterionId, check.result]),
+          );
+          return {
         issueId: issue.id,
         issueKey: issue.key,
         title: issue.title,
@@ -781,9 +817,53 @@ export function createWorkOverviewService(
               status: duplicate.status,
             }
           : null,
+          };
+        },
       });
     }
-    return items;
+
+    // Budget probe (6A review fix): only otherwise-ready candidates,
+    // in deterministic ready order, capped per request. Candidates
+    // past the cap keep their structural label (documented seam at
+    // CONTEXT_BUDGET_PROBE_CAP). A probe race (order deleted between
+    // the batch load and the probe) leaves the candidate unprobed
+    // rather than failing the whole overview.
+    const classifications = records.map((record) =>
+      classifyWorkOverviewItem(record.facts),
+    );
+    const readyIndexes = classifications
+      .map((classification, index) =>
+        classification?.section === 'ready' ? index : -1,
+      )
+      .filter((index) => index >= 0)
+      .sort((a, b) => {
+        const fa = records[a].facts;
+        const fb = records[b].facts;
+        const byPriority =
+          PRIORITY_RANK[fa.issue.priority] - PRIORITY_RANK[fb.issue.priority];
+        if (byPriority !== 0) return byPriority;
+        const approvedA = fa.order?.approvedAt.getTime() ?? 0;
+        const approvedB = fb.order?.approvedAt.getTime() ?? 0;
+        if (approvedA !== approvedB) return approvedA - approvedB;
+        return (fa.order?.id ?? 0) - (fb.order?.id ?? 0) || fa.issue.id - fb.issue.id;
+      });
+    for (const index of readyIndexes.slice(0, CONTEXT_BUDGET_PROBE_CAP)) {
+      const facts = records[index].facts;
+      if (!facts.order) continue;
+      try {
+        facts.contextBudget = await probeMandatoryContextBudget(db, facts.order.id);
+      } catch {
+        continue;
+      }
+      classifications[index] = classifyWorkOverviewItem(facts);
+    }
+
+    return records.flatMap((record, index) => {
+      const classification = classifications[index];
+      return classification !== null && classification !== undefined
+        ? [record.buildItem(classification)]
+        : [];
+    });
   }
 
   async function getOverview(input: WorkOverviewInput = {}): Promise<WorkOverviewResponse> {

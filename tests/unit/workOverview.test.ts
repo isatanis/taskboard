@@ -191,6 +191,25 @@ describe('classifyWorkOverviewItem', () => {
     expect(due?.section).toBe('ready');
   });
 
+  it('routes an over-budget mandatory context to a budget hold, never ready', () => {
+    const hold = classifyWorkOverviewItem(
+      facts({
+        contextBudget: { exceeds: true, mandatoryBytes: 30_000, budgetBytes: 24 * 1024 },
+      }),
+    );
+    expect(hold?.section).toBe('needsAttention');
+    expect(hold?.attentionKind).toBe('context_budget_hold');
+    expect(hold?.summary).toContain('consolidate with owner');
+    expect(hold?.blocker).toContain('30000');
+
+    const fits = classifyWorkOverviewItem(
+      facts({
+        contextBudget: { exceeds: false, mandatoryBytes: 1_000, budgetBytes: 24 * 1024 },
+      }),
+    );
+    expect(fits?.section).toBe('ready');
+  });
+
   it('excludes paused, stale-scope handled, non-todo-agent and old accepted work', () => {
     expect(
       classifyWorkOverviewItem(
@@ -289,6 +308,11 @@ describe('web work overview labels', () => {
     expect(workItemActionLabel(item({ section: 'needsAttention', attentionKind: 'held' }))).toBe(
       'Open work controls',
     );
+    expect(
+      workItemActionLabel(
+        item({ section: 'needsAttention', attentionKind: 'context_budget_hold' }),
+      ),
+    ).toBe('Open work controls');
     expect(workItemActionLabel(item({ section: 'ready' }))).toBe('Preview for approval');
     expect(workItemActionLabel(item({ section: 'delivered' }))).toBe('Open delivery');
   });

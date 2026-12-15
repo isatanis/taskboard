@@ -20,6 +20,7 @@ import { createIssuesService } from '../../src/server/services/issues.js';
 import { createIssueLinksService } from '../../src/server/services/issueLinks.js';
 import { createReconcileDeliveryService } from '../../src/server/services/reconcileDelivery.js';
 import { createRunsService } from '../../src/server/services/runs.js';
+import { createWorkContextService } from '../../src/server/services/workContext.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
 import { createWorkQueueService } from '../../src/server/services/workQueue.js';
 import type {
@@ -502,5 +503,55 @@ describe.skipIf(!url)('work overview (6A)', () => {
     expect(badLimit.status).toBe(400);
     const unauthenticated = await req('GET', '/api/v1/work/overview', undefined, { auth: false });
     expect(unauthenticated.status).toBe(401);
+  });
+
+  it('surfaces a context-budget hold instead of ready, probing without creating a run (review #1)', async () => {
+    const project = await seedProject();
+    const user = await seedUser();
+    const agentRec = await seedAgent(project.id);
+    const issuesSvc = createIssuesService(testDb);
+    const issue = await issuesSvc.createIssue({ projectId: project.id, title: 'Huge decisions' });
+    const order = await approve(issue.id, user.id, researchSnapshot());
+
+    // Approved while small, then grown past the 24 KiB mandatory budget
+    // by owner decisions recorded against this order (each ≤ the 4 KiB
+    // decision cap, together over budget) — acquisition 409s forever.
+    const decisionsSvc = createWorkContextService(testDb);
+    for (let i = 0; i < 7; i += 1) {
+      await decisionsSvc.appendDecision(issue.id, `user:${user.id}`, randomUUID(), {
+        bodyMd: 'x'.repeat(4000),
+        workOrderId: order.id,
+      });
+    }
+
+    const overview = await getOverview();
+    const found = sectionOf(overview, issue.key);
+    expect(found?.section).toBe('needsAttention');
+    expect(found?.item.attentionKind).toBe('context_budget_hold');
+    expect(found?.item.summary).toContain('consolidate with owner');
+    expect(found?.item.blocker).toContain('24576');
+    expect(overview.sections.ready.items.some((r) => r.issueKey === issue.key)).toBe(false);
+    expect(overview.sections.needsAttention.total).toBe(1);
+
+    // The probe is side-effect free: no run was created for this order.
+    const runs = await testDb.select().from(agentRuns).where(eq(agentRuns.orderId, order.id));
+    expect(runs).toHaveLength(0);
+
+    const counts = (await req('GET', '/api/v1/inbox/unread-count')).body;
+    expect(counts.attentionCount).toBe(1);
+
+    // Fidelity: a real named acquisition really does refuse with the
+    // typed budget hold (and rolls its attempt back).
+    const acquireErr = await createWorkQueueService(testDb)
+      .acquire(agentRec.owner, {
+        agentId: agentRec.agent.id,
+        issueKey: issue.key,
+        requestId: randomUUID(),
+      })
+      .catch((e) => e);
+    expect(String((acquireErr as Error).message)).toContain('CONTEXT_BUDGET_EXCEEDED');
+    expect(
+      await testDb.select().from(agentRuns).where(eq(agentRuns.orderId, order.id)),
+    ).toHaveLength(0);
   });
 });

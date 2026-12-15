@@ -1969,6 +1969,7 @@ export const workOverviewAttentionKindSchema = z.enum([
   'duplicate_of',
   'missing_repository',
   'retry_cooldown',
+  'context_budget_hold',
 ]);
 
 export const workOverviewRunSchema = z.object({
