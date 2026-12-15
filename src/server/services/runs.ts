@@ -5,6 +5,7 @@ import { ApiError } from '../lib/errors.js';
 import { insertIssueQuestionRow, type IssueQuestionRow } from '../lib/questions.js';
 import { retryDelayMs } from '../lib/retryPolicy.js';
 import { lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
+import { bumpContext } from './workContext.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import {
   askRunQuestionRequestSchema,
@@ -458,11 +459,7 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
           .set({ progressMd: parsedSummary.data.summary, heartbeatAt: at })
           .where(eq(agentRuns.id, ctx.run.id));
         // Progress is context-visible; heartbeat alone never advances it.
-        const contextVersion = ctx.issue.contextVersion + 1;
-        await tx
-          .update(issues)
-          .set({ contextVersion })
-          .where(eq(issues.id, ctx.issue.id));
+        const contextVersion = await bumpContext(tx, ctx.issue.id);
         return { resultRef: `agent_run:${ctx.run.id}`, value: { contextVersion } };
       },
       async (executor: ReceiptExecutor, resultRef: string) => {
@@ -685,10 +682,7 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
           .update(workOrders)
           .set({ state: 'waiting_answer', retryAt: null, holdReason: null })
           .where(eq(workOrders.id, ctx.order.id));
-        await tx
-          .update(issues)
-          .set({ contextVersion: ctx.issue.contextVersion + 1 })
-          .where(eq(issues.id, ctx.issue.id));
+        await bumpContext(tx, ctx.issue.id);
         await transitionIssue(tx, ctx.issue, {
           actor,
           cause: 'question_block',

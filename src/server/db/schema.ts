@@ -575,6 +575,73 @@ export const issueLinks = pgTable(
   ],
 );
 
+// Owner-approved project guidance (5B): immutable per revision — the
+// newest revision is pinned into each new order snapshot at approval
+// and never swapped during a run. Append-only through the work routes
+// (owner-only); corrections are new revisions, never updates or
+// deletes, so approved snapshots stay reproducible forever.
+export const projectGuidance = pgTable(
+  'project_guidance',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    projectId: integer('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    revision: integer('revision').notNull(),
+    bodyMd: text('body_md').notNull(),
+    approvedAt: timestamp('approved_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    unique('project_guidance_project_revision_unique').on(table.projectId, table.revision),
+    check('project_guidance_revision_positive', sql`${table.revision} >= 1`),
+  ],
+);
+
+// Origin of a reviewed issue decision (5B): distilled from an answered
+// question, or recorded directly by the owner.
+export const issueDecisionSourceEnum = pgEnum('issue_decision_source', ['question', 'owner']);
+
+// Reviewed issue decisions (5B): concise facts keyed to the work
+// order/scope they belong to — never transcript copies. A question
+// origin carries its question id (at most one decision per question);
+// an owner correction supersedes an earlier decision by id instead of
+// editing it, and superseded rows render as labelled history. Rows are
+// immutable once written (no updated_at) for the same reason guidance
+// revisions are.
+export const issueDecisions = pgTable(
+  'issue_decisions',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    issueId: integer('issue_id')
+      .notNull()
+      .references(() => issues.id, { onDelete: 'cascade' }),
+    workOrderId: integer('work_order_id').references(() => workOrders.id, {
+      onDelete: 'cascade',
+    }),
+    scopeVersion: integer('scope_version').notNull(),
+    questionId: integer('question_id').references(() => issueQuestions.id, {
+      onDelete: 'cascade',
+    }),
+    sourceKind: issueDecisionSourceEnum('source_kind').notNull(),
+    bodyMd: text('body_md').notNull(),
+    supersedesId: integer('supersedes_id').references((): AnyPgColumn => issueDecisions.id, {
+      onDelete: 'cascade',
+    }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('issue_decisions_question_unique')
+      .on(table.questionId)
+      .where(sql`${table.questionId} IS NOT NULL`),
+    index('issue_decisions_issue_created_idx').on(table.issueId, table.createdAt),
+    check('issue_decisions_scope_version_positive', sql`${table.scopeVersion} >= 1`),
+    check(
+      'issue_decisions_source_question_shape',
+      sql`(${table.sourceKind}::text = 'question' AND ${table.questionId} IS NOT NULL) OR (${table.sourceKind}::text = 'owner' AND ${table.questionId} IS NULL)`,
+    ),
+  ],
+);
+
 export const issueQuestions = pgTable(
   'issue_questions',
   {

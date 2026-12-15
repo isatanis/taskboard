@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import {
   agentRuns,
@@ -11,12 +11,8 @@ import {
   workOrders,
 } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
-import {
-  buildInteractiveWorkInstructions,
-  buildRunnerWorkInstructions,
-} from '../lib/instructions.js';
-import { countSubIssues } from '../lib/subIssues.js';
 import { lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
+import { buildWorkContext } from './workContext.js';
 import {
   assertTokenLive,
   expireDueRuns,
@@ -34,9 +30,7 @@ import {
   type Acquisition,
   type AcquireWorkRequest,
   type Work,
-  type WorkContextDecision,
-  type WorkContextResponse,
-  type WorkRepositoryRef,
+  type WorkContextResult,
 } from '../../shared/contracts.js';
 
 export type AgentRow = typeof agents.$inferSelect;
@@ -56,16 +50,20 @@ export interface WorkQueueServiceDeps {
 export interface WorkQueueService {
   acquire(owner: RunOwner, input: AcquireWorkRequest): Promise<Acquisition>;
   /**
-   * Fresh authorized context for a live run (3A `get_work_context`):
-   * the current `Work` plus issue family, resolved decisions on the
-   * current order, and the order's delivery requirements. Read-only —
-   * effective expiry is computed, never committed, by a read.
+   * Authorized context for a live run (3A `get_work_context`, versioned
+   * in 5B): the current bounded `Work` plus family, decisions, pinned
+   * guidance, handoff, known-good commits, dependencies and PRs. When
+   * `sinceVersion` equals the issue's current `contextVersion` (checked
+   * under the project lock, after the owner/fence checks on both paths)
+   * the result is `{ unchanged: true, contextVersion }`; older, future,
+   * or omitted versions return the full context. Read-only — effective
+   * expiry is computed, never committed, by a read.
    */
   getWorkContext(
     owner: RunOwner,
     runId: number,
     sinceVersion?: number,
-  ): Promise<WorkContextResponse>;
+  ): Promise<WorkContextResult>;
 }
 
 /** Minimal executor surface shared by the Db and a transaction handle. */
@@ -122,192 +120,22 @@ async function loadAgentUsable(
   return agent;
 }
 
-function buildPrompt(
-  issue: IssueRow,
-  order: WorkOrderRow,
-  repoRows: RepositoryRow[],
-  decisionLines: string[],
-  instructions: string,
-): string {
-  const snapshot = order.snapshot;
-  const lines: string[] = [
-    `Approved scope for ${issue.key}`,
-    `Objective: ${snapshot.objective}`,
-  ];
-  if (snapshot.description) lines.push(`Description: ${snapshot.description}`);
-  lines.push('Criteria:');
-  for (const criterion of snapshot.criteria) {
-    lines.push(`- [${criterion.id}] ${criterion.text}`);
-  }
-  lines.push(
-    '',
-    `Issue ${issue.key}: ${issue.title}`,
-    `Status: ${issue.status} | Priority: ${issue.priority}`,
-    '',
-    'Description:',
-    issue.descriptionMd || '(none)',
-    '',
-    'Acceptance criteria:',
-    issue.acceptanceCriteriaMd ?? '(none)',
-    '',
-    'Repositories:',
-  );
-  if (repoRows.length === 0) {
-    lines.push('- (none linked)');
-  }
-  for (const repo of repoRows) {
-    lines.push(
-      `- ${repo.slug} folder_hint: ${repo.folderHint ?? 'not set'} default_branch: ${repo.defaultBranch}`,
-    );
-  }
-  if (decisionLines.length > 0) {
-    lines.push('', 'Decisions and handoff from earlier attempts:', ...decisionLines);
-  }
-  lines.push(
-    '',
-    'Instructions:',
-    `Work only in the repositories listed above; create a branch named ${issue.key}-<slug> in each repository you change and mention ${issue.key} in the PR description.`,
-    instructions,
-  );
-  return lines.join('\n');
-}
-
-/**
- * Answered run-bound questions on ONE order, in answer order, with the
- * originating attempt. Shared by the prompt renderer and
- * `getWorkContext` so both surfaces list identical decisions. Answers
- * are bound to their order: a superseded scope's decisions never leak
- * into a fresh revision.
- */
-async function loadOrderDecisions(
-  executor: Pick<Db, 'select'>,
-  issueId: number,
-  orderId: number,
-): Promise<WorkContextDecision[]> {
-  const rows = await executor
-    .select({ question: issueQuestions, run: agentRuns })
-    .from(issueQuestions)
-    .innerJoin(agentRuns, eq(agentRuns.id, issueQuestions.runId))
-    .where(
-      and(
-        eq(issueQuestions.issueId, issueId),
-        eq(agentRuns.orderId, orderId),
-        eq(issueQuestions.status, 'answered'),
-      ),
-    )
-    .orderBy(asc(issueQuestions.answeredAt), asc(issueQuestions.id));
-  return rows.map(({ question, run }) => ({
-    runId: run.id,
-    attempt: run.attempt,
-    questionMd: question.questionMd,
-    answerMd: question.answerMd,
-    handoffMd: run.handoffMd,
-  }));
-}
-
 /**
  * Materialize the wire `Work` for a winner (or a replayed acquisition
- * that is still current): repositories in snapshot order with the
- * approved base commit per repository, and a freshly rendered server
- * prompt — prompts are never cached in receipts.
+ * that is still current) through the one bounded context builder
+ * (5B, `workContext.ts`) — prompts are never cached in receipts, so
+ * acquisition, replay, and `get_work_context` always render the same
+ * prompt for the same run state. A required-content budget overflow
+ * surfaces here as the builder's typed `CONTEXT_BUDGET_EXCEEDED` hold.
  */
 async function buildWork(
-  executor: Pick<Db, 'select'>,
+  executor: Pick<Db, 'select' | 'insert' | 'update' | 'delete'>,
   run: RunRow,
   order: WorkOrderRow,
-  issue: IssueRow,
+  _issue: IssueRow,
 ): Promise<Work> {
-  const allowedIds = order.snapshot.allowedRepositoryIds ?? [];
-  const repoRows: RepositoryRow[] =
-    allowedIds.length > 0
-      ? await executor.select().from(repositories).where(inArray(repositories.id, allowedIds))
-      : [];
-  const byId = new Map(repoRows.map((r) => [r.id, r]));
-  const baseByRepo = new Map(
-    (order.snapshot.initialBaseCommits ?? []).map((b) => [b.repositoryId, b.commitSha]),
-  );
-  const workRepos: WorkRepositoryRef[] = allowedIds
-    .map((id) => byId.get(id))
-    .filter((r): r is RepositoryRow => r !== undefined)
-    .map((r) => ({
-      id: r.id,
-      slug: r.slug,
-      defaultBranch: r.defaultBranch,
-      baseSha: baseByRepo.get(r.id) ?? null,
-    }));
-  const orderedRows = allowedIds
-    .map((id) => byId.get(id))
-    .filter((r): r is RepositoryRow => r !== undefined);
-
-  // Decisions from earlier attempts on THIS order (2D): each answered
-  // run-bound question in answer order, with the specific answer and
-  // the originating attempt's handoff. Answers are bound to their
-  // order, so a superseded scope's decisions never leak into a fresh
-  // revision's prompt. The latest UNANSWERED handoff on THIS order is
-  // carried as labelled history when its own question was never
-  // answered (e.g. the order was held and retried) — context, never a
-  // substitute answer. Scoping the handoff to the current order (3A)
-  // is what keeps a superseded revision's handoff out of the fresh
-  // revision's prompt. 5B replaces this internals with the bounded
-  // context builder.
-  const decisions = await loadOrderDecisions(executor, issue.id, order.id);
-  const decisionLines: string[] = [];
-  const shownRunIds = new Set<number>();
-  for (const decision of decisions) {
-    shownRunIds.add(decision.runId);
-    decisionLines.push(`- Attempt ${decision.attempt} question: ${decision.questionMd}`);
-    decisionLines.push(`  Answer: ${decision.answerMd ?? ''}`);
-    if (decision.handoffMd !== null) {
-      decisionLines.push(`  Handoff from attempt ${decision.attempt}: ${decision.handoffMd}`);
-    }
-  }
-  const [latestHandoff] = await executor
-    .select()
-    .from(agentRuns)
-    .where(
-      and(
-        eq(agentRuns.issueId, issue.id),
-        eq(agentRuns.orderId, order.id),
-        sql`${agentRuns.handoffMd} is not null`,
-      ),
-    )
-    .orderBy(desc(agentRuns.id))
-    .limit(1);
-  if (
-    latestHandoff !== undefined &&
-    latestHandoff.id !== run.id &&
-    !shownRunIds.has(latestHandoff.id) &&
-    latestHandoff.handoffMd !== null
-  ) {
-    decisionLines.push(
-      `- Last handoff from attempt ${latestHandoff.attempt} (historical, not an answer): ${latestHandoff.handoffMd}`,
-    );
-  }
-
-  // Owner-specific instructions (3A): the agent kind decides who owns
-  // run operations — a runner child writes an outcome instead of
-  // claiming/heartbeating; an interactive client renews and reports.
-  const [agentRow] = await executor
-    .select({ kind: agents.kind })
-    .from(agents)
-    .where(eq(agents.id, run.agentId))
-    .limit(1);
-  const instructions =
-    agentRow?.kind === 'runner'
-      ? buildRunnerWorkInstructions(issue.key)
-      : buildInteractiveWorkInstructions(issue.key);
-
-  return {
-    runId: run.id,
-    orderId: order.id,
-    issueKey: issue.key,
-    attempt: run.attempt,
-    expiresAt: (run.expiresAt ?? run.startedAt).toISOString(),
-    scopeVersion: order.scopeVersion,
-    contextVersion: issue.contextVersion,
-    prompt: buildPrompt(issue, order, orderedRows, decisionLines, instructions),
-    repositories: workRepos,
-  };
+  const built = await buildWorkContext(executor, order.id, run.id);
+  return built.work;
 }
 
 interface CandidateHint {
@@ -872,8 +700,7 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
     owner: RunOwner,
     runId: number,
     sinceVersion?: number,
-  ): Promise<WorkContextResponse> {
-    void sinceVersion; // Pre-5B: always return a fresh full context, never `unchanged`.
+  ): Promise<WorkContextResult> {
     if (!Number.isInteger(runId) || runId < 1) {
       throw new ApiError(400, 'Run id must be a positive integer', 'INVALID_RESULT');
     }
@@ -914,50 +741,30 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
           'STALE_RUN',
         );
       }
-      const work = await buildWork(tx, ctx.run, ctx.order, ctx.issue);
-      const decisions = await loadOrderDecisions(tx, ctx.issue.id, ctx.order.id);
-
-      const summaryOf = (row: IssueRow) => ({ key: row.key, title: row.title, status: row.status });
-      let parent: WorkContextResponse['family']['parent'] = null;
-      let siblings: WorkContextResponse['family']['siblings'] = [];
-      if (ctx.issue.parentId !== null) {
-        const [parentRow] = await tx
-          .select()
-          .from(issues)
-          .where(eq(issues.id, ctx.issue.parentId))
-          .limit(1);
-        parent = parentRow ? summaryOf(parentRow) : null;
-        const siblingRows = await tx
-          .select()
-          .from(issues)
-          .where(eq(issues.parentId, ctx.issue.parentId))
-          .orderBy(asc(issues.id));
-        siblings = siblingRows.filter((r) => r.id !== ctx.issue.id).map(summaryOf);
+      // Version shortcut (5B), checked only after the owner, token,
+      // fence, scope, and expiry checks above — on both paths. The
+      // project lock held since `lockRunContext` makes this read
+      // consistent with any decision/progress/comment writer, which
+      // takes the same lock first and bumps in its own transaction:
+      // an equal version here truly means nothing context-visible has
+      // committed since the caller read it. Older or future versions
+      // fall through to the full refresh below.
+      if (sinceVersion !== undefined && sinceVersion === ctx.issue.contextVersion) {
+        return { unchanged: true, contextVersion: ctx.issue.contextVersion };
       }
-      const subRows = await tx
-        .select({ key: issues.key, title: issues.title, status: issues.status })
-        .from(issues)
-        .where(eq(issues.parentId, ctx.issue.id))
-        .orderBy(asc(issues.id));
-
-      const snapshot = ctx.order.snapshot;
+      const built = await buildWorkContext(tx, ctx.order.id, ctx.run.id);
       return {
-        ...work,
-        family: {
-          parent,
-          siblings,
-          subIssues: subRows.map((r) => ({ key: r.key, title: r.title, status: r.status })),
-          subIssueCounts: countSubIssues(subRows.map((r) => r.status)),
-        },
-        decisions,
-        order: {
-          kind: ctx.order.kind,
-          criteria: snapshot.criteria,
-          requiredArtifactRoles: snapshot.requiredArtifactRoles,
-          requiresHumanReview: snapshot.requiresHumanReview,
-          maxAttempts: snapshot.maxAttempts ?? 3,
-          allowedRepositoryIds: snapshot.allowedRepositoryIds ?? [],
-        },
+        ...built.work,
+        family: built.family,
+        decisions: built.decisions,
+        order: built.order,
+        guidance: built.guidance,
+        handoff: built.handoff,
+        knownGoodCommits: built.knownGoodCommits,
+        dependencies: built.dependencies,
+        pullRequests: built.pullRequests,
+        issueDecisions: built.issueDecisions,
+        omittedHistory: built.omittedHistory,
       };
     });
   }

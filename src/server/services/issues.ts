@@ -26,7 +26,8 @@ import {
 import { ApiError } from '../lib/errors.js';
 import { buildInstructionBlock, buildManagedPreviewInstructions } from '../lib/instructions.js';
 import { insertIssueQuestionRow } from '../lib/questions.js';
-import { lockProjectRow, transitionIssue } from './issueTransitions.js';
+import { lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
+import { bumpContext } from './workContext.js';
 import {
   findLiveWorkOrderForIssue,
   hasDependencyLink,
@@ -655,6 +656,12 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         .returning();
 
       await insertActivity(tx, inserted.id, 'created', agentTokenAttribution(actor), actorKind);
+      // A new sub-issue changes its parent's family facts (5B): the
+      // adjacent parent's context advances in the same transaction
+      // (no-op for legacy projects, whose counters never move).
+      if (parent !== null) {
+        await bumpContext(tx, parent.id);
+      }
       if (repositoryIds.length > 0) {
         await tx
           .insert(issueRepositories)
@@ -952,7 +959,11 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       // A real scope change (title/description/criteria) advances the
       // scope revision so a stale approval conflicts instead of silently
       // approving different work; family moves advance only the context
-      // revision. No-ops and legacy projects never bump.
+      // revision — for the issue and both adjacent parents (5B), whose
+      // family facts changed too. Status/assignment changes are
+      // context-visible as well. All bumps go through the one helper in
+      // this transaction. No-ops and legacy projects never bump.
+      let bumpIds: number[] = [];
       if (managed && !liveOrder) {
         const scopeChanged =
           (data.title !== undefined && data.title !== existing.title) ||
@@ -961,17 +972,30 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
             data.acceptanceCriteriaMd !== existing.acceptanceCriteriaMd);
         const familyChanged =
           data.parentId !== undefined && data.parentId !== existing.parentId;
+        const statusOrAssigneeChanged =
+          (data.status !== undefined && data.status !== existing.status) ||
+          (data.assigneeKind !== undefined && data.assigneeKind !== existing.assigneeKind);
         if (scopeChanged) {
           updates.scopeVersion = existing.scopeVersion + 1;
-          updates.contextVersion = existing.contextVersion + 1;
-        } else if (familyChanged) {
-          updates.contextVersion = existing.contextVersion + 1;
+          bumpIds = [id];
+        }
+        if (familyChanged) {
+          bumpIds.push(id);
+          if (existing.parentId !== null) bumpIds.push(existing.parentId);
+          if (data.parentId !== undefined && data.parentId !== null) {
+            bumpIds.push(data.parentId);
+          }
+        } else if (!scopeChanged && statusOrAssigneeChanged) {
+          bumpIds = [id];
         }
       }
 
       let current = existing;
       if (Object.keys(updates).length > 0) {
         [current] = await tx.update(issues).set(updates).where(eq(issues.id, id)).returning();
+      }
+      for (const bumpId of [...new Set(bumpIds)].sort((a, b) => a - b)) {
+        await bumpContext(tx, bumpId);
       }
 
       // Status/assignment (and the lease stamps that ride with them) go
@@ -1063,12 +1087,10 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         if (JSON.stringify(currentIds) !== JSON.stringify(nextIds)) {
           const [bumped] = await tx
             .update(issues)
-            .set({
-              scopeVersion: existing.scopeVersion + 1,
-              contextVersion: existing.contextVersion + 1,
-            })
+            .set({ scopeVersion: existing.scopeVersion + 1 })
             .where(eq(issues.id, issueId))
             .returning();
+          await bumpContext(tx, issueId);
           resultRow = bumped;
         }
       }
@@ -1100,7 +1122,15 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
 
     const inserted = await db.transaction(async (tx) => {
-      await findIssueById(tx, issueId);
+      // Project lock first, then the issue row (5B): comments are
+      // context-visible on managed issues, so the insert and the
+      // `bumpContext` advance commit atomically under the same lock a
+      // `get_work_context` snapshot takes — an equal-version refresh
+      // can never miss a committed comment. Legacy issues keep the
+      // plain insert (the bump helper no-ops their inert counters).
+      const peek = await findIssueById(tx, issueId);
+      await lockProjectRow(tx, peek.projectId);
+      await lockIssueRow(tx, issueId);
       const [row] = await tx
         .insert(comments)
         .values({
@@ -1109,6 +1139,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           bodyMd: parsed.data.bodyMd,
         })
         .returning();
+      await bumpContext(tx, issueId);
       if (input.completion) {
         // Same transaction as the comment, so a completion report can never
         // land half-marked: the inbox derives agent-completion items from
@@ -1515,10 +1546,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       .update(workOrders)
       .set({ state: 'queued', consecutiveFailures: 0, retryAt: null, holdReason: null })
       .where(eq(workOrders.id, order.id));
-    await tx
-      .update(issues)
-      .set({ contextVersion: existing.contextVersion + 1 })
-      .where(eq(issues.id, existing.id));
+    await bumpContext(tx, existing.id);
     await transitionIssue(tx, existing, {
       actor: { kind: null },
       cause: 'question_answer',
@@ -1724,6 +1752,11 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
             `work order ${live.id} is current on an affected issue, so deletion is refused; cancel or supersede all current work first`,
           );
         }
+      }
+      // Deleting a sub-issue changes its surviving parent's family
+      // facts (5B); bump before the cascade removes this row.
+      if (existing.parentId !== null) {
+        await bumpContext(tx, existing.parentId);
       }
       await tx.delete(issues).where(eq(issues.id, id));
     });

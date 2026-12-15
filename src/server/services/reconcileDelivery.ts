@@ -26,6 +26,7 @@ import {
 } from './automations.js';
 import { lockWorkOrderContext, type LockedOrderContext } from './workOrders.js';
 import { dependencyBlockedReasons } from './issueLinks.js';
+import { bumpContext } from './workContext.js';
 import {
   ownerKeySchema,
   type ExecutionMode,
@@ -462,10 +463,7 @@ export function createReconcileDeliveryService(
       // Acceptance is context-visible: advance the version like
       // submission does, then project the issue through the shared
       // transition helper (lease stamps cleared, same activity shape).
-      await tx
-        .update(issues)
-        .set({ contextVersion: ctx.issue.contextVersion + 1 })
-        .where(eq(issues.id, ctx.issue.id));
+      await bumpContext(tx, ctx.issue.id);
       await transitionIssue(tx, ctx.issue, {
         actor: { kind: null },
         cause: 'work_order',
@@ -689,10 +687,7 @@ export function createReconcileDeliveryService(
           );
         }
         const at = now();
-        await tx
-          .update(issues)
-          .set({ contextVersion: ctx.issue.contextVersion + 1 })
-          .where(eq(issues.id, ctx.issue.id));
+        await bumpContext(tx, ctx.issue.id);
         await transitionIssue(tx, ctx.issue, {
           actor: { kind: 'user' },
           cause: 'work_order',

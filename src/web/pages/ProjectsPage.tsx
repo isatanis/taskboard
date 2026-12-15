@@ -3,6 +3,7 @@ import type {
   CreateProjectRequest,
   ExecutionMode,
   OnPrMerged,
+  ProjectGuidanceResponse,
   ProjectResponse,
   RepositoryResponse,
   UpdateProjectRequest,
@@ -238,6 +239,97 @@ function ProjectForm({ project, repositories, repositoriesError, onSave, onCance
         )}
       </div>
     </form>
+  );
+}
+
+/**
+ * Project guidance (5B): the newest immutable revision, appended by the
+ * owner through the work routes. The newest revision is pinned into
+ * each new order snapshot at approval; corrections append a revision,
+ * never edit one. Guidance supplements — never overrides — the rules
+ * checked out in the repository itself.
+ */
+function ProjectGuidancePanel({ project }: { project: ProjectResponse }) {
+  const [guidance, setGuidance] = useState<ProjectGuidanceResponse[]>([]);
+  const [bodyMd, setBodyMd] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      setGuidance(
+        await api<ProjectGuidanceResponse[]>(
+          `/api/v1/work/projects/${String(project.id)}/guidance`,
+        ),
+      );
+      setError(null);
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }, [project.id]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  async function onAppend(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (bodyMd.trim() === '' || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api<ProjectGuidanceResponse>(
+        `/api/v1/work/projects/${String(project.id)}/guidance`,
+        jsonInit('POST', { requestId: crypto.randomUUID(), bodyMd: bodyMd.trim() }),
+      );
+      setBodyMd('');
+      await load();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const latest = guidance[guidance.length - 1];
+  const textareaId = `project-guidance-${project.id}`;
+
+  return (
+    <div className="entity-guidance">
+      <h3>Project guidance</h3>
+      {error !== null && (
+        <p className="inline-error" role="alert">
+          {error}
+        </p>
+      )}
+      {latest !== undefined ? (
+        <div className="entity-description">
+          <Markdown>{latest.bodyMd}</Markdown>
+          <p className="field-hint">
+            Revision {latest.revision} · approved {new Date(latest.approvedAt).toLocaleString()}
+            {guidance.length > 1 ? ` · ${guidance.length} revisions recorded` : ''}. New approvals
+            pin this revision; append a new revision to correct it.
+          </p>
+        </div>
+      ) : (
+        <p className="state-message">No guidance yet — managed runs see only the approved scope.</p>
+      )}
+      <form className="auth-form" onSubmit={onAppend} noValidate>
+        <div className="field">
+          <label htmlFor={textareaId}>New guidance revision</label>
+          <textarea
+            id={textareaId}
+            rows={3}
+            value={bodyMd}
+            onChange={(event) => setBodyMd(event.target.value)}
+            placeholder="Standing project notes every managed run should carry…"
+          />
+        </div>
+        <button type="submit" className="secondary-button" disabled={busy || bodyMd.trim() === ''}>
+          {busy ? 'Appending…' : 'Append revision'}
+        </button>
+      </form>
+    </div>
   );
 }
 
@@ -489,6 +581,7 @@ export default function ProjectsPage() {
                     Pause, drain or cancel active work and fix forward instead.
                   </p>
                 )}
+                {project.executionMode !== 'legacy' && <ProjectGuidancePanel project={project} />}
               </article>
             );
           })}

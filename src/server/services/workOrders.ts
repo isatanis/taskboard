@@ -13,6 +13,16 @@ import {
 } from '../db/schema.js';
 import { countSubIssues } from '../lib/subIssues.js';
 import { ApiError } from '../lib/errors.js';
+import {
+  snapshotRequiredFieldBytes,
+  utf8ByteLength,
+  WORK_PROMPT_BUDGET_BYTES,
+} from '../lib/contextBudget.js';
+import {
+  buildInteractiveWorkInstructions,
+  buildRunnerWorkInstructions,
+} from '../lib/instructions.js';
+import { loadLatestGuidance } from './projects.js';
 import { lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import {
@@ -154,6 +164,75 @@ export async function lockWorkOrderContext(
  * run, question. The snapshot is parsed on write and never updated;
  * scope changes supersede the order and approve a fresh one.
  */
+/**
+ * Approval-time budget guard (5B): the snapshot's required content —
+ * objective, exclusions, criteria, artifact roles, and the pinned
+ * project guidance — plus the fixed prompt skeleton around it must fit
+ * the 24 KiB builder budget. Rejected here, at approval, with the
+ * largest fields named, instead of failing fail-closed at acquisition.
+ * The builder remains authoritative at run time (decisions and handoff
+ * can only grow after approval, and those take the typed-hold path).
+ */
+function assertSnapshotFitsBudget(args: {
+  snapshot: WorkOrderSnapshot;
+  issueKey: string;
+  issueTitle: string;
+  repositoryLinesBytes: number;
+}): void {
+  const fields = snapshotRequiredFieldBytes({
+    objective: args.snapshot.objective,
+    description: args.snapshot.description,
+    exclusions: args.snapshot.exclusions ?? [],
+    criteria: args.snapshot.criteria,
+    requiredArtifactRoles: args.snapshot.requiredArtifactRoles,
+    projectGuidanceBodyMd: args.snapshot.projectGuidanceBodyMd ?? '',
+  });
+  const fieldTotal = fields.reduce((sum, field) => sum + field.bytes, 0);
+  const instructionsBytes = Math.max(
+    utf8ByteLength(buildRunnerWorkInstructions(args.issueKey)),
+    utf8ByteLength(buildInteractiveWorkInstructions(args.issueKey)),
+  );
+  const skeletonBytes =
+    utf8ByteLength(
+      `Approved scope for ${args.issueKey}\nObjective: \n${args.snapshot.description ? 'Description: \n' : ''}Criteria:\nRequired artifacts:\nIssue ${args.issueKey}: ${args.issueTitle}\nStatus: in_progress | Priority: none\nRepositories:\nInstructions:\nWork only in the repositories listed above; create a branch named ${args.issueKey}-<slug> in each repository you change and mention ${args.issueKey} in the PR description.\n`,
+    ) +
+    args.repositoryLinesBytes +
+    instructionsBytes +
+    // Headroom for section separators and the small capped sections a
+    // fresh order can carry at acquisition (known-good references).
+    1024;
+  const total = fieldTotal + skeletonBytes;
+  if (total > WORK_PROMPT_BUDGET_BYTES) {
+    const largest = fields
+      .slice(0, 4)
+      .map((field) => `${field.field} (${field.bytes} bytes)`)
+      .join(', ');
+    throw new ApiError(
+      409,
+      `CONTEXT_BUDGET_EXCEEDED: the required scope for ${args.issueKey} is about ${total} bytes, over the 24 KiB (${WORK_PROMPT_BUDGET_BYTES} bytes) context budget; largest required fields: ${largest}. Shorten the named fields (objective, criteria, exclusions, or the pinned project guidance) and approve again`,
+      'CONTEXT_BUDGET_EXCEEDED',
+    );
+  }
+}
+
+/** Rendered repository-line bytes for the approval estimate (builder format). */
+function repositoryLinesBytes(
+  rows: { slug: string; folderHint: string | null; defaultBranch: string; id: number }[],
+  snapshot: WorkOrderSnapshot,
+): number {
+  const baseByRepo = new Map(
+    (snapshot.initialBaseCommits ?? []).map((b) => [b.repositoryId, b.commitSha]),
+  );
+  return rows.reduce(
+    (sum, row) =>
+      sum +
+      utf8ByteLength(
+        `- ${row.slug} folder_hint: ${row.folderHint ?? 'not set'} default_branch: ${row.defaultBranch} base_sha: ${baseByRepo.get(row.id) ?? 'not recorded'}\n`,
+      ),
+    0,
+  );
+}
+
 export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): WorkOrdersService {
   const now = deps?.now ?? (() => new Date());
 
@@ -329,12 +408,18 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
         if (resolvedKind === 'implement' && parsedSnapshot.allowedRepositoryIds.length === 0) {
           throw new ApiError(409, 'An implementation work order requires at least one allowed repository');
         }
+        let repoRows: { id: number; slug: string; folderHint: string | null; defaultBranch: string }[] = [];
         if (parsedSnapshot.allowedRepositoryIds.length > 0) {
-          const rows = await tx
-            .select({ id: repositories.id })
+          repoRows = await tx
+            .select({
+              id: repositories.id,
+              slug: repositories.slug,
+              folderHint: repositories.folderHint,
+              defaultBranch: repositories.defaultBranch,
+            })
             .from(repositories)
             .where(inArray(repositories.id, parsedSnapshot.allowedRepositoryIds));
-          const found = new Set(rows.map((r) => r.id));
+          const found = new Set(repoRows.map((r) => r.id));
           const missing = parsedSnapshot.allowedRepositoryIds.filter((id) => !found.has(id));
           if (missing.length > 0) {
             throw new ApiError(422, `Unknown repository id(s): ${missing.join(', ')}`);
@@ -349,10 +434,25 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
         // project currently carries. Stored once and never updated,
         // so a later project change can tighten auto-acceptance but
         // never silently relax what was approved.
+        // The newest project-guidance revision is pinned the same way
+        // (5B): read under the project lock at approval, stored once,
+        // and never silently replaced during the run — a newer
+        // revision only lands via a fresh approval. The budget guard
+        // then rejects an oversized required snapshot up front.
+        const pinnedGuidance = await loadLatestGuidance(tx, project.id);
         const effectiveSnapshot: WorkOrderSnapshot = {
           ...parsedSnapshot,
           onPrMerged: project.onPrMerged,
+          exclusions: parsedSnapshot.exclusions ?? [],
+          projectGuidanceRevision: pinnedGuidance?.revision ?? null,
+          projectGuidanceBodyMd: pinnedGuidance?.bodyMd ?? '',
         };
+        assertSnapshotFitsBudget({
+          snapshot: effectiveSnapshot,
+          issueKey: issue.key,
+          issueTitle: issue.title,
+          repositoryLinesBytes: repositoryLinesBytes(repoRows, effectiveSnapshot),
+        });
         const order = await insertApprovedOrder(
           tx,
           issueId,
@@ -613,12 +713,18 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
             );
           }
         }
+        let repoRows: { id: number; slug: string; folderHint: string | null; defaultBranch: string }[] = [];
         if (parsedSnapshot.allowedRepositoryIds.length > 0) {
-          const rows = await tx
-            .select({ id: repositories.id })
+          repoRows = await tx
+            .select({
+              id: repositories.id,
+              slug: repositories.slug,
+              folderHint: repositories.folderHint,
+              defaultBranch: repositories.defaultBranch,
+            })
             .from(repositories)
             .where(inArray(repositories.id, parsedSnapshot.allowedRepositoryIds));
-          const found = new Set(rows.map((r) => r.id));
+          const found = new Set(repoRows.map((r) => r.id));
           const missing = parsedSnapshot.allowedRepositoryIds.filter((id) => !found.has(id));
           if (missing.length > 0) {
             throw new ApiError(422, `Unknown repository id(s): ${missing.join(', ')}`);
@@ -627,6 +733,24 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
         if (resolvedKind === 'implement' && parsedSnapshot.allowedRepositoryIds.length === 0) {
           throw new ApiError(409, 'An implementation work order requires at least one allowed repository');
         }
+
+        // Pin the newest guidance revision into the replacement snapshot
+        // and run the same approval budget guard (5B) — before the old
+        // order is superseded, so a refused revision leaves it intact.
+        const pinnedGuidance = await loadLatestGuidance(tx, project.id);
+        const effectiveSnapshot: WorkOrderSnapshot = {
+          ...parsedSnapshot,
+          onPrMerged: project.onPrMerged,
+          exclusions: parsedSnapshot.exclusions ?? [],
+          projectGuidanceRevision: pinnedGuidance?.revision ?? null,
+          projectGuidanceBodyMd: pinnedGuidance?.bodyMd ?? '',
+        };
+        assertSnapshotFitsBudget({
+          snapshot: effectiveSnapshot,
+          issueKey: issue.key,
+          issueTitle: issue.title,
+          repositoryLinesBytes: repositoryLinesBytes(repoRows, effectiveSnapshot),
+        });
 
         const at = now();
         await endLiveWork(tx, order, at);
@@ -639,10 +763,6 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           authorKind: 'user',
           bodyMd: feedbackMd,
         });
-        const effectiveSnapshot: WorkOrderSnapshot = {
-          ...parsedSnapshot,
-          onPrMerged: project.onPrMerged,
-        };
         const replacement = await insertApprovedOrder(
           tx,
           issue.id,

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import type {
+  IssueDecisionResponse,
   IssueDetailResponse,
   IssueLinkRelation,
   IssueLinkResponse,
@@ -86,6 +87,21 @@ export default function IssueDetailPage() {
   const loadLinks = useCallback(async (issueId: number) => {
     const rows = await api<IssueLinkResponse[]>(`/api/v1/work/issues/${String(issueId)}/links`);
     setLinks(rows);
+  }, []);
+
+  // Reviewed decisions (5B): concise facts keyed to order/scope, carried
+  // into managed run context without re-reading the timeline. A
+  // correction supersedes a current decision instead of editing it.
+  const [decisions, setDecisions] = useState<IssueDecisionResponse[]>([]);
+  const [decisionsError, setDecisionsError] = useState<string | null>(null);
+  const [decisionBody, setDecisionBody] = useState('');
+  const [decisionSupersedesId, setDecisionSupersedesId] = useState('');
+  const [decisionBusy, setDecisionBusy] = useState(false);
+  const [decisionError, setDecisionError] = useState<string | null>(null);
+
+  const loadDecisions = useCallback(async (issueId: number) => {
+    const rows = await api<IssueDecisionResponse[]>(`/api/v1/work/issues/${String(issueId)}/decisions`);
+    setDecisions(rows);
   }, []);
   // Sub-issues (TB-3): create form defaults from the parent, attach picker,
   // detach/delete actions.
@@ -183,6 +199,17 @@ export default function IssueDetailPage() {
       cancelled = true;
     };
   }, [issueId, loadLinks]);
+
+  useEffect(() => {
+    if (issueId === undefined) return;
+    let cancelled = false;
+    loadDecisions(issueId).catch((err: unknown) => {
+      if (!cancelled) setDecisionsError(errorMessage(err));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [issueId, loadDecisions]);
 
   // Link picker candidates: every other issue in this project (sub-issues
   // can be dependency endpoints; only planning containers are refused,
@@ -469,6 +496,33 @@ export default function IssueDetailPage() {
     }
   }
 
+  async function onCreateDecision(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (issue === null || decisionBody.trim() === '' || decisionBusy) return;
+    setDecisionBusy(true);
+    setDecisionError(null);
+    try {
+      await api<IssueDecisionResponse>(
+        `/api/v1/work/issues/${String(issue.id)}/decisions`,
+        jsonInit('POST', {
+          requestId: crypto.randomUUID(),
+          bodyMd: decisionBody.trim(),
+          ...(decisionSupersedesId !== ''
+            ? { supersedesId: Number(decisionSupersedesId) }
+            : {}),
+        }),
+      );
+      setDecisionBody('');
+      setDecisionSupersedesId('');
+      await loadDecisions(issue.id);
+      await refetch();
+    } catch (err) {
+      setDecisionError(errorMessage(err));
+    } finally {
+      setDecisionBusy(false);
+    }
+  }
+
   async function onDeleteIssue() {
     if (issue === null) return;
     const subCount = issue.subIssues.length;
@@ -672,6 +726,86 @@ export default function IssueDetailPage() {
             </button>
           </form>
         )}
+      </section>
+
+      <section className="detail-section" aria-labelledby="issue-decisions-title">
+        <h2 id="issue-decisions-title">Decisions</h2>
+        <p className="state-message">
+          Reviewed decisions are concise facts carried into managed run context, so the next session
+          starts from your ruling instead of re-reading the whole timeline. Correct a decision by
+          superseding it — the earlier text stays visible as labelled history.
+          {issue.executionMode === 'legacy' &&
+            ' This project is legacy: decisions are recorded but legacy claims ignore them.'}
+        </p>
+        {decisionsError !== null && (
+          <p className="inline-error" role="alert">
+            {decisionsError}
+          </p>
+        )}
+        {decisions.length === 0 ? (
+          <p className="state-message">No reviewed decisions yet.</p>
+        ) : (
+          <ul className="sub-issue-list">
+            {decisions.map((decision) => {
+              const supersededBy = decisions.find((d) => d.supersedesId === decision.id);
+              return (
+                <li key={decision.id} className="sub-issue-row">
+                  <span>
+                    <span className="issue-key">#{decision.id}</span>{' '}
+                    {decision.sourceKind === 'question'
+                      ? `from question #${decision.questionId ?? '?'}`
+                      : 'owner decision'}{' '}
+                    · scope v{decision.scopeVersion}
+                    {supersededBy !== undefined &&
+                      ` · historical (superseded by #${supersededBy.id})`}
+                    <Markdown>{decision.bodyMd}</Markdown>
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        {decisionError !== null && (
+          <p className="inline-error" role="alert">
+            {decisionError}
+          </p>
+        )}
+        <form className="auth-form" onSubmit={onCreateDecision}>
+          <div className="field">
+            <label htmlFor="decision-body">Decision</label>
+            <textarea
+              id="decision-body"
+              rows={2}
+              value={decisionBody}
+              onChange={(event) => setDecisionBody(event.target.value)}
+              placeholder="The reviewed fact the next run should act on…"
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="decision-supersedes">Supersedes (optional)</label>
+            <select
+              id="decision-supersedes"
+              value={decisionSupersedesId}
+              onChange={(event) => setDecisionSupersedesId(event.target.value)}
+            >
+              <option value="">Nothing — a new decision</option>
+              {decisions
+                .filter((d) => !decisions.some((other) => other.supersedesId === d.id))
+                .map((decision) => (
+                  <option key={decision.id} value={decision.id}>
+                    #{decision.id}: {decision.bodyMd.slice(0, 60)}
+                  </option>
+                ))}
+            </select>
+          </div>
+          <button
+            type="submit"
+            className="primary-button"
+            disabled={decisionBusy || decisionBody.trim() === ''}
+          >
+            {decisionBusy ? 'Recording…' : 'Record decision'}
+          </button>
+        </form>
       </section>
 
       <section className="detail-section" aria-labelledby="issue-status-title">

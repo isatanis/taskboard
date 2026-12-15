@@ -10,6 +10,7 @@ import {
 } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
 import { lockIssueRow, transitionIssue } from './issueTransitions.js';
+import { bumpContext } from './workContext.js';
 import {
   createAutomationRequestSchema,
   updateAutomationRequestSchema,
@@ -257,6 +258,7 @@ export function createAutomationsService(
       if (!receipt) return;
 
       const skippedActionTypes: string[] = [];
+      let appliedAny = false;
       let current: IssueRow = locked;
       for (const action of rule.actions) {
         if (ctx.actionCount >= MAX_AUTOMATION_ACTIONS_PER_EVENT) break;
@@ -275,6 +277,7 @@ export function createAutomationsService(
                 .set({ priority: action.priority })
                 .where(eq(issues.id, current.id));
               current = { ...current, priority: action.priority };
+              appliedAny = true;
             }
             break;
           }
@@ -283,6 +286,7 @@ export function createAutomationsService(
               const labels = [...current.labels, action.label];
               await tx.update(issues).set({ labels }).where(eq(issues.id, current.id));
               current = { ...current, labels };
+              appliedAny = true;
             }
             break;
           }
@@ -292,9 +296,15 @@ export function createAutomationsService(
               authorKind: 'system',
               bodyMd: action.bodyMd,
             });
+            appliedAny = true;
             break;
           }
         }
+      }
+      // Managed automation effects are context-visible (5B): one bump
+      // in the receipt transaction when anything actually applied.
+      if (appliedAny) {
+        await bumpContext(tx, locked.id);
       }
 
       const payload: Record<string, unknown> = {
@@ -368,6 +378,7 @@ export function createAutomationsService(
         ctx.appliedAutomationIds.add(rule.id);
         const secondary: AutomationEvent[] = [];
         const skippedActionTypes: string[] = [];
+        let appliedAny = false;
         let current: IssueRow = issue;
         // Managed projects (2B): rules may only add labels, set priority,
         // and post system notes. Status/assignment actions are skipped —
@@ -419,6 +430,7 @@ export function createAutomationsService(
                   .set({ priority: action.priority })
                   .where(eq(issues.id, current.id));
                 current = { ...current, priority: action.priority };
+                appliedAny = true;
               }
               break;
             }
@@ -431,6 +443,7 @@ export function createAutomationsService(
                   .set({ labels })
                   .where(eq(issues.id, current.id));
                 current = { ...current, labels };
+                appliedAny = true;
               }
               break;
             }
@@ -460,9 +473,18 @@ export function createAutomationsService(
                 authorKind: 'system',
                 bodyMd: action.bodyMd,
               });
+              appliedAny = true;
               break;
             }
           }
+        }
+
+        // Managed automation effects are context-visible (5B). The
+        // engine is post-commit best-effort by design, so this bump is
+        // a follow-up write on the same executor rather than part of a
+        // new transaction around the whole rule.
+        if (managed && appliedAny) {
+          await bumpContext(db, current.id);
         }
 
         const payload: Record<string, unknown> = {

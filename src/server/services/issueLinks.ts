@@ -12,6 +12,7 @@ import {
   type IssueLinkRelation,
 } from '../../shared/contracts.js';
 import { lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
+import { bumpContext } from './workContext.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 
 export type IssueLinkRow = typeof issueLinks.$inferSelect;
@@ -266,10 +267,7 @@ export async function holdDependentsAfterPredecessorReopen(
       .update(workOrders)
       .set({ state: 'held', holdReason: 'prerequisite_reopened', retryAt: null })
       .where(eq(workOrders.id, order.id));
-    await executor
-      .update(issues)
-      .set({ contextVersion: dependent.contextVersion + 1 })
-      .where(eq(issues.id, dependent.id));
+    await bumpContext(executor, dependent.id);
     await transitionIssue(executor, dependent, {
       actor: { kind: actorKind },
       cause: 'work_order',
@@ -550,28 +548,18 @@ export function createIssueLinksService(db: Db, deps?: IssueLinksServiceDeps): I
         if (canonical.kind === 'blocks') {
           await tx
             .update(issues)
-            .set({
-              scopeVersion: target.scopeVersion + 1,
-              contextVersion: target.contextVersion + 1,
-            })
+            .set({ scopeVersion: target.scopeVersion + 1 })
             .where(eq(issues.id, target.id));
+          await bumpContext(tx, target.id);
         } else if (canonical.kind === 'duplicate_of') {
           await tx
             .update(issues)
-            .set({
-              scopeVersion: source.scopeVersion + 1,
-              contextVersion: source.contextVersion + 1,
-            })
+            .set({ scopeVersion: source.scopeVersion + 1 })
             .where(eq(issues.id, source.id));
+          await bumpContext(tx, source.id);
         } else {
-          await tx
-            .update(issues)
-            .set({ contextVersion: source.contextVersion + 1 })
-            .where(eq(issues.id, source.id));
-          await tx
-            .update(issues)
-            .set({ contextVersion: target.contextVersion + 1 })
-            .where(eq(issues.id, target.id));
+          await bumpContext(tx, source.id);
+          await bumpContext(tx, target.id);
         }
 
         return {
@@ -676,28 +664,18 @@ export function createIssueLinksService(db: Db, deps?: IssueLinksServiceDeps): I
         if (linkPeek.kind === 'blocks') {
           await tx
             .update(issues)
-            .set({
-              scopeVersion: target.scopeVersion + 1,
-              contextVersion: target.contextVersion + 1,
-            })
+            .set({ scopeVersion: target.scopeVersion + 1 })
             .where(eq(issues.id, target.id));
+          await bumpContext(tx, target.id);
         } else if (linkPeek.kind === 'duplicate_of') {
           await tx
             .update(issues)
-            .set({
-              scopeVersion: source.scopeVersion + 1,
-              contextVersion: source.contextVersion + 1,
-            })
+            .set({ scopeVersion: source.scopeVersion + 1 })
             .where(eq(issues.id, source.id));
+          await bumpContext(tx, source.id);
         } else {
-          await tx
-            .update(issues)
-            .set({ contextVersion: source.contextVersion + 1 })
-            .where(eq(issues.id, source.id));
-          await tx
-            .update(issues)
-            .set({ contextVersion: target.contextVersion + 1 })
-            .where(eq(issues.id, target.id));
+          await bumpContext(tx, source.id);
+          await bumpContext(tx, target.id);
         }
         return {
           resultRef: `issue_link:${linkId}`,

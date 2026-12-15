@@ -3,7 +3,11 @@ import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { requireSession, type AuthContext, type AuthEnv } from '../auth/middleware.js';
 import { ApiError } from '../lib/errors.js';
 import { createAgentsService, type Agent, type AgentWithToken } from '../services/agents.js';
-import { createProjectsService, type Project } from '../services/projects.js';
+import { createProjectsService, type Project, type ProjectGuidance } from '../services/projects.js';
+import {
+  createWorkContextService,
+  type IssueDecisionRow,
+} from '../services/workContext.js';
 import { createRunsService } from '../services/runs.js';
 import {
   createReconcileDeliveryService,
@@ -18,6 +22,8 @@ import type { agentRuns } from '../db/schema.js';
 import {
   acknowledgeChildrenRequestSchema,
   acceptDeliveryRequestSchema,
+  appendIssueDecisionRequestSchema,
+  appendProjectGuidanceRequestSchema,
   approveWorkOrderRequestSchema,
   createIssueLinkRequestSchema,
   deleteIssueLinkRequestSchema,
@@ -212,6 +218,30 @@ function linkOut(link: IssueLinkView) {
   };
 }
 
+function guidanceOut(guidance: ProjectGuidance) {
+  return {
+    id: guidance.id,
+    projectId: guidance.projectId,
+    revision: guidance.revision,
+    bodyMd: guidance.bodyMd,
+    approvedAt: guidance.approvedAt.toISOString(),
+  };
+}
+
+function decisionOut(decision: IssueDecisionRow) {
+  return {
+    id: decision.id,
+    issueId: decision.issueId,
+    workOrderId: decision.workOrderId,
+    scopeVersion: decision.scopeVersion,
+    questionId: decision.questionId,
+    sourceKind: decision.sourceKind,
+    bodyMd: decision.bodyMd,
+    supersedesId: decision.supersedesId,
+    createdAt: decision.createdAt.toISOString(),
+  };
+}
+
 function projectOut(project: Project) {
   return {
     id: project.id,
@@ -312,6 +342,91 @@ export function createWorkRoutes(): Hono<AuthEnv> {
       const expiredRuns = await createRunsService(db).expireDue(id, limit);
       const result = await createReconcileDeliveryService(db).reconcileProject(id, limit);
       return c.json({ expiredRuns, scanned: result.scanned, accepted: result.accepted });
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  // Project guidance (5B): owner-only immutable revisions. Append is
+  // receipted by request UUID; listing is newest-pin order (revision
+  // ascending). Token owners are refused by the service — guidance is a
+  // human fact, never a machine-written one.
+  routes.get('/projects/:id/guidance', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const guidance = await createProjectsService(db).listGuidance(id, ownerKeyOf(c));
+      return c.json(guidance.map(guidanceOut));
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.post('/projects/:id/guidance', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = appendProjectGuidanceRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const guidance = await createProjectsService(db).appendGuidance(
+        id,
+        ownerKeyOf(c),
+        parsed.data.requestId,
+        parsed.data.bodyMd,
+      );
+      return c.json(guidanceOut(guidance), 201);
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  // Reviewed issue decisions (5B): owner-only concise facts, keyed to
+  // order/scope, corrections superseding by id. Same receipted shape.
+  routes.get('/issues/:id/decisions', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const decisions = await createWorkContextService(db).listDecisions(id, ownerKeyOf(c));
+      return c.json(decisions.map(decisionOut));
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.post('/issues/:id/decisions', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = appendIssueDecisionRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const decision = await createWorkContextService(db).appendDecision(
+        id,
+        ownerKeyOf(c),
+        parsed.data.requestId,
+        {
+          bodyMd: parsed.data.bodyMd,
+          questionId: parsed.data.questionId,
+          supersedesId: parsed.data.supersedesId,
+          workOrderId: parsed.data.workOrderId,
+        },
+      );
+      return c.json(decisionOut(decision), 201);
     } catch (err) {
       const response = apiErrorResponse(c, err);
       if (response) return response;
