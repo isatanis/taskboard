@@ -645,6 +645,24 @@ export const askRunQuestionRequestSchema = z.object({
 
 export type AskRunQuestionRequest = z.infer<typeof askRunQuestionRequestSchema>;
 
+// Machine-readable managed-operation error codes (Phase 3A). Services
+// attach a code to the `ApiError` they throw; the MCP adapter copies it
+// into tool-error metadata (`_meta.errorCode`) so clients branch on the
+// code, never on English message text. REST responses keep the existing
+// `{ error: message }` shape and ignore the code.
+export const managedErrorCodeSchema = z.enum([
+  'NOT_ELIGIBLE',
+  'STALE_RUN',
+  'NOT_OWNER',
+  'CAPACITY',
+  'SCOPE_CHANGED',
+  'REQUEST_MISMATCH',
+  'UNSUPPORTED_PROTOCOL',
+  'INVALID_RESULT',
+]);
+
+export type ManagedErrorCode = z.infer<typeof managedErrorCodeSchema>;
+
 // Pull-request link schemas (Task 2.5). Manual URL linking is the only
 // REST entry point; `repositoryId` is optional because a GitHub PR URL
 // resolves its repository by `github_full_name` when registered.
@@ -859,12 +877,55 @@ export const mcpCompleteIssueInputSchema = z.object({
   pull_request_urls: z.array(z.string().trim().min(1)).optional(),
 });
 
-export const mcpAskQuestionInputSchema = z.object({
-  issue_key: z.string().trim().min(1, 'Issue key is required'),
-  question_md: z.string().trim().min(1, 'Question is required'),
-  options: z.array(z.string().trim().min(1)).optional(),
-  recommended_default_md: z.string().trim().min(1).nullable().optional(),
-});
+// `ask_question` carries two modes (3A): the legacy shape
+// (`issue_key` + question, unchanged) and the managed run-bound shape
+// (`run_id` + `request_id` + `handoff_md`, required together). Mixing
+// the modes is rejected so a managed question can never be recorded
+// unscoped, and a legacy ask can never drive managed work. Owner fields
+// are never accepted here: Zod strips unknown keys and the fence owner
+// always comes from the authenticated bearer token server-side.
+export const mcpAskQuestionInputSchema = z
+  .object({
+    issue_key: z.string().trim().min(1, 'Issue key is required').optional(),
+    question_md: z.string().trim().min(1, 'Question is required'),
+    options: z.array(z.string().trim().min(1)).optional(),
+    recommended_default_md: z.string().trim().min(1).nullable().optional(),
+    run_id: positiveIntSchema('Run id').optional(),
+    request_id: z.uuid().optional(),
+    handoff_md: z
+      .string()
+      .trim()
+      .min(1, 'Handoff is required for a run-bound question')
+      .max(4000, 'Handoff is too long')
+      .optional(),
+  })
+  .superRefine((input, ctx) => {
+    const managedParts = [input.run_id, input.request_id, input.handoff_md].filter(
+      (value) => value !== undefined,
+    );
+    if (managedParts.length > 0) {
+      if (managedParts.length < 3) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['run_id'],
+          message: 'run_id, request_id and handoff_md are required together for a managed question',
+        });
+      }
+      if (input.issue_key !== undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['issue_key'],
+          message: 'issue_key belongs to the legacy ask_question shape; omit it when run_id is given',
+        });
+      }
+    } else if (input.issue_key === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['issue_key'],
+        message: 'Issue key is required',
+      });
+    }
+  });
 
 export const mcpLinkPullRequestInputSchema = z.object({
   issue_key: z.string().trim().min(1, 'Issue key is required'),
@@ -930,6 +991,94 @@ export const issueContextResponseSchema = z.object({
 
 export type IssueContextResponse = z.infer<typeof issueContextResponseSchema>;
 export type IssueContextSummary = z.infer<typeof issueContextSummarySchema>;
+
+// Managed work operations over MCP (Phase 3A; test-only until 4C
+// activation). Inputs are snake_case per CONTRACT; `request_id` is a
+// client-generated UUID per logical mutation, reused only on transport
+// retry. Acquisition outputs reuse `acquisitionResponseSchema` (a named
+// ineligible start is a conflict error; an empty `claim_next_issue`
+// poll returns `{ work: null, retryAfterMs }`). `get_work_context`
+// always returns the fresh full context before 5B — never an
+// `unchanged` shortcut — even when `since_version` is supplied.
+export const mcpStartWorkInputSchema = z.object({
+  issue_key: z.string().trim().min(1, 'Issue key is required'),
+  agent_id: positiveIntSchema('Agent id'),
+  request_id: z.uuid(),
+});
+
+export const mcpClaimNextIssueInputSchema = z.object({
+  agent_id: positiveIntSchema('Agent id'),
+  project_key: z.string().trim().min(1, 'Project key is required').optional(),
+  request_id: z.uuid(),
+});
+
+export const mcpGetWorkContextInputSchema = z.object({
+  run_id: positiveIntSchema('Run id'),
+  since_version: positiveIntSchema('Since version').optional(),
+});
+
+export const mcpHeartbeatRunInputSchema = z.object({
+  run_id: positiveIntSchema('Run id'),
+  request_id: z.uuid(),
+});
+
+export const mcpReportProgressInputSchema = z.object({
+  run_id: positiveIntSchema('Run id'),
+  request_id: z.uuid(),
+  summary: z.string().min(1, 'Progress summary is required').max(4000, 'Progress summary is too long'),
+});
+
+export const mcpReleaseWorkInputSchema = z.object({
+  run_id: positiveIntSchema('Run id'),
+  request_id: z.uuid(),
+  reason: releaseReasonSchema,
+  retryable: z.boolean(),
+});
+
+export type McpStartWorkInput = z.infer<typeof mcpStartWorkInputSchema>;
+export type McpClaimNextIssueInput = z.infer<typeof mcpClaimNextIssueInputSchema>;
+export type McpGetWorkContextInput = z.infer<typeof mcpGetWorkContextInputSchema>;
+export type McpHeartbeatRunInput = z.infer<typeof mcpHeartbeatRunInputSchema>;
+export type McpReportProgressInput = z.infer<typeof mcpReportProgressInputSchema>;
+export type McpReleaseWorkInput = z.infer<typeof mcpReleaseWorkInputSchema>;
+
+// One answered run-bound question on the current order: the specific
+// human decision plus the originating attempt's handoff (2D). Scoped to
+// the current order only — a superseded scope's decisions never appear.
+export const workContextDecisionSchema = z.object({
+  runId: z.number(),
+  attempt: z.number().int().min(1),
+  questionMd: z.string(),
+  answerMd: z.string().nullable(),
+  handoffMd: z.string().nullable(),
+});
+
+// Current-order requirements snapshot for `get_work_context`: what this
+// attempt must satisfy (kind, criteria, required artifacts, review and
+// attempt policy) without exposing the full stored order row.
+export const workContextOrderSchema = z.object({
+  kind: workOrderKindSchema,
+  criteria: z.array(workOrderCriterionSchema),
+  requiredArtifactRoles: z.array(workArtifactRoleSchema),
+  requiresHumanReview: z.boolean(),
+  maxAttempts: z.number().int().min(1),
+  allowedRepositoryIds: z.array(z.number()),
+});
+
+export const workContextResponseSchema = workSchema.extend({
+  family: z.object({
+    parent: issueContextSummarySchema.nullable(),
+    siblings: z.array(issueContextSummarySchema),
+    subIssues: z.array(issueContextSummarySchema),
+    subIssueCounts: subIssueCountsSchema,
+  }),
+  decisions: z.array(workContextDecisionSchema),
+  order: workContextOrderSchema,
+});
+
+export type WorkContextDecision = z.infer<typeof workContextDecisionSchema>;
+export type WorkContextOrder = z.infer<typeof workContextOrderSchema>;
+export type WorkContextResponse = z.infer<typeof workContextResponseSchema>;
 
 // Server capabilities (wire contract v1). `get_capabilities` lets clients
 // detect feature support from the server itself (after `tools/list`

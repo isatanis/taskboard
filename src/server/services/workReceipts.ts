@@ -121,6 +121,7 @@ function assertReplayMatches(
     throw new ApiError(
       409,
       `Request ${request.requestId} for ${request.operation} was already used with a different body by this owner`,
+      'REQUEST_MISMATCH',
     );
   }
   assertValidDigest(stored.digest);

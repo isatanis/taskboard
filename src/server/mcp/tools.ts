@@ -15,12 +15,15 @@ import type {
   IssueQuestion,
 } from '../services/issues.js';
 import type { PullRequestsService, PullRequest } from '../services/pullRequests.js';
+import type { RunsService, RunOwner } from '../services/runs.js';
+import type { WorkQueueService } from '../services/workQueue.js';
 import {
   toAutomationResponse,
   type Automation,
   type AutomationsService,
 } from '../services/automations.js';
 import {
+  acquisitionResponseSchema,
   automationResponseSchema,
   capabilitiesResponseSchema,
   commentResponseSchema,
@@ -35,23 +38,33 @@ import {
   mcpGetCapabilitiesInputSchema,
   mcpListAutomationsInputSchema,
   mcpUpdateAutomationInputSchema,
+  heartbeatRunResponseSchema,
   mcpClaimIssueInputSchema,
+  mcpClaimNextIssueInputSchema,
   mcpCompleteIssueInputSchema,
   mcpCreateIssueInputSchema,
   mcpCreateProjectInputSchema,
   mcpGetIssueContextInputSchema,
   mcpGetIssueInputSchema,
+  mcpGetWorkContextInputSchema,
   mcpHeartbeatIssueInputSchema,
+  mcpHeartbeatRunInputSchema,
   mcpLinkPullRequestInputSchema,
   mcpListIssuesInputSchema,
   mcpListProjectsInputSchema,
   mcpListRepositoriesInputSchema,
   mcpRegisterRepositoryInputSchema,
+  mcpReleaseWorkInputSchema,
+  mcpReportProgressInputSchema,
+  mcpStartWorkInputSchema,
   mcpUpdateIssueInputSchema,
   mcpUpdateRepositoryInputSchema,
+  progressRunResponseSchema,
   projectResponseSchema,
+  releaseRunResponseSchema,
   pullRequestResponseSchema,
   repositoryResponseSchema,
+  workContextResponseSchema,
   type AutomationAction,
   type AutomationConditions,
   type AutomationResponse,
@@ -72,6 +85,8 @@ export interface McpServices {
   issues: IssuesService;
   pullRequests: PullRequestsService;
   automations: AutomationsService;
+  runs: RunsService;
+  workQueue: WorkQueueService;
 }
 
 /**
@@ -89,12 +104,17 @@ function toolSuccess<T extends object>(output: T) {
 /**
  * A service `ApiError` becomes an `isError` tool result with its message
  * intact (agent-correctable, never an HTTP 500); anything else is rethrown
- * and the SDK surfaces it as an `isError` result the same way.
+ * and the SDK surfaces it as an `isError` result the same way. When the
+ * throw site set a machine-readable code, it rides in result `_meta` as
+ * `errorCode` so managed clients branch on the code over the real
+ * transport instead of parsing English text (3A); the readable text
+ * stays byte-identical to the service message.
  */
 function toolFailure(err: unknown): never {
   if (err instanceof ApiError) {
     return {
       content: [{ type: 'text' as const, text: err.message }],
+      ...(err.code !== undefined ? { _meta: { errorCode: err.code } } : {}),
       isError: true,
     } as never;
   }
@@ -404,7 +424,7 @@ function renderIssueContextPrompt(ctx: IssueContext): string {
 }
 
 /**
- * Registers all 21 MCP tools plus the `work_on_issue` prompt on a fresh
+ * Registers all 27 MCP tools plus the `work_on_issue` prompt on a fresh
  * server instance. Every handler parses through its snake_case zod schema
  * (the SDK validates tool inputs and surfaces failures as `isError`
  * results), translates to the camelCase service inputs, and returns the
@@ -420,6 +440,9 @@ export function registerTools(
   token: McpToken,
 ): void {
   const actor: AgentTokenActor = { tokenId: token.id, tokenName: token.name };
+  // Managed run ownership is derived from this request's bearer token
+  // only — handlers never read an owner identity from tool arguments.
+  const runOwner: RunOwner = { tokenId: token.id, tokenName: token.name };
   // Single registration registry: every tool below registers through this
   // wrapper, so `get_capabilities` can report the actual registered names
   // from the same list used for registration — never a second hardcoded
@@ -773,16 +796,166 @@ export function registerTools(
   );
 
   registerTool(
+    'start_work',
+    {
+      title: 'Start managed work on an issue',
+      description:
+        'Acquire managed work on the named issue for your agent profile: atomically creates a fenced run when the issue has current approved work, returning the server-built Work (prompt, repositories, versions). A named ineligible start is a conflict error (machine-readable `errorCode` in result metadata); stop on conflict instead of working from stale context. Reuse the same `request_id` only to replay the same logical start. Managed projects only; test-only until activation.',
+      inputSchema: mcpStartWorkInputSchema,
+      outputSchema: acquisitionResponseSchema,
+    },
+    async (args) => {
+      try {
+        const acquisition = await services.workQueue.acquire(runOwner, {
+          agentId: args.agent_id,
+          issueKey: args.issue_key,
+          requestId: args.request_id,
+        });
+        return toolSuccess(acquisition);
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  registerTool(
+    'claim_next_issue',
+    {
+      title: 'Claim the next managed issue',
+      description:
+        'Poll for the next acquirable managed work item for your agent profile (optionally scoped to `project_key`). Returns `{ work, retryAfterMs }`; an empty queue is a successful `{ work: null }` poll, not an error. Reuse the same `request_id` only to replay the same logical claim. Managed projects only; test-only until activation.',
+      inputSchema: mcpClaimNextIssueInputSchema,
+      outputSchema: acquisitionResponseSchema,
+    },
+    async (args) => {
+      try {
+        const acquisition = await services.workQueue.acquire(runOwner, {
+          agentId: args.agent_id,
+          projectKey: args.project_key,
+          requestId: args.request_id,
+        });
+        return toolSuccess(acquisition);
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  registerTool(
+    'get_work_context',
+    {
+      title: 'Get context for a managed run',
+      description:
+        'Fresh authorized context for your live run: the current Work (ids, prompt, repositories, versions) plus issue family, resolved decisions on the current order, and the order delivery requirements. Only the run owner token may read it; a stale or transferred run is refused with a machine-readable `errorCode`. Reads never claim work and never perform expiry.',
+      inputSchema: mcpGetWorkContextInputSchema,
+      outputSchema: workContextResponseSchema,
+    },
+    async (args) => {
+      try {
+        const ctx = await services.workQueue.getWorkContext(runOwner, args.run_id, args.since_version);
+        return toolSuccess(ctx);
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  registerTool(
+    'heartbeat_run',
+    {
+      title: 'Heartbeat a managed run',
+      description:
+        'Extend the lease of your live managed run. Only the owning token may heartbeat; an expired lease is refused stale (the expiry commits exactly once) instead of being renewed. Replaying the same `request_id` returns the recorded deadline without re-extending.',
+      inputSchema: mcpHeartbeatRunInputSchema,
+      outputSchema: heartbeatRunResponseSchema,
+    },
+    async (args) => {
+      try {
+        const heartbeat = await services.runs.heartbeat(runOwner, {
+          runId: args.run_id,
+          requestId: args.request_id,
+        });
+        return toolSuccess(heartbeat);
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  registerTool(
+    'report_progress',
+    {
+      title: 'Report progress on a managed run',
+      description:
+        'Record a progress summary on your live managed run (context-visible: advances `contextVersion`). Only the owning token may report; a past-deadline report commits the expiry once and is refused stale. Replaying the same `request_id` with the same summary returns the recorded version; the same UUID with a different body is a request mismatch.',
+      inputSchema: mcpReportProgressInputSchema,
+      outputSchema: progressRunResponseSchema,
+    },
+    async (args) => {
+      try {
+        const progress = await services.runs.progress(
+          runOwner,
+          { runId: args.run_id, requestId: args.request_id },
+          args.summary,
+        );
+        return toolSuccess(progress);
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  registerTool(
+    'release_work',
+    {
+      title: 'Release a managed run',
+      description:
+        'End your live managed run without submitting: `voluntary` hands the work back held for a human; `invalid_result`/`workspace_uncertain` are nonretryable failures; `crash`/`timeout` follow the order retry policy. Only the owning token may release. Replaying the same `request_id` returns the recorded outcome without repeating effects.',
+      inputSchema: mcpReleaseWorkInputSchema,
+      outputSchema: releaseRunResponseSchema,
+    },
+    async (args) => {
+      try {
+        const release = await services.runs.release(
+          runOwner,
+          { runId: args.run_id, requestId: args.request_id },
+          args.reason,
+          args.retryable,
+        );
+        return toolSuccess(release);
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  registerTool(
     'ask_question',
     {
       title: 'Ask a structured question',
-      description: 'Ask the human a structured question on an issue: records an open question (options + recommended default) and moves the issue to `blocked`. Use only when truly blocked; answer comes back via get_issue_context.',
+      description:
+        'Ask the human a structured question: records an open question (options + recommended default) and moves the issue to `blocked`. Legacy shape: `issue_key` + question. Managed shape: `run_id` + `request_id` + `handoff_md` together (no `issue_key`) — only the live run owner may ask, the question binds to the run, and the attempt ends waiting for the answer. Use only when truly blocked; answers come back via get_issue_context / get_work_context.',
       inputSchema: mcpAskQuestionInputSchema,
       outputSchema: issueQuestionResponseSchema,
     },
     async (args) => {
       try {
-        const question = await services.issues.askQuestion(args.issue_key, {
+        // Adapter routing only: the schema guarantees exactly one mode,
+        // the service owns every fence/transition decision.
+        if (args.run_id !== undefined) {
+          const question = await services.runs.ask(
+            runOwner,
+            { runId: args.run_id, requestId: args.request_id! },
+            {
+              questionMd: args.question_md,
+              options: args.options,
+              recommendedDefaultMd: args.recommended_default_md,
+              handoffMd: args.handoff_md!,
+            },
+          );
+          return toolSuccess(toQuestionOutput(question));
+        }
+        const question = await services.issues.askQuestion(args.issue_key!, {
           questionMd: args.question_md,
           options: args.options,
           recommendedDefaultMd: args.recommended_default_md,

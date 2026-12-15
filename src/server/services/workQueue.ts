@@ -11,10 +11,17 @@ import {
   workOrders,
 } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
+import {
+  buildInteractiveWorkInstructions,
+  buildRunnerWorkInstructions,
+} from '../lib/instructions.js';
+import { countSubIssues } from '../lib/subIssues.js';
 import { lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import {
+  assertTokenLive,
   expireDueRuns,
   isExpiredByClock,
+  lockRunContext,
   normalizeTokenOwner,
   RUN_LEASE_MS,
   type RunOwner,
@@ -22,9 +29,12 @@ import {
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import {
   acquireWorkRequestSchema,
+  type ManagedErrorCode,
   type Acquisition,
   type AcquireWorkRequest,
   type Work,
+  type WorkContextDecision,
+  type WorkContextResponse,
   type WorkRepositoryRef,
 } from '../../shared/contracts.js';
 
@@ -44,6 +54,17 @@ export interface WorkQueueServiceDeps {
 
 export interface WorkQueueService {
   acquire(owner: RunOwner, input: AcquireWorkRequest): Promise<Acquisition>;
+  /**
+   * Fresh authorized context for a live run (3A `get_work_context`):
+   * the current `Work` plus issue family, resolved decisions on the
+   * current order, and the order's delivery requirements. Read-only —
+   * effective expiry is computed, never committed, by a read.
+   */
+  getWorkContext(
+    owner: RunOwner,
+    runId: number,
+    sinceVersion?: number,
+  ): Promise<WorkContextResponse>;
 }
 
 /** Minimal executor surface shared by the Db and a transaction handle. */
@@ -74,10 +95,10 @@ async function assertAgentUsable(
   owner: { tokenId: number },
 ): Promise<void> {
   if (agent.tokenId !== owner.tokenId) {
-    throw new ApiError(403, `Agent ${agent.id} is registered to a different token`);
+    throw new ApiError(403, `Agent ${agent.id} is registered to a different token`, 'NOT_OWNER');
   }
   if (!agent.enabled) {
-    throw new ApiError(403, `Agent ${agent.id} (${agent.displayName}) is disabled`);
+    throw new ApiError(403, `Agent ${agent.id} (${agent.displayName}) is disabled`, 'NOT_ELIGIBLE');
   }
   const [token] = await executor
     .select({ revokedAt: apiTokens.revokedAt })
@@ -85,7 +106,7 @@ async function assertAgentUsable(
     .where(eq(apiTokens.id, agent.tokenId))
     .limit(1);
   if (!token || token.revokedAt !== null) {
-    throw new ApiError(403, 'Token has been revoked; acquisition is refused');
+    throw new ApiError(403, 'Token has been revoked; acquisition is refused', 'NOT_OWNER');
   }
 }
 
@@ -95,7 +116,7 @@ async function loadAgentUsable(
   owner: { tokenId: number },
 ): Promise<AgentRow> {
   const [agent] = await executor.select().from(agents).where(eq(agents.id, agentId)).limit(1);
-  if (!agent) throw new ApiError(404, `Agent ${agentId} not found`);
+  if (!agent) throw new ApiError(404, `Agent ${agentId} not found`, 'NOT_ELIGIBLE');
   await assertAgentUsable(executor, agent, owner);
   return agent;
 }
@@ -104,7 +125,8 @@ function buildPrompt(
   issue: IssueRow,
   order: WorkOrderRow,
   repoRows: RepositoryRow[],
-  decisionLines: string[] = [],
+  decisionLines: string[],
+  instructions: string,
 ): string {
   const snapshot = order.snapshot;
   const lines: string[] = [
@@ -144,11 +166,42 @@ function buildPrompt(
     '',
     'Instructions:',
     `Work only in the repositories listed above; create a branch named ${issue.key}-<slug> in each repository you change and mention ${issue.key} in the PR description.`,
-    'Heartbeat this run regularly with heartbeat_run so the lease stays live; report progress with report_progress.',
-    'Managed runs are fenced by token: if heartbeat or progress reports this run expired or owned by another token, stop immediately and do not write against this issue.',
-    'When blocked on a human decision, ask a question from this run and end the attempt; submit your delivery from this run when finished.',
+    instructions,
   );
   return lines.join('\n');
+}
+
+/**
+ * Answered run-bound questions on ONE order, in answer order, with the
+ * originating attempt. Shared by the prompt renderer and
+ * `getWorkContext` so both surfaces list identical decisions. Answers
+ * are bound to their order: a superseded scope's decisions never leak
+ * into a fresh revision.
+ */
+async function loadOrderDecisions(
+  executor: Pick<Db, 'select'>,
+  issueId: number,
+  orderId: number,
+): Promise<WorkContextDecision[]> {
+  const rows = await executor
+    .select({ question: issueQuestions, run: agentRuns })
+    .from(issueQuestions)
+    .innerJoin(agentRuns, eq(agentRuns.id, issueQuestions.runId))
+    .where(
+      and(
+        eq(issueQuestions.issueId, issueId),
+        eq(agentRuns.orderId, orderId),
+        eq(issueQuestions.status, 'answered'),
+      ),
+    )
+    .orderBy(asc(issueQuestions.answeredAt), asc(issueQuestions.id));
+  return rows.map(({ question, run }) => ({
+    runId: run.id,
+    attempt: run.attempt,
+    questionMd: question.questionMd,
+    answerMd: question.answerMd,
+    handoffMd: run.handoffMd,
+  }));
 }
 
 /**
@@ -189,37 +242,33 @@ async function buildWork(
   // run-bound question in answer order, with the specific answer and
   // the originating attempt's handoff. Answers are bound to their
   // order, so a superseded scope's decisions never leak into a fresh
-  // revision's prompt. The latest handoff on the issue is carried as
-  // labelled history when its own question was never answered (e.g.
-  // the order was held and retried) — context, never a substitute
-  // answer. 5B replaces this internals with the bounded context builder.
-  const answeredRows = await executor
-    .select({ question: issueQuestions, run: agentRuns })
-    .from(issueQuestions)
-    .innerJoin(agentRuns, eq(agentRuns.id, issueQuestions.runId))
-    .where(
-      and(
-        eq(issueQuestions.issueId, issue.id),
-        eq(agentRuns.orderId, order.id),
-        eq(issueQuestions.status, 'answered'),
-      ),
-    )
-    .orderBy(asc(issueQuestions.answeredAt), asc(issueQuestions.id));
+  // revision's prompt. The latest UNANSWERED handoff on THIS order is
+  // carried as labelled history when its own question was never
+  // answered (e.g. the order was held and retried) — context, never a
+  // substitute answer. Scoping the handoff to the current order (3A)
+  // is what keeps a superseded revision's handoff out of the fresh
+  // revision's prompt. 5B replaces this internals with the bounded
+  // context builder.
+  const decisions = await loadOrderDecisions(executor, issue.id, order.id);
   const decisionLines: string[] = [];
   const shownRunIds = new Set<number>();
-  for (const { question, run: priorRun } of answeredRows) {
-    shownRunIds.add(priorRun.id);
-    decisionLines.push(`- Attempt ${priorRun.attempt} question: ${question.questionMd}`);
-    decisionLines.push(`  Answer: ${question.answerMd ?? ''}`);
-    if (priorRun.handoffMd !== null) {
-      decisionLines.push(`  Handoff from attempt ${priorRun.attempt}: ${priorRun.handoffMd}`);
+  for (const decision of decisions) {
+    shownRunIds.add(decision.runId);
+    decisionLines.push(`- Attempt ${decision.attempt} question: ${decision.questionMd}`);
+    decisionLines.push(`  Answer: ${decision.answerMd ?? ''}`);
+    if (decision.handoffMd !== null) {
+      decisionLines.push(`  Handoff from attempt ${decision.attempt}: ${decision.handoffMd}`);
     }
   }
   const [latestHandoff] = await executor
     .select()
     .from(agentRuns)
     .where(
-      and(eq(agentRuns.issueId, issue.id), sql`${agentRuns.handoffMd} is not null`),
+      and(
+        eq(agentRuns.issueId, issue.id),
+        eq(agentRuns.orderId, order.id),
+        sql`${agentRuns.handoffMd} is not null`,
+      ),
     )
     .orderBy(desc(agentRuns.id))
     .limit(1);
@@ -234,6 +283,19 @@ async function buildWork(
     );
   }
 
+  // Owner-specific instructions (3A): the agent kind decides who owns
+  // run operations — a runner child writes an outcome instead of
+  // claiming/heartbeating; an interactive client renews and reports.
+  const [agentRow] = await executor
+    .select({ kind: agents.kind })
+    .from(agents)
+    .where(eq(agents.id, run.agentId))
+    .limit(1);
+  const instructions =
+    agentRow?.kind === 'runner'
+      ? buildRunnerWorkInstructions(issue.key)
+      : buildInteractiveWorkInstructions(issue.key);
+
   return {
     runId: run.id,
     orderId: order.id,
@@ -242,7 +304,7 @@ async function buildWork(
     expiresAt: (run.expiresAt ?? run.startedAt).toISOString(),
     scopeVersion: order.scopeVersion,
     contextVersion: issue.contextVersion,
-    prompt: buildPrompt(issue, order, orderedRows, decisionLines),
+    prompt: buildPrompt(issue, order, orderedRows, decisionLines, instructions),
     repositories: workRepos,
   };
 }
@@ -331,7 +393,7 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
   async function acquire(owner: RunOwner, rawInput: AcquireWorkRequest): Promise<Acquisition> {
     const normalized = normalizeTokenOwner(owner);
     const parsed = acquireWorkRequestSchema.safeParse(rawInput);
-    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
+    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error), 'INVALID_RESULT');
     const input = {
       agentId: parsed.data.agentId,
       issueKey: parsed.data.issueKey?.trim().toUpperCase(),
@@ -351,7 +413,7 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
         .from(projects)
         .where(eq(projects.keyPrefix, input.projectKey))
         .limit(1);
-      if (!project) throw new ApiError(404, `Project ${input.projectKey} not found`);
+      if (!project) throw new ApiError(404, `Project ${input.projectKey} not found`, 'NOT_ELIGIBLE');
       resolvedProjectId = project.id;
     }
 
@@ -372,8 +434,8 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
         await expireDueRuns(db, projectId, 25, now);
       }
 
-      const failCandidate = (reason: string): never => {
-        if (input.issueKey !== undefined) throw new ApiError(409, reason);
+      const failCandidate = (reason: string, code: ManagedErrorCode = 'NOT_ELIGIBLE'): never => {
+        if (input.issueKey !== undefined) throw new ApiError(409, reason, code);
         throw new LostRace(reason);
       };
 
@@ -403,10 +465,11 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                   .from(issues)
                   .where(eq(issues.key, input.issueKey))
                   .limit(1);
-                if (!namedIssue) throw new ApiError(404, `Issue ${input.issueKey} not found`);
+                if (!namedIssue) throw new ApiError(404, `Issue ${input.issueKey} not found`, 'NOT_ELIGIBLE');
                 throw new ApiError(
                   409,
                   `Issue ${input.issueKey} is not currently acquirable by this agent; check project mode (managed admits work, paused/legacy do not), approval, due time, allowlists, capabilities and repositories`,
+                  'NOT_ELIGIBLE',
                 );
               }
               throw new EmptyPoll();
@@ -436,7 +499,7 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
               .where(eq(agents.id, input.agentId))
               .for('update')
               .limit(1);
-            if (!lockedAgent) throw new ApiError(404, `Agent ${input.agentId} not found`);
+            if (!lockedAgent) throw new ApiError(404, `Agent ${input.agentId} not found`, 'NOT_ELIGIBLE');
             await assertAgentUsable(tx, lockedAgent, normalized);
             const agent: AgentRow = lockedAgent;
 
@@ -493,6 +556,7 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
             if (order.scopeVersion !== issue.scopeVersion) {
               failCandidate(
                 `Scope version mismatch for ${issue.key}: approved at ${order.scopeVersion}, current scope is ${issue.scopeVersion}`,
+                'SCOPE_CHANGED',
               );
             }
             const [openQuestion] = await tx
@@ -556,6 +620,7 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                 throw new ApiError(
                   409,
                   `Agent ${agent.id} is at capacity (${agent.capacity} running slot(s))`,
+                  'CAPACITY',
                 );
               }
               throw new CapacityFull();
@@ -651,6 +716,7 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
               new ApiError(
                 409,
                 `STALE_RUN: recorded acquisition ${resultRef} is no longer a current lease`,
+                'STALE_RUN',
               );
             if (!match) throw stale();
             return db.transaction(async (tx) => {
@@ -749,12 +815,107 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
       throw new ApiError(
         409,
         `Issue ${input.issueKey} could not be acquired after repeated contention; retry the named start`,
+        'NOT_ELIGIBLE',
       );
     }
     return { work: null, retryAfterMs: EMPTY_ACQUISITION_RETRY_AFTER_MS };
   }
 
-  return { acquire };
+  async function getWorkContext(
+    owner: RunOwner,
+    runId: number,
+    sinceVersion?: number,
+  ): Promise<WorkContextResponse> {
+    void sinceVersion; // Pre-5B: always return a fresh full context, never `unchanged`.
+    if (!Number.isInteger(runId) || runId < 1) {
+      throw new ApiError(400, 'Run id must be a positive integer', 'INVALID_RESULT');
+    }
+    const normalized = normalizeTokenOwner(owner);
+    return db.transaction(async (tx) => {
+      // Project-first lock chain (shared with runs.ts); this read
+      // takes no agent lock, preserving acquisition's documented
+      // agent-before-project exception.
+      const ctx = await lockRunContext(tx, runId);
+      // Active-owner guard: ownership and token liveness come from the
+      // authenticated context only, never from a run payload.
+      if (ctx.run.ownerTokenId !== normalized.tokenId) {
+        throw new ApiError(403, `Run ${ctx.run.id} is owned by a different token`, 'NOT_OWNER');
+      }
+      await assertTokenLive(tx, normalized.tokenId);
+      if (ctx.order.state !== 'running' || ctx.run.state !== 'running') {
+        throw new ApiError(
+          409,
+          `Run ${ctx.run.id} is ${ctx.run.state} and work order ${ctx.order.id} is ${ctx.order.state}; only a running attempt has a live context`,
+          'STALE_RUN',
+        );
+      }
+      if (ctx.order.scopeVersion !== ctx.issue.scopeVersion) {
+        throw new ApiError(
+          409,
+          `Scope version mismatch for issue ${ctx.issue.key}: work order approved at ${ctx.order.scopeVersion}, current scope is ${ctx.issue.scopeVersion}`,
+          'SCOPE_CHANGED',
+        );
+      }
+      const at = now();
+      if (isExpiredByClock(ctx.run, at)) {
+        // Reads only compute effective expiry: refuse stale without
+        // committing the expiry transition (acquisition reap and the
+        // fenced writes own that).
+        throw new ApiError(
+          409,
+          `Run ${ctx.run.id} expired at its deadline; the context is no longer live`,
+          'STALE_RUN',
+        );
+      }
+      const work = await buildWork(tx, ctx.run, ctx.order, ctx.issue);
+      const decisions = await loadOrderDecisions(tx, ctx.issue.id, ctx.order.id);
+
+      const summaryOf = (row: IssueRow) => ({ key: row.key, title: row.title, status: row.status });
+      let parent: WorkContextResponse['family']['parent'] = null;
+      let siblings: WorkContextResponse['family']['siblings'] = [];
+      if (ctx.issue.parentId !== null) {
+        const [parentRow] = await tx
+          .select()
+          .from(issues)
+          .where(eq(issues.id, ctx.issue.parentId))
+          .limit(1);
+        parent = parentRow ? summaryOf(parentRow) : null;
+        const siblingRows = await tx
+          .select()
+          .from(issues)
+          .where(eq(issues.parentId, ctx.issue.parentId))
+          .orderBy(asc(issues.id));
+        siblings = siblingRows.filter((r) => r.id !== ctx.issue.id).map(summaryOf);
+      }
+      const subRows = await tx
+        .select({ key: issues.key, title: issues.title, status: issues.status })
+        .from(issues)
+        .where(eq(issues.parentId, ctx.issue.id))
+        .orderBy(asc(issues.id));
+
+      const snapshot = ctx.order.snapshot;
+      return {
+        ...work,
+        family: {
+          parent,
+          siblings,
+          subIssues: subRows.map((r) => ({ key: r.key, title: r.title, status: r.status })),
+          subIssueCounts: countSubIssues(subRows.map((r) => r.status)),
+        },
+        decisions,
+        order: {
+          kind: ctx.order.kind,
+          criteria: snapshot.criteria,
+          requiredArtifactRoles: snapshot.requiredArtifactRoles,
+          requiresHumanReview: snapshot.requiresHumanReview,
+          maxAttempts: snapshot.maxAttempts ?? 3,
+          allowedRepositoryIds: snapshot.allowedRepositoryIds ?? [],
+        },
+      };
+    });
+  }
+
+  return { acquire, getWorkContext };
 }
 
 // Re-exported for callers that only import the queue factory.

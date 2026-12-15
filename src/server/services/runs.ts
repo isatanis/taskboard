@@ -54,9 +54,9 @@ export function normalizeTokenOwner(owner: RunOwner): NormalizedTokenOwner {
       return { tokenId, tokenName: null, ownerKey: `token:${tokenId}` };
     }
     if (owner.startsWith('user:')) {
-      throw new ApiError(403, 'Managed run operations require a token owner, not a user owner');
+      throw new ApiError(403, 'Managed run operations require a token owner, not a user owner', 'NOT_OWNER');
     }
-    throw new ApiError(400, 'Owner key must be token:<id>');
+    throw new ApiError(400, 'Owner key must be token:<id>', 'INVALID_RESULT');
   }
   if (
     owner === null ||
@@ -64,7 +64,7 @@ export function normalizeTokenOwner(owner: RunOwner): NormalizedTokenOwner {
     !Number.isInteger(owner.tokenId) ||
     owner.tokenId < 1
   ) {
-    throw new ApiError(400, 'Token owner must carry a positive tokenId');
+    throw new ApiError(400, 'Token owner must carry a positive tokenId', 'INVALID_RESULT');
   }
   const tokenName =
     typeof owner.tokenName === 'string' && owner.tokenName.trim().length > 0
@@ -111,7 +111,7 @@ function firstIssueMessage(errorObj: { issues: { message: string }[] }): string 
 
 function parseRef(ref: RunRef): RunRef {
   const parsed = runRefSchema.safeParse(ref);
-  if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
+  if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error), 'INVALID_RESULT');
   return parsed.data;
 }
 
@@ -128,13 +128,13 @@ export async function lockRunContext(executor: Executor, runId: number): Promise
     .from(agentRuns)
     .where(eq(agentRuns.id, runId))
     .limit(1);
-  if (!peek) throw new ApiError(404, `Run ${runId} not found`);
+  if (!peek) throw new ApiError(404, `Run ${runId} not found`, 'STALE_RUN');
   const [issuePeek] = await executor
     .select({ projectId: issues.projectId })
     .from(issues)
     .where(eq(issues.id, peek.issueId))
     .limit(1);
-  if (!issuePeek) throw new ApiError(404, `Issue ${peek.issueId} not found`);
+  if (!issuePeek) throw new ApiError(404, `Issue ${peek.issueId} not found`, 'STALE_RUN');
   await lockProjectRow(executor, issuePeek.projectId);
   const issue = await lockIssueRow(executor, peek.issueId);
   const [order] = await executor
@@ -143,25 +143,25 @@ export async function lockRunContext(executor: Executor, runId: number): Promise
     .where(eq(workOrders.id, peek.orderId))
     .for('update')
     .limit(1);
-  if (!order) throw new ApiError(404, `Work order ${peek.orderId} not found`);
+  if (!order) throw new ApiError(404, `Work order ${peek.orderId} not found`, 'STALE_RUN');
   const [run] = await executor
     .select()
     .from(agentRuns)
     .where(eq(agentRuns.id, runId))
     .for('update')
     .limit(1);
-  if (!run) throw new ApiError(404, `Run ${runId} not found`);
+  if (!run) throw new ApiError(404, `Run ${runId} not found`, 'STALE_RUN');
   return { issue, order, run };
 }
 
-async function assertTokenLive(executor: Executor, tokenId: number): Promise<void> {
+export async function assertTokenLive(executor: Executor, tokenId: number): Promise<void> {
   const [token] = await executor
     .select({ revokedAt: apiTokens.revokedAt })
     .from(apiTokens)
     .where(eq(apiTokens.id, tokenId))
     .limit(1);
   if (!token || token.revokedAt !== null) {
-    throw new ApiError(403, 'Token has been revoked; run operations are refused');
+    throw new ApiError(403, 'Token has been revoked; run operations are refused', 'NOT_OWNER');
   }
 }
 
@@ -182,19 +182,21 @@ async function assertRunFence(
   owner: NormalizedTokenOwner,
 ): Promise<void> {
   if (ctx.run.ownerTokenId !== owner.tokenId) {
-    throw new ApiError(403, `Run ${ctx.run.id} is owned by a different token`);
+    throw new ApiError(403, `Run ${ctx.run.id} is owned by a different token`, 'NOT_OWNER');
   }
   await assertTokenLive(executor, owner.tokenId);
   if (ctx.order.state !== 'running' || ctx.run.state !== 'running') {
     throw new ApiError(
       409,
       `Run ${ctx.run.id} is ${ctx.run.state} and work order ${ctx.order.id} is ${ctx.order.state}; only a running attempt can be fenced by its owner`,
+      'STALE_RUN',
     );
   }
   if (ctx.order.scopeVersion !== ctx.issue.scopeVersion) {
     throw new ApiError(
       409,
       `Scope version mismatch for issue ${ctx.issue.key}: work order approved at ${ctx.order.scopeVersion}, current scope is ${ctx.issue.scopeVersion}`,
+      'SCOPE_CHANGED',
     );
   }
 }
@@ -300,7 +302,7 @@ export async function expireDueRuns(
   now: () => Date,
 ): Promise<number> {
   if (!Number.isInteger(limit) || limit < 1) {
-    throw new ApiError(400, 'Expiry limit must be a positive integer');
+    throw new ApiError(400, 'Expiry limit must be a positive integer', 'INVALID_RESULT');
   }
   const effectiveLimit = Math.min(limit, EXPIRE_BATCH_LIMIT);
   return db.transaction(async (tx) => {
@@ -397,14 +399,14 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
           .where(eq(agentRuns.id, Number(match[1])))
           .limit(1);
         if (!run || run.expiresAt === null) {
-          throw new ApiError(409, 'Recorded run no longer exists');
+          throw new ApiError(409, 'Recorded run no longer exists', 'STALE_RUN');
         }
         const [issue] = await executor
           .select({ contextVersion: issues.contextVersion })
           .from(issues)
           .where(eq(issues.id, run.issueId))
           .limit(1);
-        if (!issue) throw new ApiError(409, 'Recorded run no longer exists');
+        if (!issue) throw new ApiError(409, 'Recorded run no longer exists', 'STALE_RUN');
         return {
           expiresAt: run.expiresAt.toISOString(),
           contextVersion: issue.contextVersion,
@@ -415,6 +417,7 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
       throw new ApiError(
         409,
         `Run ${parsedRef.runId} expired at its deadline; the lease can no longer be renewed`,
+        'STALE_RUN',
       );
     }
     return outcome.value;
@@ -427,7 +430,7 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
   ): Promise<ProgressRunResponse> {
     const parsedRef = parseRef(ref);
     const parsedSummary = reportProgressRequestSchema.safeParse({ summary });
-    if (!parsedSummary.success) throw new ApiError(400, firstIssueMessage(parsedSummary.error));
+    if (!parsedSummary.success) throw new ApiError(400, firstIssueMessage(parsedSummary.error), 'INVALID_RESULT');
     const normalized = normalizeTokenOwner(owner);
     // Receipt-wrapped like heartbeat: a retried UUID replays the
     // recorded result without bumping `contextVersion` a second time,
@@ -471,13 +474,13 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
           .from(agentRuns)
           .where(eq(agentRuns.id, Number(match[1])))
           .limit(1);
-        if (!run) throw new ApiError(409, 'Recorded run no longer exists');
+        if (!run) throw new ApiError(409, 'Recorded run no longer exists', 'STALE_RUN');
         const [issue] = await executor
           .select({ contextVersion: issues.contextVersion })
           .from(issues)
           .where(eq(issues.id, run.issueId))
           .limit(1);
-        if (!issue) throw new ApiError(409, 'Recorded run no longer exists');
+        if (!issue) throw new ApiError(409, 'Recorded run no longer exists', 'STALE_RUN');
         return { contextVersion: issue.contextVersion };
       },
     );
@@ -485,6 +488,7 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
       throw new ApiError(
         409,
         `Run ${parsedRef.runId} expired at its deadline; progress can no longer be recorded`,
+        'STALE_RUN',
       );
     }
     return outcome.value;
@@ -498,7 +502,7 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
   ): Promise<ReleaseRunResponse> {
     const parsedRef = parseRef(ref);
     const parsed = releaseRunRequestSchema.safeParse({ reason, retryable });
-    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
+    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error), 'INVALID_RESULT');
     const normalized = normalizeTokenOwner(owner);
     const actor = normalized.tokenName
       ? { kind: 'agent' as const, token: { tokenId: normalized.tokenId, tokenName: normalized.tokenName } }
@@ -578,13 +582,13 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
           .from(agentRuns)
           .where(eq(agentRuns.id, Number(match[1])))
           .limit(1);
-        if (!run) throw new ApiError(409, 'Recorded run no longer exists');
+        if (!run) throw new ApiError(409, 'Recorded run no longer exists', 'STALE_RUN');
         const [order] = await executor
           .select({ state: workOrders.state })
           .from(workOrders)
           .where(eq(workOrders.id, run.orderId))
           .limit(1);
-        if (!order) throw new ApiError(409, 'Recorded work order no longer exists');
+        if (!order) throw new ApiError(409, 'Recorded work order no longer exists', 'STALE_RUN');
         return { orderState: order.state };
       },
     );
@@ -598,7 +602,7 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
   ): Promise<IssueQuestionRow> {
     const parsedRef = parseRef(ref);
     const parsed = askRunQuestionRequestSchema.safeParse(input);
-    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
+    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error), 'INVALID_RESULT');
     const data = parsed.data;
     const normalized = normalizeTokenOwner(owner);
     const actor = normalized.tokenName
@@ -645,7 +649,7 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
           )
           .limit(1);
         if (open) {
-          throw new ApiError(409, `Issue ${ctx.issue.key} already has an open question`);
+          throw new ApiError(409, `Issue ${ctx.issue.key} already has an open question`, 'NOT_ELIGIBLE');
         }
 
         let inserted: IssueQuestionRow;
@@ -661,7 +665,7 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
         } catch (err) {
           const carrier = (err as { code?: unknown; cause?: { code?: unknown } }) ?? {};
           if (carrier.code === '23505' || carrier.cause?.code === '23505') {
-            throw new ApiError(409, `Issue ${ctx.issue.key} already has an open question`);
+            throw new ApiError(409, `Issue ${ctx.issue.key} already has an open question`, 'NOT_ELIGIBLE');
           }
           throw err;
         }
@@ -710,7 +714,7 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
           .from(issueQuestions)
           .where(eq(issueQuestions.id, Number(match[1])))
           .limit(1);
-        if (!row) throw new ApiError(409, 'Recorded question no longer exists');
+        if (!row) throw new ApiError(409, 'Recorded question no longer exists', 'STALE_RUN');
         return row;
       },
     );
@@ -718,6 +722,7 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
       throw new ApiError(
         409,
         `Run ${parsedRef.runId} expired at its deadline; the question was not recorded`,
+        'STALE_RUN',
       );
     }
     return outcome.value;
@@ -725,7 +730,7 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
 
   async function expireDue(projectId: number, limit = EXPIRE_BATCH_LIMIT): Promise<number> {
     if (!Number.isInteger(projectId) || projectId < 1) {
-      throw new ApiError(400, 'Project id must be a positive integer');
+      throw new ApiError(400, 'Project id must be a positive integer', 'INVALID_RESULT');
     }
     return expireDueRuns(db, projectId, limit, now);
   }

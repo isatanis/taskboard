@@ -183,14 +183,45 @@ export function sortIssueResults<T extends { key: string }>(
     .map((entry) => entry.issue);
 }
 
+/** Managed-work tool a server must offer before a handoff may start work. */
+export const MANAGED_START_TOOL = 'start_work';
+
 /**
- * Prompt snippet copied for an agent handoff from the palette. Deliberately
- * only a short pointer: the server's `work_on_issue` prompt is the one
- * authoritative rendering, so the palette must not carry a divergent
- * implementation recipe of its own.
+ * Capability gate for the managed handoff (3A): a copied prompt may only
+ * instruct a named `start_work` when the server actually registered the
+ * managed operations. Returns the machine-readable blocker an
+ * unsupported server produces (`UNSUPPORTED_PROTOCOL`) instead of
+ * letting the agent discover the gap mid-claim.
+ */
+export function managedStartBlocker(
+  toolNames: readonly string[] | null | undefined,
+): 'UNSUPPORTED_PROTOCOL' | null {
+  if (
+    toolNames === null ||
+    toolNames === undefined ||
+    !toolNames.includes(MANAGED_START_TOOL) ||
+    !toolNames.includes('get_work_context')
+  ) {
+    return 'UNSUPPORTED_PROTOCOL';
+  }
+  return null;
+}
+
+/** True when the discovered tool registry offers the managed start flow. */
+export function hasManagedWorkTools(toolNames: readonly string[] | null | undefined): boolean {
+  return managedStartBlocker(toolNames) === null;
+}
+
+/**
+ * Prompt snippet copied for an agent handoff from the palette. The
+ * server's prompts stay the one authoritative rendering of issue
+ * context, so the palette carries only the acquisition discipline:
+ * check capabilities first, start managed work exactly once when the
+ * server offers it, and fall back to the read-only `work_on_issue`
+ * prompt (never a claim) on servers without it.
  */
 export function agentPromptForIssue(issue: { key: string; title: string }): string {
-  return `Work on Taskboard issue ${issue.key} ("${issue.title}") using the work_on_issue MCP prompt with issue_key ${issue.key}.`;
+  return `Work on Taskboard issue ${issue.key} ("${issue.title}") using Taskboard MCP. First call tools/list and get_capabilities: if start_work is available, start this issue exactly once with start_work { issue_key: ${issue.key}, agent_id: <your agent id>, request_id: <fresh UUID> } and stop on any conflict; then work from the returned server prompt, refreshing with get_work_context and renewing with heartbeat_run during long work. If start_work is not available, fall back to the read-only work_on_issue prompt with issue_key ${issue.key} and the legacy claim flow.`;
 }
 
 /**

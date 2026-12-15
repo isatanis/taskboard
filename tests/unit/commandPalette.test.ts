@@ -1,12 +1,15 @@
 import { describe, it, expect } from 'vitest';
 import {
   COMMAND_PALETTE_EVENT,
+  MANAGED_START_TOOL,
   PALETTE_COMMANDS,
   SHORTCUTS,
   agentPromptForIssue,
   classifyGlobalShortcut,
   filterCommands,
+  hasManagedWorkTools,
   isEditableTarget,
+  managedStartBlocker,
   moveActiveIndex,
   sortIssueResults,
   type ShortcutEventLike,
@@ -166,10 +169,27 @@ describe('sortIssueResults', () => {
 });
 
 describe('agentPromptForIssue', () => {
-  it('is a short pointer to the server-owned work_on_issue prompt, not a recipe', () => {
+  it('checks capabilities and starts managed work exactly once, with a read-only fallback', () => {
     expect(agentPromptForIssue({ key: 'TB-12', title: 'Fix login' })).toBe(
-      'Work on Taskboard issue TB-12 ("Fix login") using the work_on_issue MCP prompt with issue_key TB-12.',
+      'Work on Taskboard issue TB-12 ("Fix login") using Taskboard MCP. First call tools/list and get_capabilities: if start_work is available, start this issue exactly once with start_work { issue_key: TB-12, agent_id: <your agent id>, request_id: <fresh UUID> } and stop on any conflict; then work from the returned server prompt, refreshing with get_work_context and renewing with heartbeat_run during long work. If start_work is not available, fall back to the read-only work_on_issue prompt with issue_key TB-12 and the legacy claim flow.',
     );
+  });
+});
+
+describe('managed capability gate', () => {
+  it('allows the managed start only when the registry offers it', () => {
+    expect(MANAGED_START_TOOL).toBe('start_work');
+    expect(hasManagedWorkTools(['get_capabilities', 'start_work', 'get_work_context'])).toBe(true);
+    expect(managedStartBlocker(['start_work', 'get_work_context'])).toBeNull();
+  });
+
+  it('blocks with UNSUPPORTED_PROTOCOL when the managed tools are missing', () => {
+    expect(managedStartBlocker(['get_capabilities', 'claim_issue'])).toBe('UNSUPPORTED_PROTOCOL');
+    expect(managedStartBlocker(['start_work'])).toBe('UNSUPPORTED_PROTOCOL');
+    expect(managedStartBlocker([])).toBe('UNSUPPORTED_PROTOCOL');
+    expect(managedStartBlocker(null)).toBe('UNSUPPORTED_PROTOCOL');
+    expect(managedStartBlocker(undefined)).toBe('UNSUPPORTED_PROTOCOL');
+    expect(hasManagedWorkTools(['claim_issue'])).toBe(false);
   });
 });
 

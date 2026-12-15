@@ -70,7 +70,7 @@ Claude Code (`.mcp.json`):
 
 ## Tools
 
-`src/server/mcp/tools.ts` registers these 21 tools, plus the `work_on_issue` prompt. Names below are the MCP identifiers.
+`src/server/mcp/tools.ts` registers these 27 tools, plus the `work_on_issue` prompt. Names below are the MCP identifiers.
 
 | Name | Kind | Purpose |
 |---|---|---|
@@ -86,7 +86,13 @@ Claude Code (`.mcp.json`):
 | `add_comment` | Tool | Add a Markdown comment. Comments created through MCP are attributed to the agent. |
 | `claim_issue` | Tool | Atomically claim a `backlog`/`todo` issue: status becomes `in_progress` and the assignee becomes the agent. Claiming a fresh `in_progress`, `blocked`, or terminal issue fails, as does any claim while a structured question is open (even if the status was moved to `todo` manually); an `in_progress` issue whose stamped agent-claim heartbeat is stale (older than 15 minutes) can be reclaimed, but an `in_progress` issue without claim stamps (for example one a human moved there) cannot — it needs a reset to `todo` first. Only this tool stamps the claim lease. |
 | `heartbeat_issue` | Tool | Extend an active stamped agent claim on an `in_progress` issue by recording a heartbeat. Call periodically during long work. Heartbeating non-agent or stamp-less `in_progress` work fails with a conflict. |
-| `ask_question` | Tool | Ask the human a structured question: records an open question (`options`, `recommended_default_md`) and moves the issue to `blocked`. |
+| `ask_question` | Tool | Ask the human a structured question: records an open question (`options`, `recommended_default_md`) and moves the issue to `blocked`. Legacy shape: `issue_key` + question. Managed shape: `run_id` + `request_id` + `handoff_md` together (no `issue_key`) — only the live run owner may ask, the question binds to the run, and the attempt ends waiting for the answer. |
+| `start_work` | Tool | Managed (test-only): acquire the named issue for `agent_id` with a fresh `request_id` UUID. Returns the server-built `work` (`runId`, `orderId`, prompt, repositories, versions). A named ineligible start is a conflict error; stop on conflict. Reuse the same `request_id` only to replay the same logical start. |
+| `claim_next_issue` | Tool | Managed (test-only): poll for the next acquirable managed item for `agent_id` (optional `project_key`). An empty queue returns `{ work: null, retryAfterMs }`, not an error. |
+| `get_work_context` | Tool | Managed (test-only): fresh context for your live `run_id` — current work plus issue family, resolved decisions on the current order, and order delivery requirements. Only the run owner token may read it; reads never claim work. |
+| `heartbeat_run` | Tool | Managed (test-only): extend your live run's lease. An expired lease is refused stale instead of renewed. Replay-safe by `request_id`. |
+| `report_progress` | Tool | Managed (test-only): record a progress `summary` on your live run (advances `contextVersion`). Replay-safe by `request_id`. |
+| `release_work` | Tool | Managed (test-only): end your live run without submitting (`reason`: `voluntary`, `invalid_result`, `workspace_uncertain`, `crash`, `timeout`; plus `retryable`). Replay-safe by `request_id`. |
 | `complete_issue` | Tool | Post `summary` as an agent comment and link any `pull_request_urls`. Does not change status; a merged pull request applies `onPrMerged`. |
 | `link_pull_request` | Tool | Link a pull request URL to an issue. GitHub URLs resolve the repository by `owner/name` unless you pass `repository_id`. |
 | `get_capabilities` | Tool | Read-only discovery: `protocolVersion` (1), `features`, and the actual registered tool names. Verify after `tools/list` before claiming work. |
@@ -96,6 +102,8 @@ Claude Code (`.mcp.json`):
 | `update_automation` | Tool | Patch a rule by `id`, including the `enabled` toggle. Only fields you send change. |
 | `delete_automation` | Tool | Delete a rule by `id`. |
 | `work_on_issue` | Prompt | Same context as `get_issue_context`, rendered as one user message. Argument: `issue_key`. |
+
+Managed operations are **test-only until the managed rollout is activated**: projects stay `legacy` by default, no public surface enables managed mode, and `get_capabilities` does not advertise a `managed_v2` feature. The six tools above refuse legacy projects (a named start on a legacy issue is a conflict, and legacy `claim_issue`/`complete_issue`/unscoped `ask_question` refuse managed issues). Run ownership always comes from the bearer token — owner fields sent in tool arguments are ignored. Managed failures carry a stable machine-readable `errorCode` in the tool result metadata (`_meta.errorCode`) alongside the readable message: `NOT_ELIGIBLE`, `STALE_RUN`, `NOT_OWNER`, `CAPACITY`, `SCOPE_CHANGED`, `REQUEST_MISMATCH`, `UNSUPPORTED_PROTOCOL`, `INVALID_RESULT`. Branch on the code, never on the English text. There is no `submit_work` yet — delivery submission arrives with the managed delivery phase; until then a run ends by asking a question or releasing its work. Plain `work_on_issue` remains a read-only preview and never claims work.
 
 `complete_issue` leaves status alone on purpose. Moving an issue to `review` or `done` when a pull request merges is the project's `onPrMerged` rule, applied by the webhook. See [GitHub integration](github-integration.md).
 

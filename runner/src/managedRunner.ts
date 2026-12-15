@@ -1,0 +1,1104 @@
+import { randomUUID } from 'node:crypto';
+import { lstat, mkdir, rm, rmdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join, resolve, sep } from 'node:path';
+import type { RunnerConfig } from './config.js';
+import {
+  buildOutcomeInstructions,
+  readOutcomeFile,
+  type CamelSubmission,
+} from './outcome.js';
+import { withWorkspaceAppendix } from './prompt.js';
+import { consoleLogger, type RunnerLogger } from './runner.js';
+import type { AgentSpawner, SpawnOutcome, SpawnRequest } from './spawner.js';
+import {
+  managedErrorCodeOf,
+  type CapabilitiesPayload,
+  type ManagedReleaseReason,
+  type ManagedTaskboardClient,
+  type ManagedWorkPayload,
+} from './taskboardClient.js';
+import {
+  prepareWorkspace as defaultPrepareWorkspace,
+  WorkspaceSetupError,
+  type PreparedWorkspace,
+} from './workspace.js';
+
+export type { ManagedTaskboardClient } from './taskboardClient.js';
+export type ManagedWorkItem = ManagedWorkPayload;
+
+/**
+ * Managed runner supervisor (Taskboard packet 3C; test-only until 4C).
+ *
+ * ONE supervisor process owns every managed attempt it claims: this
+ * module is the only writer of managed run operations for spawned
+ * children, children never claim/heartbeat/submit themselves, and the
+ * supervisor keeps no cross-process assumptions (workspace creation
+ * guards from 3B are per-process too — a second supervisor process is
+ * out of scope, not silently safe). Production spawning is not wired
+ * in `index.ts` and `managed_v2` is neither required nor advertised
+ * until 4A–4C; the submit step is an injected adapter (fake in tests,
+ * the real `submit_work` call arrives in 4A).
+ *
+ * Per attempt: claim → start lease renewal → provision the 3B
+ * workspace → revalidate the lease → spawn the child with a per-run
+ * `TASKBOARD_RESULT_PATH` → map exactly one outcome (ask / injected
+ * submit / release) → clean the workspace per 3B rules. Lost
+ * acknowledgements replay the same operation `requestId` only; a
+ * definite refusal or an uncertain outcome never falls through to a
+ * contradictory failure action, and a lost lease is never released.
+ */
+
+export type ManagedSubmitFn = (input: {
+  runId: number;
+  requestId: string;
+  submission: CamelSubmission;
+}) => Promise<unknown>;
+
+export interface ManagedRunnerDeps {
+  client: ManagedTaskboardClient;
+  spawner: AgentSpawner;
+  config: RunnerConfig;
+  logger?: RunnerLogger;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  setTimeoutFn?: (cb: () => void, ms: number) => unknown;
+  clearTimeoutFn?: (handle: unknown) => void;
+  random?: () => number;
+  uuid?: () => string;
+  /** Source environment for child allowlisting; defaults to process env. */
+  childEnv?: Record<string, string | undefined>;
+  agentId?: number;
+  projectKey?: string;
+  heartbeatIntervalMs?: number;
+  requestTimeoutMs?: number;
+  /** Root for per-run outcome dirs; defaults to config / managed root. */
+  outcomeRoot?: string;
+  homeDir?: string;
+  cwd?: string;
+  prepareWorkspace?: typeof defaultPrepareWorkspace;
+  /** Injected submit adapter (4A supplies the real one). Absent = hold. */
+  submitWork?: ManagedSubmitFn;
+}
+
+export interface ManagedPollSummary {
+  claimed: number;
+  spawned: number;
+  submitted: number;
+  questioned: number;
+  released: number;
+  invalidResult: number;
+  failed: number;
+  setupBlocked: number;
+  lostLease: number;
+  duplicateRejected: number;
+  uncertain: number;
+  errors: number;
+  retainedWorkspacePaths: string[];
+}
+
+export interface ManagedRunner {
+  /** `--once` semantics: fill up to initial capacity, drain, exit. */
+  pollOnce(): Promise<ManagedPollSummary>;
+  /** Poll/refill until `stop()`; drains accepted runs before returning. */
+  run(): Promise<void>;
+  stop(): void;
+  inFlightRunIds(): number[];
+}
+
+const REQUIRED_MANAGED_TOOLS = [
+  'get_capabilities',
+  'claim_next_issue',
+  'get_work_context',
+  'heartbeat_run',
+  'report_progress',
+  'release_work',
+  'ask_question',
+] as const;
+
+const DEFINITE_ERROR_CODES = new Set([
+  'NOT_ELIGIBLE',
+  'STALE_RUN',
+  'NOT_OWNER',
+  'CAPACITY',
+  'SCOPE_CHANGED',
+  'REQUEST_MISMATCH',
+  'UNSUPPORTED_PROTOCOL',
+  'INVALID_RESULT',
+]);
+
+const MAX_TRANSPORT_ATTEMPTS = 3;
+const HEARTBEAT_RETRY_MS = 30_000;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 180_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+
+type TimerHandle = unknown;
+
+interface EntryResult {
+  spawned: number;
+  submitted: number;
+  questioned: number;
+  released: number;
+  invalidResult: number;
+  failed: number;
+  setupBlocked: number;
+  lostLease: number;
+  uncertain: number;
+  errors: number;
+  retainedWorkspacePaths: string[];
+}
+
+function emptyEntry(): EntryResult {
+  return {
+    spawned: 0,
+    submitted: 0,
+    questioned: 0,
+    released: 0,
+    invalidResult: 0,
+    failed: 0,
+    setupBlocked: 0,
+    lostLease: 0,
+    uncertain: 0,
+    errors: 0,
+    retainedWorkspacePaths: [],
+  };
+}
+
+function emptySummary(): ManagedPollSummary {
+  return { claimed: 0, duplicateRejected: 0, ...emptyEntry() };
+}
+
+/** `retryAfterMs` plus bounded jitter (< 1s), never below the server ask. */
+export function boundedRetryDelay(retryAfterMs: number, random: () => number): number {
+  const base =
+    typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+      ? Math.floor(retryAfterMs)
+      : 0;
+  const roll = random();
+  const jitter = Math.floor((Number.isFinite(roll) ? Math.min(Math.max(roll, 0), 0.999999) : 0) * 1000);
+  return base + jitter;
+}
+
+const CHILD_ENV_ALLOWLIST = [
+  'PATH',
+  'HOME',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'TERM',
+  'TMPDIR',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'TZ',
+] as const;
+
+/**
+ * Managed children get a minimal allowlisted environment plus the
+ * non-secret Taskboard identifiers — never the runner token or any
+ * other secret that happens to be in the supervisor's environment.
+ * Provider CLIs authenticate from their own on-disk config under HOME.
+ */
+export function buildManagedChildEnv(
+  source: Record<string, string | undefined>,
+  extra: Record<string, string>,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const key of CHILD_ENV_ALLOWLIST) {
+    const value = source[key];
+    if (value !== undefined) env[key] = value;
+  }
+  for (const [key, value] of Object.entries(extra)) {
+    env[key] = value;
+  }
+  return env;
+}
+
+function isDefiniteError(err: unknown): boolean {
+  const code = managedErrorCodeOf(err);
+  if (code !== undefined && DEFINITE_ERROR_CODES.has(code)) return true;
+  const status = (err as { status?: unknown } | null)?.status;
+  if (typeof status === 'number' && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+    return true;
+  }
+  return false;
+}
+
+function errorTag(err: unknown): string {
+  const code = managedErrorCodeOf(err);
+  if (code !== undefined && code !== 'TOOL_ERROR' && code !== 'HTTP_ERROR') return code;
+  const status = (err as { status?: unknown } | null)?.status;
+  if (typeof status === 'number') return `HTTP_${status}`;
+  if ((err as { transient?: unknown } | null)?.transient === true) return 'TRANSIENT';
+  return 'ERROR';
+}
+
+function transientError(message: string): Error {
+  return Object.assign(new Error(message), { transient: true, code: 'REQUEST_TIMEOUT' });
+}
+
+function validManagedWork(work: ManagedWorkPayload): boolean {
+  return (
+    Number.isInteger(work?.runId) &&
+    work.runId >= 1 &&
+    Number.isInteger(work?.orderId) &&
+    work.orderId >= 1 &&
+    typeof work?.issueKey === 'string' &&
+    work.issueKey.trim() !== '' &&
+    typeof work?.prompt === 'string' &&
+    work.prompt.trim() !== '' &&
+    typeof work?.expiresAt === 'string' &&
+    !Number.isNaN(Date.parse(work.expiresAt)) &&
+    Array.isArray(work?.repositories) &&
+    work.repositories.every(
+      (r) =>
+        Number.isInteger(r.id) &&
+        r.id >= 1 &&
+        typeof r.slug === 'string' &&
+        r.slug.trim() !== '' &&
+        typeof r.defaultBranch === 'string' &&
+        (r.baseSha === null || typeof r.baseSha === 'string'),
+    )
+  );
+}
+
+function isInsidePath(child: string, parent: string): boolean {
+  return child === parent || child.startsWith(parent + sep);
+}
+
+type DispatchResult<T> =
+  | { status: 'acked'; value: T; requestId: string }
+  | { status: 'definite'; error: unknown; requestId: string }
+  | { status: 'uncertain'; error: unknown; requestId: string };
+
+interface RunControl {
+  runId: number;
+  expiresAtMs: number;
+  renewalTimer: TimerHandle | null;
+  renewalStopped: boolean;
+  leaseLost: boolean;
+  lostReason: string | null;
+  childAbort: AbortController;
+  dispatchKind: string | null;
+  finished: boolean;
+}
+
+export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
+  const { client, spawner, config } = deps;
+  const logger = deps.logger ?? consoleLogger;
+  const now = deps.now ?? Date.now;
+  const heartbeatIntervalMs =
+    deps.heartbeatIntervalMs ?? config.managedHeartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+  const requestTimeoutMs =
+    deps.requestTimeoutMs ?? config.managedRequestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const safetyMarginMs = Math.max(1000, requestTimeoutMs);
+  const agentId = deps.agentId ?? config.managedAgentId;
+  const projectKey = deps.projectKey ?? config.managedProjectKey;
+  const prepareFn = deps.prepareWorkspace ?? defaultPrepareWorkspace;
+  const random = deps.random ?? Math.random;
+  const uuid = deps.uuid ?? randomUUID;
+  const setTimeoutFn =
+    deps.setTimeoutFn ?? ((cb: () => void, ms: number) => setTimeout(cb, ms));
+  const clearTimeoutFn =
+    deps.clearTimeoutFn ??
+    ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+  const sleep =
+    deps.sleep ??
+    ((ms: number) =>
+      new Promise<void>((res) => {
+        setTimeoutFn(res, ms);
+      }));
+  const childEnvSource = deps.childEnv ?? process.env;
+  const cwdBase = deps.cwd ?? process.cwd();
+  const outcomeRootOption =
+    deps.outcomeRoot ??
+    config.managedOutcomeRoot ??
+    join(config.managedWorkspaceRoot ?? join(tmpdir(), 'taskboard-managed'), '.outcomes');
+  const capacity = Math.max(1, config.maxConcurrent || 1);
+
+  const inFlight = new Map<number, Promise<EntryResult>>();
+  const seenRunIds = new Set<number>();
+  let capabilityVerified = false;
+  let stopped = false;
+  let polling = false;
+  let cycling = false;
+  let resolveStop: (() => void) | undefined;
+  let stopPromise: Promise<void> = new Promise<void>((res) => {
+    resolveStop = res;
+  });
+
+  async function withRequestTimeout<T>(label: string, fn: () => Promise<T>): Promise<T> {
+    if (!(requestTimeoutMs > 0)) return fn();
+    let timer: TimerHandle | undefined;
+    const timeout = new Promise<never>((_res, rej) => {
+      timer = setTimeoutFn(() => rej(transientError(`${label} timed out`)), requestTimeoutMs);
+    });
+    const promise = (async () => fn())();
+    // If the timeout wins, the underlying call may still settle later; its
+    // result is ignored (replay safety comes from the retained requestId).
+    promise.catch(() => undefined);
+    try {
+      return await Promise.race([promise, timeout]);
+    } finally {
+      if (timer !== undefined) clearTimeoutFn(timer);
+    }
+  }
+
+  async function verifyCapabilities(): Promise<string | null> {
+    let advertised: string[];
+    try {
+      advertised = await withRequestTimeout('tools/list', () => client.listTools());
+    } catch (err) {
+      return `server capability discovery via tools/list failed (${errorTag(err)})`;
+    }
+    if (!advertised.includes('get_capabilities')) {
+      return 'server does not advertise get_capabilities via tools/list; upgrade the Taskboard server before running this runner';
+    }
+    let capabilities: CapabilitiesPayload;
+    try {
+      capabilities = await withRequestTimeout('get_capabilities', () =>
+        client.getCapabilities(),
+      );
+    } catch (err) {
+      return `get_capabilities failed (${errorTag(err)})`;
+    }
+    if (capabilities.protocolVersion !== 1) {
+      return `unsupported capabilities protocolVersion ${String(capabilities.protocolVersion)} (this runner speaks version 1)`;
+    }
+    // `managed_v2` is deliberately NOT required: it stays unadvertised
+    // until 4C activation. Tool presence is the 3C gate.
+    const missingFromList = REQUIRED_MANAGED_TOOLS.filter((t) => !advertised.includes(t));
+    if (missingFromList.length > 0) {
+      return `tools/list does not advertise required managed tool(s): ${missingFromList.join(', ')}`;
+    }
+    const missingFromCaps = REQUIRED_MANAGED_TOOLS.filter((t) => !capabilities.tools.includes(t));
+    if (missingFromCaps.length > 0) {
+      return `get_capabilities does not report required managed tool(s): ${missingFromCaps.join(', ')}`;
+    }
+    capabilityVerified = true;
+    return null;
+  }
+
+  function clearRenewalTimer(control: RunControl): void {
+    if (control.renewalTimer !== null) {
+      clearTimeoutFn(control.renewalTimer);
+      control.renewalTimer = null;
+    }
+  }
+
+  function stopRenewal(control: RunControl): void {
+    control.renewalStopped = true;
+    clearRenewalTimer(control);
+  }
+
+  function markLeaseLost(control: RunControl, reason: string): void {
+    if (control.leaseLost) return;
+    control.leaseLost = true;
+    control.lostReason = reason;
+    clearRenewalTimer(control);
+    logger.warn(
+      `run ${control.runId}: lease lost (${reason}); aborting child, will not release a lost lease`,
+    );
+    if (!control.childAbort.signal.aborted) control.childAbort.abort();
+  }
+
+  function scheduleRenewal(control: RunControl, delayOverride?: number): void {
+    if (control.renewalStopped || control.leaseLost || control.finished) return;
+    clearRenewalTimer(control);
+    const cutoff = control.expiresAtMs - safetyMarginMs;
+    const wanted = delayOverride ?? heartbeatIntervalMs;
+    const delay = Math.max(0, Math.min(wanted, cutoff - now()));
+    control.renewalTimer = setTimeoutFn(() => {
+      control.renewalTimer = null;
+      void heartbeatTick(control);
+    }, delay);
+  }
+
+  async function heartbeatTick(control: RunControl): Promise<void> {
+    if (control.renewalStopped || control.leaseLost || control.finished) return;
+    const cutoff = control.expiresAtMs - safetyMarginMs;
+    if (now() >= cutoff) {
+      markLeaseLost(control, 'deadline');
+      return;
+    }
+    // One UUID per logical heartbeat tick, retained across its retries.
+    const requestId = uuid();
+    for (let attempt = 1; attempt <= MAX_TRANSPORT_ATTEMPTS; attempt++) {
+      if (control.renewalStopped || control.leaseLost || control.finished) return;
+      try {
+        const res = await withRequestTimeout('heartbeat_run', () =>
+          client.heartbeatRun(control.runId, requestId),
+        );
+        if (control.renewalStopped || control.leaseLost || control.finished) return;
+        const expires = Date.parse(res.expiresAt);
+        if (!Number.isNaN(expires)) control.expiresAtMs = expires;
+        scheduleRenewal(control);
+        return;
+      } catch (err) {
+        if (isDefiniteError(err)) {
+          markLeaseLost(control, errorTag(err));
+          return;
+        }
+        if (attempt >= MAX_TRANSPORT_ATTEMPTS || now() >= control.expiresAtMs - safetyMarginMs) {
+          break;
+        }
+      }
+    }
+    if (control.renewalStopped || control.leaseLost || control.finished) return;
+    if (now() >= control.expiresAtMs - safetyMarginMs) {
+      markLeaseLost(control, 'deadline');
+      return;
+    }
+    scheduleRenewal(control, HEARTBEAT_RETRY_MS);
+  }
+
+  async function heartbeatNow(control: RunControl): Promise<boolean> {
+    const requestId = uuid();
+    for (let attempt = 1; attempt <= MAX_TRANSPORT_ATTEMPTS; attempt++) {
+      try {
+        const res = await withRequestTimeout('heartbeat_run', () =>
+          client.heartbeatRun(control.runId, requestId),
+        );
+        const expires = Date.parse(res.expiresAt);
+        if (!Number.isNaN(expires)) control.expiresAtMs = expires;
+        return true;
+      } catch (err) {
+        if (isDefiniteError(err)) {
+          markLeaseLost(control, errorTag(err));
+          return false;
+        }
+        if (attempt >= MAX_TRANSPORT_ATTEMPTS) return false;
+      }
+    }
+    return false;
+  }
+
+  async function executeRun(
+    claimedWork: ManagedWorkPayload,
+  ): Promise<EntryResult> {
+    const entry = emptyEntry();
+    const control: RunControl = {
+      runId: claimedWork.runId,
+      expiresAtMs: Date.parse(claimedWork.expiresAt),
+      renewalTimer: null,
+      renewalStopped: false,
+      leaseLost: false,
+      lostReason: null,
+      childAbort: new AbortController(),
+      dispatchKind: null,
+      finished: false,
+    };
+    let workspace: PreparedWorkspace | null = null;
+    let outcomeDir: string | null = null;
+    let resultPath: string | null = null;
+
+    const applyDispatch = <T,>(
+      result: DispatchResult<T>,
+      onAcked: () => void,
+    ): void => {
+      if (result.status === 'acked') {
+        // Renewal stops only now: after the outcome acknowledgement.
+        stopRenewal(control);
+        onAcked();
+        return;
+      }
+      if (result.status === 'definite') {
+        const code = errorTag(result.error);
+        if (
+          code === 'STALE_RUN' ||
+          code === 'NOT_OWNER' ||
+          code === 'SCOPE_CHANGED' ||
+          code === 'NOT_ELIGIBLE'
+        ) {
+          control.leaseLost = true;
+          control.lostReason = code;
+          entry.lostLease = 1;
+        } else {
+          entry.errors++;
+        }
+        logger.error(
+          `run ${control.runId}: outcome ${control.dispatchKind} refused (${code}); no fallback action taken`,
+        );
+        return;
+      }
+      entry.uncertain++;
+      logger.error(
+        `run ${control.runId}: outcome ${control.dispatchKind} acknowledgement lost (${errorTag(result.error)}); not switching to a contradictory action`,
+      );
+    };
+
+    const dispatchOnce = async <T,>(
+      kind: string,
+      fn: (requestId: string) => Promise<T>,
+    ): Promise<DispatchResult<T>> => {
+      if (control.dispatchKind !== null) {
+        // Exactly one outcome action per run, ever.
+        logger.error(
+          `run ${control.runId}: refusing second outcome action ${kind} after ${control.dispatchKind}`,
+        );
+        return {
+          status: 'definite',
+          error: Object.assign(new Error('outcome already dispatched'), {
+            errorCode: 'INVALID_RESULT',
+          }),
+          requestId: '',
+        };
+      }
+      control.dispatchKind = kind;
+      // One UUID per logical operation, retained across every retry so a
+      // lost acknowledgement replays server-side instead of duplicating.
+      const requestId = uuid();
+      let lastError: unknown = new Error('unknown');
+      for (let attempt = 1; attempt <= MAX_TRANSPORT_ATTEMPTS; attempt++) {
+        if (attempt > 1 && control.leaseLost) {
+          return { status: 'definite', error: lastError, requestId };
+        }
+        try {
+          const value = await withRequestTimeout(kind, () => fn(requestId));
+          return { status: 'acked', value, requestId };
+        } catch (err) {
+          lastError = err;
+          if (isDefiniteError(err)) return { status: 'definite', error: err, requestId };
+          if (attempt >= MAX_TRANSPORT_ATTEMPTS || now() >= control.expiresAtMs - safetyMarginMs) {
+            return { status: 'uncertain', error: err, requestId };
+          }
+        }
+      }
+      return { status: 'uncertain', error: lastError, requestId };
+    };
+
+    const dispatchRelease = async (
+      reason: ManagedReleaseReason,
+      retryable: boolean,
+      onAckedExtra?: () => void,
+    ): Promise<void> => {
+      const result = await dispatchOnce(`release:${reason}`, (requestId) =>
+        client.releaseWork(control.runId, requestId, reason, retryable),
+      );
+      applyDispatch(result, () => {
+        entry.released++;
+        onAckedExtra?.();
+      });
+    };
+
+    try {
+      // Renewal starts at acquisition, covering workspace setup below.
+      scheduleRenewal(control);
+
+      // --- Workspace (3B) before any spawn ---------------------------------
+      try {
+        workspace = await prepareFn(claimedWork, config.repositories, {
+          root: config.managedWorkspaceRoot,
+          homeDir: deps.homeDir,
+          cwd: deps.cwd,
+        });
+      } catch (err) {
+        if (control.leaseLost) {
+          entry.lostLease = 1;
+          logger.error(`run ${control.runId}: lease lost during workspace setup; not spawning`);
+          return entry;
+        }
+        entry.setupBlocked = 1;
+        const setupErr = err instanceof WorkspaceSetupError ? err : null;
+        const retained = setupErr?.retainedPaths ?? [];
+        if (retained.length > 0) {
+          entry.retainedWorkspacePaths.push(...retained);
+          logger.error(
+            `run ${control.runId}: workspace setup retained path(s): ${retained.join(', ')}`,
+          );
+        }
+        if (setupErr?.code === 'WORKSPACE_HELD' || retained.length > 0 || setupErr === null) {
+          // Uncertain local state (or an untyped failure): hold for a
+          // human instead of retrying into a possibly dirty checkout.
+          await dispatchRelease('workspace_uncertain', false);
+        } else {
+          // Typed setup block (e.g. missing folder/mapping): the same
+          // structured-question path the legacy runner uses, but with
+          // no local paths sent to the server.
+          const repoNote =
+            setupErr.repositoryId !== undefined
+              ? ` for repository ${setupErr.repositoryId}`
+              : '';
+          const result = await dispatchOnce('ask:setup', (requestId) =>
+            client.askRunQuestion(control.runId, requestId, {
+              questionMd: `Runner cannot start an agent session: managed workspace provisioning failed${repoNote} before any child started (WORKSPACE_SETUP_BLOCKED). Fix the local runner workspace mapping or checkout on the runner machine, then answer this question.`,
+              recommendedDefaultMd:
+                'Recheck: verify the local repository mapping and sync state on the runner machine, then answer; the next attempt provisions a fresh workspace.',
+              handoffMd:
+                'Runner workspace setup was blocked before any child process started; no work was attempted in this run.',
+            }),
+          );
+          applyDispatch(result, () => {
+            entry.questioned++;
+          });
+        }
+        return entry;
+      }
+
+      if (control.leaseLost) {
+        entry.lostLease = 1;
+        logger.error(`run ${control.runId}: lease lost before spawn; not spawning`);
+        return entry;
+      }
+
+      // --- Revalidate the lease before spawn -------------------------------
+      let freshWork: ManagedWorkPayload;
+      try {
+        freshWork = await getWorkContextWithRetries(control.runId);
+      } catch (err) {
+        if (isDefiniteError(err)) {
+          control.leaseLost = true;
+          entry.lostLease = 1;
+          logger.error(
+            `run ${control.runId}: lease revalidation refused (${errorTag(err)}); not spawning, not releasing`,
+          );
+        } else {
+          entry.uncertain++;
+          entry.errors++;
+          logger.error(
+            `run ${control.runId}: lease revalidation outcome uncertain (${errorTag(err)}); not spawning — recover the lease state or permit expiry`,
+          );
+        }
+        return entry;
+      }
+      const freshExpires = Date.parse(freshWork.expiresAt);
+      if (!Number.isNaN(freshExpires)) control.expiresAtMs = freshExpires;
+
+      if (freshWork.scopeVersion !== claimedWork.scopeVersion || !sameRepoIds(freshWork, claimedWork)) {
+        entry.errors++;
+        logger.error(
+          `run ${control.runId}: revalidated work scope/repositories differ from the claim; not spawning into the provisioned workspace`,
+        );
+        return entry;
+      }
+
+      if (control.expiresAtMs - now() <= safetyMarginMs) {
+        const renewed = await heartbeatNow(control);
+        if (!renewed || control.leaseLost) {
+          if (control.leaseLost) entry.lostLease = 1;
+          else entry.uncertain++;
+          logger.error(`run ${control.runId}: lease too close to expiry to spawn safely`);
+          return entry;
+        }
+        if (control.expiresAtMs - now() <= safetyMarginMs) {
+          entry.uncertain++;
+          logger.error(`run ${control.runId}: renewed lease still too close to expiry to spawn`);
+          return entry;
+        }
+      }
+      if (control.leaseLost) {
+        entry.lostLease = 1;
+        return entry;
+      }
+
+      // --- Per-run outcome path, outside the tracked worktrees ------------
+      const outcomeRootResolved = isAbsolute(outcomeRootOption)
+        ? resolve(outcomeRootOption)
+        : resolve(cwdBase, outcomeRootOption);
+      const workspaceCwdResolved = resolve(workspace.cwd);
+      if (isInsidePath(outcomeRootResolved, workspaceCwdResolved)) {
+        entry.setupBlocked = 1;
+        logger.error(
+          `run ${control.runId}: outcome root is inside the provisioned workspace; refusing to spawn`,
+        );
+        await dispatchRelease('workspace_uncertain', false);
+        return entry;
+      }
+      outcomeDir = join(outcomeRootResolved, `run-${control.runId}`);
+      resultPath = join(outcomeDir, 'result.json');
+      try {
+        await mkdir(outcomeDir, { recursive: true, mode: 0o700 });
+        const lst = await lstat(outcomeDir);
+        if (lst.isSymbolicLink() || !lst.isDirectory()) {
+          throw new Error('outcome directory is not a private directory');
+        }
+      } catch {
+        entry.setupBlocked = 1;
+        logger.error(`run ${control.runId}: cannot create private outcome directory; refusing to spawn`);
+        await dispatchRelease('workspace_uncertain', false);
+        return entry;
+      }
+
+      const missingPathRepo = freshWork.repositories.find(
+        (r) => workspace?.pathsByRepositoryId[r.id] === undefined,
+      );
+      if (missingPathRepo) {
+        entry.setupBlocked = 1;
+        logger.error(
+          `run ${control.runId}: workspace has no path for repository ${missingPathRepo.id}; refusing to spawn`,
+        );
+        await dispatchRelease('workspace_uncertain', false);
+        return entry;
+      }
+
+      const appendixEntries = [...freshWork.repositories]
+        .sort((a, b) => a.id - b.id)
+        .map((repo) => ({
+          repositoryId: repo.id,
+          slug: repo.slug,
+          path: workspace!.pathsByRepositoryId[repo.id]!,
+          branch: `${freshWork.issueKey}-r${freshWork.runId}-${repo.id}`,
+          revision: workspace!.revisions[repo.id] ?? repo.baseSha ?? '',
+        }));
+      const prompt = `${withWorkspaceAppendix(freshWork.prompt, appendixEntries)}\n${buildOutcomeInstructions({ runId: freshWork.runId, resultPath })}\n`;
+      const childEnv = buildManagedChildEnv(childEnvSource, {
+        TASKBOARD_ISSUE_KEY: freshWork.issueKey,
+        TASKBOARD_RUN_ID: String(freshWork.runId),
+        TASKBOARD_RESULT_PATH: resultPath,
+      });
+
+      entry.spawned = 1;
+      const outcome: SpawnOutcome = await spawner.spawn({
+        commandTemplate: config.agentCommand,
+        prompt,
+        issueKey: freshWork.issueKey,
+        folder: workspace.cwd,
+        cwd: workspace.cwd,
+        env: childEnv,
+        timeoutMs: config.runTimeoutMs,
+        killGraceMs: config.killGraceMs,
+        signal: control.childAbort.signal,
+        resultPath,
+        runId: freshWork.runId,
+      });
+
+      if (control.leaseLost || outcome.aborted === true) {
+        entry.lostLease = 1;
+        logger.error(
+          `run ${control.runId}: child aborted after lease loss (${control.lostReason ?? 'aborted'}); no outcome action taken`,
+        );
+        return entry;
+      }
+
+      // Nonzero/timeout/spawn-error before a confirmed outcome: bounded
+      // release codes only — raw child output never leaves this process.
+      if (outcome.timedOut) {
+        await dispatchRelease('timeout', true, () => {
+          entry.failed++;
+        });
+        return entry;
+      }
+      if (outcome.error !== undefined || outcome.exitCode !== 0) {
+        await dispatchRelease('crash', true, () => {
+          entry.failed++;
+        });
+        return entry;
+      }
+
+      // Clean exit: completion is the outcome document, never stdout.
+      let childOutcome;
+      try {
+        childOutcome = await readOutcomeFile(resultPath, freshWork.runId);
+      } catch {
+        await dispatchRelease('invalid_result', false, () => {
+          entry.invalidResult++;
+        });
+        return entry;
+      }
+
+      if (childOutcome.type === 'question') {
+        const result = await dispatchOnce('ask:question', (requestId) =>
+          client.askRunQuestion(childOutcome.runId, requestId, {
+            questionMd: childOutcome.questionMd,
+            options: childOutcome.options,
+            recommendedDefaultMd: childOutcome.recommendedDefaultMd,
+            handoffMd: childOutcome.handoffMd,
+          }),
+        );
+        applyDispatch(result, () => {
+          entry.questioned++;
+        });
+        return entry;
+      }
+
+      if (!deps.submitWork) {
+        // 4A owns the real submit; without an injected adapter a valid
+        // submission is held as an invalid result, never half-submitted.
+        logger.error(
+          `run ${control.runId}: valid submission received but no submit adapter is configured; holding as invalid_result`,
+        );
+        await dispatchRelease('invalid_result', false, () => {
+          entry.invalidResult++;
+        });
+        return entry;
+      }
+      const result = await dispatchOnce('submit', (requestId) =>
+        deps.submitWork!({
+          runId: childOutcome.runId,
+          requestId,
+          submission: childOutcome.submission,
+        }),
+      );
+      applyDispatch(result, () => {
+        entry.submitted++;
+      });
+      return entry;
+    } catch (err) {
+      entry.errors++;
+      logger.error(`run ${control.runId}: runner error (${errorTag(err)}); no outcome inferred`);
+      return entry;
+    } finally {
+      control.finished = true;
+      stopRenewal(control);
+      // Workspace cleanup runs after the outcome dispatch above (3B rules:
+      // clean worktrees removed, dirty/unpushed/uncertain retained+reported).
+      if (workspace) {
+        try {
+          const cleanup = await workspace.cleanup();
+          if (cleanup.retainedPaths.length > 0) {
+            entry.retainedWorkspacePaths.push(...cleanup.retainedPaths);
+            logger.warn(
+              `run ${control.runId}: retained workspace path(s) for recovery: ${cleanup.retainedPaths.join(', ')}`,
+            );
+          }
+        } catch {
+          entry.retainedWorkspacePaths.push(workspace.cwd);
+          logger.error(
+            `run ${control.runId}: workspace cleanup uncertain; retained at ${workspace.cwd}`,
+          );
+        }
+      }
+      // The outcome file is private per-run output: remove best-effort
+      // without ever following a symlink the child may have planted.
+      if (outcomeDir && resultPath) {
+        await rm(resultPath, { force: true }).catch(() => undefined);
+        await rmdir(outcomeDir).catch(() => undefined);
+      }
+    }
+  }
+
+  async function getWorkContextWithRetries(runId: number): Promise<ManagedWorkPayload> {
+    let lastError: unknown = new Error('unknown');
+    for (let attempt = 1; attempt <= MAX_TRANSPORT_ATTEMPTS; attempt++) {
+      try {
+        return await withRequestTimeout('get_work_context', () =>
+          client.getWorkContext(runId),
+        );
+      } catch (err) {
+        lastError = err;
+        if (isDefiniteError(err) || attempt >= MAX_TRANSPORT_ATTEMPTS) throw err;
+      }
+    }
+    throw lastError;
+  }
+
+  function sameRepoIds(a: ManagedWorkPayload, b: ManagedWorkPayload): boolean {
+    const idsA = a.repositories.map((r) => r.id).sort((x, y) => x - y);
+    const idsB = b.repositories.map((r) => r.id).sort((x, y) => x - y);
+    return idsA.length === idsB.length && idsA.every((id, i) => id === idsB[i]);
+  }
+
+  function launch(work: ManagedWorkPayload): Promise<EntryResult> {
+    const raw = executeRun(work);
+    const tracked = raw.then(
+      (r) => r,
+      (err: unknown) => {
+        logger.error(`run ${work.runId}: runner error (${errorTag(err)})`);
+        const entry = emptyEntry();
+        entry.errors = 1;
+        return entry;
+      },
+    );
+    inFlight.set(work.runId, tracked);
+    void tracked.then(() => {
+      if (inFlight.get(work.runId) === tracked) inFlight.delete(work.runId);
+    });
+    return tracked;
+  }
+
+  type ClaimOutcome =
+    | { kind: 'work'; work: ManagedWorkPayload }
+    | { kind: 'null'; retryAfterMs: number }
+    | { kind: 'error'; error: unknown; definite: boolean };
+
+  async function claimOnce(): Promise<ClaimOutcome> {
+    // One UUID per logical claim, retained across its transport retries.
+    const requestId = uuid();
+    let lastError: unknown = new Error('unknown');
+    for (let attempt = 1; attempt <= MAX_TRANSPORT_ATTEMPTS; attempt++) {
+      try {
+        const acq = await withRequestTimeout('claim_next_issue', () =>
+          client.claimNextIssue({
+            agentId: agentId!,
+            ...(projectKey !== undefined ? { projectKey } : {}),
+            requestId,
+          }),
+        );
+        if (acq.work === null) return { kind: 'null', retryAfterMs: acq.retryAfterMs };
+        return { kind: 'work', work: acq.work };
+      } catch (err) {
+        lastError = err;
+        if (isDefiniteError(err)) return { kind: 'error', error: err, definite: true };
+        if (attempt >= MAX_TRANSPORT_ATTEMPTS) break;
+      }
+    }
+    return { kind: 'error', error: lastError, definite: false };
+  }
+
+  function agentMissing(): boolean {
+    return agentId === undefined || !Number.isInteger(agentId) || agentId < 1;
+  }
+
+  async function pollOnce(): Promise<ManagedPollSummary> {
+    const summary = emptySummary();
+    if (cycling) return summary;
+    cycling = true;
+    const launches: Array<Promise<EntryResult>> = [];
+    try {
+      if (agentMissing()) {
+        summary.errors++;
+        logger.error(
+          'Refusing to claim managed work: no agent id configured (RUNNER_AGENT_ID); nothing claimed',
+        );
+        return summary;
+      }
+      if (!capabilityVerified) {
+        const refusal = await verifyCapabilities();
+        if (refusal !== null) {
+          summary.errors++;
+          logger.error(`Refusing to claim managed work: ${refusal}`);
+          return summary;
+        }
+      }
+      while (!stopped && inFlight.size < capacity) {
+        const claim = await claimOnce();
+        if (claim.kind === 'error') {
+          summary.errors++;
+          if (!claim.definite) summary.uncertain++;
+          logger.error(
+            `claim_next_issue failed (${errorTag(claim.error)}); not starting a second process for an uncertain claim`,
+          );
+          break;
+        }
+        if (claim.kind === 'null') break;
+        const claimedWork = claim.work;
+        if (!validManagedWork(claimedWork)) {
+          summary.errors++;
+          logger.error('claim_next_issue returned malformed work; not spawning');
+          break;
+        }
+        if (seenRunIds.has(claimedWork.runId)) {
+          summary.duplicateRejected++;
+          logger.error(
+            `run ${claimedWork.runId}: duplicate/replayed acquisition rejected; not spawning a second process`,
+          );
+          break;
+        }
+        seenRunIds.add(claimedWork.runId);
+        summary.claimed++;
+        launches.push(launch(claimedWork));
+      }
+      const results =
+        launches.length > 0 ? await Promise.allSettled(launches) : [];
+      for (const settled of results) {
+        if (settled.status !== 'fulfilled') {
+          summary.errors++;
+          continue;
+        }
+        const r = settled.value;
+        summary.spawned += r.spawned;
+        summary.submitted += r.submitted;
+        summary.questioned += r.questioned;
+        summary.released += r.released;
+        summary.invalidResult += r.invalidResult;
+        summary.failed += r.failed;
+        summary.setupBlocked += r.setupBlocked;
+        summary.lostLease += r.lostLease;
+        summary.uncertain += r.uncertain;
+        summary.errors += r.errors;
+        summary.retainedWorkspacePaths.push(...r.retainedWorkspacePaths);
+      }
+      return summary;
+    } finally {
+      cycling = false;
+    }
+  }
+
+  async function waitOrStop(ms: number): Promise<void> {
+    if (ms <= 0) return;
+    await Promise.race([sleep(ms), stopPromise]);
+  }
+
+  async function run(): Promise<void> {
+    if (polling) return;
+    polling = true;
+    stopped = false;
+    stopPromise = new Promise<void>((res) => {
+      resolveStop = res;
+    });
+    try {
+      while (!stopped) {
+        if (agentMissing()) {
+          logger.error(
+            'Managed supervisor has no agent id configured (RUNNER_AGENT_ID); waiting to retry',
+          );
+          await waitOrStop(config.pollIntervalMs);
+          continue;
+        }
+        if (!capabilityVerified) {
+          const refusal = await verifyCapabilities();
+          if (refusal !== null) {
+            logger.error(`Refusing to claim managed work: ${refusal}`);
+            await waitOrStop(config.pollIntervalMs);
+            continue;
+          }
+        }
+        let fillWaitMs: number | null = null;
+        while (!stopped && inFlight.size < capacity) {
+          const claim = await claimOnce();
+          if (claim.kind === 'error') {
+            logger.error(
+              `claim_next_issue failed (${errorTag(claim.error)}); backing off before the next poll`,
+            );
+            fillWaitMs = config.pollIntervalMs;
+            break;
+          }
+          if (claim.kind === 'null') {
+            fillWaitMs = boundedRetryDelay(claim.retryAfterMs, random);
+            break;
+          }
+          if (!validManagedWork(claim.work)) {
+            logger.error('claim_next_issue returned malformed work; backing off');
+            fillWaitMs = config.pollIntervalMs;
+            break;
+          }
+          if (seenRunIds.has(claim.work.runId)) {
+            logger.error(
+              `run ${claim.work.runId}: duplicate/replayed acquisition rejected; backing off`,
+            );
+            fillWaitMs = config.pollIntervalMs;
+            break;
+          }
+          seenRunIds.add(claim.work.runId);
+          launch(claim.work);
+        }
+        if (stopped) break;
+        const waits: Array<Promise<unknown>> = [];
+        if (inFlight.size > 0) {
+          waits.push(Promise.race([...inFlight.values()]));
+        }
+        if (fillWaitMs !== null) waits.push(waitOrStop(fillWaitMs));
+        if (waits.length === 0) waits.push(waitOrStop(config.pollIntervalMs));
+        await Promise.race(waits);
+      }
+      // Drain accepted runs: renewal timers keep running inside each run
+      // control until its outcome is acknowledged or its timeout fires;
+      // stop() never aborts a child mid-write by itself.
+      if (inFlight.size > 0) {
+        await Promise.allSettled([...inFlight.values()]);
+      }
+    } finally {
+      polling = false;
+    }
+  }
+
+  return {
+    pollOnce,
+    run,
+    stop: () => {
+      stopped = true;
+      resolveStop?.();
+    },
+    inFlightRunIds: () => [...inFlight.keys()],
+  };
+}

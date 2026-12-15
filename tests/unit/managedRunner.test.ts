@@ -1,0 +1,984 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { existsSync, mkdtempSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { parseRunnerConfig, RunnerConfigError, type RunnerConfig } from '../../runner/src/config.js';
+import {
+  createManagedRunner,
+  type ManagedRunnerDeps,
+  type ManagedTaskboardClient,
+  type ManagedWorkItem,
+} from '../../runner/src/managedRunner.js';
+import type { CamelSubmission } from '../../runner/src/outcome.js';
+import type { AgentSpawner, SpawnOutcome, SpawnRequest } from '../../runner/src/spawner.js';
+import {
+  WorkspaceSetupError,
+  type CleanupResult,
+  type PreparedWorkspace,
+} from '../../runner/src/workspace.js';
+import type { RunnerLogger } from '../../runner/src/runner.js';
+import {
+  HttpMcpClient,
+  TaskboardToolError,
+  type CapabilitiesPayload,
+  type QuestionPayload,
+} from '../../runner/src/taskboardClient.js';
+
+const BASE = Date.parse('2026-01-01T00:00:00.000Z');
+const MANAGED_TOOLS = [
+  'get_capabilities',
+  'claim_next_issue',
+  'get_work_context',
+  'heartbeat_run',
+  'report_progress',
+  'release_work',
+  'ask_question',
+];
+
+function coded(code: string, message = code): Error {
+  return Object.assign(new Error(message), { errorCode: code });
+}
+function transient(message = 'network lost'): Error {
+  return Object.assign(new Error(message), { transient: true });
+}
+
+async function flush(times = 6): Promise<void> {
+  for (let i = 0; i < times; i++) {
+    await new Promise((r) => setTimeout(r, 0));
+  }
+}
+
+async function untilSpawnPending(spawner: ControllableSpawner, runId: number): Promise<void> {
+  for (let i = 0; i < 200 && !spawner.pendingFor(runId); i++) {
+    await new Promise((r) => setTimeout(r, 0));
+  }
+}
+
+class FakeClock {
+  nowMs = BASE;
+  #timers = new Map<number, { at: number; cb: () => void }>();
+  #nextId = 1;
+
+  setTimeout = (cb: () => void, ms: number): number => {
+    const id = this.#nextId++;
+    this.#timers.set(id, { at: this.nowMs + Math.max(0, ms), cb });
+    return id;
+  };
+  clearTimeout = (id: number): void => {
+    this.#timers.delete(id);
+  };
+  sleep = (ms: number): Promise<void> =>
+    new Promise((resolve) => {
+      this.setTimeout(resolve, ms);
+    });
+
+  async advance(ms: number): Promise<void> {
+    const target = this.nowMs + ms;
+    for (;;) {
+      await flush(2);
+      let nextId: number | undefined;
+      let nextAt = Number.POSITIVE_INFINITY;
+      for (const [id, t] of this.#timers) {
+        if (t.at <= target && t.at < nextAt) {
+          nextAt = t.at;
+          nextId = id;
+        }
+      }
+      if (nextId === undefined) break;
+      const timer = this.#timers.get(nextId)!;
+      this.#timers.delete(nextId);
+      this.nowMs = Math.max(this.nowMs, timer.at);
+      timer.cb();
+    }
+    this.nowMs = target;
+    await flush(3);
+  }
+}
+
+function work(runId: number, clock: FakeClock, over: Partial<ManagedWorkItem> = {}): ManagedWorkItem {
+  return {
+    runId,
+    orderId: 100 + runId,
+    issueKey: `IS-${runId}`,
+    attempt: 1,
+    expiresAt: new Date(clock.nowMs + 15 * 60_000).toISOString(),
+    scopeVersion: 1,
+    contextVersion: 1,
+    prompt: `Prompt for run ${runId}`,
+    repositories: [],
+    ...over,
+  };
+}
+
+class FakeManagedClient implements ManagedTaskboardClient {
+  advertisedTools = [...MANAGED_TOOLS];
+  capabilities: CapabilitiesPayload = {
+    protocolVersion: 1,
+    features: ['server_prompt', 'structured_questions', 'conditional_release'],
+    tools: [...MANAGED_TOOLS],
+  };
+  claimQueue: Array<ManagedWorkItem | null | Error> = [];
+  claimImpl: ((input: { agentId: number; projectKey?: string; requestId: string }) => Promise<{ work: ManagedWorkItem | null; retryAfterMs: number }>) | null = null;
+  heartbeatImpl: ((runId: number, requestId: string) => Promise<{ expiresAt: string; contextVersion: number }>) | null = null;
+  getWorkContextImpl: ((runId: number) => Promise<ManagedWorkItem>) | null = null;
+  askImpl: (() => Promise<QuestionPayload>) | null = null;
+  releaseImpl: (() => Promise<{ orderState: string }>) | null = null;
+
+  readonly claims: Array<{ agentId: number; projectKey?: string; requestId: string }> = [];
+  readonly heartbeats: Array<{ runId: number; requestId: string }> = [];
+  readonly releases: Array<{ runId: number; requestId: string; reason: string; retryable: boolean }> = [];
+  readonly asks: Array<{ runId: number; requestId: string; input: Record<string, unknown> }> = [];
+  readonly progresses: Array<{ runId: number; requestId: string; summary: string }> = [];
+  readonly works = new Map<number, ManagedWorkItem>();
+  listToolsCalls = 0;
+  getCapabilitiesCalls = 0;
+  #clock: FakeClock;
+  constructor(clock: FakeClock) {
+    this.#clock = clock;
+  }
+
+  async listTools(): Promise<string[]> {
+    this.listToolsCalls++;
+    return [...this.advertisedTools];
+  }
+  async getCapabilities(): Promise<CapabilitiesPayload> {
+    this.getCapabilitiesCalls++;
+    return { ...this.capabilities, tools: [...this.capabilities.tools], features: [...this.capabilities.features] };
+  }
+  async claimNextIssue(input: { agentId: number; projectKey?: string; requestId: string }) {
+    this.claims.push(input);
+    if (this.claimImpl) return this.claimImpl(input);
+    const next = this.claimQueue.shift();
+    if (next === undefined || next === null) return { work: null, retryAfterMs: 60_000 };
+    if (next instanceof Error) throw next;
+    this.works.set(next.runId, next);
+    return { work: next, retryAfterMs: 0 };
+  }
+  async getWorkContext(runId: number): Promise<ManagedWorkItem> {
+    if (this.getWorkContextImpl) return this.getWorkContextImpl(runId);
+    const w = this.works.get(runId);
+    if (!w) throw coded('STALE_RUN', `Run ${runId} stale`);
+    return w;
+  }
+  async heartbeatRun(runId: number, requestId: string) {
+    this.heartbeats.push({ runId, requestId });
+    if (this.heartbeatImpl) return this.heartbeatImpl(runId, requestId);
+    return {
+      expiresAt: new Date(this.#clock.nowMs + 15 * 60_000).toISOString(),
+      contextVersion: 1,
+    };
+  }
+  async reportProgress(runId: number, requestId: string, summary: string) {
+    this.progresses.push({ runId, requestId, summary });
+    return { contextVersion: 2 };
+  }
+  async releaseWork(runId: number, requestId: string, reason: string, retryable: boolean) {
+    this.releases.push({ runId, requestId, reason, retryable });
+    if (this.releaseImpl) return this.releaseImpl();
+    return { orderState: retryable ? 'retry_wait' : 'held' };
+  }
+  async askRunQuestion(runId: number, requestId: string, input: { questionMd: string; options?: string[]; recommendedDefaultMd?: string | null; handoffMd: string }) {
+    this.asks.push({ runId, requestId, input: input as unknown as Record<string, unknown> });
+    if (this.askImpl) return this.askImpl();
+    return { id: 55, runId, questionMd: input.questionMd, status: 'open' };
+  }
+}
+
+interface PendingSpawn {
+  request: SpawnRequest;
+  resolve: (o: SpawnOutcome) => void;
+  settled: boolean;
+}
+
+class ControllableSpawner implements AgentSpawner {
+  readonly requests: SpawnRequest[] = [];
+  readonly abortedRunIds: number[] = [];
+  onSpawn: ((request: SpawnRequest) => void) | null = null;
+  autoResolveOnAbort = true;
+  #pending: PendingSpawn[] = [];
+
+  spawn(request: SpawnRequest): Promise<SpawnOutcome> {
+    this.requests.push(request);
+    this.onSpawn?.(request);
+    return new Promise<SpawnOutcome>((resolve) => {
+      const entry: PendingSpawn = { request, resolve, settled: false };
+      this.#pending.push(entry);
+      const runId = request.runId ?? -1;
+      if (request.signal) {
+        if (request.signal.aborted) {
+          this.abortedRunIds.push(runId);
+          if (this.autoResolveOnAbort) this.#settle(entry, abortedOutcome());
+        } else {
+          request.signal.addEventListener(
+            'abort',
+            () => {
+              this.abortedRunIds.push(runId);
+              if (this.autoResolveOnAbort) this.#settle(entry, abortedOutcome());
+            },
+            { once: true },
+          );
+        }
+      }
+    });
+  }
+  #settle(entry: PendingSpawn, outcome: SpawnOutcome): void {
+    if (entry.settled) return;
+    entry.settled = true;
+    entry.resolve(outcome);
+  }
+  resolveFor(runId: number, outcome: Partial<SpawnOutcome> = {}): void {
+    const entry = this.#pending.find((p) => !p.settled && p.request.runId === runId);
+    if (!entry) throw new Error(`no pending spawn for run ${runId}`);
+    this.#settle(entry, {
+      exitCode: 0,
+      timedOut: false,
+      signal: null,
+      stdoutTail: '',
+      stderrTail: '',
+      ...outcome,
+    });
+  }
+  pendingFor(runId: number): boolean {
+    return this.#pending.some((p) => !p.settled && p.request.runId === runId);
+  }
+}
+
+function abortedOutcome(): SpawnOutcome {
+  return { exitCode: null, timedOut: false, signal: 'SIGTERM', stdoutTail: '', stderrTail: '', aborted: true };
+}
+
+function writeOutcome(request: SpawnRequest, doc: unknown): void {
+  const path = request.env.TASKBOARD_RESULT_PATH;
+  if (!path) throw new Error('no TASKBOARD_RESULT_PATH in child env');
+  writeFileSync(path, typeof doc === 'string' ? doc : JSON.stringify(doc));
+}
+
+function questionDoc(runId: number): unknown {
+  return {
+    run_id: runId,
+    type: 'question',
+    question_md: 'Which timezone?',
+    options: ['UTC', 'Local'],
+    recommended_default_md: 'UTC',
+    handoff_md: 'Formatter committed; timezone unresolved.',
+  };
+}
+function submissionDoc(runId: number): unknown {
+  return {
+    run_id: runId,
+    type: 'submission',
+    submission: {
+      summary: 'Report ready',
+      checks: [{ criterion_id: 'C1', result: 'pass', evidence: 'Compared both flows' }],
+      artifacts: [
+        { role: 'analysis', kind: 'report', value: 'Findings and decision' },
+        { role: 'patch', kind: 'pr', value: 'owner/repo#7', repository_id: 7, head_sha: 'a'.repeat(40) },
+      ],
+    },
+  };
+}
+
+interface Harness {
+  clock: FakeClock;
+  client: FakeManagedClient;
+  spawner: ControllableSpawner;
+  runner: ReturnType<typeof createManagedRunner>;
+  events: string[];
+  logs: string[];
+  submitCalls: Array<{ runId: number; requestId: string; submission: CamelSubmission }>;
+  workspaceCalls: number[];
+  cleanups: Array<{ runId: number; result: CleanupResult }>;
+  tempDir: string;
+  setWorkspaceImpl: (fn: ManagedRunnerDeps['prepareWorkspace']) => void;
+}
+
+const baseConfig = (over: Partial<RunnerConfig> = {}): RunnerConfig => ({
+  baseUrl: 'http://localhost:8787',
+  apiToken: 'tb_runner_secret',
+  agentCommand: 'fake-agent {prompt}',
+  pollIntervalMs: 30_000,
+  maxConcurrent: 1,
+  runTimeoutMs: 30 * 60_000,
+  repositories: [],
+  maxRetries: 3,
+  retryBackoffMs: 60_000,
+  retryMaxBackoffMs: 900_000,
+  killGraceMs: 5_000,
+  managedAgentId: 9,
+  managedHeartbeatIntervalMs: 180_000,
+  managedRequestTimeoutMs: 30_000,
+  ...over,
+});
+
+function makeHarness(opts: {
+  config?: Partial<RunnerConfig>;
+  omitSubmit?: boolean;
+  submitImpl?: (call: { runId: number; requestId: string; submission: CamelSubmission }, n: number) => Promise<unknown>;
+  workspaceImpl?: ManagedRunnerDeps['prepareWorkspace'];
+  cleanupResult?: (runId: number, cwd: string) => CleanupResult;
+  sleep?: (ms: number) => Promise<void>;
+} = {}): Harness {
+  const clock = new FakeClock();
+  const client = new FakeManagedClient(clock);
+  const spawner = new ControllableSpawner();
+  const events: string[] = [];
+  const logs: string[] = [];
+  const submitCalls: Harness['submitCalls'] = [];
+  const workspaceCalls: number[] = [];
+  const cleanups: Harness['cleanups'] = [];
+  const tempDir = mkdtempSync(join(tmpdir(), 'tb-managed-runner-'));
+  let workspaceImpl = opts.workspaceImpl;
+  const logger: RunnerLogger = {
+    info: (m) => logs.push(m),
+    warn: (m) => logs.push(m),
+    error: (m) => logs.push(m),
+  };
+  let submitCounter = 0;
+  const submitImpl = opts.submitImpl ?? (async () => ({ deliveryId: 1 }));
+  let uuidCounter = 0;
+
+  const defaultWorkspace: ManagedRunnerDeps['prepareWorkspace'] = async (w) => {
+    workspaceCalls.push(w.runId);
+    events.push(`workspace:${w.runId}`);
+    const cwd = join(tempDir, `ws-run-${w.runId}`);
+    mkdirSync(cwd, { recursive: true });
+    const pathsByRepositoryId: Record<number, string> = {};
+    const revisions: Record<number, string> = {};
+    for (const repo of w.repositories) {
+      pathsByRepositoryId[repo.id] = cwd;
+      revisions[repo.id] = 'b'.repeat(40);
+    }
+    return {
+      cwd,
+      pathsByRepositoryId,
+      revisions,
+      cleanup: async () => {
+        events.push(`cleanup:${w.runId}`);
+        const result = opts.cleanupResult
+          ? opts.cleanupResult(w.runId, cwd)
+          : { removedPaths: [cwd], retainedPaths: [] };
+        cleanups.push({ runId: w.runId, result });
+        return result;
+      },
+    };
+  };
+
+  const spawnerWrapper: AgentSpawner = {
+    spawn: (req) => {
+      events.push(`spawn:${req.runId}`);
+      return spawner.spawn(req);
+    },
+  };
+
+  const runner = createManagedRunner({
+    client,
+    spawner: spawnerWrapper,
+    config: baseConfig(opts.config),
+    logger,
+    now: () => clock.nowMs,
+    sleep: opts.sleep ?? clock.sleep,
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: (handle) => clock.clearTimeout(handle as number),
+    random: () => 0,
+    uuid: () => `00000000-0000-4000-8000-${String(++uuidCounter).padStart(12, '0')}`,
+    childEnv: {
+      PATH: '/usr/bin:/bin',
+      HOME: '/home/test',
+      LANG: 'en_US.UTF-8',
+      RUNNER_API_TOKEN: 'tb_runner_secret',
+      SECRET_MARKER: 'must-not-leak',
+      DATABASE_URL: 'postgres://secret',
+    },
+    outcomeRoot: join(tempDir, 'outcomes'),
+    prepareWorkspace: async (w, mappings, o) => {
+      if (workspaceImpl) return workspaceImpl(w, mappings, o);
+      return defaultWorkspace(w, mappings, o);
+    },
+    submitWork: opts.omitSubmit
+      ? undefined
+      : async (input) => {
+          submitCalls.push(input);
+          events.push(`submit:${input.runId}`);
+          submitCounter++;
+          return submitImpl(input, submitCounter);
+        },
+  });
+  // Record ask/release events for ordering assertions via client arrays.
+
+  return {
+    clock,
+    client,
+    spawner,
+    runner,
+    events,
+    logs,
+    submitCalls,
+    workspaceCalls,
+    cleanups,
+    tempDir,
+    setWorkspaceImpl: (fn) => {
+      workspaceImpl = fn;
+    },
+  };
+}
+
+const dirsToClean: string[] = [];
+afterEach(() => {
+  for (const d of dirsToClean.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+function harness(opts: Parameters<typeof makeHarness>[0] = {}): Harness {
+  const h = makeHarness(opts);
+  dirsToClean.push(h.tempDir);
+  return h;
+}
+
+describe('managed runner supervisor', () => {
+  it('capability gate runs before any claim (missing tool / bad protocol)', async () => {
+    const h = harness();
+    h.client.advertisedTools = h.client.advertisedTools.filter((t) => t !== 'claim_next_issue');
+    h.client.claimQueue = [work(42, h.clock)];
+    const summary = await h.runner.pollOnce();
+    expect(summary.errors).toBeGreaterThan(0);
+    expect(h.client.claims).toHaveLength(0);
+    expect(h.spawner.requests).toHaveLength(0);
+
+    const h2 = harness();
+    h2.client.capabilities.protocolVersion = 2;
+    h2.client.claimQueue = [work(42, h2.clock)];
+    await h2.runner.pollOnce();
+    expect(h2.client.claims).toHaveLength(0);
+  });
+
+  it('idle board: first null stops filling (0/20/200 blocked cards all look like null)', async () => {
+    const h = harness({ config: { maxConcurrent: 2 } });
+    // A board full of blocked cards yields {work:null}; exactly one claim per fill.
+    h.client.claimQueue = [null, work(1, h.clock)];
+    const summary = await h.runner.pollOnce();
+    expect(summary.claimed).toBe(0);
+    expect(h.client.claims).toHaveLength(1);
+    expect(h.spawner.requests).toHaveLength(0);
+  });
+
+  it('valid question outcome -> managed ask_question, then workspace cleanup', async () => {
+    const h = harness();
+    h.client.claimQueue = [work(42, h.clock)];
+    h.spawner.onSpawn = (req) => writeOutcome(req, questionDoc(42));
+    const p = h.runner.pollOnce();
+    await flush();
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    const summary = await p;
+    expect(summary.questioned).toBe(1);
+    expect(h.client.asks).toHaveLength(1);
+    expect(h.client.asks[0]).toMatchObject({
+      runId: 42,
+      input: {
+        questionMd: 'Which timezone?',
+        options: ['UTC', 'Local'],
+        recommendedDefaultMd: 'UTC',
+        handoffMd: 'Formatter committed; timezone unresolved.',
+      },
+    });
+    expect(h.client.asks[0]!.requestId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(h.client.releases).toHaveLength(0);
+    expect(h.submitCalls).toHaveLength(0);
+    expect(h.events.indexOf('cleanup:42')).toBeGreaterThan(h.events.indexOf('spawn:42'));
+    expect(h.cleanups).toHaveLength(1);
+  });
+
+  it('valid submission -> injected submit with camelCase mapping, never release/ask', async () => {
+    const h = harness();
+    h.client.claimQueue = [work(42, h.clock)];
+    h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(42));
+    const p = h.runner.pollOnce();
+    await untilSpawnPending(h.spawner, 42);
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    const summary = await p;
+    expect(summary.submitted).toBe(1);
+    expect(h.submitCalls).toHaveLength(1);
+    expect(h.submitCalls[0]!.submission).toEqual({
+      summary: 'Report ready',
+      checks: [{ criterionId: 'C1', result: 'pass', evidence: 'Compared both flows' }],
+      artifacts: [
+        { role: 'analysis', kind: 'report', value: 'Findings and decision' },
+        { role: 'patch', kind: 'pr', value: 'owner/repo#7', repositoryId: 7, headSha: 'a'.repeat(40) },
+      ],
+    });
+    expect(h.client.releases).toHaveLength(0);
+    expect(h.client.asks).toHaveLength(0);
+    expect(h.events.indexOf('cleanup:42')).toBeGreaterThan(h.events.indexOf('submit:42'));
+  });
+
+  it('valid submission with no injected submit adapter is held, never submitted', async () => {
+    const h = harness({ omitSubmit: true });
+    h.client.claimQueue = [work(42, h.clock)];
+    h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(42));
+    const p = h.runner.pollOnce();
+    await untilSpawnPending(h.spawner, 42);
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    const summary = await p;
+    expect(summary.submitted).toBe(0);
+    expect(h.client.releases).toEqual([
+      expect.objectContaining({ runId: 42, reason: 'invalid_result', retryable: false }),
+    ]);
+  });
+
+  it('nonzero exit before a confirmed outcome -> release crash (retryable), file ignored', async () => {
+    const h = harness();
+    h.client.claimQueue = [work(42, h.clock)];
+    h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(42));
+    const p = h.runner.pollOnce();
+    await flush();
+    h.spawner.resolveFor(42, { exitCode: 3, stderrTail: 'raw secret tail must not be sent' });
+    const summary = await p;
+    expect(summary.submitted).toBe(0);
+    expect(h.submitCalls).toHaveLength(0);
+    expect(h.client.releases).toEqual([
+      expect.objectContaining({ runId: 42, reason: 'crash', retryable: true }),
+    ]);
+    expect(JSON.stringify(h.client.releases)).not.toContain('raw secret tail');
+    expect(summary.released).toBe(1);
+  });
+
+  it('timeout -> release timeout (retryable)', async () => {
+    const h = harness();
+    h.client.claimQueue = [work(42, h.clock)];
+    h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(42));
+    const p = h.runner.pollOnce();
+    await flush();
+    h.spawner.resolveFor(42, { exitCode: null, timedOut: true, signal: 'SIGTERM' });
+    await p;
+    expect(h.client.releases).toEqual([
+      expect.objectContaining({ runId: 42, reason: 'timeout', retryable: true }),
+    ]);
+    expect(h.submitCalls).toHaveLength(0);
+  });
+
+  it('exit zero without or with malformed result -> release invalid_result (non-retryable)', async () => {
+    for (const doc of [null, '{broken json'] as const) {
+      const h = harness();
+      h.client.claimQueue = [work(42, h.clock)];
+      if (doc !== null) h.spawner.onSpawn = (req) => writeOutcome(req, doc);
+      const p = h.runner.pollOnce();
+      await flush();
+      h.spawner.resolveFor(42, { exitCode: 0 });
+      const summary = await p;
+      expect(summary.invalidResult).toBe(1);
+      expect(h.client.releases).toEqual([
+        expect.objectContaining({ runId: 42, reason: 'invalid_result', retryable: false }),
+      ]);
+      expect(h.submitCalls).toHaveLength(0);
+      expect(h.client.asks).toHaveLength(0);
+    }
+  });
+
+  it('heartbeat renews during a long child; stale renewal aborts and never releases', async () => {
+    const h = harness();
+    h.client.claimQueue = [work(42, h.clock)];
+    let heartbeatN = 0;
+    h.client.heartbeatImpl = async () => {
+      heartbeatN++;
+      if (heartbeatN >= 3) throw coded('STALE_RUN', 'run expired');
+      return { expiresAt: new Date(h.clock.nowMs + 15 * 60_000).toISOString(), contextVersion: 1 };
+    };
+    const p = h.runner.pollOnce();
+    await flush();
+    expect(h.spawner.pendingFor(42)).toBe(true);
+    await h.clock.advance(180_000);
+    expect(h.client.heartbeats.filter((x) => x.runId === 42)).toHaveLength(1);
+    await h.clock.advance(180_000);
+    expect(h.client.heartbeats.filter((x) => x.runId === 42)).toHaveLength(2);
+    await h.clock.advance(180_000);
+    const summary = await p;
+    expect(h.spawner.abortedRunIds).toContain(42);
+    expect(summary.lostLease).toBe(1);
+    expect(h.client.releases).toHaveLength(0);
+    expect(h.client.asks).toHaveLength(0);
+    expect(h.submitCalls).toHaveLength(0);
+    expect(h.cleanups).toHaveLength(1);
+  });
+
+  it('expiry during workspace setup: no spawn, no release of a lost lease', async () => {
+    const h = harness();
+    h.client.claimQueue = [work(42, h.clock)];
+    h.client.heartbeatImpl = async () => {
+      throw transient('heartbeat network down');
+    };
+    let releaseWorkspace!: (w: PreparedWorkspace) => void;
+    const gate = new Promise<PreparedWorkspace>((res) => {
+      releaseWorkspace = res;
+    });
+    let cleaned = false;
+    h.setWorkspaceImpl(async () => gate);
+    const p = h.runner.pollOnce();
+    await flush();
+    // Lease expires at +15m; cutoff passes while setup is still blocked.
+    await h.clock.advance(16 * 60_000);
+    releaseWorkspace({
+      cwd: h.tempDir,
+      pathsByRepositoryId: {},
+      revisions: {},
+      cleanup: async () => {
+        cleaned = true;
+        return { removedPaths: [h.tempDir], retainedPaths: [] };
+      },
+    });
+    const summary = await p;
+    expect(h.spawner.requests).toHaveLength(0);
+    expect(h.client.releases).toHaveLength(0);
+    expect(summary.lostLease).toBe(1);
+    expect(cleaned).toBe(true);
+  });
+
+  it('duplicate in-flight run id (replay) is rejected without a second spawn', async () => {
+    const h = harness({ config: { maxConcurrent: 2 } });
+    const w = work(42, h.clock);
+    h.client.claimQueue = [w, w];
+    h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(42));
+    const p = h.runner.pollOnce();
+    await flush();
+    expect(h.client.claims).toHaveLength(2);
+    expect(h.spawner.requests.filter((r) => r.runId === 42)).toHaveLength(1);
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    const summary = await p;
+    expect(summary.duplicateRejected).toBe(1);
+    expect(h.spawner.requests).toHaveLength(1);
+    expect(h.submitCalls).toHaveLength(1);
+  });
+
+  it('two slots: a finished slot refills while the slow child still runs', async () => {
+    const h = harness({ config: { maxConcurrent: 2 } });
+    let nextRun = 1;
+    h.client.claimImpl = async () => {
+      const w = work(nextRun++, h.clock);
+      h.client.works.set(w.runId, w);
+      return { work: w, retryAfterMs: 0 };
+    };
+    h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId ?? 0));
+    const runPromise = h.runner.run();
+    await flush();
+    expect(new Set(h.spawner.requests.map((r) => r.runId))).toEqual(new Set([1, 2]));
+    h.spawner.resolveFor(2, { exitCode: 0 });
+    await flush();
+    // Run 3 must have been claimed/spawned although run 1 is still pending.
+    expect(h.spawner.requests.map((r) => r.runId)).toContain(3);
+    expect(h.spawner.pendingFor(1)).toBe(true);
+    h.runner.stop();
+    h.spawner.resolveFor(1, { exitCode: 0 });
+    // Drain may spawn nothing new after stop; resolve any later spawns.
+    await flush();
+    for (const req of [...h.spawner.requests]) {
+      if (h.spawner.pendingFor(req.runId ?? -1)) h.spawner.resolveFor(req.runId ?? -1, { exitCode: 0 });
+    }
+    await runPromise;
+    expect(h.submitCalls.map((c) => c.runId)).toContain(1);
+  });
+
+  it('lost submit acknowledgement replays the same requestId and never releases', async () => {
+    const seen = new Set<string>();
+    let deliveries = 0;
+    const h = harness({
+      submitImpl: async (call) => {
+        if (seen.has(call.requestId)) return { deliveryId: 77 };
+        seen.add(call.requestId);
+        deliveries++;
+        throw transient('reply lost after server success');
+      },
+    });
+    h.client.claimQueue = [work(42, h.clock)];
+    h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(42));
+    const p = h.runner.pollOnce();
+    await untilSpawnPending(h.spawner, 42);
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    const summary = await p;
+    expect(summary.submitted).toBe(1);
+    expect(deliveries).toBe(1);
+    expect(h.submitCalls).toHaveLength(2);
+    expect(h.submitCalls[0]!.requestId).toBe(h.submitCalls[1]!.requestId);
+    expect(h.submitCalls[0]!.submission).toEqual(h.submitCalls[1]!.submission);
+    expect(h.client.releases).toHaveLength(0);
+  });
+
+  it('uncertain submit (retries exhausted) takes no contradictory action', async () => {
+    const h = harness({
+      submitImpl: async () => {
+        throw transient('still down');
+      },
+    });
+    h.client.claimQueue = [work(42, h.clock)];
+    h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(42));
+    const p = h.runner.pollOnce();
+    await untilSpawnPending(h.spawner, 42);
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    const summary = await p;
+    expect(summary.submitted).toBe(0);
+    expect(summary.uncertain).toBe(1);
+    expect(h.submitCalls).toHaveLength(3);
+    expect(new Set(h.submitCalls.map((c) => c.requestId)).size).toBe(1);
+    expect(h.client.releases).toHaveLength(0);
+    expect(h.client.asks).toHaveLength(0);
+  });
+
+  it('stop (TERM) stops polling, drains with the child alive, and claims nothing new', async () => {
+    const h = harness();
+    h.client.claimQueue = [work(42, h.clock), work(43, h.clock)];
+    h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId ?? 0));
+    const runPromise = h.runner.run();
+    await flush();
+    expect(h.spawner.requests).toHaveLength(1);
+    h.runner.stop();
+    expect(h.spawner.abortedRunIds).not.toContain(42);
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    await runPromise;
+    expect(h.client.claims).toHaveLength(1);
+    expect(h.submitCalls.map((c) => c.runId)).toEqual([42]);
+  });
+
+  it('child env/prompt carry no runner credentials and result path is outside the worktree', async () => {
+    const h = harness();
+    h.client.claimQueue = [work(42, h.clock)];
+    const p = h.runner.pollOnce();
+    await flush();
+    expect(h.spawner.requests).toHaveLength(1);
+    const req = h.spawner.requests[0]!;
+    expect(req.env.RUNNER_API_TOKEN).toBeUndefined();
+    expect(req.env.SECRET_MARKER).toBeUndefined();
+    expect(req.env.DATABASE_URL).toBeUndefined();
+    expect(req.env.TASKBOARD_RESULT_PATH).toBeTruthy();
+    expect(req.env.TASKBOARD_RESULT_PATH).not.toContain('ws-run-42');
+    expect(req.signal).toBeTruthy();
+    expect(req.prompt).not.toContain('tb_runner_secret');
+    expect(req.prompt).toContain('TASKBOARD_RESULT_PATH');
+    expect(req.prompt).toContain(req.env.TASKBOARD_RESULT_PATH!);
+    expect(statSync(dirname(req.env.TASKBOARD_RESULT_PATH!)).mode & 0o777).toBe(0o700);
+    // The workspace was provisioned before the spawn.
+    expect(h.events.indexOf('workspace:42')).toBeLessThan(h.events.indexOf('spawn:42'));
+    h.spawner.resolveFor(42, { exitCode: 1 });
+    await p;
+  });
+
+  it('uncertain workspace cleanup is retained and reported after a submission', async () => {
+    const h = harness({
+      cleanupResult: (_runId, cwd) => ({ removedPaths: [], retainedPaths: [cwd] }),
+    });
+    h.client.claimQueue = [work(42, h.clock)];
+    h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(42));
+    const p = h.runner.pollOnce();
+    await untilSpawnPending(h.spawner, 42);
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    const summary = await p;
+    expect(summary.submitted).toBe(1);
+    expect(summary.retainedWorkspacePaths).toHaveLength(1);
+    expect(summary.retainedWorkspacePaths[0]).toContain('ws-run-42');
+    expect(h.logs.join('\n')).toContain('ws-run-42');
+  });
+
+  it('missing workspace mapping -> structured ask, no spawn', async () => {
+    const h = harness({
+      workspaceImpl: async () => {
+        throw new WorkspaceSetupError('no RUNNER_REPOSITORIES mapping for repository 7', {
+          repositoryId: 7,
+        });
+      },
+    });
+    h.client.claimQueue = [
+      work(42, h.clock, {
+        repositories: [{ id: 7, slug: 'app', defaultBranch: 'main', baseSha: null }],
+      }),
+    ];
+    const summary = await h.runner.pollOnce();
+    expect(h.spawner.requests).toHaveLength(0);
+    expect(summary.setupBlocked).toBe(1);
+    expect(h.client.asks).toHaveLength(1);
+    expect(h.client.asks[0]!.input.questionMd).toContain('workspace');
+    expect(h.client.releases).toHaveLength(0);
+  });
+
+  it('held workspace (dirty retained previous work) -> release workspace_uncertain', async () => {
+    const h = harness({
+      workspaceImpl: async () => {
+        throw new WorkspaceSetupError('previous work only in retained worktree', {
+          code: 'WORKSPACE_HELD',
+          repositoryId: 7,
+          retainedPaths: ['/tmp/retained-prev'],
+        });
+      },
+    });
+    h.client.claimQueue = [work(42, h.clock)];
+    const summary = await h.runner.pollOnce();
+    expect(h.spawner.requests).toHaveLength(0);
+    expect(summary.setupBlocked).toBe(1);
+    expect(h.client.releases).toEqual([
+      expect.objectContaining({ runId: 42, reason: 'workspace_uncertain', retryable: false }),
+    ]);
+    expect(h.client.asks).toHaveLength(0);
+  });
+
+  it('lease revalidation before spawn refuses a stale context (no spawn, no release)', async () => {
+    const h = harness();
+    h.client.claimQueue = [work(42, h.clock)];
+    h.client.getWorkContextImpl = async () => {
+      throw coded('STALE_RUN', 'expired');
+    };
+    const summary = await h.runner.pollOnce();
+    expect(h.spawner.requests).toHaveLength(0);
+    expect(h.client.releases).toHaveLength(0);
+    expect(summary.lostLease).toBe(1);
+    expect(h.cleanups).toHaveLength(1);
+  });
+
+  it('uncertain claim replays one requestId bounded times and spawns nothing', async () => {
+    const h = harness();
+    h.client.claimQueue = [transient('claim reply lost')];
+    h.client.claimImpl = async () => {
+      throw transient('claim reply lost');
+    };
+    const summary = await h.runner.pollOnce();
+    const attempts = h.client.claims;
+    expect(attempts).toHaveLength(3);
+    expect(new Set(attempts.map((a) => a.requestId)).size).toBe(1);
+    expect(summary.claimed).toBe(0);
+    expect(h.spawner.requests).toHaveLength(0);
+    expect(existsSync(h.tempDir)).toBe(true);
+  });
+
+  it('run() waits retryAfterMs with bounded jitter on an idle board', async () => {
+    const sleeps: number[] = [];
+    const h = harness({
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        // Never resolves: stop() must interrupt the wait, and the run loop
+        // must not spin claim polls on an instant fake sleep.
+        await new Promise<void>(() => undefined);
+      },
+    });
+    h.client.claimQueue = [null];
+    const runPromise = h.runner.run();
+    await flush();
+    expect(h.client.claims).toHaveLength(1);
+    h.runner.stop();
+    await runPromise;
+    expect(sleeps.some((ms) => ms >= 60_000 && ms <= 61_000)).toBe(true);
+  });
+});
+
+describe('managed config additions', () => {
+  it('parses RUNNER_AGENT_ID / project / outcome root / heartbeat settings', () => {
+    const cfg = parseRunnerConfig({
+      RUNNER_API_TOKEN: 'tb_x',
+      RUNNER_AGENT_COMMAND: 'agent',
+      RUNNER_AGENT_ID: '9',
+      RUNNER_PROJECT_KEY: 'EX',
+      RUNNER_OUTCOME_ROOT: '/tmp/outcomes',
+    });
+    expect(cfg.managedAgentId).toBe(9);
+    expect(cfg.managedProjectKey).toBe('EX');
+    expect(cfg.managedOutcomeRoot).toBe('/tmp/outcomes');
+    expect(cfg.managedHeartbeatIntervalMs).toBe(180_000);
+    expect(cfg.managedRequestTimeoutMs).toBe(30_000);
+    expect(() =>
+      parseRunnerConfig({
+        RUNNER_API_TOKEN: 'tb_x',
+        RUNNER_AGENT_COMMAND: 'agent',
+        RUNNER_AGENT_ID: '0',
+      }),
+    ).toThrow(RunnerConfigError);
+  });
+});
+
+describe('HttpMcpClient managed methods (wire mapping + validation)', () => {
+  function fakeFetch(respond: (tool: string, args: Record<string, unknown>) => unknown) {
+    const calls: Array<{ tool: string; args: Record<string, unknown>; auth?: string }> = [];
+    const fetchFn = (async (_url: unknown, init: { headers: Record<string, string>; body: string }) => {
+      const body = JSON.parse(init.body) as { params: { name: string; arguments: Record<string, unknown> } };
+      const tool = body.params.name;
+      calls.push({ tool, args: body.params.arguments, auth: init.headers.authorization });
+      const result = respond(tool, body.params.arguments);
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result }), {
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as unknown as typeof fetch;
+    return { fetchFn, calls };
+  }
+
+  const sampleWork = {
+    runId: 42,
+    orderId: 7,
+    issueKey: 'IS-42',
+    attempt: 1,
+    expiresAt: new Date(BASE + 900_000).toISOString(),
+    scopeVersion: 1,
+    contextVersion: 3,
+    prompt: 'P',
+    repositories: [{ id: 7, slug: 'app', defaultBranch: 'main', baseSha: null }],
+  };
+
+  it('claim_next_issue sends snake_case args and returns validated work', async () => {
+    const { fetchFn, calls } = fakeFetch(() => ({
+      structuredContent: { work: sampleWork, retryAfterMs: 0 },
+    }));
+    const client = new HttpMcpClient({ baseUrl: 'http://localhost:8787', token: 'tb_t', fetchFn });
+    const acq = await client.claimNextIssue({ agentId: 9, projectKey: 'EX', requestId: 'req-1' });
+    expect(acq.work?.runId).toBe(42);
+    expect(calls[0]).toMatchObject({
+      tool: 'claim_next_issue',
+      args: { agent_id: 9, project_key: 'EX', request_id: 'req-1' },
+    });
+    expect(calls[0]!.auth).toBe('Bearer tb_t');
+  });
+
+  it('malformed claim work is rejected at runtime', async () => {
+    const { fetchFn } = fakeFetch(() => ({
+      structuredContent: { work: { ...sampleWork, prompt: '' }, retryAfterMs: 0 },
+    }));
+    const client = new HttpMcpClient({ baseUrl: 'http://localhost:8787', token: 'tb_t', fetchFn });
+    await expect(
+      client.claimNextIssue({ agentId: 9, requestId: 'req-2' }),
+    ).rejects.toBeInstanceOf(TaskboardToolError);
+  });
+
+  it('tool errorCode metadata is preserved (STALE_RUN) for definite classification', async () => {
+    const { fetchFn } = fakeFetch(() => ({
+      isError: true,
+      content: [{ type: 'text', text: 'Run 42 expired at its deadline' }],
+      _meta: { errorCode: 'STALE_RUN' },
+    }));
+    const client = new HttpMcpClient({ baseUrl: 'http://localhost:8787', token: 'tb_t', fetchFn });
+    const err = await client.heartbeatRun(42, 'req-3').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(TaskboardToolError);
+    expect((err as TaskboardToolError).errorCode).toBe('STALE_RUN');
+  });
+
+  it('release_work and askQuestion send the managed snake_case shapes', async () => {
+    const { fetchFn, calls } = fakeFetch((tool) =>
+      tool === 'release_work'
+        ? { structuredContent: { orderState: 'held' } }
+        : { structuredContent: { id: 5, runId: 42 } },
+    );
+    const client = new HttpMcpClient({ baseUrl: 'http://localhost:8787', token: 'tb_t', fetchFn });
+    expect(await client.releaseWork(42, 'r1', 'invalid_result', false)).toEqual({ orderState: 'held' });
+    await client.askRunQuestion(42, 'r2', { questionMd: 'Q?', handoffMd: 'H' });
+    expect(calls[0]!.args).toEqual({ run_id: 42, request_id: 'r1', reason: 'invalid_result', retryable: false });
+    expect(calls[1]!.args).toEqual({ run_id: 42, request_id: 'r2', question_md: 'Q?', handoff_md: 'H' });
+  });
+});
+
+describe('workspace appendix in the child prompt', () => {
+  it('names the provisioned worktree path, branch and revision', async () => {
+    const h = harness();
+    dirsToClean.push(h.tempDir);
+    h.client.claimQueue = [
+      work(42, h.clock, {
+        repositories: [{ id: 7, slug: 'app', defaultBranch: 'main', baseSha: 'c'.repeat(40) }],
+      }),
+    ];
+    const p = h.runner.pollOnce();
+    await flush();
+    const req = h.spawner.requests[0]!;
+    expect(req.prompt).toContain('repository 7 (app):');
+    expect(req.prompt).toContain('branch IS-42-r42-7');
+    expect(req.prompt).toContain('b'.repeat(40));
+    h.spawner.resolveFor(42, { exitCode: 1 });
+    await p;
+  });
+});
