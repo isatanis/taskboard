@@ -1,14 +1,17 @@
 import { and, asc, eq, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
-import { agentRuns, apiTokens, issues, workOrders } from '../db/schema.js';
+import { agentRuns, apiTokens, issueQuestions, issues, workOrders } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
+import { insertIssueQuestionRow, type IssueQuestionRow } from '../lib/questions.js';
 import { retryDelayMs } from '../lib/retryPolicy.js';
 import { lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import {
+  askRunQuestionRequestSchema,
   releaseRunRequestSchema,
   reportProgressRequestSchema,
   runRefSchema,
+  type AskRunQuestionRequest,
   type HeartbeatRunResponse,
   type Owner,
   type ProgressRunResponse,
@@ -21,6 +24,7 @@ import {
 export type RunRow = typeof agentRuns.$inferSelect;
 export type WorkOrderRow = typeof workOrders.$inferSelect;
 export type IssueRow = typeof issues.$inferSelect;
+export type { IssueQuestionRow };
 
 /** Lease length granted by acquisition and each heartbeat (15 minutes). */
 export const RUN_LEASE_MS = 15 * 60_000;
@@ -82,6 +86,13 @@ export interface RunsService {
     reason: ReleaseReason,
     retryable: boolean,
   ): Promise<ReleaseRunResponse>;
+  /**
+   * Run-bound structured question (2D): only the fenced live run owner
+   * may ask. Records the question against the originating run with the
+   * bounded handoff, ends the attempt as `waiting_answer`, parks the
+   * order in `waiting_answer` and blocks the issue — atomically.
+   */
+  ask(owner: RunOwner, ref: RunRef, input: AskRunQuestionRequest): Promise<IssueQuestionRow>;
   expireDue(projectId: number, limit?: number): Promise<number>;
 }
 
@@ -580,6 +591,138 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
     return outcome.value;
   }
 
+  async function ask(
+    owner: RunOwner,
+    ref: RunRef,
+    input: AskRunQuestionRequest,
+  ): Promise<IssueQuestionRow> {
+    const parsedRef = parseRef(ref);
+    const parsed = askRunQuestionRequestSchema.safeParse(input);
+    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
+    const data = parsed.data;
+    const normalized = normalizeTokenOwner(owner);
+    const actor = normalized.tokenName
+      ? { kind: 'agent' as const, token: { tokenId: normalized.tokenId, tokenName: normalized.tokenName } }
+      : { kind: 'agent' as const };
+
+    // Receipt-wrapped like release: a retried UUID returns the recorded
+    // question with no second effect. The past-deadline path commits the
+    // expiry first and refuses the caller only after `withReceipt`
+    // returns — recorded as `run_expired:<id>`, exactly as heartbeat and
+    // progress do — so the failure is counted exactly once however the
+    // transport retries.
+    type AskOutcome = IssueQuestionRow | { expired: true };
+    const outcome = await withReceipt<AskOutcome>(
+      db,
+      {
+        ownerKey: normalized.ownerKey,
+        operation: 'ask_question',
+        requestId: parsedRef.requestId,
+        input: {
+          runId: parsedRef.runId,
+          questionMd: data.questionMd,
+          options: data.options ?? [],
+          recommendedDefaultMd: data.recommendedDefaultMd ?? null,
+          handoffMd: data.handoffMd,
+        },
+      },
+      async (tx) => {
+        const ctx = await lockRunContext(tx, parsedRef.runId);
+        const at = now();
+        await assertRunFence(tx, ctx, normalized);
+        if (isExpiredByClock(ctx.run, at)) {
+          await applyExpiry(tx, ctx, at);
+          return { resultRef: `run_expired:${ctx.run.id}`, value: { expired: true as const } };
+        }
+
+        // One open question per issue (the partial unique index is the
+        // backstop; this check names the conflict before inserting).
+        const [open] = await tx
+          .select({ id: issueQuestions.id })
+          .from(issueQuestions)
+          .where(
+            and(eq(issueQuestions.issueId, ctx.issue.id), eq(issueQuestions.status, 'open')),
+          )
+          .limit(1);
+        if (open) {
+          throw new ApiError(409, `Issue ${ctx.issue.key} already has an open question`);
+        }
+
+        let inserted: IssueQuestionRow;
+        try {
+          inserted = await insertIssueQuestionRow(tx, {
+            issueId: ctx.issue.id,
+            runId: ctx.run.id,
+            authorKind: 'agent',
+            questionMd: data.questionMd,
+            options: data.options ?? [],
+            recommendedDefaultMd: data.recommendedDefaultMd ?? null,
+          });
+        } catch (err) {
+          const carrier = (err as { code?: unknown; cause?: { code?: unknown } }) ?? {};
+          if (carrier.code === '23505' || carrier.cause?.code === '23505') {
+            throw new ApiError(409, `Issue ${ctx.issue.key} already has an open question`);
+          }
+          throw err;
+        }
+
+        // End the attempt and park the order in the same transaction:
+        // this run can never write again, and no other attempt can be
+        // acquired while the question is open. The handoff stays on the
+        // run row as immutable history for the next attempt. Asking is
+        // a context-visible decision, so the context version advances;
+        // it is not a failure, so `consecutiveFailures` is untouched
+        // here (the answer path resets it, per CONTRACT).
+        await tx
+          .update(agentRuns)
+          .set({ state: 'waiting_answer', finishedAt: at, handoffMd: data.handoffMd })
+          .where(eq(agentRuns.id, ctx.run.id));
+        await tx
+          .update(workOrders)
+          .set({ state: 'waiting_answer', retryAt: null, holdReason: null })
+          .where(eq(workOrders.id, ctx.order.id));
+        await tx
+          .update(issues)
+          .set({ contextVersion: ctx.issue.contextVersion + 1 })
+          .where(eq(issues.id, ctx.issue.id));
+        await transitionIssue(tx, ctx.issue, {
+          actor,
+          cause: 'question_block',
+          toStatus: 'blocked',
+          at,
+          statusPayloadExtra: {
+            questionId: inserted.id,
+            workOrderId: ctx.order.id,
+            runId: ctx.run.id,
+            managedAsk: true,
+          },
+        });
+        return { resultRef: `issue_question:${inserted.id}`, value: inserted };
+      },
+      async (executor: ReceiptExecutor, resultRef: string) => {
+        if (resultRef.startsWith('run_expired:')) return { expired: true as const };
+        const match = /^issue_question:([1-9][0-9]*)$/.exec(resultRef);
+        if (!match) {
+          throw new ApiError(409, `Recorded result "${resultRef}" is not a question reference`);
+        }
+        const [row] = await executor
+          .select()
+          .from(issueQuestions)
+          .where(eq(issueQuestions.id, Number(match[1])))
+          .limit(1);
+        if (!row) throw new ApiError(409, 'Recorded question no longer exists');
+        return row;
+      },
+    );
+    if ('expired' in outcome.value) {
+      throw new ApiError(
+        409,
+        `Run ${parsedRef.runId} expired at its deadline; the question was not recorded`,
+      );
+    }
+    return outcome.value;
+  }
+
   async function expireDue(projectId: number, limit = EXPIRE_BATCH_LIMIT): Promise<number> {
     if (!Number.isInteger(projectId) || projectId < 1) {
       throw new ApiError(400, 'Project id must be a positive integer');
@@ -587,5 +730,5 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
     return expireDueRuns(db, projectId, limit, now);
   }
 
-  return { heartbeat, progress, release, expireDue };
+  return { heartbeat, progress, release, ask, expireDue };
 }

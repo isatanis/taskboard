@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import {
   agentRuns,
@@ -100,7 +100,12 @@ async function loadAgentUsable(
   return agent;
 }
 
-function buildPrompt(issue: IssueRow, order: WorkOrderRow, repoRows: RepositoryRow[]): string {
+function buildPrompt(
+  issue: IssueRow,
+  order: WorkOrderRow,
+  repoRows: RepositoryRow[],
+  decisionLines: string[] = [],
+): string {
   const snapshot = order.snapshot;
   const lines: string[] = [
     `Approved scope for ${issue.key}`,
@@ -131,6 +136,9 @@ function buildPrompt(issue: IssueRow, order: WorkOrderRow, repoRows: RepositoryR
     lines.push(
       `- ${repo.slug} folder_hint: ${repo.folderHint ?? 'not set'} default_branch: ${repo.defaultBranch}`,
     );
+  }
+  if (decisionLines.length > 0) {
+    lines.push('', 'Decisions and handoff from earlier attempts:', ...decisionLines);
   }
   lines.push(
     '',
@@ -176,6 +184,56 @@ async function buildWork(
   const orderedRows = allowedIds
     .map((id) => byId.get(id))
     .filter((r): r is RepositoryRow => r !== undefined);
+
+  // Decisions from earlier attempts on THIS order (2D): each answered
+  // run-bound question in answer order, with the specific answer and
+  // the originating attempt's handoff. Answers are bound to their
+  // order, so a superseded scope's decisions never leak into a fresh
+  // revision's prompt. The latest handoff on the issue is carried as
+  // labelled history when its own question was never answered (e.g.
+  // the order was held and retried) — context, never a substitute
+  // answer. 5B replaces this internals with the bounded context builder.
+  const answeredRows = await executor
+    .select({ question: issueQuestions, run: agentRuns })
+    .from(issueQuestions)
+    .innerJoin(agentRuns, eq(agentRuns.id, issueQuestions.runId))
+    .where(
+      and(
+        eq(issueQuestions.issueId, issue.id),
+        eq(agentRuns.orderId, order.id),
+        eq(issueQuestions.status, 'answered'),
+      ),
+    )
+    .orderBy(asc(issueQuestions.answeredAt), asc(issueQuestions.id));
+  const decisionLines: string[] = [];
+  const shownRunIds = new Set<number>();
+  for (const { question, run: priorRun } of answeredRows) {
+    shownRunIds.add(priorRun.id);
+    decisionLines.push(`- Attempt ${priorRun.attempt} question: ${question.questionMd}`);
+    decisionLines.push(`  Answer: ${question.answerMd ?? ''}`);
+    if (priorRun.handoffMd !== null) {
+      decisionLines.push(`  Handoff from attempt ${priorRun.attempt}: ${priorRun.handoffMd}`);
+    }
+  }
+  const [latestHandoff] = await executor
+    .select()
+    .from(agentRuns)
+    .where(
+      and(eq(agentRuns.issueId, issue.id), sql`${agentRuns.handoffMd} is not null`),
+    )
+    .orderBy(desc(agentRuns.id))
+    .limit(1);
+  if (
+    latestHandoff !== undefined &&
+    latestHandoff.id !== run.id &&
+    !shownRunIds.has(latestHandoff.id) &&
+    latestHandoff.handoffMd !== null
+  ) {
+    decisionLines.push(
+      `- Last handoff from attempt ${latestHandoff.attempt} (historical, not an answer): ${latestHandoff.handoffMd}`,
+    );
+  }
+
   return {
     runId: run.id,
     orderId: order.id,
@@ -184,7 +242,7 @@ async function buildWork(
     expiresAt: (run.expiresAt ?? run.startedAt).toISOString(),
     scopeVersion: order.scopeVersion,
     contextVersion: issue.contextVersion,
-    prompt: buildPrompt(issue, order, orderedRows),
+    prompt: buildPrompt(issue, order, orderedRows, decisionLines),
     repositories: workRepos,
   };
 }

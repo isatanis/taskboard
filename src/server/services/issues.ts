@@ -2,6 +2,7 @@ import { and, asc, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import {
   activities,
+  agentRuns,
   comments,
   issuePullRequests,
   issueQuestions,
@@ -23,6 +24,7 @@ import {
 } from './automations.js';
 import { ApiError } from '../lib/errors.js';
 import { buildInstructionBlock } from '../lib/instructions.js';
+import { insertIssueQuestionRow } from '../lib/questions.js';
 import { lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { countSubIssues, maybeCompleteParent, type SubIssueCounts } from '../lib/subIssues.js';
 import {
@@ -1261,16 +1263,13 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       if (open) {
         throw new ApiError(409, `Issue ${normalized} already has an open question`);
       }
-      const [inserted] = await tx
-        .insert(issueQuestions)
-        .values({
-          issueId: existing.id,
-          authorKind: 'agent',
-          questionMd: data.questionMd,
-          options: data.options ?? [],
-          recommendedDefaultMd: data.recommendedDefaultMd ?? null,
-        })
-        .returning();
+      const inserted = await insertIssueQuestionRow(tx, {
+        issueId: existing.id,
+        authorKind: 'agent',
+        questionMd: data.questionMd,
+        options: data.options ?? [],
+        recommendedDefaultMd: data.recommendedDefaultMd ?? null,
+      });
       if (existing.status !== 'blocked') {
         // Stamped with the question id so the answer gate can tell a
         // question that blocked the issue from one asked while it was
@@ -1290,12 +1289,152 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
   }
 
   /**
+   * Answer a run-bound (managed) question inside the shared answer core
+   * (2D): the caller already holds the project and issue locks, so the
+   * lock order continues order → run → question exactly like every
+   * other managed writer (cancel/stop/supersede included) — a racing
+   * human action serializes instead of interleaving. The question must
+   * still be the originating attempt's open decision on the current
+   * `waiting_answer` order at the current scope version; anything else
+   * (withdrawn by cancellation or supersession, superseded scope) is
+   * refused with no side effects, so stale answers can never resume
+   * old work. On success the answer is recorded, the order returns to
+   * `queued` with its consecutive-failure count reset (CONTRACT: a
+   * human decision breaks the failure streak), the issue returns to
+   * todo+agent and `contextVersion` advances — atomically, and never
+   * launching an attempt directly: acquisition picks the work up.
+   */
+  async function answerRunBoundQuestion(
+    tx: Executor,
+    existing: IssueRow,
+    candidate: IssueQuestion,
+    answerMd: string,
+    answeredByKind: AuthorKind,
+  ): Promise<IssueQuestion> {
+    const at = now();
+    const runId = candidate.runId!;
+    const [runPeek] = await tx
+      .select({ orderId: agentRuns.orderId })
+      .from(agentRuns)
+      .where(eq(agentRuns.id, runId))
+      .limit(1);
+    if (!runPeek) {
+      throw new ApiError(
+        409,
+        `Question ${candidate.id} on issue ${existing.key} has no originating attempt; it cannot be answered`,
+      );
+    }
+    const [order] = await tx
+      .select()
+      .from(workOrders)
+      .where(eq(workOrders.id, runPeek.orderId))
+      .for('update')
+      .limit(1);
+    if (!order) {
+      throw new ApiError(
+        409,
+        `Question ${candidate.id} on issue ${existing.key} has no originating work order; it cannot be answered`,
+      );
+    }
+    const [run] = await tx
+      .select()
+      .from(agentRuns)
+      .where(eq(agentRuns.id, runId))
+      .for('update')
+      .limit(1);
+    if (!run) {
+      throw new ApiError(
+        409,
+        `Question ${candidate.id} on issue ${existing.key} has no originating attempt; it cannot be answered`,
+      );
+    }
+    if (
+      run.issueId !== existing.id ||
+      run.state !== 'waiting_answer' ||
+      order.issueId !== existing.id ||
+      order.state !== 'waiting_answer'
+    ) {
+      throw new ApiError(
+        409,
+        `Question ${candidate.id} on issue ${existing.key} is no longer the waiting decision (work order ${order.id} is ${order.state}, originating run ${run.id} is ${run.state}); it cannot be answered`,
+      );
+    }
+    if (order.scopeVersion !== existing.scopeVersion) {
+      throw new ApiError(
+        409,
+        `Question ${candidate.id} on issue ${existing.key} belongs to scope version ${order.scopeVersion}; current scope is ${existing.scopeVersion}, so this answer would resume stale work`,
+      );
+    }
+    if (existing.status !== 'blocked') {
+      throw new ApiError(
+        409,
+        `Issue ${existing.key} is ${existing.status}, not blocked awaiting an answer; question ${candidate.id} cannot be answered`,
+      );
+    }
+
+    // Lock the question last (CONTRACT order) and re-verify it is still
+    // the open row for this issue and originating run before recording.
+    const [locked] = await tx
+      .select()
+      .from(issueQuestions)
+      .where(
+        and(
+          eq(issueQuestions.id, candidate.id),
+          eq(issueQuestions.issueId, existing.id),
+          eq(issueQuestions.runId, run.id),
+          eq(issueQuestions.status, 'open'),
+        ),
+      )
+      .for('update')
+      .limit(1);
+    if (!locked) {
+      throw new ApiError(404, `Issue ${existing.key} has no open question`);
+    }
+    const [answered] = await tx
+      .update(issueQuestions)
+      .set({ answerMd, answeredByKind, status: 'answered', answeredAt: at })
+      .where(
+        and(eq(issueQuestions.id, locked.id), eq(issueQuestions.status, 'open')),
+      )
+      .returning();
+    if (!answered) {
+      throw new ApiError(404, `Issue ${existing.key} has no open question`);
+    }
+
+    await tx
+      .update(workOrders)
+      .set({ state: 'queued', consecutiveFailures: 0, retryAt: null, holdReason: null })
+      .where(eq(workOrders.id, order.id));
+    await tx
+      .update(issues)
+      .set({ contextVersion: existing.contextVersion + 1 })
+      .where(eq(issues.id, existing.id));
+    await transitionIssue(tx, existing, {
+      actor: { kind: null },
+      cause: 'question_answer',
+      toStatus: 'todo',
+      toAssigneeKind: 'agent',
+      at,
+      expectedStatus: 'blocked',
+      statusPayloadExtra: {
+        workOrderId: order.id,
+        questionId: answered.id,
+        runId: run.id,
+        managedAnswer: true,
+      },
+    });
+    return answered;
+  }
+
+  /**
    * Shared answer core: conditional `open → answered` update (double
    * answers lose with 404) stamping `answeredAt`, then — only when this
    * question's ask moved the issue to `blocked` — the issue returns to
    * `todo` so a runner can claim it. A question asked while the issue
    * was already blocked does not flip it to todo; that recovery stays
    * an explicit human move. Ordinary comments never have this effect.
+   * Run-bound questions take the managed branch above instead (2D);
+   * legacy questions keep these semantics exactly.
    */
   async function answerOpenQuestion(
     issueId: number,
@@ -1304,13 +1443,33 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     answeredByKind: AuthorKind,
   ): Promise<IssueQuestion> {
     return db.transaction(async (tx) => {
-      // Lock order matches every other writer: issue row, then question.
+      // Lock order matches every other writer: project row first, then
+      // issue, then question. The project lock is what serializes a
+      // managed answer against cancel/stop/supersede on the same issue.
+      const [peek] = await tx
+        .select({ projectId: issues.projectId })
+        .from(issues)
+        .where(eq(issues.id, issueId))
+        .limit(1);
+      if (!peek) throw new ApiError(404, `Issue ${issueId} not found`);
+      await lockProjectRow(tx, peek.projectId);
       const existing = await findIssueByIdLocked(tx, issueId);
       const conditions = [
         eq(issueQuestions.issueId, issueId),
         eq(issueQuestions.status, 'open'),
       ];
       if (questionId !== null) conditions.push(eq(issueQuestions.id, questionId));
+      // Unlocked peek only discovers whether this is a run-bound
+      // question; the managed branch re-reads and locks every row it
+      // decides on, in CONTRACT order, before recording anything.
+      const [candidatePeek] = await tx
+        .select()
+        .from(issueQuestions)
+        .where(and(...conditions))
+        .limit(1);
+      if (candidatePeek !== undefined && candidatePeek.runId !== null) {
+        return answerRunBoundQuestion(tx, existing, candidatePeek, answerMd, answeredByKind);
+      }
       const [candidate] = await tx
         .select()
         .from(issueQuestions)

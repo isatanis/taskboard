@@ -285,6 +285,8 @@ export const issueQuestionResponseSchema = z.object({
   // closed question whose answeredAt follows the ask that blocked the issue.
   answeredAt: z.string().nullable(),
   status: questionStatusSchema,
+  // Originating managed attempt (2D); null on the legacy question path.
+  runId: z.number().nullable(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -621,6 +623,27 @@ export type ProgressRunResponse = z.infer<typeof progressRunResponseSchema>;
 export type ReleaseReason = z.infer<typeof releaseReasonSchema>;
 export type ReleaseRunRequest = z.infer<typeof releaseRunRequestSchema>;
 export type ReleaseRunResponse = z.infer<typeof releaseRunResponseSchema>;
+
+// Run-bound structured questions (Phase 2, 2D; service-level only until
+// activation in 4C). Only the fenced live run owner may ask: the owner
+// comes from the authenticated token server-side, never from the
+// payload, and `handoffMd` is required together with the run reference
+// so the next attempt inherits exactly what this attempt left behind.
+// The question is recorded against the originating run and the response
+// is the shared `issueQuestionResponseSchema` shape (with `runId` set);
+// the human recommendation stays optional, as on the legacy path.
+export const askRunQuestionRequestSchema = z.object({
+  questionMd: z.string().trim().min(1, 'Question is required'),
+  options: z.array(z.string().trim().min(1)).optional(),
+  recommendedDefaultMd: z.string().trim().min(1).nullable().optional(),
+  handoffMd: z
+    .string()
+    .trim()
+    .min(1, 'Handoff is required for a run-bound question')
+    .max(4000, 'Handoff is too long'),
+});
+
+export type AskRunQuestionRequest = z.infer<typeof askRunQuestionRequestSchema>;
 
 // Pull-request link schemas (Task 2.5). Manual URL linking is the only
 // REST entry point; `repositoryId` is optional because a GitHub PR URL
