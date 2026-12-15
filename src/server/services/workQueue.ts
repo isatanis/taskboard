@@ -1,0 +1,649 @@
+import { and, asc, eq, inArray, sql } from 'drizzle-orm';
+import type { Db } from '../db/client.js';
+import {
+  agentRuns,
+  agents,
+  apiTokens,
+  issues,
+  issueQuestions,
+  projects,
+  repositories,
+  workOrders,
+} from '../db/schema.js';
+import { ApiError } from '../lib/errors.js';
+import { lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
+import {
+  expireDueRuns,
+  isExpiredByClock,
+  normalizeTokenOwner,
+  RUN_LEASE_MS,
+  type RunOwner,
+} from './runs.js';
+import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
+import {
+  acquireWorkRequestSchema,
+  type Acquisition,
+  type AcquireWorkRequest,
+  type Work,
+  type WorkRepositoryRef,
+} from '../../shared/contracts.js';
+
+export type AgentRow = typeof agents.$inferSelect;
+type RunRow = typeof agentRuns.$inferSelect;
+type WorkOrderRow = typeof workOrders.$inferSelect;
+type IssueRow = typeof issues.$inferSelect;
+type RepositoryRow = typeof repositories.$inferSelect;
+
+/** Poll hint returned with an empty acquisition (no receipt is recorded). */
+export const EMPTY_ACQUISITION_RETRY_AFTER_MS = 30_000;
+const MAX_ACQUIRE_ATTEMPTS = 5;
+
+export interface WorkQueueServiceDeps {
+  now?: () => Date;
+}
+
+export interface WorkQueueService {
+  acquire(owner: RunOwner, input: AcquireWorkRequest): Promise<Acquisition>;
+}
+
+/** Minimal executor surface shared by the Db and a transaction handle. */
+type Executor = Pick<Db, 'select' | 'insert' | 'update' | 'delete'>;
+
+/** Internal control-flow signals; never escape the service as-is. */
+class LostRace extends Error {}
+class CapacityFull extends Error {}
+class EmptyPoll extends Error {}
+
+function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
+  return errorObj.issues[0]?.message ?? 'Invalid request';
+}
+
+function isUniqueViolation(err: unknown): boolean {
+  const carrier = (err as { code?: unknown; cause?: { code?: unknown } }) ?? {};
+  return carrier.code === '23505' || carrier.cause?.code === '23505';
+}
+/**
+ * Revalidate the agent/token pair against current rows: the agent must
+ * be registered to exactly this server-side token, must be enabled, and
+ * the token must exist unrevoked. Used unlocked as an early refusal and
+ * again under the agent lock inside the acquisition transaction.
+ */
+async function assertAgentUsable(
+  executor: Executor,
+  agent: AgentRow,
+  owner: { tokenId: number },
+): Promise<void> {
+  if (agent.tokenId !== owner.tokenId) {
+    throw new ApiError(403, `Agent ${agent.id} is registered to a different token`);
+  }
+  if (!agent.enabled) {
+    throw new ApiError(403, `Agent ${agent.id} (${agent.displayName}) is disabled`);
+  }
+  const [token] = await executor
+    .select({ revokedAt: apiTokens.revokedAt })
+    .from(apiTokens)
+    .where(eq(apiTokens.id, agent.tokenId))
+    .limit(1);
+  if (!token || token.revokedAt !== null) {
+    throw new ApiError(403, 'Token has been revoked; acquisition is refused');
+  }
+}
+
+async function loadAgentUsable(
+  executor: Executor,
+  agentId: number,
+  owner: { tokenId: number },
+): Promise<AgentRow> {
+  const [agent] = await executor.select().from(agents).where(eq(agents.id, agentId)).limit(1);
+  if (!agent) throw new ApiError(404, `Agent ${agentId} not found`);
+  await assertAgentUsable(executor, agent, owner);
+  return agent;
+}
+
+function buildPrompt(issue: IssueRow, order: WorkOrderRow, repoRows: RepositoryRow[]): string {
+  const snapshot = order.snapshot;
+  const lines: string[] = [
+    `Approved scope for ${issue.key}`,
+    `Objective: ${snapshot.objective}`,
+  ];
+  if (snapshot.description) lines.push(`Description: ${snapshot.description}`);
+  lines.push('Criteria:');
+  for (const criterion of snapshot.criteria) {
+    lines.push(`- [${criterion.id}] ${criterion.text}`);
+  }
+  lines.push(
+    '',
+    `Issue ${issue.key}: ${issue.title}`,
+    `Status: ${issue.status} | Priority: ${issue.priority}`,
+    '',
+    'Description:',
+    issue.descriptionMd || '(none)',
+    '',
+    'Acceptance criteria:',
+    issue.acceptanceCriteriaMd ?? '(none)',
+    '',
+    'Repositories:',
+  );
+  if (repoRows.length === 0) {
+    lines.push('- (none linked)');
+  }
+  for (const repo of repoRows) {
+    lines.push(
+      `- ${repo.slug} folder_hint: ${repo.folderHint ?? 'not set'} default_branch: ${repo.defaultBranch}`,
+    );
+  }
+  lines.push(
+    '',
+    'Instructions:',
+    `Work only in the repositories listed above; create a branch named ${issue.key}-<slug> in each repository you change and mention ${issue.key} in the PR description.`,
+    'Heartbeat this run regularly with heartbeat_run so the lease stays live; report progress with report_progress.',
+    'Managed runs are fenced by token: if heartbeat or progress reports this run expired or owned by another token, stop immediately and do not write against this issue.',
+    'When blocked on a human decision, ask a question from this run and end the attempt; submit your delivery from this run when finished.',
+  );
+  return lines.join('\n');
+}
+
+/**
+ * Materialize the wire `Work` for a winner (or a replayed acquisition
+ * that is still current): repositories in snapshot order with the
+ * approved base commit per repository, and a freshly rendered server
+ * prompt — prompts are never cached in receipts.
+ */
+async function buildWork(
+  executor: Pick<Db, 'select'>,
+  run: RunRow,
+  order: WorkOrderRow,
+  issue: IssueRow,
+): Promise<Work> {
+  const allowedIds = order.snapshot.allowedRepositoryIds ?? [];
+  const repoRows: RepositoryRow[] =
+    allowedIds.length > 0
+      ? await executor.select().from(repositories).where(inArray(repositories.id, allowedIds))
+      : [];
+  const byId = new Map(repoRows.map((r) => [r.id, r]));
+  const baseByRepo = new Map(
+    (order.snapshot.initialBaseCommits ?? []).map((b) => [b.repositoryId, b.commitSha]),
+  );
+  const workRepos: WorkRepositoryRef[] = allowedIds
+    .map((id) => byId.get(id))
+    .filter((r): r is RepositoryRow => r !== undefined)
+    .map((r) => ({
+      id: r.id,
+      slug: r.slug,
+      defaultBranch: r.defaultBranch,
+      baseSha: baseByRepo.get(r.id) ?? null,
+    }));
+  const orderedRows = allowedIds
+    .map((id) => byId.get(id))
+    .filter((r): r is RepositoryRow => r !== undefined);
+  return {
+    runId: run.id,
+    orderId: order.id,
+    issueKey: issue.key,
+    attempt: run.attempt,
+    expiresAt: (run.expiresAt ?? run.startedAt).toISOString(),
+    scopeVersion: order.scopeVersion,
+    contextVersion: issue.contextVersion,
+    prompt: buildPrompt(issue, order, orderedRows),
+    repositories: workRepos,
+  };
+}
+
+interface CandidateHint {
+  issueId: number;
+  orderId: number;
+  projectId: number;
+}
+
+/**
+ * Unlocked candidate scan (a hint only — every condition is rechecked
+ * under locks): managed projects in the agent allowlist, due orders at
+ * the current scope version on todo+agent issues with no open question
+ * and no live run, ranked urgent→none then earliest approval. Repository
+ * scope, repository existence and required capabilities are filtered
+ * over the ranked rows before any limit is applied, so ineligible
+ * urgent work never starves eligible work behind it.
+ */
+async function peekCandidates(
+  executor: Executor,
+  agent: AgentRow,
+  input: { issueKey?: string; projectKey?: string },
+  resolvedProjectId: number | undefined,
+  peekNow: Date,
+): Promise<CandidateHint[]> {
+  if (agent.allowedProjectIds.length === 0) return [];
+  const conditions = [
+    inArray(projects.id, agent.allowedProjectIds),
+    eq(projects.executionMode, 'managed'),
+    eq(issues.status, 'todo'),
+    eq(issues.assigneeKind, 'agent'),
+    sql`${workOrders.state}::text in ('queued', 'retry_wait')`,
+    sql`(${workOrders.state}::text = 'queued' or ${workOrders.retryAt} is null or ${workOrders.retryAt} <= ${peekNow})`,
+    sql`${workOrders.scopeVersion} = ${issues.scopeVersion}`,
+    sql`not exists (select 1 from "issue_questions" "q" where "q"."issue_id" = ${issues.id} and "q"."status" = 'open')`,
+    sql`not exists (select 1 from "agent_runs" "r" where "r"."issue_id" = ${issues.id} and "r"."state" = 'running')`,
+  ];
+  if (resolvedProjectId !== undefined) conditions.push(eq(projects.id, resolvedProjectId));
+  if (input.issueKey !== undefined) conditions.push(eq(issues.key, input.issueKey));
+
+  const rows = await executor
+    .select({ order: workOrders, issue: issues })
+    .from(workOrders)
+    .innerJoin(issues, eq(workOrders.issueId, issues.id))
+    .innerJoin(projects, eq(issues.projectId, projects.id))
+    .where(and(...conditions))
+    .orderBy(
+      sql`case when ${issues.priority}::text = 'urgent' then 0 when ${issues.priority}::text = 'high' then 1 when ${issues.priority}::text = 'medium' then 2 when ${issues.priority}::text = 'low' then 3 else 4 end asc`,
+      asc(workOrders.approvedAt),
+      asc(workOrders.id),
+    );
+
+  const neededRepoIds = [
+    ...new Set(rows.flatMap((r) => r.order.snapshot.allowedRepositoryIds ?? [])),
+  ];
+  const existingRepoIds = new Set<number>();
+  if (neededRepoIds.length > 0) {
+    const repoRows = await executor
+      .select({ id: repositories.id })
+      .from(repositories)
+      .where(inArray(repositories.id, neededRepoIds));
+    for (const r of repoRows) existingRepoIds.add(r.id);
+  }
+  const allowedRepos = new Set(agent.allowedRepositoryIds);
+  const capabilities = new Set(agent.capabilityLabels);
+  return rows
+    .filter((r) => {
+      const snapshot = r.order.snapshot;
+      const reposOk = (snapshot.allowedRepositoryIds ?? []).every(
+        (id) => allowedRepos.has(id) && existingRepoIds.has(id),
+      );
+      const capsOk = (snapshot.requiredCapabilities ?? []).every((c) => capabilities.has(c));
+      return reposOk && capsOk;
+    })
+    .map((r) => ({
+      issueId: r.issue.id,
+      orderId: r.order.id,
+      projectId: r.issue.projectId,
+    }));
+}
+
+export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): WorkQueueService {
+  const now = deps?.now ?? (() => new Date());
+
+  async function acquire(owner: RunOwner, rawInput: AcquireWorkRequest): Promise<Acquisition> {
+    const normalized = normalizeTokenOwner(owner);
+    const parsed = acquireWorkRequestSchema.safeParse(rawInput);
+    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
+    const input = {
+      agentId: parsed.data.agentId,
+      issueKey: parsed.data.issueKey?.trim().toUpperCase(),
+      projectKey: parsed.data.projectKey?.trim().toUpperCase(),
+      requestId: parsed.data.requestId,
+    };
+
+    // Early refusal for an unusable agent/token (also the authoritative
+    // answer on an empty queue); the transaction revalidates under the
+    // agent lock before any slot is consumed.
+    const prelimAgent = await loadAgentUsable(db, input.agentId, normalized);
+
+    let resolvedProjectId: number | undefined;
+    if (input.projectKey !== undefined) {
+      const [project] = await db
+        .select({ id: projects.id })
+        .from(projects)
+        .where(eq(projects.keyPrefix, input.projectKey))
+        .limit(1);
+      if (!project) throw new ApiError(404, `Project ${input.projectKey} not found`);
+      resolvedProjectId = project.id;
+    }
+
+    const actor = normalized.tokenName
+      ? { kind: 'agent' as const, token: { tokenId: normalized.tokenId, tokenName: normalized.tokenName } }
+      : { kind: 'agent' as const };
+
+    for (let attemptIndex = 0; attemptIndex < MAX_ACQUIRE_ATTEMPTS; attemptIndex += 1) {
+      // Reap expired leases (small batches) so capacity and candidate
+      // scans see effective state; each reap takes its own project lock.
+      const reapProjectIds =
+        resolvedProjectId !== undefined
+          ? prelimAgent.allowedProjectIds.includes(resolvedProjectId)
+            ? [resolvedProjectId]
+            : []
+          : prelimAgent.allowedProjectIds;
+      for (const projectId of reapProjectIds) {
+        await expireDueRuns(db, projectId, 25, now);
+      }
+
+      const failCandidate = (reason: string): never => {
+        if (input.issueKey !== undefined) throw new ApiError(409, reason);
+        throw new LostRace(reason);
+      };
+
+      try {
+        const outcome = await withReceipt<Acquisition>(
+          db,
+          {
+            ownerKey: normalized.ownerKey,
+            operation: 'acquire_work',
+            requestId: input.requestId,
+            input: {
+              agentId: input.agentId,
+              issueKey: input.issueKey ?? null,
+              projectKey: input.projectKey ?? null,
+            },
+          },
+          async (tx) => {
+            // Peek inside the receipt transaction so a recorded replay
+            // is detected by withReceipt before any candidate scan: an
+            // empty poll throws EmptyPoll, rolling the reservation back
+            // (empty polls create no receipts) and returning no work.
+            const hints = await peekCandidates(tx, prelimAgent, input, resolvedProjectId, now());
+            if (hints.length === 0) {
+              if (input.issueKey !== undefined) {
+                const [namedIssue] = await tx
+                  .select({ id: issues.id })
+                  .from(issues)
+                  .where(eq(issues.key, input.issueKey))
+                  .limit(1);
+                if (!namedIssue) throw new ApiError(404, `Issue ${input.issueKey} not found`);
+                throw new ApiError(
+                  409,
+                  `Issue ${input.issueKey} is not currently acquirable by this agent; check project mode (managed admits work, paused/legacy do not), approval, due time, allowlists, capabilities and repositories`,
+                );
+              }
+              throw new EmptyPoll();
+            }
+            const hint = hints[0];
+
+            // Agent lock first: capacity is counted across projects
+            // under this lock, and serialized acquirers of this agent
+            // queue here before taking any project lock. Exactly one
+            // project lock follows; a lost race aborts (LostRace) and
+            // the outer loop reselects in a fresh transaction.
+            const [lockedAgent] = await tx
+              .select()
+              .from(agents)
+              .where(eq(agents.id, input.agentId))
+              .for('update')
+              .limit(1);
+            if (!lockedAgent) throw new ApiError(404, `Agent ${input.agentId} not found`);
+            await assertAgentUsable(tx, lockedAgent, normalized);
+            const agent: AgentRow = lockedAgent;
+
+            await lockProjectRow(tx, hint.projectId);
+            const issue = await lockIssueRow(tx, hint.issueId);
+            const [order] = await tx
+              .select()
+              .from(workOrders)
+              .where(eq(workOrders.id, hint.orderId))
+              .for('update')
+              .limit(1);
+            if (!order) failCandidate(`Work order ${hint.orderId} no longer exists`);
+            const [project] = await tx
+              .select()
+              .from(projects)
+              .where(eq(projects.id, hint.projectId))
+              .limit(1);
+            if (!project) failCandidate(`Project ${hint.projectId} no longer exists`);
+
+            const at = now();
+            const snapshot = order.snapshot;
+            if (project.executionMode !== 'managed') {
+              failCandidate(
+                `Project ${project.keyPrefix} is ${project.executionMode}; managed acquisition admits work only in managed projects (paused disables admission)`,
+              );
+            }
+            if (input.issueKey !== undefined && issue.key !== input.issueKey) {
+              failCandidate(`Issue ${issue.key} does not match named issue ${input.issueKey}`);
+            }
+            if (resolvedProjectId !== undefined && project.id !== resolvedProjectId) {
+              failCandidate(`Issue ${issue.key} is not in project ${input.projectKey}`);
+            }
+            if (!agent.allowedProjectIds.includes(project.id)) {
+              failCandidate(
+                `Agent ${agent.id} is not allowed on project ${project.keyPrefix}`,
+              );
+            }
+            if (order.state === 'retry_wait') {
+              if (order.retryAt !== null && order.retryAt.getTime() > at.getTime()) {
+                failCandidate(
+                  `Work order ${order.id} for ${issue.key} is in retry cooldown until ${order.retryAt.toISOString()}`,
+                );
+              }
+            } else if (order.state !== 'queued') {
+              failCandidate(
+                `Work order ${order.id} for ${issue.key} is ${order.state}, not queued work`,
+              );
+            }
+            if (issue.status !== 'todo' || issue.assigneeKind !== 'agent') {
+              failCandidate(
+                `Issue ${issue.key} is ${issue.status}/${issue.assigneeKind}, not todo+agent approved work`,
+              );
+            }
+            if (order.scopeVersion !== issue.scopeVersion) {
+              failCandidate(
+                `Scope version mismatch for ${issue.key}: approved at ${order.scopeVersion}, current scope is ${issue.scopeVersion}`,
+              );
+            }
+            const [openQuestion] = await tx
+              .select({ id: issueQuestions.id })
+              .from(issueQuestions)
+              .where(
+                and(eq(issueQuestions.issueId, issue.id), eq(issueQuestions.status, 'open')),
+              )
+              .limit(1);
+            if (openQuestion) {
+              failCandidate(`Issue ${issue.key} has an open question and cannot be acquired`);
+            }
+            const liveRuns = await tx
+              .select()
+              .from(agentRuns)
+              .where(and(eq(agentRuns.issueId, issue.id), eq(agentRuns.state, 'running')));
+            if (liveRuns.length > 0) {
+              if (liveRuns.some((r) => !isExpiredByClock(r, at))) {
+                failCandidate(`Issue ${issue.key} already has a running attempt`);
+              }
+              // Expired but not yet reaped: reselect after a reap pass,
+              // even for named starts.
+              throw new LostRace(`Issue ${issue.key} has an expired attempt awaiting reap`);
+            }
+            const allowedRepoIds = snapshot.allowedRepositoryIds ?? [];
+            if (!allowedRepoIds.every((id) => agent.allowedRepositoryIds.includes(id))) {
+              failCandidate(
+                `Agent ${agent.id} repository allowlist does not cover the approved repositories for ${issue.key}`,
+              );
+            }
+            if (allowedRepoIds.length > 0) {
+              const repoRows = await tx
+                .select({ id: repositories.id })
+                .from(repositories)
+                .where(inArray(repositories.id, allowedRepoIds));
+              if (repoRows.length !== new Set(allowedRepoIds).size) {
+                failCandidate(`Approved repositories for ${issue.key} no longer all exist`);
+              }
+            }
+            const missingCaps = (snapshot.requiredCapabilities ?? []).filter(
+              (c) => !agent.capabilityLabels.includes(c),
+            );
+            if (missingCaps.length > 0) {
+              failCandidate(
+                `Agent ${agent.id} lacks required capabilities for ${issue.key}: ${missingCaps.join(', ')}`,
+              );
+            }
+            const [slotRow] = await tx
+              .select({ value: sql<number>`count(*)::int` })
+              .from(agentRuns)
+              .where(
+                and(
+                  eq(agentRuns.agentId, agent.id),
+                  eq(agentRuns.state, 'running'),
+                  sql`${agentRuns.expiresAt} is not null and ${agentRuns.expiresAt} > ${at}`,
+                ),
+              )
+              .limit(1);
+            if ((slotRow?.value ?? 0) >= agent.capacity) {
+              if (input.issueKey !== undefined) {
+                throw new ApiError(
+                  409,
+                  `Agent ${agent.id} is at capacity (${agent.capacity} running slot(s))`,
+                );
+              }
+              throw new CapacityFull();
+            }
+
+            const [maxRow] = await tx
+              .select({ value: sql<number | null>`max(${agentRuns.attempt})` })
+              .from(agentRuns)
+              .where(eq(agentRuns.orderId, order.id))
+              .limit(1);
+            const attemptOrdinal = (maxRow?.value ?? 0) + 1;
+            const expiresAt = new Date(at.getTime() + RUN_LEASE_MS);
+            let runRow: RunRow;
+            try {
+              const [inserted] = await tx
+                .insert(agentRuns)
+                .values({
+                  orderId: order.id,
+                  issueId: issue.id,
+                  agentId: agent.id,
+                  ownerTokenId: normalized.tokenId,
+                  attempt: attemptOrdinal,
+                  state: 'running',
+                  startedAt: at,
+                  heartbeatAt: at,
+                  expiresAt,
+                  agentDisplayName: agent.displayName,
+                  runnerLabel: agent.runnerLabel,
+                })
+                .returning();
+              runRow = inserted;
+            } catch (err) {
+              if (isUniqueViolation(err)) throw new LostRace('concurrent attempt won the run slot');
+              throw err;
+            }
+
+            await tx
+              .update(workOrders)
+              .set({ state: 'running', retryAt: null, holdReason: null })
+              .where(eq(workOrders.id, order.id));
+            const transition = await transitionIssue(tx, issue, {
+              actor,
+              cause: 'work_order',
+              toStatus: 'in_progress',
+              at,
+              statusPayloadExtra: {
+                workOrderId: order.id,
+                runId: runRow.id,
+                managedAcquire: true,
+                attempt: attemptOrdinal,
+              },
+            });
+            await tx
+              .update(agents)
+              .set({ lastSeenAt: at })
+              .where(eq(agents.id, agent.id));
+
+            // Final readiness check after the projection writes.
+            const [orderCheck] = await tx
+              .select()
+              .from(workOrders)
+              .where(eq(workOrders.id, order.id))
+              .limit(1);
+            if (
+              !orderCheck ||
+              orderCheck.state !== 'running' ||
+              orderCheck.scopeVersion !== issue.scopeVersion ||
+              transition.after.status !== 'in_progress'
+            ) {
+              throw new LostRace('final readiness check failed after acquisition writes');
+            }
+            const work = await buildWork(tx, runRow, orderCheck, transition.after);
+            return {
+              resultRef: `agent_run:${runRow.id}`,
+              value: { work, retryAfterMs: 0 } satisfies Acquisition,
+            };
+          },
+          async (executor: ReceiptExecutor, resultRef: string) => {
+            // Replay path: verify identity, then reconstruct only while
+            // the recorded lease is still current. A historical receipt
+            // never authorizes a fresh spawn.
+            const match = /^agent_run:([1-9][0-9]*)$/.exec(resultRef);
+            const stale = () =>
+              new ApiError(
+                409,
+                `STALE_RUN: recorded acquisition ${resultRef} is no longer a current lease`,
+              );
+            if (!match) throw stale();
+            const [run] = await executor
+              .select()
+              .from(agentRuns)
+              .where(eq(agentRuns.id, Number(match[1])))
+              .limit(1);
+            if (!run) throw stale();
+            if (run.ownerTokenId !== normalized.tokenId || run.agentId !== input.agentId) {
+              throw stale();
+            }
+            const [token] = await executor
+              .select({ revokedAt: apiTokens.revokedAt })
+              .from(apiTokens)
+              .where(eq(apiTokens.id, normalized.tokenId))
+              .limit(1);
+            if (!token || token.revokedAt !== null) {
+              throw new ApiError(403, 'Token has been revoked; recorded acquisition cannot be replayed');
+            }
+            const [order] = await executor
+              .select()
+              .from(workOrders)
+              .where(eq(workOrders.id, run.orderId))
+              .limit(1);
+            const [issue] = await executor
+              .select()
+              .from(issues)
+              .where(eq(issues.id, run.issueId))
+              .limit(1);
+            if (!order || !issue) throw stale();
+            const [project] = await executor
+              .select({ executionMode: projects.executionMode })
+              .from(projects)
+              .where(eq(projects.id, issue.projectId))
+              .limit(1);
+            if (
+              !project ||
+              project.executionMode === 'legacy' ||
+              run.state !== 'running' ||
+              order.state !== 'running' ||
+              order.scopeVersion !== issue.scopeVersion ||
+              isExpiredByClock(run, now())
+            ) {
+              throw stale();
+            }
+            const work = await buildWork(executor, run, order, issue);
+            return { work, retryAfterMs: 0 } satisfies Acquisition;
+          },
+        );
+        return outcome.value;
+      } catch (err) {
+        if (err instanceof CapacityFull || err instanceof EmptyPoll) {
+          return { work: null, retryAfterMs: EMPTY_ACQUISITION_RETRY_AFTER_MS };
+        }
+        if (err instanceof LostRace) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (input.issueKey !== undefined) {
+      throw new ApiError(
+        409,
+        `Issue ${input.issueKey} could not be acquired after repeated contention; retry the named start`,
+      );
+    }
+    return { work: null, retryAfterMs: EMPTY_ACQUISITION_RETRY_AFTER_MS };
+  }
+
+  return { acquire };
+}
+
+// Re-exported for callers that only import the queue factory.
+export type { RunOwner };

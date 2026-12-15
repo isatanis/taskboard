@@ -526,6 +526,102 @@ export type WorkOrderResponse = z.infer<typeof workOrderResponseSchema>;
 export type AgentRunResponse = z.infer<typeof agentRunResponseSchema>;
 export type WorkReceiptResponse = z.infer<typeof workReceiptResponseSchema>;
 
+// Managed acquisition, leases and retry (Phase 2, 2C; service-level only
+// until activation in 4C). The owner is always derived from the
+// authenticated token server-side — never from a run payload — and every
+// logical mutation carries a client-generated UUID `requestId` reused on
+// transport retry. `maxAttempts` counts consecutive failures including
+// the first attempt (retry policy), so a third failure at the default
+// cap is held for a human instead of scheduling a retry.
+export const tokenOwnerSchema = z.object({
+  tokenId: positiveIntSchema('Token id'),
+  tokenName: z.string().trim().min(1, 'Token name is required'),
+});
+
+export const acquireWorkRequestSchema = z.object({
+  agentId: positiveIntSchema('Agent id'),
+  issueKey: z.string().trim().min(1, 'Issue key is required').optional(),
+  projectKey: z.string().trim().min(1, 'Project key is required').optional(),
+  requestId: z.uuid(),
+});
+
+export const workRepositorySchema = z.object({
+  id: z.number(),
+  slug: z.string(),
+  defaultBranch: z.string(),
+  baseSha: z.string().nullable(),
+});
+
+export const workSchema = z.object({
+  runId: z.number(),
+  orderId: z.number(),
+  issueKey: z.string(),
+  attempt: z.number().int().min(1),
+  expiresAt: z.string(),
+  scopeVersion: z.number().int().min(1),
+  contextVersion: z.number().int().min(1),
+  prompt: z.string(),
+  repositories: z.array(workRepositorySchema),
+});
+
+export const acquisitionResponseSchema = z.object({
+  work: workSchema.nullable(),
+  retryAfterMs: z.number().int().nonnegative(),
+});
+
+export const runRefSchema = z.object({
+  runId: positiveIntSchema('Run id'),
+  requestId: z.uuid(),
+});
+
+export const heartbeatRunResponseSchema = z.object({
+  expiresAt: z.string(),
+  contextVersion: z.number().int().min(1),
+});
+
+export const reportProgressRequestSchema = z.object({
+  summary: z.string().min(1, 'Progress summary is required').max(4000, 'Progress summary is too long'),
+});
+
+export const progressRunResponseSchema = z.object({
+  contextVersion: z.number().int().min(1),
+});
+
+// Bounded reason code on release: `voluntary` gives work back without a
+// failure; `invalid_result`/`workspace_uncertain` are nonretryable
+// failures; `crash`/`timeout` are retryable runner failures.
+export const releaseReasonSchema = z.enum([
+  'voluntary',
+  'invalid_result',
+  'workspace_uncertain',
+  'crash',
+  'timeout',
+]);
+
+export const releaseRunRequestSchema = z.object({
+  reason: releaseReasonSchema,
+  retryable: z.boolean(),
+});
+
+export const releaseRunResponseSchema = z.object({
+  orderState: workOrderStateSchema,
+});
+
+export type TokenOwner = z.infer<typeof tokenOwnerSchema>;
+/** CONTRACT owner: the authenticated token identity checked server-side. */
+export type Owner = TokenOwner;
+export type AcquireWorkRequest = z.infer<typeof acquireWorkRequestSchema>;
+export type WorkRepositoryRef = z.infer<typeof workRepositorySchema>;
+export type Work = z.infer<typeof workSchema>;
+export type Acquisition = z.infer<typeof acquisitionResponseSchema>;
+export type RunRef = z.infer<typeof runRefSchema>;
+export type HeartbeatRunResponse = z.infer<typeof heartbeatRunResponseSchema>;
+export type ReportProgressRequest = z.infer<typeof reportProgressRequestSchema>;
+export type ProgressRunResponse = z.infer<typeof progressRunResponseSchema>;
+export type ReleaseReason = z.infer<typeof releaseReasonSchema>;
+export type ReleaseRunRequest = z.infer<typeof releaseRunRequestSchema>;
+export type ReleaseRunResponse = z.infer<typeof releaseRunResponseSchema>;
+
 // Pull-request link schemas (Task 2.5). Manual URL linking is the only
 // REST entry point; `repositoryId` is optional because a GitHub PR URL
 // resolves its repository by `github_full_name` when registered.
