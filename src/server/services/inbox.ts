@@ -2,6 +2,7 @@ import { and, eq, inArray, sql, type SQL } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import { comments, inboxStates, issues } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
+import { createWorkOverviewService } from './workOverview.js';
 import {
   snoozeInboxItemRequestSchema,
   type InboxEventKind,
@@ -41,6 +42,13 @@ export type InboxOrder = 'newest' | 'unread_first';
 export interface InboxService {
   listInbox(order: InboxOrder): Promise<InboxItem[]>;
   getUnreadCount(): Promise<number>;
+  /**
+   * Unresolved operator actions (6A) from the work overview derivation
+   * — deliberately separate from the unread history count above, which
+   * counts derived inbox events with no read state. Reading, opening
+   * or snoozing history never moves this number.
+   */
+  getAttentionCount(): Promise<number>;
   markItemRead(sourceKind: InboxSourceKind, sourceId: number): Promise<number>;
   markIssueRead(issueKey: string): Promise<number>;
   markAllRead(): Promise<number>;
@@ -405,5 +413,17 @@ export function createInboxService(db: Db, deps?: InboxServiceDeps): InboxServic
     return 1;
   }
 
-  return { listInbox, getUnreadCount, markItemRead, markIssueRead, markAllRead, snoozeItem };
+  async function getAttentionCount(): Promise<number> {
+    return createWorkOverviewService(db, { now }).getAttentionCount();
+  }
+
+  return {
+    listInbox,
+    getUnreadCount,
+    getAttentionCount,
+    markItemRead,
+    markIssueRead,
+    markAllRead,
+    snoozeItem,
+  };
 }

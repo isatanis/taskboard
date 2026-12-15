@@ -22,6 +22,7 @@ import ProjectsPage from './pages/ProjectsPage.js';
 import RepositoriesPage from './pages/RepositoriesPage.js';
 import SettingsPage from './pages/SettingsPage.js';
 import SetupPage from './pages/SetupPage.js';
+import WorkPage from './pages/WorkPage.js';
 import { INBOX_CHANGED_EVENT } from './lib/inboxEvents.js';
 import type {
   InboxUnreadCountResponse,
@@ -38,8 +39,106 @@ import type {
  */
 export const QUICK_CREATE_EVENT = 'taskboard:quick-create';
 
-function openQuickCreate(): void {
-  window.dispatchEvent(new CustomEvent(QUICK_CREATE_EVENT));
+function openQuickCreate(assigneeKind?: 'unassigned' | 'agent'): void {
+  window.dispatchEvent(
+    new CustomEvent(QUICK_CREATE_EVENT, {
+      detail: assigneeKind !== undefined ? { assigneeKind } : undefined,
+    }),
+  );
+}
+
+/**
+ * The `+` entry point offers three distinct acts (6A), never a hidden
+ * execute: capture an unassigned issue, assign a new issue to an
+ * agent, or preview work awaiting approval on the operator home
+ * (whose items open the authoritative issue detail — previewing is
+ * not approving). A small menu, not a second modal.
+ */
+function QuickCreateMenu({
+  onPreviewWork,
+  placement,
+}: {
+  onPreviewWork: () => void;
+  placement: 'below' | 'above';
+}) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const buttonRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setOpen(false);
+        buttonRef.current?.focus();
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  function choose(action: () => void): void {
+    setOpen(false);
+    action();
+  }
+
+  return (
+    <div className="quick-create-wrap" ref={wrapRef}>
+      <button
+        ref={buttonRef}
+        type="button"
+        className="quick-create"
+        aria-label="New issue options"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <span aria-hidden="true">+</span>
+        <span className="quick-create-label">New issue</span>
+      </button>
+      {open && (
+        <div
+          className={`quick-create-menu quick-create-menu--${placement}`}
+          role="menu"
+          aria-label="New issue options"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="quick-create-menu-item"
+            onClick={() => choose(() => openQuickCreate('unassigned'))}
+          >
+            Capture new issue
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="quick-create-menu-item"
+            onClick={() => choose(() => openQuickCreate('agent'))}
+          >
+            Assign new issue to agent
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="quick-create-menu-item"
+            onClick={() => choose(onPreviewWork)}
+          >
+            Preview work for approval
+          </button>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function openCommandPalette(): void {
@@ -51,15 +150,22 @@ interface NavItem {
   label: string;
   icon: string;
   mobileLabel?: string;
-  showBadge?: boolean;
+  /** Which separate count the badge shows: unread history vs unresolved actions. */
+  badge?: 'unread' | 'attention';
 }
 
 const NAV_ITEMS: NavItem[] = [
   {
+    to: '/work',
+    label: 'Work',
+    icon: 'M3 6.5 4.8 8.3 7.5 5M11 6.5h10M3 12.5l1.8 1.8L7.5 11M11 12.5h10M3 18.5l1.8 1.8L7.5 17M11 18.5h10',
+    badge: 'attention',
+  },
+  {
     to: '/inbox',
     label: 'Inbox',
     icon: 'M22 12h-6l-2 3h-4l-2-3H2M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z',
-    showBadge: true,
+    badge: 'unread',
   },
   { to: '/issues', label: 'Issues', icon: 'M3 5h2m4 0h12M3 12h2m4 0h12M3 19h2m4 0h12' },
   { to: '/board', label: 'Board', icon: 'M3 4h6v16H3zM15 4h6v10h-6z' },
@@ -86,18 +192,27 @@ const NAV_ITEMS: NavItem[] = [
 function NavigationLinks({
   mobile = false,
   unreadCount = 0,
+  attentionCount = 0,
 }: {
   mobile?: boolean;
   unreadCount?: number;
+  attentionCount?: number;
 }) {
   return NAV_ITEMS.map((item) => {
-    const badgeCount = item.showBadge ? unreadCount : 0;
+    const badgeCount =
+      item.badge === 'unread'
+        ? unreadCount
+        : item.badge === 'attention'
+          ? attentionCount
+          : 0;
+    const badgeSuffix =
+      item.badge === 'attention' ? 'need attention' : 'unread';
     return (
       <NavLink
         key={item.to}
         to={item.to}
         aria-label={
-          badgeCount > 0 ? `${item.label} (${badgeCount} unread)` : item.label
+          badgeCount > 0 ? `${item.label} (${badgeCount} ${badgeSuffix})` : item.label
         }
         className={({ isActive }) => (isActive ? 'nav-link active' : 'nav-link')}
       >
@@ -196,15 +311,18 @@ function Layout({ email, children }: { email: string; children: ReactNode }) {
   const location = useLocation();
   const loggingOut = useRef(false);
   const [unreadCount, setUnreadCount] = useState(0);
+  const [attentionCount, setAttentionCount] = useState(0);
 
   const refreshUnreadCount = useCallback(async () => {
     try {
       const result = await api<InboxUnreadCountResponse>('/api/v1/inbox/unread-count');
       setUnreadCount(result.unreadCount);
+      setAttentionCount(result.attentionCount ?? 0);
     } catch {
       // A failed badge probe must never break the shell; the count is
       // refetched on the next navigation/mutation anyway.
       setUnreadCount(0);
+      setAttentionCount(0);
     }
   }, []);
 
@@ -243,7 +361,7 @@ function Layout({ email, children }: { email: string; children: ReactNode }) {
           Taskboard
         </NavLink>
         <nav className="topnav" aria-label="Primary">
-          <NavigationLinks unreadCount={unreadCount} />
+          <NavigationLinks unreadCount={unreadCount} attentionCount={attentionCount} />
         </nav>
         <div className="topbar-actions">
           <button
@@ -267,15 +385,7 @@ function Layout({ email, children }: { email: string; children: ReactNode }) {
             <span className="command-palette-trigger-label">Search</span>
             <kbd>⌘K</kbd>
           </button>
-          <button
-            type="button"
-            className="quick-create"
-            aria-label="Quick create issue"
-            onClick={openQuickCreate}
-          >
-            <span aria-hidden="true">+</span>
-            <span className="quick-create-label">New issue</span>
-          </button>
+          <QuickCreateMenu placement="below" onPreviewWork={() => navigate('/work')} />
           <span className="user-email">{email}</span>
           <button type="button" className="logout" onClick={logout}>
             Log out
@@ -289,15 +399,8 @@ function Layout({ email, children }: { email: string; children: ReactNode }) {
       <QuickCreate />
 
       <nav className="bottombar" aria-label="Quick navigation">
-        <NavigationLinks mobile unreadCount={unreadCount} />
-        <button
-          type="button"
-          className="quick-create"
-          aria-label="Quick create issue"
-          onClick={openQuickCreate}
-        >
-          <span aria-hidden="true">+</span>
-        </button>
+        <NavigationLinks mobile unreadCount={unreadCount} attentionCount={attentionCount} />
+        <QuickCreateMenu placement="above" onPreviewWork={() => navigate('/work')} />
       </nav>
     </div>
   );
@@ -310,6 +413,7 @@ export default function App() {
       <Route path="/setup" element={<SetupPage />} />
       <Route element={<AuthGuard />}>
         <Route index element={<Navigate to="/issues" replace />} />
+        <Route path="/work" element={<WorkPage />} />
         <Route path="/inbox" element={<InboxPage />} />
         <Route path="/issues" element={<IssuesPage />} />
         <Route path="/issues/:key" element={<IssueDetailPage />} />

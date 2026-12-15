@@ -7,6 +7,7 @@ import type {
   WorkOrderSnapshot,
 } from '../../shared/contracts.js';
 import { api, ApiError } from '../api/client.js';
+import { dispatchInboxChanged } from '../lib/inboxEvents.js';
 import Markdown from './Markdown.js';
 
 function errorMessage(err: unknown): string {
@@ -172,6 +173,9 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
       await fn();
       await load();
       onChanged?.();
+      // Accept/stop/retry/revise move the operator overview too: tell
+      // the shell (and any mounted inbox/work lists) to refetch counts.
+      dispatchInboxChanged();
       return true;
     } catch (err) {
       // Conflict (or any failure): refresh authoritative state and show

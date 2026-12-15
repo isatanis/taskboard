@@ -84,8 +84,12 @@ export function createInboxRoutes(): Hono<AuthEnv> {
     if (!db) return error(c, 500, 'Internal server error');
 
     try {
-      const unreadCount = await createInboxService(db).getUnreadCount();
-      return c.json({ unreadCount });
+      const svc = createInboxService(db);
+      const [unreadCount, attentionCount] = await Promise.all([
+        svc.getUnreadCount(),
+        svc.getAttentionCount(),
+      ]);
+      return c.json({ unreadCount, attentionCount });
     } catch (err) {
       const response = apiErrorResponse(c, err);
       if (response) return response;

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import type {
+  AssigneeKind,
   CreateIssueRequest,
   IssueResponse,
   Priority,
@@ -29,16 +30,25 @@ export default function QuickCreate() {
   const [title, setTitle] = useState('');
   const [descriptionMd, setDescriptionMd] = useState('');
   const [priority, setPriority] = useState<Priority>('none');
+  // Capture (unassigned) vs assign (agent) are distinct acts chosen by
+  // the caller — the `+` menu and this select agree on the seed value.
+  const [assigneeKind, setAssigneeKind] = useState<AssigneeKind>('unassigned');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
   const titleRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    const onOpen = () => {
+    const onOpen = (event: Event) => {
+      const detail = (event as CustomEvent<{ assigneeKind?: string }>).detail;
       setTitle('');
       setDescriptionMd('');
       setPriority('none');
+      setAssigneeKind(
+        detail?.assigneeKind === 'agent' || detail?.assigneeKind === 'user'
+          ? detail.assigneeKind
+          : 'unassigned',
+      );
       setError(null);
       setOpen(true);
     };
@@ -113,6 +123,7 @@ export default function QuickCreate() {
       title: title.trim(),
       ...(descriptionMd.trim() !== '' ? { descriptionMd } : {}),
       priority,
+      assigneeKind,
     };
     submitting.current = true;
     setBusy(true);
@@ -218,6 +229,23 @@ export default function QuickCreate() {
               disabled={busy}
               onChange={(event) => setDescriptionMd(event.target.value)}
             />
+          </div>
+
+          <div className="field">
+            <label htmlFor="quick-create-assignee">Assignee</label>
+            <select
+              id="quick-create-assignee"
+              value={assigneeKind}
+              disabled={busy}
+              onChange={(event) => setAssigneeKind(event.target.value as AssigneeKind)}
+            >
+              <option value="unassigned">Unassigned (capture)</option>
+              <option value="user">User</option>
+              <option value="agent">Agent (assign)</option>
+            </select>
+            <span className="field-hint">
+              Assigning queues the issue for an agent; it never approves managed scope by itself.
+            </span>
           </div>
 
           <div className="field">

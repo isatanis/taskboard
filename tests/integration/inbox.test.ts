@@ -561,4 +561,34 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('personal inbox (TB-2)', () => {
     expect(claimed.map((i) => i.issue.key)).toEqual([legacyIssue.key]);
     expect(items.some((i) => i.issue.key === managedIssue.key)).toBe(false);
   });
+
+  it('unread-count exposes attention separately: legacy history unread is not an action (6A)', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const issue = await createIssueOk(session, { projectId: project.id, title: 'History only' });
+    await createIssuesService(testDb).addComment(issue.id, {
+      authorKind: 'agent',
+      bodyMd: 'Just a note',
+    });
+
+    const countsRes = await app.request('/api/v1/inbox/unread-count', {
+      headers: { cookie: session.cookie },
+    });
+    expect(countsRes.status).toBe(200);
+    const counts = await countsRes.json();
+    expect(counts.unreadCount).toBe(1);
+    expect(counts.attentionCount).toBe(0);
+
+    const readAll = await app.request('/api/v1/inbox/read-all', {
+      method: 'POST',
+      headers: authHeaders(session),
+      body: JSON.stringify({}),
+    });
+    expect(readAll.status).toBe(200);
+    const after = await (
+      await app.request('/api/v1/inbox/unread-count', { headers: { cookie: session.cookie } })
+    ).json();
+    expect(after.unreadCount).toBe(0);
+    expect(after.attentionCount).toBe(0);
+  });
 });

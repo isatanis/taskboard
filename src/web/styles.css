@@ -2046,3 +2046,186 @@ code {
     width: 100%;
   }
 }
+
+/* Operator overview (6A): actionable work separated from unread
+   history. Mobile-first stacking at 390px; the two-column facts grid
+   and wider gutters arrive with the existing wide breakpoints. */
+.inbox-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.inbox-tab {
+  width: auto;
+  min-height: 40px;
+  padding: 6px 14px;
+}
+
+.inbox-tab.active {
+  background: var(--ink);
+  color: var(--sheet);
+  border-color: var(--ink);
+}
+
+.work-overview-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+}
+
+.work-overview-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.work-overview-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted);
+  font: 500 12px/1.5 var(--mono);
+}
+
+.work-overview-summary {
+  margin: 6px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.work-overview-blocker {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font: 500 13px/1.5 var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.work-overview-facts {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  color: var(--muted);
+  font: 500 12px/1.5 var(--mono);
+}
+
+.work-overview-question .markdown {
+  margin-top: 8px;
+}
+
+.work-overview-delivery .markdown {
+  margin-top: 8px;
+}
+
+.work-overview-actions {
+  flex: none;
+}
+
+.work-overview-action {
+  display: inline-block;
+  width: auto;
+  min-height: 40px;
+  padding: 8px 12px;
+  text-decoration: none;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.work-show-more {
+  width: auto;
+  min-height: 40px;
+  margin-top: 12px;
+  padding: 6px 14px;
+}
+
+.quick-create-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.quick-create-menu {
+  position: absolute;
+  right: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  min-width: 232px;
+  padding: 6px;
+  background: var(--sheet);
+  border: 1px solid var(--edge);
+  box-shadow: 4px 4px 0 var(--ink);
+}
+
+.quick-create-menu--below {
+  top: calc(100% + 8px);
+}
+
+.quick-create-menu--above {
+  bottom: calc(100% + 8px);
+}
+
+.quick-create-menu-item {
+  min-height: 44px;
+  padding: 8px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-weight: 600;
+  text-align: left;
+}
+
+.quick-create-menu-item:hover {
+  background: var(--wash);
+}
+
+@media (max-width: 719px) {
+  .work-overview-item {
+    flex-direction: column;
+  }
+
+  .work-overview-actions {
+    width: 100%;
+  }
+
+  .work-overview-action {
+    width: 100%;
+  }
+}
+
+@media (min-width: 1100px) {
+  .work-overview-facts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 20px;
+  }
+}
+
+/* The Work entry joins the 390px bottom bar and the mid-width top
+   nav: let labels shrink/ellipsis instead of pushing items out. */
+@media (max-width: 767px) {
+  .bottombar .nav-link {
+    min-width: 0;
+    padding-inline: 2px;
+    font-size: 11px;
+  }
+
+  .bottombar .nav-link > span {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+@media (min-width: 768px) and (max-width: 1099px) {
+  .topbar {
+    gap: 10px;
+  }
+
+  .topnav .nav-link {
+    padding-inline: 6px;
+    font-size: 14px;
+  }
+}

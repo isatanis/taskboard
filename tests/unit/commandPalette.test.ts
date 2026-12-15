@@ -11,6 +11,7 @@ import {
   isEditableTarget,
   managedStartBlocker,
   moveActiveIndex,
+  paletteActionsForIssue,
   sortIssueResults,
   type ShortcutEventLike,
 } from '../../src/web/components/commandPaletteModel.js';
@@ -102,8 +103,11 @@ describe('moveActiveIndex', () => {
 describe('filterCommands', () => {
   it('returns everything for an empty query and matches every token otherwise', () => {
     expect(filterCommands(PALETTE_COMMANDS, '').map((c) => c.id)).toEqual([
+      'go-work',
+      'go-inbox',
       'go-board',
       'go-issues',
+      'go-insights',
       'go-projects',
       'go-repositories',
       'go-settings',
@@ -125,7 +129,26 @@ describe('filterCommands', () => {
 
   it('only links navigation to routes that exist (no dead destinations)', () => {
     const paths = PALETTE_COMMANDS.filter((c) => c.path).map((c) => c.path);
-    expect(paths).toEqual(['/board', '/issues', '/projects', '/repositories', '/settings']);
+    expect(paths).toEqual([
+      '/work',
+      '/inbox',
+      '/board',
+      '/issues',
+      '/insights',
+      '/projects',
+      '/repositories',
+      '/settings',
+    ]);
+  });
+
+  it('offers capture, assign and preview-for-approval as distinct per-issue actions', () => {
+    const actions = paletteActionsForIssue({ key: 'IS-7', title: 'Ship it' });
+    expect(actions.map((a) => a.kind)).toEqual(['copy-key', 'copy-prompt', 'preview-approval']);
+    expect(actions[2].label).toBe('Preview IS-7 for approval');
+    // Capture and assign stay distinct static create commands.
+    const ids = PALETTE_COMMANDS.map((c) => c.id);
+    expect(ids).toContain('create-issue');
+    expect(ids).toContain('create-issue-agent');
   });
 });
 

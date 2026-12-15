@@ -18,6 +18,7 @@ import {
   filterCommands,
   isEditableTarget,
   moveActiveIndex,
+  paletteActionsForIssue,
   sortIssueResults,
   type PaletteCommand,
 } from './commandPaletteModel.js';
@@ -28,7 +29,8 @@ type PaletteItem =
   | { kind: 'command'; command: PaletteCommand }
   | { kind: 'issue'; issue: IssueListItemResponse }
   | { kind: 'copy-key'; issue: IssueListItemResponse }
-  | { kind: 'copy-prompt'; issue: IssueListItemResponse };
+  | { kind: 'copy-prompt'; issue: IssueListItemResponse }
+  | { kind: 'preview-approval'; issue: IssueListItemResponse };
 
 const ASSIGNEE_OPTIONS: { value: AssigneeKind; label: string }[] = [
   { value: 'unassigned', label: 'Unassigned' },
@@ -111,14 +113,14 @@ export default function CommandPalette() {
   const commands = filterCommands(PALETTE_COMMANDS, query);
   const visibleIssues = query.trim() === '' ? [] : results;
   const bestIssue = visibleIssues[0];
+  const bestIssueActions = bestIssue ? paletteActionsForIssue(bestIssue) : [];
   const items: PaletteItem[] = [
     ...commands.map((command): PaletteItem => ({ kind: 'command', command })),
     ...visibleIssues.map((issue): PaletteItem => ({ kind: 'issue', issue })),
     ...(bestIssue
-      ? [
-          { kind: 'copy-key', issue: bestIssue } as PaletteItem,
-          { kind: 'copy-prompt', issue: bestIssue } as PaletteItem,
-        ]
+      ? bestIssueActions.map(
+          (action): PaletteItem => ({ kind: action.kind, issue: bestIssue }),
+        )
       : []),
   ];
   const itemsRef = useRef(items);
@@ -303,7 +305,9 @@ export default function CommandPalette() {
   }
 
   function runItem(item: PaletteItem): void {
-    if (item.kind === 'issue') {
+    if (item.kind === 'issue' || item.kind === 'preview-approval') {
+      // Preview-for-approval opens the authoritative detail only; the
+      // approval itself happens there, never hidden behind the palette.
       closePalette(true);
       navigate(`/issues/${encodeURIComponent(item.issue.key)}`);
       return;
@@ -615,23 +619,16 @@ export default function CommandPalette() {
                   {bestIssue && (
                     <>
                       <p className="palette-section-label">For {bestIssue.key}</p>
-                      {commandRow(
-                        { kind: 'copy-key', issue: bestIssue },
-                        {
-                          id: 'copy-key',
-                          label: `Copy issue key ${bestIssue.key}`,
-                          keywords: 'copy key clipboard',
-                        },
-                        copyStart,
-                      )}
-                      {commandRow(
-                        { kind: 'copy-prompt', issue: bestIssue },
-                        {
-                          id: 'copy-prompt',
-                          label: `Copy agent prompt for ${bestIssue.key}`,
-                          keywords: 'copy agent prompt handoff work_on_issue get_issue_context',
-                        },
-                        copyStart + 1,
+                      {bestIssueActions.map((action, offset) =>
+                        commandRow(
+                          { kind: action.kind, issue: bestIssue },
+                          {
+                            id: action.kind,
+                            label: action.label,
+                            keywords: action.keywords,
+                          },
+                          copyStart + offset,
+                        ),
                       )}
                     </>
                   )}

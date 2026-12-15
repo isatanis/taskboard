@@ -97,8 +97,21 @@ export interface PaletteCommand {
 }
 
 const NAV_COMMANDS: PaletteCommand[] = [
+  { id: 'go-work', label: 'Go to Work', keywords: 'work operator home attention running ready navigate', path: '/work' },
+  {
+    id: 'go-inbox',
+    label: 'Go to Inbox',
+    keywords: 'inbox unread actions attention navigate',
+    path: '/inbox',
+  },
   { id: 'go-board', label: 'Go to Board', keywords: 'board kanban navigate', path: '/board' },
   { id: 'go-issues', label: 'Go to Issues', keywords: 'issues list navigate', path: '/issues' },
+  {
+    id: 'go-insights',
+    label: 'Go to Insights',
+    keywords: 'insights stats metrics navigate',
+    path: '/insights',
+  },
   {
     id: 'go-projects',
     label: 'Go to Projects',
@@ -181,6 +194,44 @@ export function sortIssueResults<T extends { key: string }>(
     .map((issue, index) => ({ issue, index }))
     .sort((a, b) => rankOf(a.issue) - rankOf(b.issue) || a.index - b.index)
     .map((entry) => entry.issue);
+}
+
+export type PaletteIssueActionKind = 'copy-key' | 'copy-prompt' | 'preview-approval';
+
+export interface PaletteIssueAction {
+  kind: PaletteIssueActionKind;
+  label: string;
+  keywords: string;
+}
+
+/**
+ * The distinct per-issue acts the palette offers for the best match
+ * (6A): copy the key, copy the agent handoff prompt, or preview the
+ * issue for approval. Preview opens the authoritative issue detail
+ * (where the inspected scope and approval live) — it never executes
+ * an approval or start hidden behind the palette.
+ */
+export function paletteActionsForIssue(issue: {
+  key: string;
+  title: string;
+}): PaletteIssueAction[] {
+  return [
+    {
+      kind: 'copy-key',
+      label: `Copy issue key ${issue.key}`,
+      keywords: 'copy key clipboard',
+    },
+    {
+      kind: 'copy-prompt',
+      label: `Copy agent prompt for ${issue.key}`,
+      keywords: 'copy agent prompt handoff work_on_issue get_issue_context',
+    },
+    {
+      kind: 'preview-approval',
+      label: `Preview ${issue.key} for approval`,
+      keywords: 'preview approval approve scope inspect detail',
+    },
+  ];
 }
 
 /** Managed-work tool a server must offer before a handoff may start work. */

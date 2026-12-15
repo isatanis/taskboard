@@ -1674,6 +1674,10 @@ export const inboxItemResponseSchema = z.object({
 
 export const inboxUnreadCountResponseSchema = z.object({
   unreadCount: z.number().int().nonnegative(),
+  // Unresolved operator actions (6A), counted separately from unread
+  // history: marking items read never changes this number — only the
+  // underlying answer/accept/stop/retry does.
+  attentionCount: z.number().int().nonnegative(),
 });
 
 export const snoozeInboxItemRequestSchema = z.object({
@@ -1936,3 +1940,124 @@ export type CreateIssueLinkRequest = z.infer<typeof createIssueLinkRequestSchema
 export type DeleteIssueLinkRequest = z.infer<typeof deleteIssueLinkRequestSchema>;
 export type IssueLinkResponse = z.infer<typeof issueLinkResponseSchema>;
 export type DeleteIssueLinkResponse = z.infer<typeof deleteIssueLinkResponseSchema>;
+
+// Operator work overview (Phase 6, 6A). One derived primary location per
+// issue — needsAttention (an owner decision or blocker is unresolved),
+// running (a live, unexpired attempt), ready (structurally eligible for
+// an agent, dependency-free), delivered (submitted and waiting on a
+// verified merge), or recentlyAccepted — never a stored copy and never
+// two sections at once. Each section is bounded (25 items per page)
+// with its total and a stable per-section continuation offset. Items
+// name the specific pending person, criterion, role or blocker; the
+// detail page behind each item stays the authoritative action surface.
+export const workOverviewSectionSchema = z.enum([
+  'needsAttention',
+  'running',
+  'ready',
+  'delivered',
+  'recentlyAccepted',
+]);
+
+export const workOverviewAttentionKindSchema = z.enum([
+  'open_question',
+  'held',
+  'expired_run',
+  'failed_evidence',
+  'owner_review',
+  'scope_changed',
+  'dependency_waiting',
+  'duplicate_of',
+  'missing_repository',
+  'retry_cooldown',
+]);
+
+export const workOverviewRunSchema = z.object({
+  id: z.number().int().positive(),
+  attempt: z.number().int().min(1),
+  actor: z.string(),
+  state: agentRunStateSchema,
+  startedAt: z.string(),
+  heartbeatAt: z.string().nullable(),
+  expiresAt: z.string().nullable(),
+});
+
+export const workOverviewQuestionSchema = z.object({
+  id: z.number().int().positive(),
+  runId: z.number().int().positive().nullable(),
+  questionMd: z.string(),
+});
+
+export const workOverviewOrderSchema = z.object({
+  id: z.number().int().positive(),
+  state: workOrderStateSchema,
+  kind: workOrderKindSchema,
+  scopeVersion: z.number().int().min(1),
+  holdReason: z.string().nullable(),
+  retryAt: z.string().nullable(),
+  approvedAt: z.string(),
+  submittedAt: z.string().nullable(),
+  acceptedAt: z.string().nullable(),
+});
+
+export const workOverviewCriterionSchema = z.object({
+  id: z.string(),
+  text: z.string(),
+  result: deliveryCheckResultSchema.nullable(),
+});
+
+export const workOverviewDependencySchema = z.object({
+  issueId: z.number().int().positive(),
+  key: z.string(),
+  title: z.string(),
+  status: issueStatusSchema,
+});
+
+export const workOverviewItemSchema = z.object({
+  issueId: z.number().int().positive(),
+  issueKey: z.string(),
+  title: z.string(),
+  status: issueStatusSchema,
+  priority: prioritySchema,
+  projectId: z.number().int().positive(),
+  projectKeyPrefix: z.string(),
+  executionMode: executionModeSchema,
+  section: workOverviewSectionSchema,
+  attentionKind: workOverviewAttentionKindSchema.nullable(),
+  summary: z.string(),
+  blocker: z.string().nullable(),
+  order: workOverviewOrderSchema.nullable(),
+  run: workOverviewRunSchema.nullable(),
+  question: workOverviewQuestionSchema.nullable(),
+  delivery: workDeliveryViewSchema.nullable(),
+  criteria: z.array(workOverviewCriterionSchema),
+  dependencies: z.array(workOverviewDependencySchema),
+  duplicateOf: workOverviewDependencySchema.nullable(),
+});
+
+const workOverviewPageSchema = z.object({
+  items: z.array(workOverviewItemSchema),
+  total: z.number().int().nonnegative(),
+  nextOffset: z.number().int().nonnegative().nullable(),
+});
+
+export const workOverviewResponseSchema = z.object({
+  generatedAt: z.string(),
+  limit: z.number().int().min(1).max(25),
+  sections: z.object({
+    needsAttention: workOverviewPageSchema,
+    running: workOverviewPageSchema,
+    ready: workOverviewPageSchema,
+    delivered: workOverviewPageSchema,
+    recentlyAccepted: workOverviewPageSchema,
+  }),
+});
+
+export type WorkOverviewSection = z.infer<typeof workOverviewSectionSchema>;
+export type WorkOverviewAttentionKind = z.infer<typeof workOverviewAttentionKindSchema>;
+export type WorkOverviewRun = z.infer<typeof workOverviewRunSchema>;
+export type WorkOverviewQuestion = z.infer<typeof workOverviewQuestionSchema>;
+export type WorkOverviewOrder = z.infer<typeof workOverviewOrderSchema>;
+export type WorkOverviewCriterion = z.infer<typeof workOverviewCriterionSchema>;
+export type WorkOverviewDependency = z.infer<typeof workOverviewDependencySchema>;
+export type WorkOverviewItem = z.infer<typeof workOverviewItemSchema>;
+export type WorkOverviewResponse = z.infer<typeof workOverviewResponseSchema>;
