@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { access, lstat, mkdir, readdir, realpath, rmdir, stat } from 'node:fs/promises';
+import { lstat, mkdir, readdir, realpath, rmdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -210,17 +210,51 @@ async function verifyCommit(source: string, sha: string): Promise<string> {
   return resolved;
 }
 
+/**
+ * Containment revalidation for cleanup: the recorded destination must still
+ * be a real directory (never a symlink) strictly inside this run's directory
+ * AND still registered as a worktree of the source repository. Anything else
+ * (symlink swap, moved/replaced directory, deregistered worktree) retains
+ * the path instead of letting status/remove act on an unverified location.
+ */
+async function isVerifiedWorktree(
+  item: CreatedWorktree,
+  runDirCanon: string,
+): Promise<boolean> {
+  const lst = await lstat(item.dest).catch(() => null);
+  if (!lst || lst.isSymbolicLink() || !lst.isDirectory()) return false;
+  const destCanon = await realpath(item.dest).catch(() => null);
+  if (!destCanon || destCanon === runDirCanon || !isInside(destCanon, runDirCanon)) {
+    return false;
+  }
+  const list = await gitMaybe(item.source, ['worktree', 'list', '--porcelain']);
+  if (list === null) return false;
+  for (const line of list.split('\n')) {
+    if (!line.startsWith('worktree ')) continue;
+    const listed = line.slice('worktree '.length).trim();
+    const listedCanon = await realpath(listed).catch(() => listed);
+    if (listedCanon === destCanon) return true;
+  }
+  return false;
+}
+
 async function cleanupWorktrees(
   created: CreatedWorktree[],
   runDir: string,
 ): Promise<CleanupResult> {
   const removedPaths: string[] = [];
   const retainedPaths: string[] = [];
+  const runDirCanon = await realpath(runDir).catch(() => runDir);
   for (const item of created) {
-    try {
-      await access(item.dest);
-    } catch {
+    const existing = await lstat(item.dest).catch(() => null);
+    if (!existing) {
       continue; // Already gone (e.g. a second cleanup call).
+    }
+    // Revalidate containment/registration immediately before acting on the
+    // path — a swapped-in symlink must be retained, never followed.
+    if (!(await isVerifiedWorktree(item, runDirCanon))) {
+      retainedPaths.push(item.dest);
+      continue;
     }
     // Retain anything dirty, unpushed, or uncertain: a worktree we cannot
     // prove clean is the operator's recovery location, never force-removed.
@@ -237,6 +271,12 @@ async function cleanupWorktrees(
       }
     }
     if (retain) {
+      retainedPaths.push(item.dest);
+      continue;
+    }
+    // Explicit recheck immediately before removal (state may have changed
+    // during the status probes above).
+    if (!(await isVerifiedWorktree(item, runDirCanon))) {
       retainedPaths.push(item.dest);
       continue;
     }
@@ -293,6 +333,12 @@ export async function prepareWorkspace(
   // --- Validate the mapping allowlist against the work scope ---------------
   const mappingById = new Map<number, RunnerRepositoryMapping>();
   for (const mapping of mappings) {
+    if (!Number.isInteger(mapping.id) || mapping.id < 1) {
+      throw block(
+        `RUNNER_REPOSITORIES mapping id must be a positive integer (got ${String(mapping.id)})`,
+        typeof mapping.id === 'number' ? mapping.id : undefined,
+      );
+    }
     if (mappingById.has(mapping.id)) {
       throw block(`duplicate RUNNER_REPOSITORIES mapping for repository id ${mapping.id}`, mapping.id);
     }
@@ -300,6 +346,12 @@ export async function prepareWorkspace(
   }
   const seenRepoIds = new Set<number>();
   for (const repo of work.repositories) {
+    if (!Number.isInteger(repo.id) || repo.id < 1) {
+      throw block(
+        `work repository id must be a positive integer (got ${String(repo.id)})`,
+        typeof repo.id === 'number' ? repo.id : undefined,
+      );
+    }
     if (seenRepoIds.has(repo.id)) {
       throw block(`work for run ${work.runId} lists repository ${repo.id} twice`, repo.id);
     }
@@ -333,6 +385,15 @@ export async function prepareWorkspace(
     if (isInside(source, root)) {
       throw block(
         `mapped checkout for repository ${repo.id} at ${source} is inside the managed workspace root; map a primary checkout instead`,
+        repo.id,
+      );
+    }
+    // Bidirectional: a managed root inside (or equal to) a source checkout
+    // would let run directories land in the operator's working tree, and
+    // source-overlap checks below could not see the nesting (both canonical).
+    if (isInside(root, source)) {
+      throw block(
+        `managed workspace root ${root} is inside the mapped checkout for repository ${repo.id} at ${source}; configure a dedicated root outside every mapped checkout`,
         repo.id,
       );
     }
@@ -420,6 +481,12 @@ export async function prepareWorkspace(
       }
       continue;
     }
+    if (repo.baseSha === undefined || (repo.baseSha !== null && typeof repo.baseSha !== 'string')) {
+      throw block(
+        `repository ${repo.id} baseSha is missing or not a string (expected a commit SHA or null); refusing to guess a base revision`,
+        repo.id,
+      );
+    }
     if (repo.baseSha !== null) {
       try {
         plan.revision = await verifyCommit(source, repo.baseSha);
@@ -434,7 +501,17 @@ export async function prepareWorkspace(
     // No specific SHA: the configured remote-tracking default branch. Never
     // the developer's current HEAD, and never a silent branch switch.
     const branch = repo.defaultBranch.trim();
-    if (branch === '' || branch.startsWith('-') || branch.includes('..') || /\s/.test(branch)) {
+    if (
+      branch === '' ||
+      branch.startsWith('-') ||
+      branch.includes('..') ||
+      branch.includes('@{') ||
+      branch.includes('~') ||
+      branch.includes(':') ||
+      branch.endsWith('/') ||
+      branch.endsWith('.lock') ||
+      /\s/.test(branch)
+    ) {
       throw block(`repository ${repo.id} default branch "${repo.defaultBranch}" is not a usable branch name`, repo.id);
     }
     const resolved = await gitMaybe(source, ['rev-parse', '--verify', `refs/remotes/origin/${branch}^{commit}`]);
@@ -459,28 +536,89 @@ export async function prepareWorkspace(
     if (!isInside(runDirCanon, root) || runDirCanon === root) {
       throw block(`run directory ${runDir} escapes the managed root ${root}; refusing to continue`);
     }
+    // Unwinds this attempt's earlier worktrees and probes the failed
+    // candidate: a partially created destination or branch must be reported
+    // in retainedPaths, never left as silent residue.
+    const unwindForFailure = async (
+      plan: RepoPlan,
+      candidate: CreatedWorktree,
+      message: string,
+    ): Promise<WorkspaceSetupError> => {
+      const report = await cleanupWorktrees(created, runDir);
+      const retainedPaths = [...report.retainedPaths];
+      const destExists = await lstat(candidate.dest)
+        .then(() => true)
+        .catch(() => false);
+      const branchExists =
+        !destExists &&
+        (await gitMaybe(plan.source, [
+          'rev-parse',
+          '--verify',
+          `refs/heads/${candidate.branch}^{commit}`,
+        ])) !== null;
+      if ((destExists || branchExists) && !retainedPaths.includes(candidate.dest)) {
+        retainedPaths.push(candidate.dest);
+      }
+      return new WorkspaceSetupError(message, {
+        repositoryId: plan.repo.id,
+        removedPaths: report.removedPaths,
+        retainedPaths,
+      });
+    };
     for (const plan of plans) {
       const slugPart = slugifyRepoName(plan.repo.slug) || `repo-${plan.repo.id}`;
       const dest = join(runDir, `${plan.repo.id}-${slugPart}`);
       const branch = `${work.issueKey}-r${work.runId}-${plan.repo.id}`;
-      try {
-        await git(plan.source, ['worktree', 'add', '-b', branch, dest, plan.revision]);
-      } catch (err) {
-        const report = await cleanupWorktrees(created, runDir);
-        throw new WorkspaceSetupError(
-          `failed to create worktree for repository ${plan.repo.id} from ${plan.source}: ${err instanceof Error ? err.message : String(err)}`,
-          { repositoryId: plan.repo.id, removedPaths: report.removedPaths, retainedPaths: report.retainedPaths },
-        );
-      }
-      // Recorded before the next repository is touched, so unwind knows
-      // exactly which directories this attempt owns.
-      created.push({
+      // Candidate recorded BEFORE the call, so any residue it leaves behind
+      // (partial directory, created branch) is owned and reported.
+      const candidate: CreatedWorktree = {
         repositoryId: plan.repo.id,
         source: plan.source,
         dest,
         branch,
         revision: plan.revision,
-      });
+      };
+      // Explicit containment recheck immediately before `worktree add`:
+      // the run dir must not have been swapped for a symlink, the
+      // destination must not pre-exist, and the source must still resolve
+      // to the canonical checkout validated above.
+      const runDirStat = await lstat(runDir).catch(() => null);
+      const runDirNow = await realpath(runDir).catch(() => null);
+      const sourceNow = await realpath(plan.source).catch(() => null);
+      const destStat = await lstat(dest).catch(() => null);
+      if (!runDirStat || runDirStat.isSymbolicLink() || runDirNow !== runDirCanon) {
+        throw await unwindForFailure(
+          plan,
+          candidate,
+          `run directory ${runDir} changed during provisioning (symlink or moved); refusing to create repository ${plan.repo.id} worktree`,
+        );
+      }
+      if (sourceNow !== plan.source) {
+        throw await unwindForFailure(
+          plan,
+          candidate,
+          `mapped checkout for repository ${plan.repo.id} changed during provisioning (${plan.source} → ${String(sourceNow)}); refusing to continue`,
+        );
+      }
+      if (destStat !== null) {
+        throw await unwindForFailure(
+          plan,
+          candidate,
+          `destination ${dest} for repository ${plan.repo.id} already exists; refusing to create a worktree over it`,
+        );
+      }
+      try {
+        await git(plan.source, ['worktree', 'add', '-b', branch, dest, plan.revision]);
+      } catch (err) {
+        throw await unwindForFailure(
+          plan,
+          candidate,
+          `failed to create worktree for repository ${plan.repo.id} from ${plan.source}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      // Recorded before the next repository is touched, so unwind knows
+      // exactly which directories this attempt owns.
+      created.push(candidate);
     }
     if (plans.length === 0) {
       researchDir = join(runDir, 'research');
