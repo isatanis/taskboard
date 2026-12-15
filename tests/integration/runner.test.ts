@@ -174,6 +174,66 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('external agent runner (real MCP
     expect(failure?.bodyMd).toContain('kaboom');
   });
 
+  it('spawns with the server prompt verbatim (parent/sibling, answered question, recent comment)', async () => {
+    const folder = mkdtempSync(join(tmpdir(), 'tb-runner-prompt-'));
+    tempDirs.push(folder);
+    const project = await createProjectsService(testDb).createProject({
+      name: 'Infra',
+      slug: 'infra',
+      keyPrefix: 'IS',
+    });
+    const repo = await createRepositoriesService(testDb).createRepository({
+      name: 'App',
+      slug: 'app',
+      folderHint: folder,
+    });
+    const issues = createIssuesService(testDb);
+    const parent = await issues.createIssue({ projectId: project.id, title: 'Parent epic' });
+    const target = await issues.createIssue({
+      projectId: parent.projectId,
+      parentId: parent.id,
+      title: 'Export reports',
+      repositoryIds: [repo.id],
+      assigneeKind: 'agent',
+    });
+    const sibling = await issues.createIssue({
+      projectId: parent.projectId,
+      parentId: parent.id,
+      title: 'Sibling task',
+    });
+    await issues.askQuestion(target.key, {
+      questionMd: 'Which output format?',
+      options: ['OUTPUT_CSV_ONLY', 'OUTPUT_JSON'],
+      recommendedDefaultMd: 'OUTPUT_CSV_ONLY',
+    });
+    await issues.answerQuestion(target.key, { answerMd: 'OUTPUT_CSV_ONLY' });
+    await issues.addComment(target.id, {
+      authorKind: 'user',
+      bodyMd: 'Runner recent marker: columns stay stable',
+    });
+    // Answering moved the issue blocked -> todo; the runner polls todo+agent.
+    expect((await issues.getIssueByKey(target.key)).status).toBe('todo');
+
+    const spawner = new RecordingSpawner();
+    const runner = makeRunner(spawner);
+    const summary = await runner.pollOnce();
+    expect(summary.claimed).toBe(1);
+    expect(summary.spawned).toBe(1);
+    expect(spawner.calls).toHaveLength(1);
+    // What the spawner receives is written to the child's stdin verbatim
+    // (see NodeAgentSpawner), so prompt equality here is stdin equality.
+    const spawnedPrompt = spawner.calls[0]!.prompt;
+    expect(spawnedPrompt).toContain('OUTPUT_CSV_ONLY');
+    expect(spawnedPrompt).toContain('Parent issue:');
+    expect(spawnedPrompt).toContain('Sibling sub-issues:');
+    expect(spawnedPrompt).toContain(`${sibling.key}: Sibling task`);
+    expect(spawnedPrompt).toContain('Runner recent marker: columns stay stable');
+
+    const client = new HttpMcpClient({ baseUrl: 'http://taskboard.test', token: RAW_TOKEN, fetchFn });
+    const context = await client.getIssueContext(target.key);
+    expect(spawnedPrompt).toBe(context.prompt);
+  });
+
   it('resumes a blocked issue over MCP only after a new user comment', async () => {
     const { key } = await seedTodoAgentIssue();
     const issues = createIssuesService(testDb);

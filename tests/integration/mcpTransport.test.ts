@@ -123,8 +123,9 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP Streamable HTTP transport',
     const tools = (body.result?.tools ?? []) as Array<{ name: string }>;
     expect(tools.map((t) => t.name)).toContain('list_projects');
     // Task 3.2 replaced the probe-only registration with the full toolset;
-    // the exact 20 names are pinned in tests/integration/mcp.test.ts.
-    expect(tools).toHaveLength(20);
+    // the exact 21 names are pinned in tests/integration/mcp.test.ts.
+    expect(tools).toHaveLength(21);
+    expect(tools.map((t) => t.name)).toContain('get_capabilities');
   });
 
   it('tools/call list_projects returns the seeded projects as structured content', async () => {

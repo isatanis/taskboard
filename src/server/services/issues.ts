@@ -155,6 +155,8 @@ export interface IssueContext {
     priority: Priority;
   };
   repositories: Array<{
+    id: number;
+    slug: string;
     name: string;
     githubFullName: string | null;
     folderHint: string | null;
@@ -613,6 +615,8 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         priority: detail.priority,
       },
       repositories: detail.repositories.map((r) => ({
+        id: r.id,
+        slug: r.slug,
         name: r.name,
         githubFullName: r.githubFullName,
         folderHint: r.folderHint,

@@ -93,6 +93,7 @@ const EXPECTED_TOOLS = [
   'create_issue',
   'create_project',
   'delete_automation',
+  'get_capabilities',
   'get_issue',
   'get_issue_context',
   'heartbeat_issue',
@@ -116,7 +117,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
     await seedToken();
   });
 
-  it('tools/list returns exactly the 20 tool names', async () => {
+  it('tools/list returns exactly the 21 tool names', async () => {
     const { res, body } = await rpc('tools/list');
     expect(res.status).toBe(200);
     expect(body.error).toBeUndefined();
@@ -276,6 +277,16 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
     ).map((r) => r.folderHint);
     expect(contextFolderHints).toContain('app-workspace');
     expect(context.structured.instruction as string).toContain('IS-1-<slug>');
+    // The structured output carries the one server-rendered prompt, and
+    // repositories now expose id + slug alongside name/hint/branch.
+    expect(typeof context.structured.prompt).toBe('string');
+    expect(context.structured.prompt as string).toContain('Starting work');
+    expect(context.structured.prompt as string).toContain('IS-1-<slug>');
+    expect(context.structured.repositories).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: repoId, slug: 'app', name: 'App', folderHint: 'app-workspace' }),
+      ]),
+    );
     expect(
       (context.structured.recentComments as Array<{ bodyMd: string }>).map((c) => c.bodyMd),
     ).toContain('Starting work');
@@ -516,5 +527,166 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
     expect(text).toContain(buildInstructionBlock('IS-1'));
     expect(text).toContain('Fix login');
     expect(text).toContain('app-folder');
+  });
+
+  it('get_capabilities reports protocolVersion 1, v1 features, and the actual registered tools', async () => {
+    const listed = await rpc('tools/list');
+    const listedNames = ((listed.body.result?.tools ?? []) as Array<{ name: string }>).map(
+      (t) => t.name,
+    );
+
+    const caps = await callTool('get_capabilities', {});
+    expect(caps.isError).toBe(false);
+    expect(caps.structured.protocolVersion).toBe(1);
+    expect(caps.structured.features).toEqual(['server_prompt', 'structured_questions']);
+    // Same registry as tools/list: identical name sets, no second catalog.
+    expect([...(caps.structured.tools as string[])].sort()).toEqual([...listedNames].sort());
+    expect([...(caps.structured.tools as string[])].sort()).toEqual(EXPECTED_TOOLS);
+  });
+
+  it('prompt, get_issue_context.prompt and structured fields agree (parent/sibling/answered question)', async () => {
+    const project = await createProjectsService(testDb).createProject({
+      name: 'Infra',
+      slug: 'infra',
+      keyPrefix: 'IS',
+    });
+    const repo = await createRepositoriesService(testDb).createRepository({
+      name: 'App',
+      slug: 'app',
+      folderHint: 'app-folder',
+      githubFullName: 'octo/app',
+    });
+    const issues = createIssuesService(testDb);
+    const parent = await issues.createIssue({ projectId: project.id, title: 'Parent epic' });
+    const target = await issues.createIssue({
+      projectId: project.id,
+      parentId: parent.id,
+      title: 'CSV export for reports',
+      descriptionMd: 'Export the report as CSV',
+      repositoryIds: [repo.id],
+    });
+    const sibling = await issues.createIssue({
+      projectId: project.id,
+      parentId: parent.id,
+      title: 'Sibling task',
+    });
+    await issues.askQuestion(target.key, {
+      questionMd: 'Which output format should the export use?',
+      options: ['OUTPUT_CSV_ONLY', 'OUTPUT_JSON'],
+      recommendedDefaultMd: 'OUTPUT_CSV_ONLY',
+    });
+    await issues.answerQuestion(target.key, { answerMd: 'OUTPUT_CSV_ONLY' });
+    await issues.addComment(target.id, {
+      authorKind: 'user',
+      bodyMd: 'Recent marker: keep the CSV columns stable',
+    });
+
+    const ctx = await callTool('get_issue_context', { issue_key: target.key });
+    expect(ctx.isError).toBe(false);
+    expect(ctx.structured.lastAnsweredQuestion).toMatchObject({
+      answerMd: 'OUTPUT_CSV_ONLY',
+      status: 'answered',
+    });
+    expect(ctx.structured.repositories).toEqual([
+      expect.objectContaining({
+        id: repo.id,
+        slug: 'app',
+        name: 'App',
+        githubFullName: 'octo/app',
+        folderHint: 'app-folder',
+        defaultBranch: 'main',
+      }),
+    ]);
+
+    const prompt = ctx.structured.prompt as string;
+    expect(typeof prompt).toBe('string');
+    expect(prompt).toContain('OUTPUT_CSV_ONLY');
+    expect(prompt).toContain('Parent issue:');
+    expect(prompt).toContain(`Parent issue: ${parent.key}: Parent epic`);
+    expect(prompt).toContain('Sibling sub-issues:');
+    expect(prompt).toContain(`${sibling.key}: Sibling task`);
+    expect(prompt).toContain('Recent marker: keep the CSV columns stable');
+
+    // The MCP prompt is the very same rendering, byte for byte.
+    const got = await rpc('prompts/get', {
+      name: 'work_on_issue',
+      arguments: { issue_key: target.key },
+    });
+    expect(got.res.status).toBe(200);
+    const messages = (got.body.result?.messages ?? []) as Array<{
+      role: string;
+      content: { type: string; text?: string };
+    }>;
+    expect(messages).toHaveLength(1);
+    expect(messages[0]!.content.text).toBe(prompt);
+  });
+
+  it('open question, no repositories, no family, and a 12-comment timeline render through the one prompt', async () => {
+    const project = await createProjectsService(testDb).createProject({
+      name: 'Infra',
+      slug: 'infra',
+      keyPrefix: 'IS',
+    });
+    const issues = createIssuesService(testDb);
+    const standalone = await issues.createIssue({
+      projectId: project.id,
+      title: 'Standalone open question',
+      repositoryIds: [],
+    });
+    for (let i = 1; i <= 12; i += 1) {
+      await issues.addComment(standalone.id, {
+        authorKind: 'user',
+        bodyMd: `comment-marker-${String(i).padStart(2, '0')}`,
+      });
+    }
+    await issues.askQuestion(standalone.key, {
+      questionMd: 'Ship behind a flag?',
+      options: ['FLAG_ON', 'FLAG_OFF'],
+      recommendedDefaultMd: 'FLAG_ON',
+    });
+
+    const ctx = await callTool('get_issue_context', { issue_key: standalone.key });
+    expect(ctx.isError).toBe(false);
+    expect(ctx.structured.parent).toBeNull();
+    expect(ctx.structured.repositories).toEqual([]);
+    expect(ctx.structured.pendingQuestion).toMatchObject({
+      questionMd: 'Ship behind a flag?',
+      status: 'open',
+    });
+    // Last 10 comments only, ascending.
+    expect(
+      (ctx.structured.recentComments as Array<{ bodyMd: string }>).map((c) => c.bodyMd),
+    ).toEqual([
+      'comment-marker-03',
+      'comment-marker-04',
+      'comment-marker-05',
+      'comment-marker-06',
+      'comment-marker-07',
+      'comment-marker-08',
+      'comment-marker-09',
+      'comment-marker-10',
+      'comment-marker-11',
+      'comment-marker-12',
+    ]);
+
+    const prompt = ctx.structured.prompt as string;
+    expect(prompt).toContain('Pending question:');
+    expect(prompt).toContain('Q: Ship behind a flag?');
+    expect(prompt).toContain('- Option: FLAG_ON');
+    expect(prompt).toContain('Recommended default: FLAG_ON');
+    expect(prompt).toContain('- (none linked)');
+    expect(prompt).not.toContain('Parent issue:');
+    expect(prompt).not.toContain('comment-marker-01');
+    expect(prompt).not.toContain('comment-marker-02');
+    expect(prompt).toContain('comment-marker-12');
+
+    const got = await rpc('prompts/get', {
+      name: 'work_on_issue',
+      arguments: { issue_key: standalone.key },
+    });
+    const messages = (got.body.result?.messages ?? []) as Array<{
+      content: { text?: string };
+    }>;
+    expect(messages[0]!.content.text).toBe(prompt);
   });
 });

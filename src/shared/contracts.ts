@@ -533,6 +533,8 @@ export const issueContextResponseSchema = z.object({
   subIssueCounts: subIssueCountsSchema,
   repositories: z.array(
     z.object({
+      id: z.number(),
+      slug: z.string(),
       name: z.string(),
       githubFullName: z.string().nullable(),
       folderHint: z.string().nullable(),
@@ -550,10 +552,30 @@ export const issueContextResponseSchema = z.object({
   lastAnsweredQuestion: issueQuestionResponseSchema.nullable(),
   recentComments: z.array(commentResponseSchema),
   instruction: z.string(),
+  // The one authoritative rendering (server `renderIssueContextPrompt`),
+  // identical to the `work_on_issue` prompt body. Required so clients
+  // (notably the runner) detect old servers instead of re-rendering a
+  // divergent copy locally. The prompt is rendered from the service
+  // context, never recursively from this output.
+  prompt: z.string().min(1),
 });
 
 export type IssueContextResponse = z.infer<typeof issueContextResponseSchema>;
 export type IssueContextSummary = z.infer<typeof issueContextSummarySchema>;
+
+// Server capabilities (wire contract v1). `get_capabilities` lets clients
+// detect feature support from the server itself (after `tools/list`
+// discovery) instead of guessing a deployment version from tool counts.
+// `tools` carries the actual registered tool names.
+export const mcpGetCapabilitiesInputSchema = z.object({});
+
+export const capabilitiesResponseSchema = z.object({
+  protocolVersion: z.literal(1),
+  features: z.array(z.string()),
+  tools: z.array(z.string()),
+});
+
+export type CapabilitiesResponse = z.infer<typeof capabilitiesResponseSchema>;
 
 // Automation schemas (TB-4). A rule is name + enabled + trigger +
 // AND-combined conditions + actions, evaluated server-side in creation

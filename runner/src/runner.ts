@@ -1,11 +1,9 @@
 import type { RunnerConfig } from './config.js';
-import {
-  renderContextPrompt,
-  resolveRepoFolder,
-} from './prompt.js';
+import { resolveRepoFolder } from './prompt.js';
 import type { AgentSpawner, SpawnOutcome } from './spawner.js';
 import {
   isClaimConflict,
+  type CapabilitiesPayload,
   type CommentPayload,
   type IssueDetailPayload,
   type TaskboardClient,
@@ -91,6 +89,25 @@ interface RetryState {
   count: number;
   nextAllowedAt: number;
 }
+
+/**
+ * Wire-contract requirements this runner needs from the server (v1). The
+ * check runs via `tools/list` discovery plus `get_capabilities` at the
+ * start of every poll cycle, before anything is claimed or moved — an old
+ * server without the server-rendered prompt must never be worked against
+ * with a locally re-rendered prompt. Never guess the deployment version
+ * from the tool count alone: the capability payload is authoritative.
+ */
+const REQUIRED_SERVER_FEATURES = ['server_prompt', 'structured_questions'] as const;
+const REQUIRED_TOOLS = [
+  'add_comment',
+  'claim_issue',
+  'get_capabilities',
+  'get_issue',
+  'get_issue_context',
+  'list_issues',
+  'update_issue',
+] as const;
 
 function commentsOf(detail: IssueDetailPayload): CommentPayload[] {
   return detail.timeline
@@ -235,6 +252,51 @@ export function createRunner(deps: RunnerDeps): Runner {
     }
   }
 
+  /**
+   * Discovery-then-capabilities check, run before any claim or resume.
+   * Returns a human-readable refusal reason, or null when the server is
+   * capable. Old servers fail at the first step: their `tools/list`
+   * has no `get_capabilities`.
+   */
+  async function verifyServerCapabilities(): Promise<string | null> {
+    let advertised: string[];
+    try {
+      advertised = await client.listTools();
+    } catch (err) {
+      return `server capability discovery via tools/list failed: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    if (!advertised.includes('get_capabilities')) {
+      return (
+        'server does not advertise get_capabilities via tools/list; ' +
+        'upgrade the Taskboard server before running this runner (deploy the server before upgraded runners)'
+      );
+    }
+    let capabilities: CapabilitiesPayload;
+    try {
+      capabilities = await client.getCapabilities();
+    } catch (err) {
+      return `get_capabilities failed: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    if (capabilities.protocolVersion !== 1) {
+      return `unsupported capabilities protocolVersion ${String(capabilities.protocolVersion)} (this runner speaks version 1)`;
+    }
+    const missingFeatures = REQUIRED_SERVER_FEATURES.filter(
+      (f) => !capabilities.features.includes(f),
+    );
+    if (missingFeatures.length > 0) {
+      return `server capabilities missing required feature(s): ${missingFeatures.join(', ')} (reported: ${capabilities.features.join(', ') || 'none'})`;
+    }
+    const missingFromList = REQUIRED_TOOLS.filter((t) => !advertised.includes(t));
+    if (missingFromList.length > 0) {
+      return `tools/list does not advertise required tool(s): ${missingFromList.join(', ')}`;
+    }
+    const missingFromCaps = REQUIRED_TOOLS.filter((t) => !capabilities.tools.includes(t));
+    if (missingFromCaps.length > 0) {
+      return `get_capabilities does not report required tool(s): ${missingFromCaps.join(', ')}`;
+    }
+    return null;
+  }
+
   async function handleFailure(
     issueKey: string,
     reason: string,
@@ -317,6 +379,13 @@ export function createRunner(deps: RunnerDeps): Runner {
       }
 
       const ctx = await client.getIssueContext(issueKey);
+      // Defense in depth (the HTTP client already validates): a missing or
+      // empty server prompt must never reach the spawner.
+      if (typeof ctx.prompt !== 'string' || ctx.prompt.trim() === '') {
+        throw new Error(
+          `get_issue_context for ${issueKey} returned no prompt; refusing to spawn with a locally rendered substitute`,
+        );
+      }
       const folder = resolveRepoFolder(ctx, {
         workspaceRoot: config.workspaceRoot,
         homeDir: deps.homeDir,
@@ -327,7 +396,8 @@ export function createRunner(deps: RunnerDeps): Runner {
         return await handleFolderBlocked(issueKey, folder.reason);
       }
 
-      const prompt = renderContextPrompt(ctx);
+      // Verbatim: the server's rendered prompt is the authoritative handoff.
+      const prompt = ctx.prompt;
       const outcome: SpawnOutcome = await spawner.spawn({
         commandTemplate: config.agentCommand,
         prompt,
@@ -391,6 +461,17 @@ export function createRunner(deps: RunnerDeps): Runner {
     const launches: Array<Promise<RunOutcome>> = [];
 
     try {
+      // 0) Capability gate: discover via tools/list, then get_capabilities.
+      // An incapable (old) server aborts the cycle before any claim/resume.
+      const capabilityError = await verifyServerCapabilities();
+      if (capabilityError !== null) {
+        summary.errors++;
+        logger.error(
+          `Refusing to claim work: ${capabilityError}. Upgrade the Taskboard server, then restart/continue the runner.`,
+        );
+        return summary;
+      }
+
       // 1) Blocked issues: adopt unknown ones, resume answered ones.
       let blockedIssues: Array<{ key: string }> = [];
       try {

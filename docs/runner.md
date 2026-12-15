@@ -38,7 +38,7 @@ One runner process per machine in v1. Running two runners against the same Taskb
 
 | Placeholder | Value |
 |---|---|
-| `{prompt}` | The rendered issue-context prompt (issue, acceptance criteria, repositories, recent comments, instruction block) |
+| `{prompt}` | The server-rendered `get_issue_context` prompt (issue, acceptance criteria, repositories, structured questions, family, recent comments, instruction block), used verbatim |
 | `{issue_key}` | e.g. `IS-12` |
 | `{folder}` | The resolved repository folder the process runs in |
 
@@ -83,18 +83,19 @@ With a `todo` issue assigned to an agent in the queue, one cycle lists it, claim
 
 ## A poll cycle
 
-1. **Blocked resumes first.** For each `blocked` issue assigned to an agent, check whether a human has answered since the issue blocked (protocol below). Resumed issues consume a concurrency slot.
-2. **Todo claims.** While slots remain (`RUNNER_MAX_CONCURRENT`, default 1), list `todo` issues assigned to an agent and claim each with `claim_issue`. Over MCP a lost race is a tool result (`isError` with "cannot be claimed"), not an HTTP status — the runner maps it to a skip: it logs the conflict and does not spawn. (A defensive HTTP 409 mapping exists too.)
-3. **Context.** Fetch `get_issue_context` and render the spawn prompt from it (same content as the `work_on_issue` MCP prompt).
-4. **Folder.** Resolve the repository folder (below). A missing folder does not spawn anything.
-5. **Spawn** the agent command in that folder and wait, enforcing `RUNNER_RUN_TIMEOUT_MS` (SIGTERM, then SIGKILL after `RUNNER_KILL_GRACE_MS`).
+1. **Capability gate.** Discover tools with `tools/list`, then call `get_capabilities`: the runner requires `protocolVersion` 1, the `server_prompt` and `structured_questions` features, and the tools it uses (`get_capabilities`, `get_issue_context`, `list_issues`, `claim_issue`, `get_issue`, `update_issue`, `add_comment`) in both listings. Any failure aborts the cycle **before anything is claimed or resumed** and logs the reason — an old server simply has no `get_capabilities`. **Deploy order: upgrade the Taskboard server before upgraded runners.** The version is never guessed from the tool count.
+2. **Blocked resumes.** For each `blocked` issue assigned to an agent, check whether a human has answered since the issue blocked (protocol below). Resumed issues consume a concurrency slot.
+3. **Todo claims.** While slots remain (`RUNNER_MAX_CONCURRENT`, default 1), list `todo` issues assigned to an agent and claim each with `claim_issue`. Over MCP a lost race is a tool result (`isError` with "cannot be claimed"), not an HTTP status — the runner maps it to a skip: it logs the conflict and does not spawn. (A defensive HTTP 409 mapping exists too.)
+4. **Context.** Fetch `get_issue_context` and spawn with its `prompt` field **verbatim** — the one server-rendered handoff, byte-identical to the `work_on_issue` MCP prompt. The runner does no local prompt rendering; a missing or empty `prompt` (or repositories without `id`/`slug`) is rejected by the client as a too-old server.
+5. **Folder.** Resolve the repository folder (below). A missing folder does not spawn anything.
+6. **Spawn** the agent command in that folder and wait, enforcing `RUNNER_RUN_TIMEOUT_MS` (SIGTERM, then SIGKILL after `RUNNER_KILL_GRACE_MS`).
 
 ### Folder resolution
 
 The agent runs in the first linked repository's folder (v1: one session per issue; other repositories are named in the prompt):
 
 1. `folderHint` when set — `~` expands to your home directory; relative hints resolve under `RUNNER_WORKSPACE_ROOT` (or the runner's working directory when unset). A hint that does not exist on this machine is an error, never a silent fallback to some other checkout.
-2. Otherwise `<workspaceRoot>/<name>`, where the name derives from the GitHub repo name (`owner/repo` → `repo`) or, without one, the slugified repository name.
+2. Otherwise `<workspaceRoot>/<name>`, where the name is the repository's server-provided `slug` first, then the GitHub repo segment (`owner/repo` → `repo`), then the slugified display name.
 
 `RUNNER_WORKSPACE_ROOT` defaults to the runner's working directory. Set it to your projects parent folder (for example `~/Projects`) to use the fallback.
 
@@ -103,16 +104,17 @@ The agent runs in the first linked repository's folder (v1: one session per issu
 | Agent/run result | Runner reaction |
 |---|---|
 | Clean exit, issue not `blocked` | Done from the runner's side. The agent is responsible for calling `complete_issue` (the runner does not guess completion from comments — progress comments would false-positive). |
-| Clean exit, issue now `blocked` | Wait. Poll each cycle for a **new user comment**; when one appears, resume with a fresh agent session seeded by a fresh `get_issue_context`. |
+| Clean exit, issue now `blocked` | Wait. Poll each cycle for a **new user comment**; when one appears, resume with a fresh agent session seeded by a fresh `get_issue_context` (its server-rendered `prompt`, verbatim). |
+| Server fails the capability gate | Log the refusal and claim/resume nothing that cycle. Upgrade the Taskboard server (server before runner), then the runner proceeds on its next cycle. |
 | Crash (non-zero exit, spawn failure) or timeout | Post a failure comment (with the output tail), then release the issue to `todo` for a later retry — unless the retry cap is reached (below). |
 | Repository folder cannot be resolved | Post a `Question:` comment naming the problem, set the issue `blocked`. Fixing the folder and replying resumes it like any blocked issue. Does not consume crash retries. |
 | Claim conflict | A second runner (or a human action) won the issue between listing and claiming. Log and skip; no spawn, no comment. |
 
 ### The blocked/resume protocol
 
-An agent that needs a human posts a comment starting with `Question:` and sets `blocked` (the instruction block in `get_issue_context` tells it to). The runner records the newest user comment at that moment as its baseline. On later cycles it re-reads the issue and resumes **only** when a user comment newer than the baseline exists — no new comment, no respawn, however many cycles pass. Resuming moves the issue `blocked → in_progress` (`claim_issue` only accepts `backlog`/`todo`, so the new-comment check is the guard on this path) and spawns a fresh session whose prompt contains the human's answer in the recent-comments section.
+An agent that needs a human posts a comment starting with `Question:` and sets `blocked` (the instruction block in `get_issue_context` tells it to). The runner records the newest user comment at that moment as its baseline. On later cycles it re-reads the issue and resumes **only** when a user comment newer than the baseline exists — no new comment, no respawn, however many cycles pass. Resuming moves the issue `blocked → in_progress` (`claim_issue` only accepts `backlog`/`todo`, so the new-comment check is the guard on this path) and spawns a fresh session whose server-rendered prompt contains the human's answer (recent comments, and the last-answered-question section for structured answers).
 
-After a runner restart the baseline is rebuilt from the timeline: the answer, if any, is the newest user comment after the latest agent `Question:` comment. An answer posted before the restart therefore still resumes the issue on the first poll.
+After a runner restart the baseline is rebuilt from the timeline: the answer, if any, is the newest user comment after the latest agent `Question:` comment. An answer posted before the restart therefore still resumes the issue on the first poll. (Structured `ask_question` answers are different from resume comments: they arrive in the prompt's last-answered-question section, and an open question must never be treated as answered — the server instruction block says so.)
 
 ### Crash retries: cap and backoff
 
@@ -141,6 +143,7 @@ The runner, and every agent it spawns, runs **with your ordinary user permission
 ## Troubleshooting
 
 - **`Taskboard rejected the runner API token`** — `RUNNER_API_TOKEN` is missing, revoked, or copied from the wrong token. Create a fresh dedicated token and update the runner environment only.
+- **Runner logs `Refusing to claim work: ... get_capabilities ...` (or a missing/empty-`prompt` error)** — the server is too old for this runner: its `tools/list` has no `get_capabilities`, or `get_issue_context` carries no server-rendered `prompt`. Upgrade/deploy the Taskboard server first, then let the runner continue (deploy order: server before upgraded runners).
 - **Repeated "claim lost race" logs** — another runner (or a human) is claiming the same issues first. Normal when more than one runner is pointed at the same board.
 - **Issue sits `blocked` with a runner `Question:` comment** — the repository folder could not be resolved on this machine. Fix `folder_hint`/`RUNNER_WORKSPACE_ROOT` (or create the folder), then reply on the issue; the runner resumes automatically.
 - **Issue stuck `in_progress` after failures** — the retry cap was reached. The last runner comment explains; fix the cause, move the issue to `todo`, and the runner picks it up again.

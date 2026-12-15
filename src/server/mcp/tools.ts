@@ -22,6 +22,7 @@ import {
 } from '../services/automations.js';
 import {
   automationResponseSchema,
+  capabilitiesResponseSchema,
   commentResponseSchema,
   issueDetailResponseSchema,
   issueListItemResponseSchema,
@@ -31,6 +32,7 @@ import {
   mcpAskQuestionInputSchema,
   mcpCreateAutomationInputSchema,
   mcpDeleteAutomationInputSchema,
+  mcpGetCapabilitiesInputSchema,
   mcpListAutomationsInputSchema,
   mcpUpdateAutomationInputSchema,
   mcpClaimIssueInputSchema,
@@ -53,6 +55,7 @@ import {
   type AutomationAction,
   type AutomationConditions,
   type AutomationResponse,
+  type CapabilitiesResponse,
   type CommentResponse,
   type IssueContextResponse,
   type IssueDetailResponse,
@@ -237,6 +240,8 @@ function toIssueContextOutput(ctx: IssueContext): IssueContextResponse {
       priority: ctx.issue.priority,
     },
     repositories: ctx.repositories.map((r) => ({
+      id: r.id,
+      slug: r.slug,
       name: r.name,
       githubFullName: r.githubFullName,
       folderHint: r.folderHint,
@@ -257,6 +262,9 @@ function toIssueContextOutput(ctx: IssueContext): IssueContextResponse {
     siblings: ctx.siblings,
     subIssues: ctx.subIssues,
     subIssueCounts: ctx.subIssueCounts,
+    // Rendered from the service context by the one full renderer (below);
+    // the MCP prompt uses the same function, so both surfaces agree.
+    prompt: renderIssueContextPrompt(ctx),
   };
 }
 
@@ -394,7 +402,7 @@ function renderIssueContextPrompt(ctx: IssueContext): string {
 }
 
 /**
- * Registers all 20 MCP tools plus the `work_on_issue` prompt on a fresh
+ * Registers all 21 MCP tools plus the `work_on_issue` prompt on a fresh
  * server instance. Every handler parses through its snake_case zod schema
  * (the SDK validates tool inputs and surfaces failures as `isError`
  * results), translates to the camelCase service inputs, and returns the
@@ -410,7 +418,43 @@ export function registerTools(
   token: McpToken,
 ): void {
   const actor: AgentTokenActor = { tokenId: token.id, tokenName: token.name };
-  server.registerTool(
+  // Single registration registry: every tool below registers through this
+  // wrapper, so `get_capabilities` can report the actual registered names
+  // from the same list used for registration — never a second hardcoded
+  // catalog that can drift. The cast preserves the SDK's generic overloads
+  // at call sites; only the pass-through body is untyped.
+  const toolNames: string[] = [];
+  const registerTool = ((name: string, config: unknown, handler: unknown) => {
+    toolNames.push(name);
+    return server.registerTool(name, config as never, handler as never);
+  }) as unknown as typeof server.registerTool;
+
+  registerTool(
+    'get_capabilities',
+    {
+      title: 'Get server capabilities',
+      description:
+        'Report this server\'s wire protocol version, feature flags, and registered tool names. Read-only; call after `tools/list` discovery to detect a server too old for the client before claiming work.',
+      inputSchema: mcpGetCapabilitiesInputSchema,
+      outputSchema: capabilitiesResponseSchema,
+    },
+    async () => {
+      try {
+        const output: CapabilitiesResponse = {
+          protocolVersion: 1,
+          features: ['server_prompt', 'structured_questions'],
+          // Read at call time: registration of every tool below has
+          // completed by the time any handler runs.
+          tools: [...toolNames],
+        };
+        return toolSuccess(output);
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  registerTool(
     'list_projects',
     {
       title: 'List projects',
@@ -428,7 +472,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'create_project',
     {
       title: 'Create project',
@@ -453,7 +497,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'list_repositories',
     {
       title: 'List repositories',
@@ -471,7 +515,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'register_repository',
     {
       title: 'Register repository',
@@ -496,7 +540,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'update_repository',
     {
       title: 'Update repository',
@@ -521,7 +565,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'create_issue',
     {
       title: 'Create issue',
@@ -576,7 +620,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'list_issues',
     {
       title: 'List issues',
@@ -604,7 +648,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'get_issue',
     {
       title: 'Get issue',
@@ -622,7 +666,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'update_issue',
     {
       title: 'Update issue',
@@ -662,7 +706,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'add_comment',
     {
       title: 'Add comment',
@@ -688,7 +732,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'claim_issue',
     {
       title: 'Claim issue',
@@ -706,7 +750,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'heartbeat_issue',
     {
       title: 'Heartbeat claim',
@@ -724,7 +768,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'ask_question',
     {
       title: 'Ask a structured question',
@@ -746,7 +790,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'complete_issue',
     {
       title: 'Complete issue',
@@ -771,7 +815,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'link_pull_request',
     {
       title: 'Link pull request',
@@ -793,11 +837,11 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'get_issue_context',
     {
       title: 'Get issue context',
-      description: 'Everything needed to work on an issue by key: issue, repositories (with folder hints), pull requests, pending/last-answered structured question, recent comments, and the instruction block.',
+      description: 'Everything needed to work on an issue by key: issue, repositories (id, slug, folder hints), pull requests, pending/last-answered structured question, recent comments, the instruction block, and `prompt` — the server-rendered handoff text identical to the `work_on_issue` prompt.',
       inputSchema: mcpGetIssueContextInputSchema,
       outputSchema: issueContextResponseSchema,
     },
@@ -811,7 +855,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'list_automations',
     {
       title: 'List automations',
@@ -829,7 +873,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'create_automation',
     {
       title: 'Create automation',
@@ -854,7 +898,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'update_automation',
     {
       title: 'Update automation',
@@ -878,7 +922,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  registerTool(
     'delete_automation',
     {
       title: 'Delete automation',

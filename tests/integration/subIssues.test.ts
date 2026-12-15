@@ -544,6 +544,9 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('sub-issues (TB-3)', () => {
     const subCtx = await callTool('get_issue_context', { issue_key: 'IS-3' });
     expect(subCtx.isError).toBe(false);
     expect(subCtx.structured.parent).toMatchObject({ key: 'IS-1' });
+    // The server-rendered prompt carries the same family facts.
+    expect(subCtx.structured.prompt as string).toContain('Parent issue: IS-1');
+    expect(subCtx.structured.prompt as string).toContain('Sibling sub-issues:');
     expect(
       (subCtx.structured.siblings as Array<{ key: string }>).map((s) => s.key),
     ).toEqual(['IS-2']);

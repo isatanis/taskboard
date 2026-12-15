@@ -922,8 +922,10 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
       priority: 'high',
     });
     expect(ctx.repositories).toEqual([
-      { name: 'Web', githubFullName: null, folderHint: null, defaultBranch: 'main' },
+      { id: repoB.id, slug: 'web', name: 'Web', githubFullName: null, folderHint: null, defaultBranch: 'main' },
       {
+        id: repoA.id,
+        slug: 'api',
         name: 'API',
         githubFullName: 'acme/api',
         folderHint: 'services/api',
