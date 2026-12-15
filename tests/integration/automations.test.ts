@@ -4,8 +4,16 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { eq, asc, sql } from 'drizzle-orm';
 import { setupTestDb, truncateAll, testDb, closeTestDb } from '../setup/testDb.js';
 import { createApp } from '../../src/server/app.js';
-import { activities, apiTokens, comments, issues } from '../../src/server/db/schema.js';
+import {
+  activities,
+  apiTokens,
+  comments,
+  issues,
+  prMergeRuleReceipts,
+  projects as projectsTable,
+} from '../../src/server/db/schema.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
+import { createPullRequestsService } from '../../src/server/services/pullRequests.js';
 import { createAutomationsService } from '../../src/server/services/automations.js';
 import { createProjectsService } from '../../src/server/services/projects.js';
 import { createRepositoriesService } from '../../src/server/services/repositories.js';
@@ -694,6 +702,67 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
     expect(
       (await activityRows(issue.id)).filter((a) => a.kind === 'pr_merged'),
     ).toHaveLength(1);
+  });
+
+  it('managed pr_merged rule: receipted once with effects+marker together, set_status skipped (4B)', async () => {
+    const project = await createProjectsService(testDb).createProject({
+      name: 'Managed',
+      slug: 'managed',
+      keyPrefix: 'MG',
+      onPrMerged: 'done',
+    });
+    await testDb
+      .update(projectsTable)
+      .set({ executionMode: 'managed' })
+      .where(eq(projectsTable.id, project.id));
+    const repo = await createRepositoriesService(testDb).createRepository({
+      name: 'api',
+      slug: 'api',
+      githubRepoId: 777_001,
+      githubFullName: 'acme/api',
+    });
+    const issuesService = createIssuesService(testDb);
+    const issue = await issuesService.createIssue({
+      projectId: project.id,
+      title: 'Managed merge',
+      repositoryIds: [repo.id],
+    });
+
+    await createAutomationsService(testDb).createAutomation({
+      name: 'Managed merged note',
+      trigger: { type: 'pr_merged' },
+      actions: [
+        { type: 'set_status', status: 'done' },
+        { type: 'add_label', label: 'merged-pr' },
+        { type: 'post_comment', bodyMd: 'Managed PR merged.' },
+      ],
+    });
+
+    const prs = createPullRequestsService(testDb);
+    const pr = await prs.linkPullRequest(issue.key, {
+      repositoryId: repo.id,
+      number: 9,
+      url: 'https://github.com/acme/api/pull/9',
+      state: 'merged',
+    });
+    await prs.applyPullRequestMerged(pr.id, [issue.key]);
+    await prs.applyPullRequestMerged(pr.id, [issue.key]); // redelivery: no refire
+
+    // Managed merges never move status (set_status skipped, no forced
+    // transition); label + system note applied exactly once.
+    const detail = await issuesService.getIssueByKey(issue.key);
+    expect(detail.status).toBe('backlog');
+    expect(detail.labels).toContain('merged-pr');
+    expect(
+      (await commentRows(issue.id)).filter((c) => c.authorKind === 'system'),
+    ).toHaveLength(1);
+    const applied = await appliedRows(issue.id);
+    expect(applied).toHaveLength(1);
+    expect(applied[0].payload).toMatchObject({ trigger: 'pr_merged', pullRequestId: pr.id });
+    expect(
+      (applied[0].payload as { skippedActionTypes?: string[] }).skippedActionTypes,
+    ).toContain('set_status');
+    expect(await testDb.select().from(prMergeRuleReceipts)).toHaveLength(1);
   });
 
   it('lifecycle: claim → rule reassigns away from agent clears the lease stamps', async () => {

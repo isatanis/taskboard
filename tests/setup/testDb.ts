@@ -37,6 +37,8 @@ export async function truncateAll(db: Db): Promise<void> {
     'issue_repositories',
     'pull_requests',
     'issue_pull_requests',
+    'pull_request_merge_observations',
+    'pr_merge_rule_receipts',
     'comments',
     'activities',
     'issue_questions',

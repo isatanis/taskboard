@@ -5,6 +5,7 @@ import {
   automations,
   comments,
   issues,
+  prMergeRuleReceipts,
   projects,
 } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
@@ -224,6 +225,95 @@ export function createAutomationsService(
     if (!row) throw new ApiError(404, `Automation ${id} not found`);
   }
 
+  /**
+   * Managed `pr_merged` rule application (4B): the unique
+   * (issue, PR, rule) receipt, the rule's effects, and the
+   * `automation_applied` marker commit in one transaction, so a
+   * redelivered merge can never refire or half-apply the rule. Only
+   * the managed-safe actions run here (labels, priority, system
+   * notes); status/assignment actions are skipped and recorded,
+   * exactly as the generic path records them for managed projects.
+   * A receipt conflict means the rule already applied — skip without
+   * effects. No secondary events arise: the skipped actions were the
+   * only ones that could re-trigger the engine on managed work.
+   */
+  async function applyManagedPrMergedRule(
+    rule: Automation,
+    event: { issueId: number; pullRequestId: number },
+    ctx: AutomationRunContext,
+  ): Promise<void> {
+    await db.transaction(async (tx) => {
+      const locked = await lockIssueRow(tx, event.issueId);
+      if (!conditionsMatch(rule.conditions ?? {}, locked)) return;
+      const [receipt] = await tx
+        .insert(prMergeRuleReceipts)
+        .values({
+          issueId: locked.id,
+          pullRequestId: event.pullRequestId,
+          automationId: rule.id,
+        })
+        .onConflictDoNothing()
+        .returning();
+      if (!receipt) return;
+
+      const skippedActionTypes: string[] = [];
+      let current: IssueRow = locked;
+      for (const action of rule.actions) {
+        if (ctx.actionCount >= MAX_AUTOMATION_ACTIONS_PER_EVENT) break;
+        ctx.actionCount += 1;
+        switch (action.type) {
+          case 'set_status':
+          case 'set_assignee_kind': {
+            // Never let a generic rule bypass managed gates (4B).
+            skippedActionTypes.push(action.type);
+            break;
+          }
+          case 'set_priority': {
+            if (current.priority !== action.priority) {
+              await tx
+                .update(issues)
+                .set({ priority: action.priority })
+                .where(eq(issues.id, current.id));
+              current = { ...current, priority: action.priority };
+            }
+            break;
+          }
+          case 'add_label': {
+            if (!current.labels.includes(action.label)) {
+              const labels = [...current.labels, action.label];
+              await tx.update(issues).set({ labels }).where(eq(issues.id, current.id));
+              current = { ...current, labels };
+            }
+            break;
+          }
+          case 'post_comment': {
+            await tx.insert(comments).values({
+              issueId: current.id,
+              authorKind: 'system',
+              bodyMd: action.bodyMd,
+            });
+            break;
+          }
+        }
+      }
+
+      const payload: Record<string, unknown> = {
+        automationId: rule.id,
+        ruleId: rule.id,
+        name: rule.name,
+        trigger: 'pr_merged',
+        actionTypes: rule.actions.map((a) => a.type),
+        pullRequestId: event.pullRequestId,
+      };
+      if (skippedActionTypes.length > 0) payload.skippedActionTypes = skippedActionTypes;
+      await tx.insert(activities).values({
+        issueId: locked.id,
+        kind: 'automation_applied',
+        payload,
+      });
+    });
+  }
+
   async function loadIssue(issueId: number): Promise<IssueRow | undefined> {
     const [row] = await db.select().from(issues).where(eq(issues.id, issueId)).limit(1);
     return row;
@@ -289,6 +379,14 @@ export function createAutomationsService(
           .where(eq(projects.id, issue.projectId))
           .limit(1);
         const managed = modeRow !== undefined && modeRow.executionMode !== 'legacy';
+
+        // Managed PR-merge rules apply through the receipted
+        // transactional path (4B); other events and legacy projects
+        // keep the generic engine below unchanged.
+        if (managed && event.type === 'pr_merged') {
+          await applyManagedPrMergedRule(rule, event, ctx);
+          continue;
+        }
 
         for (const action of rule.actions) {
           if (ctx.actionCount >= MAX_AUTOMATION_ACTIONS_PER_EVENT) break;

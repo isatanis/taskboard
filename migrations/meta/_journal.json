@@ -78,6 +78,13 @@
       "when": 1797305876349,
       "tag": "0010_quiet_gladiator",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1797307655704,
+      "tag": "0011_broad_wolfsbane",
+      "breakpoints": true
     }
   ]
 }

@@ -67,6 +67,27 @@ Applying a merge is idempotent per issue and pull request. A second delivery for
 
 When the merge does move an issue, it goes through the shared lifecycle transition logic: any claim lease stamps are cleared, and an issue that was `blocked` with an open structured question has that question closed as `withdrawn` (never recorded as answered) because the merge retires the block. Under `none` there is no status move, so an open question stays open and only the merge is recorded.
 
+### Verified merge observations and managed reconciliation
+
+Legacy projects behave exactly as above. Managed projects instead treat the webhook merge as evidence for delivery reconciliation — the webhook never moves a managed issue by itself (submission, not the webhook, moved it to `review`).
+
+Every valid merged delivery for a registered repository also stores a **verified merge observation** (`pull_request_merge_observations`, one row per pull request): the delivery's `pull_request.head.sha` (stored lowercased) and the time Taskboard observed it. Key facts:
+
+- The observation is written even when no issue is linked yet, so a pull request merged before its delivery exists still converges later. The first observation wins: redeliveries preserve it, and stale open/reopened/synchronize deliveries after a merge are ignored as above.
+- Only `pull_request.head.sha` is recorded — never the merge commit SHA. A merged delivery whose head SHA is missing or not a full 40-hex commit SHA still applies the legacy merge handling, but stores no observation and therefore cannot certify a managed delivery.
+- Pull-request **display** state is not evidence: a manual link or GitHub enrichment that shows `merged` never writes an observation.
+
+A submitted managed delivery is (re-)evaluated by the reconciler (`reconcileDelivery`) after submission commits, on every merged webhook delivery (including redeliveries whose observation already exists), and through an explicit admin retry per project. Automatic acceptance (`submitted` → `accepted`/`done`) happens only when **all** gates pass:
+
+- the order is an `implement` order in `submitted` state, at the same scope version as the issue and the delivery;
+- no open structured question is pending (a merge never withdraws one on managed work);
+- the approved snapshot does not require human review;
+- the effective merge policy is `done` — the more restrictive of the policy captured in the approved snapshot and the project's current `onPrMerged`, so a later policy change can tighten but never silently relax the approved one (`none`/`review` never auto-accept; non-PR outcomes always need a human);
+- every declared check passes (agent-reported evidence, not independent CI); and
+- every required pull-request artifact is **verified**: a merge observation exists for the artifact's repository + pull-request number whose head SHA equals the artifact's claimed `headSha` (case-insensitive), provenanced by the delivery's explicit artifact binding or by a classification link (branch key / closing reference recorded as `pr_merged`). A manual link alone and a plain title/body mention certify nothing, and extra linked PRs never count toward the required set. `closed` without merge leaves the delivery submitted/pending, awaiting revision.
+
+On managed projects, `pr_merged` automations apply through a unique (issue, pull request, rule) receipt written in the same transaction as their effects and marker; status/assignment actions are skipped (recorded as `skippedActionTypes`), so a rule can never force managed work to done.
+
 `complete_issue` on the MCP server does not set status. It posts a summary comment and can link pull request URLs. The webhook is what applies `onPrMerged`.
 
 ## Test delivery

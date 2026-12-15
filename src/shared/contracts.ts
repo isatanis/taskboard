@@ -361,6 +361,12 @@ export const workOrderSnapshotSchema = z
       .array(workArtifactRoleSchema)
       .min(1, 'At least one required artifact role is required'),
     requiresHumanReview: z.boolean().default(true),
+    // The `onPrMerged` policy in force at approval (4B). Optional on
+    // input for pre-existing snapshots; the work-orders service fills
+    // it from the project at approval time and never updates it after.
+    // Reconciliation may tighten against a later project policy but
+    // never silently relax the approved one.
+    onPrMerged: onPrMergedSchema.optional(),
     maxAttempts: z
       .number()
       .int('Max attempts must be an integer')

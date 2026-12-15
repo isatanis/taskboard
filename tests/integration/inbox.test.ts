@@ -4,7 +4,11 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { eq, sql } from 'drizzle-orm';
 import { setupTestDb, truncateAll, testDb, closeTestDb } from '../setup/testDb.js';
 import { createApp } from '../../src/server/app.js';
-import { inboxStates, issues as issuesTable } from '../../src/server/db/schema.js';
+import {
+  inboxStates,
+  issues as issuesTable,
+  projects as projectsTable,
+} from '../../src/server/db/schema.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
 import { createAutomationsService } from '../../src/server/services/automations.js';
 import { createProjectsService } from '../../src/server/services/projects.js';
@@ -295,6 +299,50 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('personal inbox (TB-2)', () => {
     expect(items.filter((item) => item.kind === 'pr_merged')).toHaveLength(1);
     expect(items.filter((item) => item.kind === 'pr_linked')).toHaveLength(1);
     expect(await getUnreadCount(session)).toBe(2);
+  });
+
+  it('managed merge observation derives exactly one pr_merged Inbox item and moves nothing (4B)', async () => {
+    const session = await setupSession();
+    const project = await createProjectsService(testDb).createProject({
+      name: 'Managed',
+      slug: 'managed',
+      keyPrefix: 'IS',
+      onPrMerged: 'done',
+    });
+    await testDb
+      .update(projectsTable)
+      .set({ executionMode: 'managed' })
+      .where(eq(projectsTable.id, project.id));
+    await createRepositoriesService(testDb).createRepository({
+      name: 'api',
+      slug: 'api',
+      githubRepoId: GITHUB_REPO_ID,
+      githubFullName: 'acme/api',
+    });
+    const issue = await createIssuesService(testDb).createIssue({
+      projectId: project.id,
+      title: 'Fix auth',
+    });
+    expect(issue.key).toBe('IS-1');
+
+    expect((await postWebhook(forIs1(PR_OPENED_RAW))).status).toBe(200);
+    const mergedRaw = variant(forIs1(PR_MERGED_RAW), (p) => {
+      p.pull_request.head.sha = 'a'.repeat(40);
+    });
+    expect((await postWebhook(mergedRaw)).status).toBe(200);
+    // Redelivery: still one Inbox merge item.
+    expect((await postWebhook(mergedRaw)).status).toBe(200);
+
+    const items = await getInbox(session);
+    expect(items.filter((item) => item.kind === 'pr_merged')).toHaveLength(1);
+    expect(items.find((item) => item.kind === 'pr_merged')?.group).toBe('needs_review');
+    // Managed merges are observations only here (no submitted delivery
+    // to accept): the issue does not move on the webhook.
+    const [row] = await testDb
+      .select({ status: issuesTable.status })
+      .from(issuesTable)
+      .where(eq(issuesTable.id, issue.id));
+    expect(row.status).toBe('backlog');
   });
 
   it('opening an issue marks only its items read; mark-all-read clears the badge', async () => {

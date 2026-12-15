@@ -506,6 +506,35 @@ export const deliveryArtifacts = pgTable(
   ],
 );
 
+// Verified merge observation (4B): one immutable row per pull request
+// (unique FK — the PR row itself is unique by repository + number),
+// written only from a valid registered GitHub webhook whose payload
+// states the PR merged. `headSha` is the webhook's
+// `pull_request.head.sha` (lowercased, never the merge commit SHA): the
+// immutable source identity a delivery artifact's claimed head is later
+// matched against. Display state on the PR row (manual links, GitHub
+// enrichment) never writes this table. First observation wins —
+// redeliveries do not overwrite it. No updated_at: observations never
+// change once written.
+export const pullRequestMergeObservations = pgTable(
+  'pull_request_merge_observations',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    pullRequestId: integer('pull_request_id')
+      .notNull()
+      .unique()
+      .references(() => pullRequests.id, { onDelete: 'cascade' }),
+    headSha: text('head_sha').notNull(),
+    observedAt: timestamp('observed_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    check(
+      'pull_request_merge_observations_head_sha_format',
+      sql`${table.headSha} ~ '^[0-9a-f]{40}$'`,
+    ),
+  ],
+);
+
 export const issueQuestions = pgTable(
   'issue_questions',
   {
@@ -583,4 +612,33 @@ export const inboxStates = pgTable(
     ...timestamps,
   },
   (table) => [unique('inbox_states_source_unique').on(table.sourceKind, table.sourceId)],
+);
+
+// Unique receipt for one managed `pr_merged` automation rule application
+// to one (issue, pull request) pair (4B). The receipt row, the rule's
+// effects, and the `automation_applied` marker activity are written in
+// one transaction, so a redelivered merge can never refire the rule —
+// the unique triple is the guard, the activity is the timeline record.
+export const prMergeRuleReceipts = pgTable(
+  'pr_merge_rule_receipts',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    issueId: integer('issue_id')
+      .notNull()
+      .references(() => issues.id, { onDelete: 'cascade' }),
+    pullRequestId: integer('pull_request_id')
+      .notNull()
+      .references(() => pullRequests.id, { onDelete: 'cascade' }),
+    automationId: integer('automation_id')
+      .notNull()
+      .references(() => automations.id, { onDelete: 'cascade' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    unique('pr_merge_rule_receipts_issue_pr_rule_unique').on(
+      table.issueId,
+      table.pullRequestId,
+      table.automationId,
+    ),
+  ],
 );

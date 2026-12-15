@@ -59,6 +59,44 @@ function firstIssueMessage(errorObj: { issues: { message: string }[] }): string 
   return errorObj.issues[0]?.message ?? 'Invalid request';
 }
 
+export interface LockedOrderContext {
+  issue: typeof issues.$inferSelect;
+  order: WorkOrder;
+  project: typeof projects.$inferSelect;
+}
+
+/**
+ * Lock one order's project → issue → order chain (CONTRACT order). Peeks
+ * only locate ids; every decision is re-read under lock. Shared with the
+ * delivery reconciler (4B), which must serialize against submission and
+ * lifecycle mutations on exactly this chain — never while holding a
+ * pull-request lock.
+ */
+export async function lockWorkOrderContext(
+  executor: Executor,
+  orderId: number,
+): Promise<LockedOrderContext> {
+  const [peek] = await executor
+    .select({ issueId: workOrders.issueId })
+    .from(workOrders)
+    .where(eq(workOrders.id, orderId))
+    .limit(1);
+  if (!peek) throw new ApiError(404, `Work order ${orderId} not found`);
+  const [issuePeek] = await executor
+    .select({ projectId: issues.projectId })
+    .from(issues)
+    .where(eq(issues.id, peek.issueId))
+    .limit(1);
+  if (!issuePeek) throw new ApiError(404, `Issue ${peek.issueId} not found`);
+  await lockProjectRow(executor, issuePeek.projectId);
+  const issue = await lockIssueRow(executor, peek.issueId);
+  const [order] = await executor.select().from(workOrders).where(eq(workOrders.id, orderId)).for('update').limit(1);
+  if (!order) throw new ApiError(404, `Work order ${orderId} not found`);
+  const [project] = await executor.select().from(projects).where(eq(projects.id, issuePeek.projectId)).limit(1);
+  if (!project) throw new ApiError(404, `Project ${issuePeek.projectId} not found`);
+  return { issue, order, project };
+}
+
 /**
  * Managed lifecycle mutations (2B, service-level only — no REST/MCP
  * surface until 4C). Human identity arrives as an owner key derived by
@@ -101,22 +139,7 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
     return row;
   }
 
-  async function lockOrderContext(tx: Executor, orderId: number) {
-    const [peek] = await tx.select({ issueId: workOrders.issueId }).from(workOrders).where(eq(workOrders.id, orderId)).limit(1);
-    if (!peek) throw new ApiError(404, `Work order ${orderId} not found`);
-    const [issuePeek] = await tx
-      .select({ projectId: issues.projectId })
-      .from(issues)
-      .where(eq(issues.id, peek.issueId))
-      .limit(1);
-    if (!issuePeek) throw new ApiError(404, `Issue ${peek.issueId} not found`);
-    await lockProjectRow(tx, issuePeek.projectId);
-    const issue = await lockIssueRow(tx, peek.issueId);
-    const [order] = await tx.select().from(workOrders).where(eq(workOrders.id, orderId)).for('update').limit(1);
-    if (!order) throw new ApiError(404, `Work order ${orderId} not found`);
-    const [project] = await tx.select().from(projects).where(eq(projects.id, issuePeek.projectId)).limit(1);
-    return { issue, order, project };
-  }
+  const lockOrderContext = lockWorkOrderContext;
 
   /** End any live run and retire any open question for this order's issue. */
   async function endLiveWork(tx: Executor, order: WorkOrder, at: Date): Promise<void> {
@@ -234,6 +257,15 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
         }
 
         const at = now();
+        // Snapshot the approved `onPrMerged` policy (4B): the caller's
+        // explicit value when present, otherwise the project's policy
+        // in force at approval. Stored once and never updated, so a
+        // later project policy change can tighten auto-acceptance but
+        // never silently relax what was approved.
+        const effectiveSnapshot: WorkOrderSnapshot = {
+          ...parsedSnapshot,
+          onPrMerged: parsedSnapshot.onPrMerged ?? project.onPrMerged,
+        };
         let order: WorkOrder;
         try {
           const [inserted] = await tx
@@ -243,7 +275,7 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
               state: 'queued',
               kind: resolvedKind,
               scopeVersion: issue.scopeVersion,
-              snapshot: parsedSnapshot,
+              snapshot: effectiveSnapshot,
               approvedAt: at,
             })
             .returning();

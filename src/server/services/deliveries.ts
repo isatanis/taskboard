@@ -13,7 +13,11 @@ import {
 import { ApiError } from '../lib/errors.js';
 import { agentTokenAttribution, type AgentTokenActor } from '../lib/attribution.js';
 import { transitionIssue } from './issueTransitions.js';
-import { linkPullRequestByRepoNumberTx } from './pullRequests.js';
+import {
+  linkPullRequestByRepoNumberTx,
+  parsePullRequestNumber,
+} from './pullRequests.js';
+import { createReconcileDeliveryService } from './reconcileDelivery.js';
 import {
   assertRunFence,
   applyExpiry,
@@ -36,6 +40,8 @@ import {
   type SubmitWorkResponse,
   type WorkOrderSnapshot,
 } from '../../shared/contracts.js';
+
+export { parsePullRequestNumber } from './pullRequests.js';
 
 export type DeliveryRow = typeof deliveries.$inferSelect;
 export type DeliveryArtifactRow = typeof deliveryArtifacts.$inferSelect;
@@ -82,22 +88,8 @@ function byteLength(text: string): number {
 /** A full commit SHA as reported by GitHub (`pull_request.head.sha`). */
 export const HEAD_SHA_PATTERN = /^[0-9a-f]{40}$/i;
 
-/**
- * Extracts the pull-request number from a pr artifact value. Accepted
- * shapes are a GitHub pull URL (`.../pull/12`), an `owner/repo#12`
- * reference, `#12`, or a bare number — titles are never consulted, so a
- * value cannot bind a PR by matching its title text.
- */
-export function parsePullRequestNumber(value: string): number | null {
-  const trimmed = value.trim();
-  const urlMatch = /\/pull\/(\d+)(?:[/?#]|$)/.exec(trimmed);
-  if (urlMatch) return Number(urlMatch[1]);
-  const hashMatch = /#(\d+)\s*$/.exec(trimmed);
-  if (hashMatch) return Number(hashMatch[1]);
-  const bareMatch = /^(\d+)$/.exec(trimmed);
-  if (bareMatch) return Number(bareMatch[1]);
-  return null;
-}
+// `parsePullRequestNumber` lives in pullRequests.ts (shared with the
+// 4B reconciler) and is re-exported above for existing callers.
 
 /**
  * The `owner/repo` segment a pr artifact value explicitly names, when it
@@ -306,6 +298,7 @@ export function createDeliveriesService(
 ): DeliveriesService {
   const now = deps?.now ?? (() => new Date());
   const automations = deps?.automations ?? createAutomationsService(db);
+  const reconcileDeliveryService = createReconcileDeliveryService(db, { now, automations });
 
   async function submit(
     owner: RunOwner,
@@ -334,6 +327,7 @@ export function createDeliveriesService(
     // `replayed`), so hooks fire exactly once per recorded delivery.
     let submittedIssueId: number | undefined;
     let submittedFromStatus: string | undefined;
+    let submittedOrderId: number | undefined;
 
     type SubmitOutcome = SubmitWorkResponse | { expired: true };
     const outcome = await withReceipt<SubmitOutcome>(
@@ -476,6 +470,7 @@ export function createDeliveriesService(
 
         submittedIssueId = ctx.issue.id;
         submittedFromStatus = ctx.issue.status;
+        submittedOrderId = ctx.order.id;
         await transitionIssue(tx, ctx.issue, {
           actor: transitionActor,
           cause: 'work_order',
@@ -552,6 +547,33 @@ export function createDeliveriesService(
         );
       } catch (err) {
         console.error('Automation evaluation failed', err);
+      }
+    }
+
+    // Post-commit reconciliation (4B): re-read the committed submission
+    // and evaluate it against verified merge facts, so a PR merged
+    // before submission converges without waiting for another webhook.
+    // Replays reconcile too (idempotent — the acceptance guard makes a
+    // second pass a no-op), which covers a crash between the submission
+    // commit and its first reconciliation pass. Failures are logged:
+    // the delivery is already committed and the explicit admin retry
+    // (`reconcileProject`) converges it later.
+    const orderIdToReconcile =
+      submittedOrderId ??
+      (outcome.replayed
+        ? (
+            await db
+              .select({ orderId: deliveries.orderId })
+              .from(deliveries)
+              .where(eq(deliveries.id, outcome.value.deliveryId))
+              .limit(1)
+          )[0]?.orderId
+        : undefined);
+    if (orderIdToReconcile !== undefined) {
+      try {
+        await reconcileDeliveryService.reconcileDelivery(orderIdToReconcile);
+      } catch (err) {
+        console.error('Delivery reconciliation failed', err);
       }
     }
     return outcome.value;
