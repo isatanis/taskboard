@@ -406,7 +406,7 @@ function RegisteredProfilesPanel() {
                 Agent: {agent.displayName} · kinds:{' '}
                 {agent.modelProfile!.allowedKinds.join(', ')}
                 {agent.modelProfile!.pricingSupported === true
-                  ? ' · preflight pricing supported'
+                  ? ' · operator-asserted pricing estimates'
                   : ''}
               </p>
             </article>

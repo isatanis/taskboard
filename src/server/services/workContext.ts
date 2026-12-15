@@ -31,7 +31,10 @@ import {
   buildRunnerWorkInstructions,
 } from '../lib/instructions.js';
 import { countSubIssues } from '../lib/subIssues.js';
-import { resolveRequiredProfileId } from '../lib/modelPolicy.js';
+import {
+  requiredTupleForRun,
+  resolveRequiredProfileId,
+} from '../lib/modelPolicy.js';
 import { bumpContext, lockIssueRow, lockProjectRow } from './issueTransitions.js';
 
 // Re-exported so existing `bumpContext` importers keep one surface; the
@@ -587,7 +590,7 @@ export async function buildWorkContext(
   }));
 
   const [agentRow] = await executor
-    .select({ kind: agents.kind })
+    .select({ kind: agents.kind, modelProfile: agents.modelProfile })
     .from(agents)
     .where(eq(agents.id, run.agentId))
     .limit(1);
@@ -951,6 +954,14 @@ export async function buildWorkContext(
       modelPolicy: snapshot.modelPolicy ?? null,
       requiredModelProfileId:
         run.requestedModelProfileId ?? resolveRequiredProfileId(snapshot.modelPolicy),
+      // Full required tuple (7A review C1): snapshot-stored at approval
+      // (matched entry for `allowed`), falling back to the acquiring
+      // agent's registered tuple for id-only snapshot entries.
+      requiredModelProfile: requiredTupleForRun(
+        snapshot.modelPolicy,
+        run.requestedModelProfileId ?? resolveRequiredProfileId(snapshot.modelPolicy),
+        agentRow?.modelProfile ?? null,
+      ),
       cycleLimits: snapshot.cycleLimits ?? null,
     },
     decisions,
@@ -976,6 +987,11 @@ export async function buildWorkContext(
       maxAttempts: snapshot.maxAttempts ?? 3,
       allowedRepositoryIds: snapshot.allowedRepositoryIds ?? [],
       modelPolicy: snapshot.modelPolicy ?? null,
+      requiredModelProfile: requiredTupleForRun(
+        snapshot.modelPolicy,
+        run.requestedModelProfileId ?? resolveRequiredProfileId(snapshot.modelPolicy),
+        agentRow?.modelProfile ?? null,
+      ),
       cycleLimits: snapshot.cycleLimits ?? null,
     },
     omittedHistory,

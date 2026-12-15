@@ -3,6 +3,7 @@ import type { Db } from '../db/client.js';
 import {
   activities,
   agentRuns,
+  agents,
   comments,
   deliveries,
   issues,
@@ -12,7 +13,7 @@ import {
   workOrders,
 } from '../db/schema.js';
 import { countSubIssues } from '../lib/subIssues.js';
-import { isStrictProfileTask } from '../lib/modelPolicy.js';
+import { isStrictProfileTask, tupleFromProfile } from '../lib/modelPolicy.js';
 import { ApiError } from '../lib/errors.js';
 import {
   snapshotRequiredFieldBytes,
@@ -30,6 +31,8 @@ import { insertWorkEvent } from './workEvents.js';
 import {
   ownerKeySchema,
   workOrderSnapshotSchema,
+  type ModelPolicy,
+  type ModelProfileTuple,
   type WorkOrderKind,
   type WorkOrderSnapshot,
 } from '../../shared/contracts.js';
@@ -218,53 +221,196 @@ function assertSnapshotFitsBudget(args: {
 }
 
 /**
- * Strict model-policy approval gate (7A). Important child/review
- * tasks (see `isStrictProfileTask`) must carry `inherit` with an
- * explicit parent (controller) profile, or — when no parent identity
- * exists — an explicit `exact` profile. Absent and `allowed`
- * policies are refused for them, so important work can never be
- * routed to a merely-substitutable profile. A monetary ceiling additionally
- * requires supported preflight pricing asserted by the owner;
- * unsupported pricing is never assumed zero, and estimates cannot
- * guarantee final provider charges. Runs inside the approval
- * transaction before anything is inserted, so a refusal leaves the
- * issue exactly as it was.
+ * Distinct registered tuples for one profile id (7A review C1).
+ * Several agents may carry the same profile id (one profile on many
+ * machines); they must agree on the tuple or the approver must
+ * supply the definition explicitly.
  */
-function assertModelPolicyForApproval(args: {
+async function lookupRegisteredTuples(
+  executor: Executor,
+  profileId: string,
+): Promise<ModelProfileTuple[]> {
+  const rows = await executor
+    .select({ modelProfile: agents.modelProfile })
+    .from(agents)
+    .where(sql`${agents.modelProfile}->>'profileId' = ${profileId}`);
+  const byKey = new Map<string, ModelProfileTuple>();
+  for (const row of rows) {
+    const tuple = tupleFromProfile(row.modelProfile);
+    if (tuple === null) continue;
+    const key = JSON.stringify([
+      tuple.provider,
+      tuple.model,
+      tuple.reasoningEffort ?? null,
+      tuple.pricingSupported ?? null,
+    ]);
+    byKey.set(key, tuple);
+  }
+  return [...byKey.values()];
+}
+
+/**
+ * Monetary-ceiling gate (7A review I2): the ceiling is recorded
+ * only — the server runs no pricing engine and enforces nothing by
+ * estimation. Approval therefore requires BOTH operator assertions:
+ * `cycleLimits.pricingSupported` and `pricingSupported` on every
+ * required profile definition. Neither assertion is verified
+ * server-side; an unsupported ceiling is never assumed zero.
+ */
+function assertCeilingAssertions(args: {
   issueKey: string;
-  parentId: number | null;
-  priority: string;
-  kind: WorkOrderKind;
   snapshot: WorkOrderSnapshot;
+  resolvedTuples: Array<ModelProfileTuple | null>;
 }): void {
-  const policy = args.snapshot.modelPolicy;
+  const limits = args.snapshot.cycleLimits;
+  if (limits?.maxCostMicros === undefined) return;
+  const bothMessage = `Issue ${args.issueKey} carries a monetary ceiling, which is RECORDED ONLY (this server runs no pricing engine and does not enforce ceilings by estimation): approval requires BOTH operator assertions — cycleLimits.pricingSupported and pricingSupported on the required model profile definition — or remove the ceiling. Neither assertion is verified server-side`;
+  if (limits.pricingSupported !== true) {
+    throw new ApiError(409, bothMessage);
+  }
   if (
-    isStrictProfileTask({
-      kind: args.kind,
-      parentId: args.parentId,
-      priority: args.priority,
-    })
+    args.resolvedTuples.length === 0 ||
+    args.resolvedTuples.some((tuple) => tuple === null || tuple.pricingSupported !== true)
   ) {
+    throw new ApiError(409, bothMessage);
+  }
+}
+
+/**
+ * Strict model-policy approval gate (7A + review C1/I2/I3). Every
+ * child/review task (priority-independent) must carry `inherit` with
+ * an explicit parent (controller) profile, or — when no parent
+ * identity exists — an explicit `exact` profile; absent and
+ * `allowed` are refused for them. The snapshot policy is resolved to
+ * FULL tuples here: approver-supplied provider/model win; otherwise
+ * the unique registered profile definition for the id fills them
+ * (exact/inherit refuse when no unique definition exists). The
+ * resolved policy is what gets stored in the immutable snapshot.
+ * Runs inside the approval transaction before anything is inserted,
+ * so a refusal leaves the issue exactly as it was.
+ */
+async function resolveModelPolicyForApproval(
+  executor: Executor,
+  args: {
+    issueKey: string;
+    parentId: number | null;
+    kind: WorkOrderKind;
+    snapshot: WorkOrderSnapshot;
+  },
+): Promise<ModelPolicy | undefined> {
+  const policy = args.snapshot.modelPolicy;
+  if (isStrictProfileTask({ kind: args.kind, parentId: args.parentId })) {
     if (policy === undefined) {
       throw new ApiError(
         409,
-        `Issue ${args.issueKey} is an important child/review task and requires a strict model policy before approval: use modelPolicy inherit with the explicit parent (controller) profile, or exact with an explicit profile when no parent identity exists — a different model profile is never substituted for this work`,
+        `Issue ${args.issueKey} is a child/review task and requires a strict model policy before approval: use modelPolicy inherit with the explicit parent (controller) profile, or exact with an explicit profile when no parent identity exists — a different model profile is never substituted for this work`,
       );
     }
     if (policy.mode === 'allowed') {
       throw new ApiError(
         409,
-        `Issue ${args.issueKey} is an important child/review task and cannot be approved with an allowed-profile list: use modelPolicy inherit with the explicit parent (controller) profile, or exact with an explicit profile when no parent identity exists`,
+        `Issue ${args.issueKey} is a child/review task and cannot be approved with an allowed-profile list: use modelPolicy inherit with the explicit parent (controller) profile, or exact with an explicit profile when no parent identity exists`,
       );
     }
   }
-  const limits = args.snapshot.cycleLimits;
-  if (limits?.maxCostMicros !== undefined && limits.pricingSupported !== true) {
-    throw new ApiError(
-      409,
-      `Issue ${args.issueKey} carries a monetary ceiling, which requires supported preflight pricing for the chosen model profile: set cycleLimits.pricingSupported only when the local command mapping can estimate cost before spawn (estimates cannot guarantee final provider charges), or remove the ceiling — unsupported pricing is never assumed to be zero`,
-    );
+  if (policy === undefined) {
+    assertCeilingAssertions({ ...args, resolvedTuples: [] });
+    return undefined;
   }
+
+  const suppliedTuple = (
+    id: string,
+    fields: {
+      provider?: string;
+      model?: string;
+      reasoningEffort?: string;
+      pricingSupported?: boolean;
+    },
+  ): ModelProfileTuple | null =>
+    fields.provider !== undefined && fields.model !== undefined
+      ? {
+          profileId: id,
+          provider: fields.provider,
+          model: fields.model,
+          ...(fields.reasoningEffort !== undefined
+            ? { reasoningEffort: fields.reasoningEffort }
+            : {}),
+          ...(fields.pricingSupported !== undefined
+            ? { pricingSupported: fields.pricingSupported }
+            : {}),
+        }
+      : null;
+
+  async function resolveRequiredTuple(
+    id: string,
+    fields: {
+      provider?: string;
+      model?: string;
+      reasoningEffort?: string;
+      pricingSupported?: boolean;
+    },
+  ): Promise<ModelProfileTuple> {
+    const supplied = suppliedTuple(id, fields);
+    if (supplied !== null) return supplied;
+    const registered = await lookupRegisteredTuples(executor, id);
+    if (registered.length === 0) {
+      throw new ApiError(
+        409,
+        `Issue ${args.issueKey} requires model profile ${id}, but the snapshot supplies no provider/model tuple and no registered agent profile defines it: supply provider and exact model in the model policy, or register the profile first — a partial or unknown tuple is never guessed`,
+      );
+    }
+    if (registered.length > 1) {
+      throw new ApiError(
+        409,
+        `Registered agents disagree on the tuple for model profile ${id}: supply provider and exact model explicitly in the model policy instead of relying on registration`,
+      );
+    }
+    return registered[0]!;
+  }
+
+  if (policy.mode === 'exact' || policy.mode === 'inherit') {
+    const id = policy.mode === 'exact' ? policy.profileId : policy.parent;
+    const tuple = await resolveRequiredTuple(id, policy);
+    assertCeilingAssertions({ ...args, resolvedTuples: [tuple] });
+    const withTuple = {
+      provider: tuple.provider,
+      model: tuple.model,
+      ...(tuple.reasoningEffort !== undefined ? { reasoningEffort: tuple.reasoningEffort } : {}),
+      ...(tuple.pricingSupported !== undefined
+        ? { pricingSupported: tuple.pricingSupported }
+        : {}),
+    };
+    return policy.mode === 'exact'
+      ? { mode: 'exact', profileId: id, ...withTuple }
+      : { mode: 'inherit', parent: id, ...withTuple };
+  }
+
+  // allowed: resolve each entry best-effort. Entries nobody has
+  // registered yet stay id-only in the snapshot; at acquisition the
+  // matched agent's registered tuple becomes the required tuple.
+  const profiles: ModelProfileTuple[] = [];
+  const resolvedTuples: Array<ModelProfileTuple | null> = [];
+  for (const id of policy.profileIds) {
+    const entry = (policy.profiles ?? []).find((p) => p.profileId === id) ?? null;
+    if (entry !== null) {
+      profiles.push(entry);
+      resolvedTuples.push(entry);
+      continue;
+    }
+    const registered = await lookupRegisteredTuples(executor, id);
+    if (registered.length === 1) {
+      profiles.push(registered[0]!);
+      resolvedTuples.push(registered[0]!);
+    } else {
+      resolvedTuples.push(null);
+    }
+  }
+  assertCeilingAssertions({ ...args, resolvedTuples });
+  return {
+    mode: 'allowed',
+    profileIds: [...policy.profileIds],
+    ...(profiles.length > 0 ? { profiles } : {}),
+  };
 }
 
 /** Rendered repository-line bytes for the approval estimate (builder format). */
@@ -512,10 +658,9 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
         if (resolvedKind === 'implement' && parsedSnapshot.allowedRepositoryIds.length === 0) {
           throw new ApiError(409, 'An implementation work order requires at least one allowed repository');
         }
-        assertModelPolicyForApproval({
+        const resolvedModelPolicy = await resolveModelPolicyForApproval(tx, {
           issueKey: issue.key,
           parentId: issue.parentId,
-          priority: issue.priority,
           kind: resolvedKind,
           snapshot: parsedSnapshot,
         });
@@ -553,6 +698,7 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
         const pinnedGuidance = await loadLatestGuidance(tx, project.id);
         const effectiveSnapshot: WorkOrderSnapshot = {
           ...parsedSnapshot,
+          ...(resolvedModelPolicy !== undefined ? { modelPolicy: resolvedModelPolicy } : {}),
           onPrMerged: project.onPrMerged,
           exclusions: parsedSnapshot.exclusions ?? [],
           projectGuidanceRevision: pinnedGuidance?.revision ?? null,
@@ -882,10 +1028,9 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
         if (resolvedKind === 'implement' && parsedSnapshot.allowedRepositoryIds.length === 0) {
           throw new ApiError(409, 'An implementation work order requires at least one allowed repository');
         }
-        assertModelPolicyForApproval({
+        const resolvedModelPolicy = await resolveModelPolicyForApproval(tx, {
           issueKey: issue.key,
           parentId: issue.parentId,
-          priority: issue.priority,
           kind: resolvedKind,
           snapshot: parsedSnapshot,
         });
@@ -896,6 +1041,7 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
         const pinnedGuidance = await loadLatestGuidance(tx, project.id);
         const effectiveSnapshot: WorkOrderSnapshot = {
           ...parsedSnapshot,
+          ...(resolvedModelPolicy !== undefined ? { modelPolicy: resolvedModelPolicy } : {}),
           onPrMerged: project.onPrMerged,
           exclusions: parsedSnapshot.exclusions ?? [],
           projectGuidanceRevision: pinnedGuidance?.revision ?? null,

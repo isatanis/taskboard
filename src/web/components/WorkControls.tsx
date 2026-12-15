@@ -45,6 +45,13 @@ interface SnapshotFormState {
   modelPolicyParent: string;
   modelPolicyProfile: string;
   modelPolicyAllowedText: string;
+  // Approver-supplied tuple definition (7A review C1): provider + exact
+  // model (together or neither — approval fills from registration), with
+  // reasoning and the pricing operator assertion riding along.
+  modelPolicyProvider: string;
+  modelPolicyModel: string;
+  modelPolicyReasoning: string;
+  modelPolicyPricing: boolean;
   // Optional cycle limits (7A).
   maxWallTimeMsText: string;
   maxCostMicrosText: string;
@@ -58,6 +65,10 @@ function emptyPolicyForm(): Pick<
   | 'modelPolicyParent'
   | 'modelPolicyProfile'
   | 'modelPolicyAllowedText'
+  | 'modelPolicyProvider'
+  | 'modelPolicyModel'
+  | 'modelPolicyReasoning'
+  | 'modelPolicyPricing'
   | 'maxWallTimeMsText'
   | 'maxCostMicrosText'
   | 'currencyText'
@@ -68,6 +79,10 @@ function emptyPolicyForm(): Pick<
     modelPolicyParent: '',
     modelPolicyProfile: '',
     modelPolicyAllowedText: '',
+    modelPolicyProvider: '',
+    modelPolicyModel: '',
+    modelPolicyReasoning: '',
+    modelPolicyPricing: false,
     maxWallTimeMsText: '',
     maxCostMicrosText: '',
     currencyText: '',
@@ -84,6 +99,18 @@ function policyToForm(snapshot: WorkOrderSnapshot): Partial<SnapshotFormState> {
     modelPolicyProfile: policy?.mode === 'exact' ? policy.profileId : '',
     modelPolicyAllowedText:
       policy?.mode === 'allowed' ? policy.profileIds.join(', ') : '',
+    modelPolicyProvider:
+      policy?.mode === 'inherit' || policy?.mode === 'exact' ? (policy.provider ?? '') : '',
+    modelPolicyModel:
+      policy?.mode === 'inherit' || policy?.mode === 'exact' ? (policy.model ?? '') : '',
+    modelPolicyReasoning:
+      policy?.mode === 'inherit' || policy?.mode === 'exact'
+        ? (policy.reasoningEffort ?? '')
+        : '',
+    modelPolicyPricing:
+      policy?.mode === 'inherit' || policy?.mode === 'exact'
+        ? policy.pricingSupported === true
+        : false,
     maxWallTimeMsText: limits?.maxWallTimeMs !== undefined ? String(limits.maxWallTimeMs) : '',
     maxCostMicrosText: limits?.maxCostMicros !== undefined ? String(limits.maxCostMicros) : '',
     currencyText: limits?.currency ?? '',
@@ -158,19 +185,37 @@ function parseSnapshotForm(form: SnapshotFormState): WorkOrderSnapshot {
   }
   // Strict model policy (7A): built only when a mode is chosen; the
   // server remains authoritative for child/review forcing rules.
+  const tupleFields = {
+    provider: form.modelPolicyProvider.trim(),
+    model: form.modelPolicyModel.trim(),
+  };
+  if ((tupleFields.provider === '') !== (tupleFields.model === '')) {
+    throw new Error('Tuple provider and exact model must be supplied together (or leave both blank to resolve from registration).');
+  }
+  const suppliedTuple =
+    tupleFields.provider !== ''
+      ? {
+          provider: tupleFields.provider,
+          model: tupleFields.model,
+          ...(form.modelPolicyReasoning.trim() !== ''
+            ? { reasoningEffort: form.modelPolicyReasoning.trim() }
+            : {}),
+          pricingSupported: form.modelPolicyPricing,
+        }
+      : {};
   let modelPolicy: ModelPolicy | undefined;
   if (form.modelPolicyMode === 'inherit') {
     const parent = form.modelPolicyParent.trim();
     if (parent === '') {
       throw new Error('Inherit policy needs the explicit parent (controller) profile id.');
     }
-    modelPolicy = { mode: 'inherit', parent };
+    modelPolicy = { mode: 'inherit', parent, ...suppliedTuple };
   } else if (form.modelPolicyMode === 'exact') {
     const profileId = form.modelPolicyProfile.trim();
     if (profileId === '') {
       throw new Error('Exact policy needs the required profile id.');
     }
-    modelPolicy = { mode: 'exact', profileId };
+    modelPolicy = { mode: 'exact', profileId, ...suppliedTuple };
   } else if (form.modelPolicyMode === 'allowed') {
     const profileIds = form.modelPolicyAllowedText
       .split(',')
@@ -569,7 +614,7 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
                     .map((a) => a.modelProfile!.profileId)
                     .join(', ')
                 : 'none yet'}
-              . Important (urgent/high) child/review work must inherit or name an exact profile.
+              . Child/review work must inherit or name an exact profile (any priority).
             </span>
           </div>
           {form.modelPolicyMode === 'inherit' && (
@@ -612,6 +657,53 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
             </div>
           )}
         </div>
+        {(form.modelPolicyMode === 'inherit' || form.modelPolicyMode === 'exact') && (
+          <div className="field-row">
+            <div className="field">
+              <label htmlFor={`${idPrefix}-model-provider`}>Tuple provider (with exact model, or blank)</label>
+              <input
+                id={`${idPrefix}-model-provider`}
+                type="text"
+                className="mono-input"
+                value={form.modelPolicyProvider}
+                onChange={(e) => setForm({ ...form, modelPolicyProvider: e.target.value })}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor={`${idPrefix}-model-version`}>Tuple exact model / version</label>
+              <input
+                id={`${idPrefix}-model-version`}
+                type="text"
+                className="mono-input"
+                value={form.modelPolicyModel}
+                onChange={(e) => setForm({ ...form, modelPolicyModel: e.target.value })}
+              />
+              <span className="field-hint">
+                Supplied together, or both blank to resolve from the registered profile at
+                approval. The resolved tuple is stored in the snapshot.
+              </span>
+            </div>
+            <div className="field">
+              <label htmlFor={`${idPrefix}-model-reasoning`}>Tuple reasoning (optional)</label>
+              <input
+                id={`${idPrefix}-model-reasoning`}
+                type="text"
+                className="mono-input"
+                value={form.modelPolicyReasoning}
+                onChange={(e) => setForm({ ...form, modelPolicyReasoning: e.target.value })}
+              />
+            </div>
+            <label className="repo-check work-review-check" htmlFor={`${idPrefix}-model-pricing`}>
+              <input
+                id={`${idPrefix}-model-pricing`}
+                type="checkbox"
+                checked={form.modelPolicyPricing}
+                onChange={(e) => setForm({ ...form, modelPolicyPricing: e.target.checked })}
+              />
+              <span>Operator assertion: this profile can estimate cost preflight (recorded, not enforced)</span>
+            </label>
+          </div>
+        )}
         <div className="field-row">
           <div className="field">
             <label htmlFor={`${idPrefix}-wall-ms`}>
@@ -637,7 +729,7 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
               onChange={(e) => setForm({ ...form, maxCostMicrosText: e.target.value })}
             />
             <span className="field-hint">
-              Estimates only — they cannot guarantee final provider charges.
+              Recorded only — the server does not estimate costs or enforce this ceiling.
             </span>
           </div>
           <div className="field">
@@ -657,7 +749,7 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
               checked={form.pricingSupported}
               onChange={(e) => setForm({ ...form, pricingSupported: e.target.checked })}
             />
-            <span>Preflight pricing estimates supported for this profile</span>
+            <span>Operator assertion: this profile definition can estimate cost preflight (ceiling recorded, not enforced)</span>
           </label>
         </div>
       </>
@@ -776,7 +868,7 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
                   <>
                     {' · '}
                     cost ceiling {String(order.snapshot.cycleLimits.maxCostMicros)} micros (
-                    {order.snapshot.cycleLimits.currency ?? '—'}, estimate only)
+                    {order.snapshot.cycleLimits.currency ?? '—'}, recorded only)
                   </>
                 )}
               </>

@@ -847,16 +847,52 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         return entry;
       }
 
-      // Strict model profile verification before spawn (7A): the
-      // locally configured profile must exactly match the work's
-      // required profile. A mismatch (or no local profile for strict
-      // work) holds the run — released non-retryable as an invalid
-      // result — and never starts another command or profile.
-      const requiredProfileId = freshWork.requiredModelProfileId ?? null;
-      if (requiredProfileId !== null && config.modelProfile?.profileId !== requiredProfileId) {
+      // Strict model tuple verification before spawn (7A review C1):
+      // when the work carries a full required tuple, the locally
+      // configured tuple must equal it field-by-field (profile id,
+      // provider, exact model, reasoning). Servers that send only
+      // `requiredModelProfileId` fall back to id equality. A mismatch
+      // (or no local profile for strict work) holds the run —
+      // released non-retryable as an invalid result — and never
+      // starts another command or profile.
+      const requiredTuple = freshWork.requiredModelProfile ?? null;
+      const requiredProfileId = freshWork.requiredModelProfileId ?? requiredTuple?.profileId ?? null;
+      const configured = config.modelProfile;
+      const tupleMismatchFields: string[] = [];
+      if (requiredTuple !== null) {
+        if (configured === undefined) {
+          tupleMismatchFields.push('profileId (none configured)');
+        } else {
+          if (configured.profileId !== requiredTuple.profileId) tupleMismatchFields.push('profileId');
+          if (configured.provider !== requiredTuple.provider) tupleMismatchFields.push('provider');
+          if (configured.model !== requiredTuple.model) tupleMismatchFields.push('model');
+          if ((configured.reasoningEffort ?? undefined) !== (requiredTuple.reasoningEffort ?? undefined)) {
+            tupleMismatchFields.push('reasoningEffort');
+          }
+        }
+      } else if (requiredProfileId !== null && configured?.profileId !== requiredProfileId) {
+        tupleMismatchFields.push('profileId');
+      }
+      if (tupleMismatchFields.length > 0) {
         entry.policyBlocked = 1;
         logger.error(
-          `run ${control.runId}: model profile mismatch — work requires ${requiredProfileId}, local runner profile is ${config.modelProfile?.profileId ?? 'none configured'}; holding without spawning (profiles are never substituted)`,
+          `run ${control.runId}: model tuple mismatch on ${tupleMismatchFields.join(', ')} — work requires profile ${requiredTuple?.profileId ?? requiredProfileId} (${requiredTuple ? `${requiredTuple.provider}/${requiredTuple.model}` : 'id only'}), local runner profile is ${configured ? `${configured.profileId} (${configured.provider}/${configured.model})` : 'none configured'}; holding without spawning (profiles are never substituted)`,
+        );
+        await dispatchRelease('invalid_result', false);
+        return entry;
+      }
+
+      // Placeholder block (7A review I4): a command template that
+      // references model placeholders needs a configured profile to
+      // expand them; without one the spawn is blocked typed instead
+      // of silently expanding empty strings.
+      if (
+        config.modelProfile === undefined &&
+        /\{(model_profile|model_provider|model|reasoning_effort)\}/.test(config.agentCommand)
+      ) {
+        entry.policyBlocked = 1;
+        logger.error(
+          `run ${control.runId}: agent command template references model placeholders but no model profile is configured (RUNNER_MODEL_*); refusing to spawn with empty expansion — no model profile configured`,
         );
         await dispatchRelease('invalid_result', false);
         return entry;

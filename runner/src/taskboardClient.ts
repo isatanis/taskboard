@@ -250,6 +250,18 @@ export interface ManagedWorkPayload {
    * locally configured profile against it before spawn.
    */
   requiredModelProfileId?: string | null;
+  /**
+   * Full required identity tuple (7A review C1): profile id, provider,
+   * exact model, reasoning. The supervisor verifies its local
+   * configured tuple equals this field-by-field before spawn.
+   */
+  requiredModelProfile?: {
+    profileId: string;
+    provider: string;
+    model: string;
+    reasoningEffort?: string;
+    pricingSupported?: boolean;
+  } | null;
   /** Approved cycle limits (7A), when the snapshot carries them. */
   cycleLimits?: {
     maxWallTimeMs?: number;
@@ -419,6 +431,23 @@ function validWorkPayload(value: unknown, tool: string): ManagedWorkPayload {
       value.requiredModelProfileId.trim() === '')
   ) {
     throw bad('requiredModelProfileId is malformed');
+  }
+  if (value.requiredModelProfile !== undefined && value.requiredModelProfile !== null) {
+    if (!isRecord(value.requiredModelProfile)) {
+      throw bad('requiredModelProfile is malformed');
+    }
+    const tuple = value.requiredModelProfile;
+    if (
+      typeof tuple.profileId !== 'string' ||
+      tuple.profileId.trim() === '' ||
+      typeof tuple.provider !== 'string' ||
+      tuple.provider.trim() === '' ||
+      typeof tuple.model !== 'string' ||
+      tuple.model.trim() === '' ||
+      (tuple.reasoningEffort !== undefined && typeof tuple.reasoningEffort !== 'string')
+    ) {
+      throw bad('requiredModelProfile tuple fields are malformed');
+    }
   }
   if (value.cycleLimits !== undefined && value.cycleLimits !== null) {
     if (!isRecord(value.cycleLimits)) throw bad('cycleLimits is malformed');

@@ -6,6 +6,7 @@ import {
   agentRuns,
   agents,
   apiTokens,
+  deliveries as deliveriesTable,
   issues as issuesTable,
   projects,
   repositories,
@@ -16,6 +17,7 @@ import { createIssuesService } from '../../src/server/services/issues.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
 import { createWorkQueueService } from '../../src/server/services/workQueue.js';
 import { createWorkOverviewService } from '../../src/server/services/workOverview.js';
+import { createDeliveriesService } from '../../src/server/services/deliveries.js';
 import { ApiError } from '../../src/server/lib/errors.js';
 import type {
   AgentModelProfile,
@@ -69,6 +71,23 @@ const PROFILE_B: AgentModelProfile = {
   provider: 'anthropic',
   model: 'claude-opus-4-1-2026-01-01',
   allowedKinds: ['implement', 'research'],
+};
+
+/** Approver-supplied full tuple for profile-A (snapshot-sourced requirement). */
+const TUPLE_A = {
+  profileId: 'profile-A',
+  provider: 'openai',
+  model: 'gpt-5.2-2026-01-01',
+  reasoningEffort: 'high',
+  pricingSupported: true,
+} as const;
+const EXACT_A: WorkOrderSnapshot['modelPolicy'] = {
+  mode: 'exact',
+  profileId: 'profile-A',
+  provider: 'openai',
+  model: 'gpt-5.2-2026-01-01',
+  reasoningEffort: 'high',
+  pricingSupported: true,
 };
 
 function researchSnapshot(overrides: Partial<WorkOrderSnapshot> = {}): WorkOrderSnapshot {
@@ -155,18 +174,32 @@ describe.skipIf(!url)('strict model profile routing (7A)', () => {
   it('an important child order requiring exact inheritance never reaches a different profile', async () => {
     const project = await seedProject();
     const parentSvc = createIssuesService(testDb, { now });
-    const parent = await parentSvc.createIssue({ projectId: project.id, title: 'Parent', priority: 'urgent' });
-    // Important child work: an urgent-priority child inheriting the controller's profile-A exactly.
+    const parent = await parentSvc.createIssue({ projectId: project.id, title: 'Parent' });
+    // Child work at NORMAL priority still requires a strict policy (controller ruling):
+    // inherit the controller's profile-A tuple exactly.
     const { issue, order } = await approveIssue({
-      title: 'Important child',
+      title: 'Child inheriting profile-A',
       project,
-      priority: 'urgent',
       parentId: parent.id,
       snapshot: researchSnapshot({
-        modelPolicy: { mode: 'inherit', parent: 'profile-A' },
+        modelPolicy: {
+          mode: 'inherit',
+          parent: 'profile-A',
+          provider: 'openai',
+          model: 'gpt-5.2-2026-01-01',
+          reasoningEffort: 'high',
+          pricingSupported: true,
+        },
       }),
     });
-    expect(order.snapshot.modelPolicy).toEqual({ mode: 'inherit', parent: 'profile-A' });
+    expect(order.snapshot.modelPolicy).toEqual({
+      mode: 'inherit',
+      parent: 'profile-A',
+      provider: 'openai',
+      model: 'gpt-5.2-2026-01-01',
+      reasoningEffort: 'high',
+      pricingSupported: true,
+    });
 
     // Only a different profile is online: it must idle, never take the work.
     const { agent: agentB, owner: ownerB } = await seedAgent({
@@ -202,6 +235,13 @@ describe.skipIf(!url)('strict model profile routing (7A)', () => {
     const acq = await queue.acquire(ownerA, { agentId: agentA.id, requestId: randomUUID() });
     expect(acq.work?.issueKey).toBe(issue.key);
     expect(acq.work?.requiredModelProfileId).toBe('profile-A');
+    expect(acq.work?.requiredModelProfile).toEqual({
+      profileId: 'profile-A',
+      provider: 'openai',
+      model: 'gpt-5.2-2026-01-01',
+      reasoningEffort: 'high',
+      pricingSupported: true,
+    });
     const [run] = await testDb.select().from(agentRuns).where(eq(agentRuns.orderId, order.id));
     expect(run.requestedModelProfileId).toBe('profile-A');
     expect(run.observedModelProfileId).toBe('profile-A');
@@ -210,7 +250,7 @@ describe.skipIf(!url)('strict model profile routing (7A)', () => {
   it('child approval requires inherit-with-parent or exact — never absent or allowed', async () => {
     const project = await seedProject();
     const parentSvc = createIssuesService(testDb, { now });
-    const parent = await parentSvc.createIssue({ projectId: project.id, title: 'Parent', priority: 'urgent' });
+    const parent = await parentSvc.createIssue({ projectId: project.id, title: 'Parent' });
     const user = await seedUser();
     const ordersSvc = createWorkOrdersService(testDb, { now });
     const issuesSvc = createIssuesService(testDb, { now });
@@ -218,7 +258,7 @@ describe.skipIf(!url)('strict model profile routing (7A)', () => {
     const childAbsent = await issuesSvc.createIssue({
       projectId: project.id,
       title: 'Child absent policy',
-      priority: 'urgent',
+      priority: 'none',
       parentId: parent.id,
     });
     await expectApiError(
@@ -229,7 +269,7 @@ describe.skipIf(!url)('strict model profile routing (7A)', () => {
     const childAllowed = await issuesSvc.createIssue({
       projectId: project.id,
       title: 'Child allowed policy',
-      priority: 'urgent',
+      priority: 'none',
       parentId: parent.id,
     });
     await expectApiError(
@@ -247,17 +287,17 @@ describe.skipIf(!url)('strict model profile routing (7A)', () => {
     const childExact = await issuesSvc.createIssue({
       projectId: project.id,
       title: 'Child exact policy',
-      priority: 'urgent',
+      priority: 'none',
       parentId: parent.id,
     });
     const order = await ordersSvc.approve(
       childExact.id,
       1,
-      researchSnapshot({ modelPolicy: { mode: 'exact', profileId: 'profile-A' } }),
+      researchSnapshot({ modelPolicy: EXACT_A }),
       `user:${user.id}`,
       randomUUID(),
     );
-    expect(order.snapshot.modelPolicy).toEqual({ mode: 'exact', profileId: 'profile-A' });
+    expect(order.snapshot.modelPolicy).toEqual(EXACT_A);
   });
 
   it('exact policy refuses profile-less and kind-ineligible agents, and records allowed-mode matches', async () => {
@@ -296,6 +336,13 @@ describe.skipIf(!url)('strict model profile routing (7A)', () => {
     const acq = await queue.acquire(agentB.owner, { agentId: agentB.agent.id, requestId: randomUUID() });
     expect(acq.work?.orderId).toBe(order.id);
     expect(acq.work?.requiredModelProfileId).toBe('profile-B');
+    // Matched entry's full tuple is transmitted (sourced from the matched
+    // agent's registration when the snapshot entry was id-only).
+    expect(acq.work?.requiredModelProfile).toEqual({
+      profileId: 'profile-B',
+      provider: 'anthropic',
+      model: 'claude-opus-4-1-2026-01-01',
+    });
     const [run] = await testDb.select().from(agentRuns).where(eq(agentRuns.orderId, order.id));
     expect(run.requestedModelProfileId).toBe('profile-B');
     expect(run.observedModelProfileId).toBe('profile-B');
@@ -306,7 +353,7 @@ describe.skipIf(!url)('strict model profile routing (7A)', () => {
     const { issue } = await approveIssue({
       title: 'Interactive exact work',
       project,
-      snapshot: researchSnapshot({ modelPolicy: { mode: 'exact', profileId: 'profile-A' } }),
+      snapshot: researchSnapshot({ modelPolicy: EXACT_A }),
     });
     const queue = createWorkQueueService(testDb, { now });
     const wrong = await seedAgent({
@@ -336,7 +383,7 @@ describe.skipIf(!url)('strict model profile routing (7A)', () => {
     const { order } = await approveIssue({
       title: 'Replay drift work',
       project,
-      snapshot: researchSnapshot({ modelPolicy: { mode: 'exact', profileId: 'profile-A' } }),
+      snapshot: researchSnapshot({ modelPolicy: EXACT_A }),
     });
     const queue = createWorkQueueService(testDb, { now });
     const agentA = await seedAgent({ projectIds: [project.id], modelProfile: PROFILE_A });
@@ -367,50 +414,140 @@ describe.skipIf(!url)('strict model profile routing (7A)', () => {
     expect(run.observedModelProfileId).toBeNull();
   });
 
-  it('a monetary ceiling without supported preflight pricing requires owner action at approval', async () => {
+  it('a monetary ceiling requires BOTH pricing assertions (AND semantics, recorded-only)', async () => {
     const project = await seedProject();
     const issuesSvc = createIssuesService(testDb, { now });
     const user = await seedUser();
     const ordersSvc = createWorkOrdersService(testDb, { now });
-    const issue = await issuesSvc.createIssue({ projectId: project.id, title: 'Priced work' });
+    const ceiling = { maxCostMicros: 500_000, currency: 'USD' } as const;
 
-    const err = await expectApiError(
-      ordersSvc.approve(
-        issue.id,
-        1,
-        researchSnapshot({
-          cycleLimits: { maxCostMicros: 500_000, currency: 'USD' },
-        }),
-        `user:${user.id}`,
-        randomUUID(),
-      ),
+    async function tryApprove(title: string, snapshot: WorkOrderSnapshot) {
+      const issue = await issuesSvc.createIssue({ projectId: project.id, title });
+      return ordersSvc.approve(issue.id, 1, snapshot, `user:${user.id}`, randomUUID());
+    }
+
+    // Profile assertion present, cycle assertion absent -> refused.
+    let err = await expectApiError(
+      tryApprove('ceiling no cycle assertion', researchSnapshot({
+        modelPolicy: EXACT_A,
+        cycleLimits: { ...ceiling },
+      })),
       409,
     );
-    expect(err.message).toContain('pricing');
+    expect(err.message).toContain('RECORDED ONLY');
 
-    const order = await ordersSvc.approve(
-      issue.id,
-      1,
-      researchSnapshot({
-        cycleLimits: {
-          maxWallTimeMs: 3_600_000,
-          maxCostMicros: 500_000,
-          currency: 'USD',
-          pricingSupported: true,
+    // Cycle assertion present, profile assertion absent (tuple without pricing) -> refused.
+    err = await expectApiError(
+      tryApprove('ceiling no profile assertion', researchSnapshot({
+        modelPolicy: {
+          mode: 'exact',
+          profileId: 'profile-A',
+          provider: 'openai',
+          model: 'gpt-5.2-2026-01-01',
         },
-      }),
-      `user:${user.id}`,
-      randomUUID(),
+        cycleLimits: { ...ceiling, pricingSupported: true },
+      })),
+      409,
     );
+    expect(err.message).toContain('BOTH');
+
+    // No model policy at all: no profile assertion can exist -> refused.
+    await expectApiError(
+      tryApprove('ceiling no policy', researchSnapshot({
+        cycleLimits: { ...ceiling, pricingSupported: true },
+      })),
+      409,
+    );
+
+    // Allowed list where one entry lacks the assertion -> refused (every entry must assert).
+    await expectApiError(
+      tryApprove('ceiling allowed partial', researchSnapshot({
+        modelPolicy: {
+          mode: 'allowed',
+          profileIds: ['profile-A', 'profile-B'],
+          profiles: [
+            { profileId: 'profile-A', provider: 'openai', model: 'gpt-5.2-2026-01-01', pricingSupported: true },
+          ],
+        },
+        cycleLimits: { ...ceiling, pricingSupported: true },
+      })),
+      409,
+    );
+
+    // BOTH assertions true -> approved, ceiling recorded (never enforced by estimation).
+    const order = await tryApprove('ceiling both assertions', researchSnapshot({
+      modelPolicy: EXACT_A,
+      cycleLimits: { maxWallTimeMs: 3_600_000, ...ceiling, pricingSupported: true },
+    }));
     expect(order.snapshot.cycleLimits).toEqual({
       maxWallTimeMs: 3_600_000,
       maxCostMicros: 500_000,
       currency: 'USD',
       pricingSupported: true,
     });
+    expect(order.snapshot.modelPolicy).toEqual(EXACT_A);
+  });
 
-    const [issueRow] = await testDb.select().from(issuesTable).where(eq(issuesTable.id, issue.id));
-    expect(issueRow.status).toBe('todo');
+  it('approval fills the stored tuple from a registered profile when only the id is supplied', async () => {
+    const project = await seedProject();
+    await seedAgent({ projectIds: [project.id], modelProfile: PROFILE_A });
+    const { order } = await approveIssue({
+      title: 'Exact by registered lookup',
+      project,
+      snapshot: researchSnapshot({ modelPolicy: { mode: 'exact', profileId: 'profile-A' } }),
+    });
+    expect(order.snapshot.modelPolicy).toEqual(EXACT_A);
+  });
+
+  it('submit_work cross-checks self-reported usage against the required tuple (C1)', async () => {
+    const project = await seedProject();
+    const { order } = await approveIssue({
+      title: 'Usage-checked work',
+      project,
+      snapshot: researchSnapshot({ modelPolicy: EXACT_A }),
+    });
+    const agentA = await seedAgent({ projectIds: [project.id], modelProfile: PROFILE_A });
+    const queue = createWorkQueueService(testDb, { now });
+    const acq = await queue.acquire(agentA.owner, { agentId: agentA.agent.id, requestId: randomUUID() });
+    const run = acq.work!;
+    const deliveriesSvc = createDeliveriesService(testDb, { now });
+    const submission = {
+      summary: 'Report ready',
+      checks: [{ criterionId: 'c1', result: 'pass' as const, evidence: 'checked' }],
+      artifacts: [{ role: 'report', kind: 'report' as const, value: 'findings' }],
+    };
+
+    // Self-reported provider disagreeing with the required tuple -> INVALID_RESULT, no delivery.
+    const err = await deliveriesSvc
+      .submit(agentA.owner, { runId: run.runId, requestId: randomUUID() }, submission, {
+        provider: 'anthropic',
+        model: 'gpt-5.2-2026-01-01',
+      })
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError & { code?: string }).code).toBe('INVALID_RESULT');
+    expect(await testDb.select().from(deliveriesTable)).toHaveLength(0);
+
+    // Self-reported model disagreeing -> INVALID_RESULT, still no delivery.
+    const err2 = await deliveriesSvc
+      .submit(agentA.owner, { runId: run.runId, requestId: randomUUID() }, submission, {
+        provider: 'openai',
+        model: 'gpt-5.1-2025-01-01',
+      })
+      .catch((e) => e);
+    expect((err2 as ApiError & { code?: string }).code).toBe('INVALID_RESULT');
+    expect(await testDb.select().from(deliveriesTable)).toHaveLength(0);
+
+    // Matching usage submits normally; the run was never terminated by refusals.
+    const ok = await deliveriesSvc.submit(
+      agentA.owner,
+      { runId: run.runId, requestId: randomUUID() },
+      submission,
+      { provider: 'openai', model: 'gpt-5.2-2026-01-01' },
+    );
+    expect(ok.deliveryId).toBeGreaterThan(0);
+    const [runRow] = await testDb.select().from(agentRuns).where(eq(agentRuns.orderId, order.id));
+    expect(runRow.state).toBe('succeeded');
   });
 
   it('the operator overview shows why strict work waits when no matching profile is registered', async () => {
@@ -418,7 +555,7 @@ describe.skipIf(!url)('strict model profile routing (7A)', () => {
     const { issue } = await approveIssue({
       title: 'Waiting for profile-A',
       project,
-      snapshot: researchSnapshot({ modelPolicy: { mode: 'exact', profileId: 'profile-A' } }),
+      snapshot: researchSnapshot({ modelPolicy: EXACT_A }),
     });
     const overview = createWorkOverviewService(testDb, { now });
 

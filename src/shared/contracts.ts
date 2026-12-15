@@ -381,47 +381,115 @@ export const agentModelProfileSchema = z.object({
   allowedKinds: z
     .array(workOrderKindSchema)
     .min(1, 'At least one allowed task kind is required'),
-  // Whether this local mapping can produce a preflight cost estimate
-  // before spawn. Unsupported pricing never implies a zero ceiling.
+  // Operator assertion only: the operator states this local mapping
+  // can produce a preflight cost estimate. The server runs no pricing
+  // engine and never enforces a ceiling by estimation (7A review).
   pricingSupported: z.boolean().optional(),
 });
+
+// The full identity tuple of one profile (7A review C1): profile id,
+// provider, exact model/version and reasoning setting. Stored in the
+// approved snapshot at approval (approver-supplied, or resolved from
+// the registered profile definition) and carried in work payloads so
+// the runner can verify its local configured tuple field-by-field
+// before spawn. `pricingSupported` rides along as the recorded
+// operator assertion; it is not part of spawn-time identity equality.
+export const modelProfileTupleSchema = z.object({
+  profileId: modelProfileIdSchema,
+  provider: z.string().trim().min(1, 'Model provider is required').max(64),
+  model: z.string().trim().min(1, 'Exact model/version is required').max(128),
+  reasoningEffort: z.string().trim().min(1).max(32).optional(),
+  pricingSupported: z.boolean().optional(),
+});
+
+const modelTupleFields = {
+  provider: z.string().trim().min(1, 'Model provider is required').max(64).optional(),
+  model: z.string().trim().min(1, 'Exact model/version is required').max(128).optional(),
+  reasoningEffort: z.string().trim().min(1).max(32).optional(),
+  pricingSupported: z.boolean().optional(),
+};
 
 // The approved execution-profile policy snapshotted at approval:
 // `inherit` names the controller (parent) profile explicitly, `exact`
 // names the single required profile, and `allowed` is the
-// owner-selected list any one of which may run the work.
+// owner-selected list any one of which may run the work. Tuple fields
+// (provider/model/…) may be supplied by the approver; approval fills
+// any missing tuple from the registered profile definition and stores
+// the resolved tuple in the snapshot. Provider and model are supplied
+// together or not at all — a partial tuple is never guessed.
 export const modelPolicySchema = z
   .discriminatedUnion('mode', [
     z.object({
       mode: z.literal('inherit'),
       parent: modelProfileIdSchema,
+      ...modelTupleFields,
     }),
     z.object({
       mode: z.literal('exact'),
       profileId: modelProfileIdSchema,
+      ...modelTupleFields,
     }),
     z.object({
       mode: z.literal('allowed'),
       profileIds: z
         .array(modelProfileIdSchema)
         .min(1, 'At least one allowed profile is required'),
+      profiles: z.array(modelProfileTupleSchema).optional(),
     }),
   ])
   .superRefine((policy, ctx) => {
-    if (policy.mode === 'allowed' && new Set(policy.profileIds).size !== policy.profileIds.length) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['profileIds'],
-        message: 'Allowed profile ids must not contain duplicates',
+    const partialTuple = (
+      fields: { provider?: string; model?: string },
+      path: string[],
+    ) => {
+      if ((fields.provider === undefined) !== (fields.model === undefined)) {
+        ctx.addIssue({
+          code: 'custom',
+          path,
+          message: 'Provider and model must be supplied together (a partial model tuple is never guessed)',
+        });
+      }
+    };
+    if (policy.mode === 'inherit' || policy.mode === 'exact') {
+      partialTuple(policy, ['provider']);
+    }
+    if (policy.mode === 'allowed') {
+      if (new Set(policy.profileIds).size !== policy.profileIds.length) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['profileIds'],
+          message: 'Allowed profile ids must not contain duplicates',
+        });
+      }
+      const seen = new Set<string>();
+      (policy.profiles ?? []).forEach((entry, index) => {
+        if (seen.has(entry.profileId)) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['profiles', index, 'profileId'],
+            message: `Duplicate profile tuple for "${entry.profileId}"`,
+          });
+        }
+        seen.add(entry.profileId);
+        if (!policy.profileIds.includes(entry.profileId)) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['profiles', index, 'profileId'],
+            message: `Profile tuple "${entry.profileId}" is not in the allowed profile list`,
+          });
+        }
       });
     }
   });
 
 // Optional operator-approved cycle limits (7A). Attempts remain the
 // snapshot's `maxAttempts`; this records the wall-time bound carried
-// to the runner and a monetary ceiling that is valid only with
-// supported preflight pricing — estimates cannot guarantee final
-// provider charges, and an unsupported ceiling is never assumed zero.
+// to the runner and a monetary ceiling. The ceiling is RECORDED ONLY:
+// the server runs no pricing engine, performs no preflight estimate,
+// and does not enforce the ceiling by estimation. Approval requires
+// BOTH operator assertions (`pricingSupported` here and on the
+// required profile definition); neither assertion is verified
+// server-side, and no charge is ever assumed to be zero.
 export const cycleLimitsSchema = z
   .object({
     maxWallTimeMs: z
@@ -451,6 +519,7 @@ export const cycleLimitsSchema = z
   });
 
 export type AgentModelProfile = z.infer<typeof agentModelProfileSchema>;
+export type ModelProfileTuple = z.infer<typeof modelProfileTupleSchema>;
 export type ModelPolicy = z.infer<typeof modelPolicySchema>;
 export type CycleLimits = z.infer<typeof cycleLimitsSchema>;
 
@@ -710,6 +779,10 @@ export const workSchema = z.object({
   // names the single resolved profile this run must use.
   modelPolicy: modelPolicySchema.nullable().optional(),
   requiredModelProfileId: z.string().nullable().optional(),
+  // Full required identity tuple (7A review C1): snapshot-sourced at
+  // approval (for `allowed`, the matched entry's tuple). The runner
+  // verifies its local configured tuple equals this before spawn.
+  requiredModelProfile: modelProfileTupleSchema.nullable().optional(),
   cycleLimits: cycleLimitsSchema.nullable().optional(),
 });
 
@@ -1531,6 +1604,7 @@ export const workContextOrderSchema = z.object({
   // Approved strict model policy and cycle limits (7A); null when the
   // snapshot carries none.
   modelPolicy: modelPolicySchema.nullable().optional(),
+  requiredModelProfile: modelProfileTupleSchema.nullable().optional(),
   cycleLimits: cycleLimitsSchema.nullable().optional(),
 });
 

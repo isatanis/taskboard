@@ -728,7 +728,20 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     // Parent whose sub-issue has a live order cannot be deleted either.
     const parent = await issuesSvc.createIssue({ projectId: project.id, title: 'Parent' });
     const child = await issuesSvc.createIssue({ projectId: project.id, title: 'Child', parentId: parent.id });
-    await ordersSvc.approve(child.id, 1, researchSnapshot(), ownerKey, randomUUID());
+    await ordersSvc.approve(
+      child.id,
+      1,
+      researchSnapshot({
+        modelPolicy: {
+          mode: 'exact',
+          profileId: 'profile-A',
+          provider: 'openai',
+          model: 'gpt-5.2-2026-01-01',
+        },
+      }),
+      ownerKey,
+      randomUUID(),
+    );
     await expectApiError(issuesSvc.deleteIssue(parent.id), 409);
 
     // After cancellation (ended), deletion cascades order/run/question rows.

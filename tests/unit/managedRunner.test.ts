@@ -940,6 +940,76 @@ describe('managed runner supervisor', () => {
     expect(h.client.releases).toHaveLength(0);
   });
 
+  it('tuple mismatch in any field blocks spawn (7A review C1)', async () => {
+    const tuple = {
+      profileId: 'profile-A',
+      provider: 'openai',
+      model: 'gpt-5.2-2026-01-01',
+      reasoningEffort: 'high',
+    };
+    const variants: Array<Partial<typeof tuple>> = [
+      { profileId: 'profile-B' },
+      { provider: 'anthropic' },
+      { model: 'gpt-5.1-2025-01-01' },
+      { reasoningEffort: 'low' },
+      { reasoningEffort: undefined },
+    ];
+    for (const variant of variants) {
+      const h = harness({
+        config: {
+          modelProfile: {
+            profileId: 'profile-A',
+            provider: 'openai',
+            model: 'gpt-5.2-2026-01-01',
+            reasoningEffort: 'high',
+            ...variant,
+          },
+        },
+      });
+      h.client.claimQueue = [
+        work(42, h.clock, { requiredModelProfileId: 'profile-A', requiredModelProfile: tuple }),
+      ];
+      const summary = await h.runner.pollOnce();
+      expect(h.spawner.requests).toHaveLength(0);
+      expect(summary.policyBlocked).toBe(1);
+      expect(h.client.releases).toEqual([
+        expect.objectContaining({ runId: 42, reason: 'invalid_result', retryable: false }),
+      ]);
+    }
+  });
+
+  it('full tuple match (allowed-mode matched entry) spawns with profile passed exactly (7A review C1)', async () => {
+    const tuple = {
+      profileId: 'profile-B',
+      provider: 'anthropic',
+      model: 'claude-opus-4-1-2026-01-01',
+    };
+    const h = harness({ config: { modelProfile: tuple } });
+    h.client.claimQueue = [
+      work(42, h.clock, { requiredModelProfileId: 'profile-B', requiredModelProfile: tuple }),
+    ];
+    h.spawner.onSpawn = (req) => writeOutcome(req, questionDoc(42));
+    const p = h.runner.pollOnce();
+    await flush();
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    const summary = await p;
+    expect(summary.questioned).toBe(1);
+    expect(summary.policyBlocked).toBe(0);
+    expect(h.spawner.requests[0]!.modelProfile).toEqual(tuple);
+  });
+
+  it('template referencing model placeholders with no configured profile is block-spawned (7A review I4)', async () => {
+    const h = harness({ config: { agentCommand: 'fake-agent --model={model} {prompt}' } });
+    h.client.claimQueue = [work(42, h.clock)];
+    const summary = await h.runner.pollOnce();
+    expect(h.spawner.requests).toHaveLength(0);
+    expect(summary.policyBlocked).toBe(1);
+    expect(h.client.releases).toEqual([
+      expect.objectContaining({ runId: 42, reason: 'invalid_result', retryable: false }),
+    ]);
+    expect(h.logs.join('\n')).toContain('no model profile');
+  });
+
   it('uncertain claim replays one requestId bounded times and spawns nothing', async () => {
     const h = harness();
     h.client.claimQueue = [transient('claim reply lost')];

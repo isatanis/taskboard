@@ -126,6 +126,19 @@ export function parseCommandTemplate(
     throw new Error('agent command template is empty');
   }
 
+  // Typed block (7A review I4): referencing model placeholders with
+  // no configured profile must never expand silently to empty strings.
+  if (
+    substitutions.modelProfile === undefined &&
+    rawTokens.some((token) =>
+      /\{(model_profile|model_provider|model|reasoning_effort)\}/.test(token),
+    )
+  ) {
+    throw new Error(
+      'agent command template references model placeholders ({model}/{model_provider}/{model_profile}/{reasoning_effort}) but no model profile is configured; refusing to spawn (configure RUNNER_MODEL_* or remove the placeholders)',
+    );
+  }
+
   const values: Record<string, string> = {
     prompt: substitutions.prompt,
     issue_key: substitutions.issueKey,

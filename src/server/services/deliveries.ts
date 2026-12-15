@@ -3,6 +3,7 @@ import type { Db } from '../db/client.js';
 import {
   activities,
   agentRuns,
+  agents,
   comments,
   deliveries,
   deliveryArtifacts,
@@ -11,6 +12,10 @@ import {
   workOrders,
 } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
+import {
+  requiredTupleForRun,
+  resolveRequiredProfileId,
+} from '../lib/modelPolicy.js';
 import { agentTokenAttribution, type AgentTokenActor } from '../lib/attribution.js';
 import { transitionIssue } from './issueTransitions.js';
 import { bumpContext } from './workContext.js';
@@ -370,6 +375,42 @@ export function createDeliveriesService(
           // after withReceipt returns, mirroring runs.ask.
           await applyExpiry(tx, ctx, at);
           return { resultRef: `run_expired:${ctx.run.id}`, value: { expired: true as const } };
+        }
+
+        // Strict tuple cross-check (7A review C1c): usage stays
+        // self-reported and unverified for metrics (6B), but when a
+        // submission DOES report provider/model they must not
+        // contradict the required tuple — a mismatch is an invalid
+        // result, never a recorded delivery. Absent usage fields are
+        // not rejected here (the server cannot prove runtime model
+        // identity; spawn-time tuple equality is the verified gate).
+        if (observed?.provider !== undefined || observed?.model !== undefined) {
+          const [agentRow] = await tx
+            .select({ modelProfile: agents.modelProfile })
+            .from(agents)
+            .where(eq(agents.id, ctx.run.agentId))
+            .limit(1);
+          const requiredTuple = requiredTupleForRun(
+            ctx.order.snapshot.modelPolicy,
+            ctx.run.requestedModelProfileId ??
+              resolveRequiredProfileId(ctx.order.snapshot.modelPolicy),
+            agentRow?.modelProfile ?? null,
+          );
+          if (requiredTuple !== null) {
+            if (
+              observed.provider !== undefined &&
+              observed.provider !== requiredTuple.provider
+            ) {
+              throw invalidResult(
+                `Reported usage provider "${observed.provider}" does not match the required model profile "${requiredTuple.profileId}" provider "${requiredTuple.provider}"; strict profiles are never substituted`,
+              );
+            }
+            if (observed.model !== undefined && observed.model !== requiredTuple.model) {
+              throw invalidResult(
+                `Reported usage model "${observed.model}" does not match the required model profile "${requiredTuple.profileId}" model "${requiredTuple.model}"; strict profiles are never substituted`,
+              );
+            }
+          }
         }
 
         const prNumbers = validateSubmission(ctx.order.snapshot, submission);

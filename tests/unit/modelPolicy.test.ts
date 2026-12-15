@@ -5,6 +5,9 @@ import {
   resolveRequiredProfileId,
   modelProfileCapabilityLabel,
   isStrictProfileTask,
+  snapshotTupleFor,
+  tupleMatchesProfile,
+  agentMatchesModelPolicy,
 } from '../../src/server/lib/modelPolicy.js';
 import {
   cycleLimitsSchema,
@@ -63,13 +66,86 @@ describe('matchesProfile (7A strict profile matching)', () => {
     expect(modelProfileCapabilityLabel('profile-A')).toBe('model-profile:profile-A');
   });
 
-  it('important (urgent/high) child and review tasks are the strict inheritance tasks', () => {
-    expect(isStrictProfileTask({ kind: 'implement', parentId: 7, priority: 'urgent' })).toBe(true);
-    expect(isStrictProfileTask({ kind: 'research', parentId: 7, priority: 'high' })).toBe(true);
-    expect(isStrictProfileTask({ kind: 'review', parentId: null, priority: 'high' })).toBe(true);
-    // Ordinary-priority sub-issues and ordinary top-level work stay legacy-eligible.
-    expect(isStrictProfileTask({ kind: 'implement', parentId: 7, priority: 'none' })).toBe(false);
-    expect(isStrictProfileTask({ kind: 'implement', parentId: null, priority: 'urgent' })).toBe(false);
+  it('every child/review task is strict regardless of priority (controller ruling)', () => {
+    expect(isStrictProfileTask({ kind: 'implement', parentId: 7 })).toBe(true);
+    expect(isStrictProfileTask({ kind: 'research', parentId: 7 })).toBe(true);
+    expect(isStrictProfileTask({ kind: 'review', parentId: null })).toBe(true);
+    expect(isStrictProfileTask({ kind: 'implement', parentId: null })).toBe(false);
+    expect(isStrictProfileTask({ kind: 'research', parentId: null })).toBe(false);
+  });
+
+  it('snapshot tuples carry the full required identity per mode', () => {
+    expect(
+      snapshotTupleFor(
+        { mode: 'exact', profileId: 'profile-A', provider: 'openai', model: 'gpt-5.2-2026-01-01', reasoningEffort: 'high' },
+        'profile-A',
+      ),
+    ).toEqual({
+      profileId: 'profile-A',
+      provider: 'openai',
+      model: 'gpt-5.2-2026-01-01',
+      reasoningEffort: 'high',
+    });
+    expect(
+      snapshotTupleFor({ mode: 'exact', profileId: 'profile-A' }, 'profile-A'),
+    ).toBeNull();
+    expect(
+      snapshotTupleFor(
+        {
+          mode: 'allowed',
+          profileIds: ['profile-A', 'profile-B'],
+          profiles: [
+            { profileId: 'profile-B', provider: 'anthropic', model: 'claude-opus-4-1' },
+          ],
+        },
+        'profile-B',
+      ),
+    ).toEqual({ profileId: 'profile-B', provider: 'anthropic', model: 'claude-opus-4-1' });
+    expect(
+      snapshotTupleFor(
+        { mode: 'allowed', profileIds: ['profile-A', 'profile-B'] },
+        'profile-B',
+      ),
+    ).toBeNull();
+  });
+
+  it('tuple equality is field-by-field: any differing field mismatches', () => {
+    const tuple = {
+      profileId: 'profile-A',
+      provider: 'openai',
+      model: 'gpt-5.2-2026-01-01',
+      reasoningEffort: 'high',
+    };
+    const baseProfile = {
+      ...tuple,
+      allowedKinds: ['implement' as const],
+    };
+    expect(tupleMatchesProfile(tuple, baseProfile)).toBe(true);
+    expect(tupleMatchesProfile(tuple, { ...baseProfile, profileId: 'profile-B' })).toBe(false);
+    expect(tupleMatchesProfile(tuple, { ...baseProfile, provider: 'anthropic' })).toBe(false);
+    expect(tupleMatchesProfile(tuple, { ...baseProfile, model: 'gpt-5.2' })).toBe(false);
+    expect(tupleMatchesProfile(tuple, { ...baseProfile, reasoningEffort: undefined })).toBe(false);
+    expect(tupleMatchesProfile(tuple, { ...baseProfile, reasoningEffort: 'low' })).toBe(false);
+    expect(tupleMatchesProfile(null, baseProfile)).toBe(false);
+  });
+
+  it('acquisition also refuses a same-id agent whose tuple fields differ', () => {
+    const policy = {
+      mode: 'exact' as const,
+      profileId: 'profile-A',
+      provider: 'openai',
+      model: 'gpt-5.2-2026-01-01',
+    };
+    const sameIdWrongModel = {
+      profileId: 'profile-A',
+      provider: 'openai',
+      model: 'gpt-5.1-2025-01-01',
+      allowedKinds: ['implement' as const],
+    };
+    expect(agentMatchesModelPolicy(policy, sameIdWrongModel, 'implement')).toBe(false);
+    expect(
+      agentMatchesModelPolicy(policy, { ...sameIdWrongModel, model: 'gpt-5.2-2026-01-01' }, 'implement'),
+    ).toBe(true);
   });
 });
 
@@ -86,6 +162,27 @@ describe('modelPolicy and cycleLimits schemas (7A)', () => {
     expect(
       modelPolicySchema.parse({ mode: 'allowed', profileIds: ['profile-A', 'profile-B'] }),
     ).toEqual({ mode: 'allowed', profileIds: ['profile-A', 'profile-B'] });
+  });
+
+  it('rejects a partial supplied tuple (provider without model)', () => {
+    expect(
+      modelPolicySchema.safeParse({ mode: 'exact', profileId: 'profile-A', provider: 'openai' }).success,
+    ).toBe(false);
+    expect(
+      modelPolicySchema.safeParse({
+        mode: 'exact',
+        profileId: 'profile-A',
+        provider: 'openai',
+        model: 'gpt-5.2-2026-01-01',
+      }).success,
+    ).toBe(true);
+    expect(
+      modelPolicySchema.safeParse({
+        mode: 'allowed',
+        profileIds: ['profile-A'],
+        profiles: [{ profileId: 'profile-B', provider: 'x', model: 'y' }],
+      }).success,
+    ).toBe(false);
   });
 
   it('rejects an empty or duplicated allowed list', () => {
@@ -157,6 +254,27 @@ describe('runner local profile configuration (7A)', () => {
         RUNNER_MODEL_PROVIDER: 'openai',
       }),
     ).toThrow(/RUNNER_MODEL/);
+  });
+
+  it('blocks a template referencing model placeholders with no configured profile', () => {
+    expect(() =>
+      parseCommandTemplate('agent --model={model}', {
+        prompt: 'P',
+        issueKey: 'IS-1',
+        folder: '/work',
+      }),
+    ).toThrow(/no model profile/);
+    expect(() =>
+      parseCommandTemplate('agent --reasoning={reasoning_effort}', {
+        prompt: 'P',
+        issueKey: 'IS-1',
+        folder: '/work',
+      }),
+    ).toThrow(/no model profile/);
+    // Templates without model placeholders are unchanged.
+    expect(
+      parseCommandTemplate('agent {prompt}', { prompt: 'P', issueKey: 'IS-1', folder: '/work' }),
+    ).toEqual(['agent', 'P']);
   });
 
   it('passes the configured profile to spawner placeholders exactly', () => {

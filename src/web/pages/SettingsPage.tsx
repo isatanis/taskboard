@@ -926,7 +926,7 @@ export default function SettingsPage() {
                 disabled={agentCreating}
                 onChange={(event) => setAgentProfilePricing(event.target.checked)}
               />
-              Preflight pricing estimates supported
+              Operator assertion: preflight cost estimates available (ceilings recorded, not enforced)
             </label>
           </div>
           <div className="field">
@@ -1054,7 +1054,7 @@ export default function SettingsPage() {
                         kinds: {agent.modelProfile.allowedKinds.join(', ')}
                       </span>
                       {agent.modelProfile.pricingSupported === true && (
-                        <span className="chip">preflight pricing</span>
+                        <span className="chip">operator-asserted pricing</span>
                       )}
                     </>
                   )}
