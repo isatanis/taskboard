@@ -174,6 +174,7 @@ function toQuestionOutput(q: IssueQuestion): IssueQuestionResponse {
     answeredByKind: q.answeredByKind,
     answeredAt: q.answeredAt?.toISOString() ?? null,
     status: q.status,
+    runId: q.runId,
     createdAt: q.createdAt.toISOString(),
     updatedAt: q.updatedAt.toISOString(),
   };

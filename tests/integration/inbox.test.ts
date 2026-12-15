@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { setupTestDb, truncateAll, testDb, closeTestDb } from '../setup/testDb.js';
 import { createApp } from '../../src/server/app.js';
 import { inboxStates, issues as issuesTable } from '../../src/server/db/schema.js';
@@ -484,5 +484,33 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('personal inbox (TB-2)', () => {
     const items = await getInbox(session);
     expect(items.map((item) => item.kind)).toEqual(['agent_claimed']);
     expect(await getUnreadCount(session)).toBe(1);
+  });
+
+  it('managed claim attempts produce no agent_claimed inbox item; legacy claim still does (2B)', async () => {
+    const session = await setupSession();
+    const legacy = await createProjectsService(testDb).createProject({
+      name: 'Legacy',
+      slug: 'legacy',
+      keyPrefix: 'LG',
+    });
+    const managed = await createProjectsService(testDb).createProject({
+      name: 'Managed',
+      slug: 'managed',
+      keyPrefix: 'MG',
+    });
+    await testDb.execute(
+      sql`update projects set execution_mode = 'managed' where id = ${managed.id}`,
+    );
+    const issuesService = createIssuesService(testDb);
+    const legacyIssue = await issuesService.createIssue({ projectId: legacy.id, title: 'Legacy claim' });
+    const managedIssue = await issuesService.createIssue({ projectId: managed.id, title: 'Managed claim' });
+
+    await issuesService.claimIssue(legacyIssue.key);
+    await expect(issuesService.claimIssue(managedIssue.key)).rejects.toThrow();
+
+    const items = await getInbox(session);
+    const claimed = items.filter((i) => i.kind === 'agent_claimed');
+    expect(claimed.map((i) => i.issue.key)).toEqual([legacyIssue.key]);
+    expect(items.some((i) => i.issue.key === managedIssue.key)).toBe(false);
   });
 });

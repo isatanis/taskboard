@@ -523,6 +523,12 @@ export default function IssueDetailPage() {
                   Agent's recommended default: {pendingQuestion.recommendedDefaultMd}
                 </p>
               )}
+              {pendingQuestion.runId !== null && (
+                <p className="question-recommended">
+                  From managed run #{pendingQuestion.runId}. Answering returns its work order to
+                  the queue — it does not launch a new attempt by itself.
+                </p>
+              )}
               {answerError !== null && (
                 <p className="inline-error" role="alert">
                   {answerError}
@@ -561,6 +567,9 @@ export default function IssueDetailPage() {
           {answeredQuestions.map((question) => (
             <div key={question.id} className="question-card question-answered">
               <Markdown>{question.questionMd}</Markdown>
+              {question.runId !== null && (
+                <p className="question-recommended">Answered on managed run #{question.runId}</p>
+              )}
               <p className="question-recommended">Answer:</p>
               <Markdown>{question.answerMd ?? ''}</Markdown>
             </div>
@@ -568,6 +577,9 @@ export default function IssueDetailPage() {
           {withdrawnQuestions.map((question) => (
             <div key={question.id} className="question-card">
               <Markdown>{question.questionMd}</Markdown>
+              {question.runId !== null && (
+                <p className="question-recommended">From managed run #{question.runId}</p>
+              )}
               <p className="state-message">
                 Withdrawn — the issue moved past this question before it was answered, so no
                 answer was recorded.

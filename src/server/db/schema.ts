@@ -1,6 +1,8 @@
 import { sql } from 'drizzle-orm';
 import {
   boolean,
+  check,
+  foreignKey,
   index,
   integer,
   jsonb,
@@ -11,12 +13,14 @@ import {
   timestamp,
   unique,
   uniqueIndex,
+  uuid,
   type AnyPgColumn,
 } from 'drizzle-orm/pg-core';
 import type {
   AutomationAction,
   AutomationConditions,
   AutomationTrigger,
+  WorkOrderSnapshot,
 } from '../../shared/contracts.js';
 
 export const issueStatusEnum = pgEnum('issue_status', [
@@ -79,6 +83,37 @@ export const activityKindEnum = pgEnum('activity_kind', [
 
 export const inboxSourceKindEnum = pgEnum('inbox_source_kind', ['comment', 'activity']);
 
+// Managed execution (Phase 2, 2A). Exact literals come from CONTRACT.md;
+// `paused` is managed mode with admission disabled, never a legacy
+// fallback. Only `implement`/`research` order kinds exist yet.
+export const executionModeEnum = pgEnum('execution_mode', ['legacy', 'managed', 'paused']);
+
+export const workOrderStateEnum = pgEnum('work_order_state', [
+  'queued',
+  'running',
+  'waiting_answer',
+  'retry_wait',
+  'held',
+  'submitted',
+  'accepted',
+  'superseded',
+  'cancelled',
+]);
+
+export const workOrderKindEnum = pgEnum('work_order_kind', ['implement', 'research']);
+
+export const agentKindEnum = pgEnum('agent_kind', ['runner', 'interactive']);
+
+export const agentRunStateEnum = pgEnum('agent_run_state', [
+  'running',
+  'succeeded',
+  'waiting_answer',
+  'failed',
+  'expired',
+  'cancelled',
+  'released',
+]);
+
 const timestamps = {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true })
@@ -122,6 +157,10 @@ export const projects = pgTable('projects', {
   keyPrefix: text('key_prefix').notNull().unique(),
   issueCounter: integer('issue_counter').notNull().default(0),
   onPrMerged: onPrMergedEnum('on_pr_merged').notNull().default('review'),
+  // Opt-in managed execution; existing projects stay `legacy` (migration
+  // default). No request schema accepts this as a patchable field (2A);
+  // activation stays withheld until 4C.
+  executionMode: executionModeEnum('execution_mode').notNull().default('legacy'),
   ...timestamps,
 });
 
@@ -174,11 +213,17 @@ export const issues = pgTable(
     parentId: integer('parent_id').references((): AnyPgColumn => issues.id, {
       onDelete: 'cascade',
     }),
+    // Managed scope/context revisions (default 1 for every legacy issue).
+    // Bumped only by managed services, never by ordinary issue patches.
+    scopeVersion: integer('scope_version').notNull().default(1),
+    contextVersion: integer('context_version').notNull().default(1),
     ...timestamps,
   },
   (table) => [
     unique('issues_project_id_key_unique').on(table.projectId, table.key),
     index('issues_parent_id_idx').on(table.parentId),
+    check('issues_scope_version_positive', sql`${table.scopeVersion} >= 1`),
+    check('issues_context_version_positive', sql`${table.contextVersion} >= 1`),
   ],
 );
 
@@ -240,6 +285,154 @@ export const comments = pgTable('comments', {
   ...timestamps,
 });
 
+// Managed-execution registrations (2A). One `agents` row per
+// machine/profile, keyed by the public token id it authenticates with —
+// the token hash itself is never duplicated here. Allowlist ids are plain
+// arrays (no FK can reference a set); services validate every reference at
+// registration and again on acquisition, and an empty allowlist allows
+// nothing. `tokenId` uses the default restrict delete: registered
+// history must not vanish when a credential row is removed.
+export const agents = pgTable(
+  'agents',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    tokenId: integer('token_id')
+      .notNull()
+      .unique()
+      .references(() => apiTokens.id),
+    displayName: text('display_name').notNull(),
+    enabled: boolean('enabled').notNull().default(true),
+    kind: agentKindEnum('kind').notNull(),
+    capacity: integer('capacity').notNull().default(1),
+    allowedProjectIds: integer('allowed_project_ids').array().notNull().default(sql`'{}'::integer[]`),
+    allowedRepositoryIds: integer('allowed_repository_ids')
+      .array()
+      .notNull()
+      .default(sql`'{}'::integer[]`),
+    capabilityLabels: text('capability_labels').array().notNull().default(sql`'{}'::text[]`),
+    runnerLabel: text('runner_label'),
+    lastSeenAt: timestamp('last_seen_at', { withTimezone: true }),
+    ...timestamps,
+  },
+  (table) => [check('agents_capacity_range', sql`${table.capacity} BETWEEN 1 AND 16`)],
+);
+
+// One human-approved scope revision per issue. The snapshot is immutable
+// once written (services never update it; a scope change supersedes the
+// order and approves a fresh one). At most one live order per issue: the
+// partial index excludes the ended states (accepted/superseded/cancelled),
+// using the same idiom as the open-question index below. The
+// `(id, issue_id)` unique is the target of the run composite FK that
+// keeps run issue/order pairs consistent.
+export const workOrders = pgTable(
+  'work_orders',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    issueId: integer('issue_id')
+      .notNull()
+      .references(() => issues.id, { onDelete: 'cascade' }),
+    state: workOrderStateEnum('state').notNull().default('queued'),
+    kind: workOrderKindEnum('kind').notNull(),
+    scopeVersion: integer('scope_version').notNull(),
+    snapshot: jsonb('snapshot').$type<WorkOrderSnapshot>().notNull(),
+    consecutiveFailures: integer('consecutive_failures').notNull().default(0),
+    retryAt: timestamp('retry_at', { withTimezone: true }),
+    holdReason: text('hold_reason'),
+    approvedAt: timestamp('approved_at', { withTimezone: true }).defaultNow().notNull(),
+    submittedAt: timestamp('submitted_at', { withTimezone: true }),
+    acceptedAt: timestamp('accepted_at', { withTimezone: true }),
+    endedAt: timestamp('ended_at', { withTimezone: true }),
+    ...timestamps,
+  },
+  (table) => [
+    unique('work_orders_id_issue_unique').on(table.id, table.issueId),
+    uniqueIndex('work_orders_live_issue_unique')
+      .on(table.issueId)
+      .where(sql`${table.state} NOT IN ('accepted', 'superseded', 'cancelled')`),
+    index('work_orders_state_retry_issue_idx').on(table.state, table.retryAt, table.issueId),
+    check('work_orders_scope_version_positive', sql`${table.scopeVersion} >= 1`),
+    check(
+      'work_orders_consecutive_failures_nonnegative',
+      sql`${table.consecutiveFailures} >= 0`,
+    ),
+  ],
+);
+
+// One attempt at an order. Only `running` is live: the partial unique on
+// `issue_id` fences a second live attempt even across connections, while
+// terminal history stays unlimited. Agent FKs restrict deletion so run
+// history survives credential/agent removal; display names are snapshotted
+// at start so history never depends on later registrations, and no
+// runtime machine paths are stored here.
+export const agentRuns = pgTable(
+  'agent_runs',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    orderId: integer('order_id').notNull(),
+    issueId: integer('issue_id').notNull(),
+    agentId: integer('agent_id')
+      .notNull()
+      .references(() => agents.id),
+    ownerTokenId: integer('owner_token_id')
+      .notNull()
+      .references(() => apiTokens.id),
+    attempt: integer('attempt').notNull(),
+    state: agentRunStateEnum('state').notNull().default('running'),
+    startedAt: timestamp('started_at', { withTimezone: true }).defaultNow().notNull(),
+    heartbeatAt: timestamp('heartbeat_at', { withTimezone: true }),
+    expiresAt: timestamp('expires_at', { withTimezone: true }),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+    failureCode: text('failure_code'),
+    handoffMd: text('handoff_md'),
+    progressMd: text('progress_md'),
+    agentDisplayName: text('agent_display_name').notNull(),
+    runnerLabel: text('runner_label'),
+    ...timestamps,
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.orderId, table.issueId],
+      foreignColumns: [workOrders.id, workOrders.issueId],
+      name: 'agent_runs_order_issue_fk',
+    }).onDelete('cascade'),
+    unique('agent_runs_order_attempt_unique').on(table.orderId, table.attempt),
+    uniqueIndex('agent_runs_running_issue_unique')
+      .on(table.issueId)
+      .where(sql`${table.state} = 'running'`),
+    index('agent_runs_state_expires_idx').on(table.state, table.expiresAt),
+    check('agent_runs_attempt_positive', sql`${table.attempt} >= 1`),
+  ],
+);
+
+// Replay ledger for managed mutations (2B writes through `withReceipt`):
+// one row per (owner, operation, request UUID); `digest` pins the
+// normalized input and `resultRef` is the bounded stored reference to the
+// recorded result — never a prompt or credential payload. Rows are
+// immutable, hence no updated_at.
+export const workReceipts = pgTable(
+  'work_receipts',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    ownerKey: text('owner_key').notNull(),
+    operation: text('operation').notNull(),
+    requestId: uuid('request_id').notNull(),
+    digest: text('digest').notNull(),
+    resultRef: text('result_ref').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    unique('work_receipts_owner_operation_request_unique').on(
+      table.ownerKey,
+      table.operation,
+      table.requestId,
+    ),
+    check(
+      'work_receipts_owner_key_format',
+      sql`${table.ownerKey} ~ '^(user|token):[1-9][0-9]*$'`,
+    ),
+  ],
+);
+
 export const issueQuestions = pgTable(
   'issue_questions',
   {
@@ -257,6 +450,8 @@ export const issueQuestions = pgTable(
     // `updatedAt` so resume eligibility can name the answer instant.
     answeredAt: timestamp('answered_at', { withTimezone: true }),
     status: questionStatusEnum('status').notNull().default('open'),
+    // Originating managed attempt (2D); null on the legacy question path.
+    runId: integer('run_id').references(() => agentRuns.id, { onDelete: 'cascade' }),
     ...timestamps,
   },
   (table) => [

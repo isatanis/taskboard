@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
-import { eq, asc } from 'drizzle-orm';
+import { eq, asc, sql } from 'drizzle-orm';
 import { setupTestDb, truncateAll, testDb, closeTestDb } from '../setup/testDb.js';
 import { createApp } from '../../src/server/app.js';
 import { activities, apiTokens, comments, issues } from '../../src/server/db/schema.js';
@@ -783,5 +783,44 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
       claimedAt: null,
       heartbeatAt: null,
     });
+  });
+
+  it('managed project: set_status/set_assignee_kind are skipped honestly; priority, label and note still apply (2B)', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    // No request schema accepts executionMode; flip the row directly the
+    // way a test fixture would until 4C activation exists.
+    await testDb.execute(
+      sql`update projects set execution_mode = 'managed' where id = ${project.id}`,
+    );
+    const automations = createAutomationsService(testDb);
+    const rule = await automations.createAutomation({
+      name: 'Managed guard',
+      trigger: { type: 'issue_created' },
+      actions: [
+        { type: 'set_status', status: 'done' },
+        { type: 'set_priority', priority: 'high' },
+        { type: 'add_label', label: 'managed-note' },
+        { type: 'set_assignee_kind', assigneeKind: 'agent' },
+        { type: 'post_comment', bodyMd: 'Automation note' },
+      ],
+    });
+    const issuesService = createIssuesService(testDb);
+    const created = await issuesService.createIssue({ projectId: project.id, title: 'Managed auto' });
+
+    const [row] = await testDb.select().from(issues).where(eq(issues.id, created.id));
+    expect(row.status).toBe('backlog');
+    expect(row.priority).toBe('high');
+    expect(row.labels).toContain('managed-note');
+    expect(row.assigneeKind).toBe('unassigned');
+
+    const notes = (await commentRows(created.id)).filter((c) => c.authorKind === 'system');
+    expect(notes.map((c) => c.bodyMd)).toEqual(['Automation note']);
+
+    const applied = await appliedRows(created.id);
+    expect(applied).toHaveLength(1);
+    const payload = applied[0].payload as { automationId?: number; skippedActionTypes?: string[] };
+    expect(payload.automationId).toBe(rule.id);
+    expect(payload.skippedActionTypes).toEqual(['set_status', 'set_assignee_kind']);
   });
 });

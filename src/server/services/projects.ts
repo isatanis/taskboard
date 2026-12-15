@@ -179,10 +179,14 @@ export function createProjectsService(db: Db): ProjectsService {
     let row: ProjectRow;
     try {
       row = await db.transaction(async (tx) => {
+        // Lock the project row first (the shared hierarchy order): this
+        // serializes project patches against managed lifecycle mutations
+        // that already take this lock before any issue row (2B).
         const [existing] = await tx
           .select()
           .from(projects)
           .where(eq(projects.id, id))
+          .for('update')
           .limit(1);
         if (!existing) throw new ApiError(404, `Project ${id} not found`);
 
