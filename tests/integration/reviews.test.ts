@@ -1497,6 +1497,7 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     expect(decided.verdict).toBe('pass');
     expect(decided.reviewerAgentId).toBe(s.reviewer.agent.id);
     expect((await orderRow(row!.reviewOrderId!)).state).toBe('superseded');
+    expect((await issueRow(row!.reviewIssueId)).status).toBe('done');
     const overviewAfter = await createWorkOverviewService(testDb).getOverview();
     const itemsAfter = Object.values(overviewAfter.sections).flatMap((page) => page.items);
     expect(itemsAfter.some((item) => item.issueId === row!.reviewIssueId)).toBe(false);
