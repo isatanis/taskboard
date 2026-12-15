@@ -68,13 +68,16 @@ export interface PullRequestsService {
   linkPullRequest(issueKey: string, pr: LinkPullRequestInput): Promise<PullRequest>;
   upsertGithubPullRequest(pr: UpsertGithubPullRequestInput): Promise<PullRequest>;
   /**
-   * Apply the `onPrMerged` rule for a merged PR. When `transitionIssueKeys`
-   * is given, only linked issues with those keys are eligible (the webhook
-   * passes the branch key + closing references; plain mentions stay linked
-   * but untouched). When omitted, every explicitly linked issue is eligible
-   * (manual links are intentional associations). Eligible non-terminal
-   * issues always record one `pr_merged` activity — under `none` the status
-   * is left unchanged but the merge is still recorded (TB-12). Linked issues
+   * Apply the `onPrMerged` rule for a merged PR. The stored PR row is
+   * locked and its state verified inside the transaction: a PR that is not
+   * stored as `merged` is a no-op. When `transitionIssueKeys` is given,
+   * only linked issues with those keys are eligible (the webhook passes
+   * the branch key + closing references; plain mentions stay linked but
+   * untouched — a mere manual link never becomes a closing reference).
+   * When omitted, every explicitly linked issue is eligible (manual links
+   * are intentional associations). Eligible non-terminal issues always
+   * record one `pr_merged` activity — under `none` the status is left
+   * unchanged but the merge is still recorded (TB-12). Linked issues
    * outside the set, and terminal issues, get no status change and no
    * `pr_merged` activity.
    */
@@ -275,7 +278,11 @@ export function createPullRequestsService(
   // Enrichment is best-effort: a fetch/upsert failure leaves the manual row
   // untouched and never fails the link. A fetched `merged` state is stored
   // as-is; applying the merge rule is the webhook's job, so manual linking
-  // must not call applyPullRequestMerged here.
+  // must not call applyPullRequestMerged here. `upsertGithubPullRequest`
+  // also makes `merged` sticky, so a fetch that raced the merge (fetched
+  // `open`, upserted after the webhook stored `merged`) cannot downgrade
+  // the stored row — late enrichment is ignored exactly like a late
+  // open/synchronize delivery.
   async function enrichFromGithub(
     pr: PullRequestRow,
     githubFullName: string | null,
@@ -370,33 +377,61 @@ export function createPullRequestsService(
 
     return db.transaction(async (tx) => {
       await assertRepositoryExists(tx, data.repositoryId);
-      const [row] = await tx
+      const values: PullRequestValues = {
+        repositoryId: data.repositoryId,
+        number: data.number,
+        title: data.title ?? null,
+        url: data.url,
+        state: data.state,
+        branch: data.branch ?? null,
+        authorLogin: data.authorLogin ?? null,
+      };
+      // Insert-do-nothing first so a concurrent first delivery of the same
+      // PR resolves through the unique index instead of racing the update
+      // below; the conflict branch then re-reads the row under lock.
+      const [inserted] = await tx
         .insert(pullRequests)
-        .values({
-          repositoryId: data.repositoryId,
-          number: data.number,
+        .values(values)
+        .onConflictDoNothing({
+          target: [pullRequests.repositoryId, pullRequests.number],
+          where: sql`${pullRequests.number} IS NOT NULL`,
+        })
+        .returning();
+      if (inserted) return inserted;
+
+      const [existing] = await tx
+        .select()
+        .from(pullRequests)
+        .where(
+          and(
+            eq(pullRequests.repositoryId, data.repositoryId),
+            eq(pullRequests.number, data.number),
+          ),
+        )
+        .for('update')
+        .limit(1);
+      if (!existing) throw new ApiError(404, `Pull request ${data.number} not found`);
+      // `merged` is terminal for a GitHub PR: it can never legitimately
+      // return to open/closed. A non-merged payload arriving after the
+      // merge was stored is therefore stale by definition — a late
+      // open/synchronize delivery, or late enrichment fetched before the
+      // merge landed — and is ignored wholesale, leaving the stored row
+      // untouched. A merged redelivery still updates the row, which is
+      // what keeps sequential replay recovery between upsert and apply
+      // working.
+      if (existing.state === 'merged' && data.state !== 'merged') return existing;
+      const [updated] = await tx
+        .update(pullRequests)
+        .set({
           title: data.title ?? null,
           url: data.url,
           state: data.state,
           branch: data.branch ?? null,
           authorLogin: data.authorLogin ?? null,
         })
-        .onConflictDoUpdate({
-          target: [pullRequests.repositoryId, pullRequests.number],
-          // `targetWhere` is the arbiter-index inference predicate; the
-          // deprecated `where` lands after SET as the update condition and
-          // Postgres then cannot infer the partial unique index (42P10).
-          targetWhere: sql`${pullRequests.number} IS NOT NULL`,
-          set: {
-            title: data.title ?? null,
-            url: data.url,
-            state: data.state,
-            branch: data.branch ?? null,
-            authorLogin: data.authorLogin ?? null,
-          },
-        })
+        .where(eq(pullRequests.id, existing.id))
         .returning();
-      return row;
+      return updated;
     });
   }
 
@@ -409,12 +444,21 @@ export function createPullRequestsService(
         ? null
         : new Set(transitionIssueKeys.map((key) => normalizeKey(key)));
     const linkedIssueIds = await db.transaction(async (tx) => {
+      // Lock the stored PR row first and verify its state under the lock.
+      // The PR lock serializes concurrent identical deliveries for the
+      // whole per-(issue, PR) check/insert below: the second delivery
+      // waits here, then sees the first delivery's committed `pr_merged`
+      // activity, skips every pair, and returns no applied ids — so it
+      // cannot create a second merge activity, refire automations, or
+      // produce a second Inbox merge derived from one.
       const [pr] = await tx
         .select()
         .from(pullRequests)
         .where(eq(pullRequests.id, pullRequestId))
+        .for('update')
         .limit(1);
       if (!pr) throw new ApiError(404, `Pull request ${pullRequestId} not found`);
+      if (pr.state !== 'merged') return [];
 
       const linked = await tx
         .select({ issue: issues, onPrMerged: projects.onPrMerged })

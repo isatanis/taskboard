@@ -166,26 +166,38 @@ export function createWebhookRoutes(
     };
     const pr = await prService.upsertGithubPullRequest(prInput);
 
-    for (const key of candidates) {
-      const [issue] = await db
-        .select({ id: issues.id })
-        .from(issues)
-        .where(eq(issues.key, key))
-        .limit(1);
-      if (!issue) continue;
-      await prService.linkPullRequest(key, { ...prInput, actorKind: 'github' });
-    }
+    // Stale-after-merge guard: `merged` is terminal for a GitHub PR, so a
+    // non-merged payload whose upsert returned the already-merged stored
+    // row unchanged is an older open/synchronize (or closed-unmerged)
+    // delivery arriving out of order. Ignore it wholesale — no candidate
+    // links from its possibly-outdated branch/title/body, and no merge
+    // application — rather than letting it resurrect the PR. Merged
+    // redeliveries are unaffected (the upsert updates the stored row).
+    const staleAfterMerge = pr.state === 'merged' && state !== 'merged';
 
-    // Apply on EVERY merged delivery: `applyPullRequestMerged` is
-    // idempotent per (issue, pullRequestId), so a redelivery after a crash
-    // between the upsert above and applying the rule still recovers —
-    // gating on the previous state would lose the merge rule forever.
-    // Automations run inside that call, after `onPrMerged` commits and
-    // after the HMAC/parse/link handling above — never before. Their
-    // failure mode is log-and-skip (see `applyPullRequestMerged`), so an
-    // automation failure still returns this route's normal `{ ok: true }`.
-    if (state === 'merged') {
-      await prService.applyPullRequestMerged(pr.id, transitionKeys);
+    if (!staleAfterMerge) {
+      for (const key of candidates) {
+        const [issue] = await db
+          .select({ id: issues.id })
+          .from(issues)
+          .where(eq(issues.key, key))
+          .limit(1);
+        if (!issue) continue;
+        await prService.linkPullRequest(key, { ...prInput, actorKind: 'github' });
+      }
+
+      // Apply on EVERY merged delivery: `applyPullRequestMerged` is
+      // idempotent per (issue, pullRequestId), so a redelivery after a
+      // crash between the upsert above and applying the rule still
+      // recovers — gating on the previous state would lose the merge
+      // rule forever.
+      // Automations run inside that call, after `onPrMerged` commits and
+      // after the HMAC/parse/link handling above — never before. Their
+      // failure mode is log-and-skip (see `applyPullRequestMerged`), so an
+      // automation failure still returns this route's normal `{ ok: true }`.
+      if (state === 'merged') {
+        await prService.applyPullRequestMerged(pr.id, transitionKeys);
+      }
     }
 
     return c.json({ ok: true });

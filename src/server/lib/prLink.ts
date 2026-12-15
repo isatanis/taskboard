@@ -20,24 +20,38 @@ export function parseIssueKeyFromBranch(branch: string, prefixes: string[]): str
 
 /**
  * GitHub-style closing references: a closing keyword immediately followed by
- * one or more issue keys (a comma/`and` separated list after a single keyword
- * closes every key in the list, mirroring GitHub). Case-insensitive; only
- * keys whose prefix is in `prefixes` are returned.
+ * one or more issue keys. A list after a single keyword closes every key in
+ * the list, but only across explicit separators — a comma or the word
+ * `and`, optionally surrounded by horizontal whitespace. Bare whitespace
+ * alone does not extend the list, so `Fixes IS-7 IS-8` closes only IS-7
+ * (IS-8 is a plain mention). Title and body are classified separately and
+ * each line independently (see below), so a closing list can never span a
+ * source boundary (title → body) or a line boundary (LF/CR/CRLF, including
+ * blank lines). Case-insensitive; only keys whose prefix is in `prefixes`
+ * are returned.
  */
 const CLOSING_KEYWORDS =
   '(?:close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved)';
-const CLOSING_LIST =
-  '[A-Za-z]{2,5}-\\d+\\b(?:[\\s,]+(?:and\\s+)?[A-Za-z]{2,5}-\\d+\\b)*';
+const ISSUE_KEY_PATTERN = '[A-Za-z]{2,5}-\\d+\\b';
+const LIST_SEPARATOR =
+  '(?:[ \\t]*,[ \\t]*(?:and[ \\t]+)?|[ \\t]+and[ \\t]+)';
+const CLOSING_LIST = `${ISSUE_KEY_PATTERN}(?:${LIST_SEPARATOR}${ISSUE_KEY_PATTERN})*`;
 
 export function extractClosingIssueKeys(text: string, prefixes: string[]): string[] {
   const found: string[] = [];
+  // Per-line matching is the boundary: `\r\n`, `\n`, and `\r` all end a
+  // line, so no separator (comma, `and`, or whitespace) can carry a
+  // closing list across lines. The keyword separator itself also accepts
+  // only horizontal whitespace (and an optional colon), never a newline.
   const re = new RegExp(
-    `\\b${CLOSING_KEYWORDS}\\b[\\s:]+(${CLOSING_LIST})`,
+    `\\b${CLOSING_KEYWORDS}\\b(?:[ \\t]*:[ \\t]*|[ \\t]+)(${CLOSING_LIST})`,
     'gi',
   );
-  for (const m of text.matchAll(re)) {
-    for (const key of extractIssueKeys(m[1], prefixes)) {
-      if (!found.includes(key)) found.push(key);
+  for (const line of text.split(/\r\n|\r|\n/)) {
+    for (const m of line.matchAll(re)) {
+      for (const key of extractIssueKeys(m[1], prefixes)) {
+        if (!found.includes(key)) found.push(key);
+      }
     }
   }
   return found;
@@ -66,9 +80,25 @@ export function classifyPrIssueKeys(
   const branchKey = input.branch
     ? parseIssueKeyFromBranch(input.branch, prefixes)
     : null;
-  const titleAndBody = `${input.title ?? ''}\n${input.body ?? ''}`;
-  const mentioned = extractIssueKeys(titleAndBody, prefixes);
-  const closing = extractClosingIssueKeys(titleAndBody, prefixes);
+  // Title and body are parsed separately, never concatenated for closing
+  // classification: concatenating them let a title closing list run
+  // straight into the body's first line (`Fixes EX-7` + `EX-8 is tracked
+  // separately.` closed both). Plain mentions still link from both
+  // sources, title first, with the branch key ahead of all of them.
+  const mentioned: string[] = [];
+  for (const key of [
+    ...extractIssueKeys(input.title ?? '', prefixes),
+    ...extractIssueKeys(input.body ?? '', prefixes),
+  ]) {
+    if (!mentioned.includes(key)) mentioned.push(key);
+  }
+  const closing: string[] = [];
+  for (const key of [
+    ...extractClosingIssueKeys(input.title ?? '', prefixes),
+    ...extractClosingIssueKeys(input.body ?? '', prefixes),
+  ]) {
+    if (!closing.includes(key)) closing.push(key);
+  }
 
   const linkedKeys: string[] = [];
   for (const key of [branchKey, ...mentioned]) {

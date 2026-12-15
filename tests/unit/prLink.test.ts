@@ -191,6 +191,126 @@ describe('slugifyBranchTitle', () => {
   });
 });
 
+describe('closing references are bounded per source and per line (1E)', () => {
+  const EX = ['EX'];
+
+  it('regression: a closing title does not close a plain body mention from the next source', () => {
+    expect(
+      classifyPrIssueKeys(
+        { title: 'Fixes EX-7', body: 'EX-8 is tracked separately.' },
+        EX,
+      ),
+    ).toEqual({ linkedKeys: ['EX-7', 'EX-8'], transitionKeys: ['EX-7'] });
+    expect(extractClosingIssueKeys('Fixes EX-7, EX-8 and EX-9', EX)).toEqual([
+      'EX-7',
+      'EX-8',
+      'EX-9',
+    ]);
+  });
+
+  it('same case with blank-line separation in the body closes only the keyword key', () => {
+    expect(
+      classifyPrIssueKeys(
+        { title: null, body: 'Fixes EX-7\n\nEX-8 is tracked separately.' },
+        EX,
+      ),
+    ).toEqual({ linkedKeys: ['EX-7', 'EX-8'], transitionKeys: ['EX-7'] });
+    expect(
+      classifyPrIssueKeys(
+        { title: null, body: 'Fixes EX-7,\n\nEX-8 is tracked separately.' },
+        EX,
+      ),
+    ).toEqual({ linkedKeys: ['EX-7', 'EX-8'], transitionKeys: ['EX-7'] });
+  });
+
+  it('title and body are parsed separately: a trailing comma or bare keyword in the title never continues into the body', () => {
+    expect(
+      classifyPrIssueKeys({ title: 'Fixes EX-7,', body: 'EX-8 is tracked separately.' }, EX),
+    ).toEqual({ linkedKeys: ['EX-7', 'EX-8'], transitionKeys: ['EX-7'] });
+    expect(
+      classifyPrIssueKeys({ title: 'Fixes', body: 'EX-8 is tracked separately.' }, EX),
+    ).toEqual({ linkedKeys: ['EX-8'], transitionKeys: [] });
+    // Branch-first ordering/dedup is preserved while body stays plain.
+    expect(
+      classifyPrIssueKeys(
+        { branch: 'EX-9-fix-it', title: 'Fixes EX-7', body: 'EX-8 is tracked separately.' },
+        EX,
+      ),
+    ).toEqual({ linkedKeys: ['EX-9', 'EX-7', 'EX-8'], transitionKeys: ['EX-9', 'EX-7'] });
+  });
+
+  it('each line is independent: a list never spans a newline or a bare keyword line', () => {
+    expect(extractClosingIssueKeys('Fixes IS-7\nIS-8 is tracked separately.', ['IS'])).toEqual([
+      'IS-7',
+    ]);
+    expect(extractClosingIssueKeys('Fixes\nIS-7', ['IS'])).toEqual([]);
+    // A fresh keyword on the next line still closes its own key.
+    expect(extractClosingIssueKeys('Fixes IS-7\nCloses IS-8', ['IS'])).toEqual(['IS-7', 'IS-8']);
+  });
+
+  it('CRLF and CR line endings bound the list the same way', () => {
+    expect(extractClosingIssueKeys('Fixes IS-7\r\nIS-8 is tracked separately.', ['IS'])).toEqual([
+      'IS-7',
+    ]);
+    expect(extractClosingIssueKeys('Fixes IS-7, IS-8\r\nIS-9 is tracked separately.', ['IS'])).toEqual([
+      'IS-7',
+      'IS-8',
+    ]);
+    expect(extractClosingIssueKeys('Fixes IS-7\rIS-8 is tracked separately.', ['IS'])).toEqual([
+      'IS-7',
+    ]);
+  });
+
+  it('bare spaces do not extend a closing list; only explicit comma/and separators (with horizontal whitespace) do', () => {
+    expect(extractClosingIssueKeys('Fixes IS-7 IS-8 is tracked separately.', ['IS'])).toEqual([
+      'IS-7',
+    ]);
+    expect(
+      classifyPrIssueKeys(
+        { title: 'Fixes IS-7 IS-8', body: null },
+        ['IS'],
+      ),
+    ).toEqual({ linkedKeys: ['IS-7', 'IS-8'], transitionKeys: ['IS-7'] });
+    expect(extractClosingIssueKeys('Fixes IS-7,IS-8', ['IS'])).toEqual(['IS-7', 'IS-8']);
+    expect(extractClosingIssueKeys('Fixes IS-7, and IS-8', ['IS'])).toEqual(['IS-7', 'IS-8']);
+    expect(extractClosingIssueKeys('Fixes\tIS-7,\tIS-8\tand\tIS-9', ['IS'])).toEqual([
+      'IS-7',
+      'IS-8',
+      'IS-9',
+    ]);
+  });
+
+  it('mixed case keywords and keys close; separators are case-insensitive', () => {
+    expect(extractClosingIssueKeys('fIxEs is-7, Is-8 AND IS-9', ['IS'])).toEqual([
+      'IS-7',
+      'IS-8',
+      'IS-9',
+    ]);
+    expect(extractClosingIssueKeys('fixes:\tis-7', ['IS'])).toEqual(['IS-7']);
+  });
+
+  it('unknown-prefix keys neither close nor break an explicit list', () => {
+    expect(extractClosingIssueKeys('Fixes XX-9, IS-1 and IS-2', ['IS'])).toEqual(['IS-1', 'IS-2']);
+    expect(extractClosingIssueKeys('Fixes IS-1, XX-9 and IS-2', ['IS'])).toEqual(['IS-1', 'IS-2']);
+    expect(extractClosingIssueKeys('Fixes XX-9 and IS-1', ['IS'])).toEqual(['IS-1']);
+  });
+
+  it('punctuation bounds the list; a trailing period after the last key is fine', () => {
+    expect(extractClosingIssueKeys('Fixes IS-7. IS-8 is tracked separately.', ['IS'])).toEqual([
+      'IS-7',
+    ]);
+    expect(extractClosingIssueKeys('Fixes IS-7; IS-8', ['IS'])).toEqual(['IS-7']);
+    expect(extractClosingIssueKeys('Fixes IS-7 and IS-8.', ['IS'])).toEqual(['IS-7', 'IS-8']);
+    expect(extractClosingIssueKeys('(Fixes IS-7)', ['IS'])).toEqual(['IS-7']);
+  });
+
+  it('no closing keyword (or a keyword not immediately followed by a key) closes nothing', () => {
+    expect(extractClosingIssueKeys('IS-7 and IS-8 are tracked separately.', ['IS'])).toEqual([]);
+    expect(extractClosingIssueKeys('Fixes the thing IS-7', ['IS'])).toEqual([]);
+    expect(extractClosingIssueKeys('', ['IS'])).toEqual([]);
+  });
+});
+
 describe('branchNameForIssue', () => {
   it('joins the uppercased key and slugified title', () => {
     expect(branchNameForIssue('IS-15', 'Fix Auth!')).toBe('IS-15-fix-auth');

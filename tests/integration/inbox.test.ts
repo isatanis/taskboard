@@ -263,6 +263,40 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('personal inbox (TB-2)', () => {
     expect(await getUnreadCount(session)).toBe(2);
   });
 
+  it('concurrent identical merged deliveries produce one Inbox merge item (1E)', async () => {
+    const session = await setupSession();
+    const project = await createProjectsService(testDb).createProject({
+      name: 'Infra',
+      slug: 'infra',
+      keyPrefix: 'IS',
+    });
+    await createRepositoriesService(testDb).createRepository({
+      name: 'api',
+      slug: 'api',
+      githubRepoId: GITHUB_REPO_ID,
+      githubFullName: 'acme/api',
+    });
+    const issue = await createIssuesService(testDb).createIssue({
+      projectId: project.id,
+      title: 'Fix auth',
+    });
+    expect(issue.key).toBe('IS-1');
+
+    expect((await postWebhook(forIs1(PR_OPENED_RAW))).status).toBe(200);
+
+    const results = await Promise.all([
+      postWebhook(forIs1(PR_MERGED_RAW)),
+      postWebhook(forIs1(PR_MERGED_RAW)),
+      postWebhook(forIs1(PR_MERGED_RAW)),
+    ]);
+    for (const res of results) expect(res.status).toBe(200);
+
+    const items = await getInbox(session);
+    expect(items.filter((item) => item.kind === 'pr_merged')).toHaveLength(1);
+    expect(items.filter((item) => item.kind === 'pr_linked')).toHaveLength(1);
+    expect(await getUnreadCount(session)).toBe(2);
+  });
+
   it('opening an issue marks only its items read; mark-all-read clears the badge', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);

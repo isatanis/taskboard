@@ -642,6 +642,60 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
     expect((await commentRows(issue.id)).filter((c) => c.authorKind === 'system')).toHaveLength(1);
   });
 
+  it('concurrent identical merged deliveries fire one pr_merged rule application (1E)', async () => {
+    const project = await createProjectsService(testDb).createProject({
+      name: 'Infra',
+      slug: 'infra',
+      keyPrefix: 'IS',
+    });
+    await createRepositoriesService(testDb).createRepository({
+      name: 'api',
+      slug: 'api',
+      githubRepoId: GITHUB_REPO_ID,
+      githubFullName: 'acme/api',
+    });
+    const issuesService = createIssuesService(testDb);
+    const issue = await issuesService.createIssue({ projectId: project.id, title: 'Merge me once' });
+    expect(issue.key).toBe('IS-1');
+    await issuesService.updateIssue(issue.id, { status: 'in_progress' });
+
+    const automations = createAutomationsService(testDb);
+    await automations.createAutomation({
+      name: 'Merged → done (concurrent)',
+      trigger: { type: 'pr_merged' },
+      actions: [
+        { type: 'set_status', status: 'done' },
+        { type: 'post_comment', bodyMd: 'Automation: PR merged, closing out.' },
+      ],
+    });
+
+    const webhookApp = createApp({ db: testDb, githubWebhookSecret: WEBHOOK_SECRET });
+    const raw = PR_MERGED_RAW.replaceAll('IS-15', 'IS-1');
+    const deliver = () =>
+      webhookApp.request('/webhooks/github', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-github-event': 'pull_request',
+          'x-hub-signature-256': sign(raw),
+        },
+        body: raw,
+      });
+
+    const results = await Promise.all([deliver(), deliver(), deliver()]);
+    for (const res of results) expect(res.status).toBe(200);
+
+    const detail = await issuesService.getIssueByKey('IS-1');
+    expect(detail.status).toBe('done');
+    expect(await appliedRows(issue.id)).toHaveLength(1);
+    expect(
+      (await commentRows(issue.id)).filter((c) => c.authorKind === 'system'),
+    ).toHaveLength(1);
+    expect(
+      (await activityRows(issue.id)).filter((a) => a.kind === 'pr_merged'),
+    ).toHaveLength(1);
+  });
+
   it('lifecycle: claim → rule reassigns away from agent clears the lease stamps', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);
