@@ -6,6 +6,7 @@ import {
   issuePullRequests,
   issues,
   projects,
+  pullRequestMergeObservations,
   pullRequests,
   repositories,
 } from '../db/schema.js';
@@ -55,6 +56,15 @@ export interface UpsertGithubPullRequestInput {
 
 export type PullRequest = typeof pullRequests.$inferSelect;
 
+export type PullRequestMergeObservation = typeof pullRequestMergeObservations.$inferSelect;
+
+export interface RecordMergeObservationInput {
+  pullRequestId: number;
+  /** Webhook `pull_request.head.sha` — never a merge commit SHA. */
+  headSha: string;
+  observedAt?: Date;
+}
+
 export interface PullRequestsServiceDeps {
   githubClient?: Pick<GitHubAppClient, 'getPullRequest'>;
 }
@@ -82,6 +92,19 @@ export interface PullRequestsService {
    * `pr_merged` activity.
    */
   applyPullRequestMerged(pullRequestId: number, transitionIssueKeys?: string[]): Promise<void>;
+  /**
+   * Persist the verified merge observation for a pull request (4B).
+   * Called only from the GitHub webhook after HMAC verification, with
+   * the payload's `pull_request.head.sha`. Manual links and GitHub
+   * display enrichment never write observations. First observation
+   * wins: redeliveries return the stored row unchanged. Returns null
+   * when the head SHA is missing or not a full 40-hex commit SHA (the
+   * merge still applies legacy display/transition rules; it just
+   * cannot certify a delivery artifact).
+   */
+  recordVerifiedMergeObservation(
+    input: RecordMergeObservationInput,
+  ): Promise<PullRequestMergeObservation | null>;
 }
 
 type IssueRow = typeof issues.$inferSelect;
@@ -113,6 +136,25 @@ function firstIssueMessage(errorObj: { issues: { message: string }[] }): string 
 
 function normalizeKey(key: string): string {
   return key.trim().toUpperCase();
+}
+
+/**
+ * Extracts the pull-request number from a delivery artifact value.
+ * Accepted shapes are a GitHub pull URL (`.../pull/12`), an
+ * `owner/repo#12` reference, `#12`, or a bare number — titles are never
+ * consulted, so a value cannot bind a PR by matching its title text.
+ * Shared by submission (4A, binding) and reconciliation (4B, identity
+ * re-check) so both sides parse the number identically.
+ */
+export function parsePullRequestNumber(value: string): number | null {
+  const trimmed = value.trim();
+  const urlMatch = /\/pull\/(\d+)(?:[/?#]|$)/.exec(trimmed);
+  if (urlMatch) return Number(urlMatch[1]);
+  const hashMatch = /#(\d+)\s*$/.exec(trimmed);
+  if (hashMatch) return Number(hashMatch[1]);
+  const bareMatch = /^(\d+)$/.exec(trimmed);
+  if (bareMatch) return Number(bareMatch[1]);
+  return null;
 }
 
 export function parseGithubPullRequestUrl(
@@ -247,6 +289,42 @@ async function insertPrForLink(executor: Executor, values: PullRequestValues): P
     )
     .limit(1);
   return existing;
+}
+
+export interface LinkPullRequestByRepoNumberInput {
+  issueId: number;
+  repositoryId: number;
+  /** Pull-request number in that repository — the only match key. */
+  number: number;
+  url: string;
+  actorKind?: AuthorKind;
+  actor?: AgentTokenActor;
+}
+
+/**
+ * Transaction-taking PR association by repository + number (4A): inserts
+ * the PR row or returns the existing `(repository_id, number)` row
+ * untouched — observed merged state and webhook-filled fields are never
+ * clobbered by a re-link — then links it to the issue. Callers run this
+ * inside their own transaction; it performs no network I/O (GitHub
+ * enrichment stays outside, on the manual-link path only), and titles
+ * play no part in matching.
+ */
+export async function linkPullRequestByRepoNumberTx(
+  executor: Executor,
+  input: LinkPullRequestByRepoNumberInput,
+): Promise<PullRequestRow> {
+  const pr = await insertPrForLink(executor, {
+    repositoryId: input.repositoryId,
+    number: input.number,
+    title: null,
+    url: input.url,
+    state: 'open',
+    branch: null,
+    authorLogin: null,
+  });
+  await linkIssueToPr(executor, input.issueId, pr, input.actor, input.actorKind ?? 'agent');
+  return pr;
 }
 
 async function linkIssueToPr(
@@ -565,5 +643,38 @@ export function createPullRequestsService(
     }
   }
 
-  return { linkPullRequestByUrl, linkPullRequest, upsertGithubPullRequest, applyPullRequestMerged };
+  async function recordVerifiedMergeObservation(
+    input: RecordMergeObservationInput,
+  ): Promise<PullRequestMergeObservation | null> {
+    // Normalize to the canonical lowercase form the check constraint
+    // requires; matching later is case-insensitive on both sides.
+    const headSha = input.headSha?.trim().toLowerCase() ?? '';
+    if (!/^[0-9a-f]{40}$/.test(headSha)) return null;
+    const [inserted] = await db
+      .insert(pullRequestMergeObservations)
+      .values({
+        pullRequestId: input.pullRequestId,
+        headSha,
+        observedAt: input.observedAt ?? new Date(),
+      })
+      .onConflictDoNothing({ target: pullRequestMergeObservations.pullRequestId })
+      .returning();
+    if (inserted) return inserted;
+    // First observation wins: a redelivery returns the stored row with
+    // its original observedAt and head, never an overwrite.
+    const [existing] = await db
+      .select()
+      .from(pullRequestMergeObservations)
+      .where(eq(pullRequestMergeObservations.pullRequestId, input.pullRequestId))
+      .limit(1);
+    return existing ?? null;
+  }
+
+  return {
+    linkPullRequestByUrl,
+    linkPullRequest,
+    upsertGithubPullRequest,
+    applyPullRequestMerged,
+    recordVerifiedMergeObservation,
+  };
 }

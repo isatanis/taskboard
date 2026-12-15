@@ -9,6 +9,7 @@ import {
   issues,
   issuePullRequests,
   issueQuestions,
+  pullRequestMergeObservations,
   pullRequests,
 } from '../../src/server/db/schema.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
@@ -614,5 +615,56 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('POST /webhooks/github (pull_req
     expect(await issueStatus(issue.id)).toBe('review');
     expect(await rowsOfKind(issue.id, 'pr_merged')).toHaveLength(1);
     expect(await rowsOfKind(issue.id, 'pr_linked')).toHaveLength(1);
+  });
+
+  it('merged delivery with head.sha stores a verified observation; without one, none (4B)', async () => {
+    const { project } = await seedProjectAndRepo();
+    await seedIssue15(project.id, 'in_progress');
+
+    // The stock fixture carries no head.sha: legacy merge handling is
+    // unaffected, but no observation can be verified from it.
+    expect((await postWebhook(PR_MERGED_RAW)).status).toBe(200);
+    expect(await testDb.select().from(pullRequestMergeObservations)).toHaveLength(0);
+
+    const withHead = variant(PR_MERGED_RAW, (p) => {
+      p.pull_request.head.sha = 'A'.repeat(40);
+      p.pull_request.merge_commit_sha = 'b'.repeat(40);
+    });
+    expect((await postWebhook(withHead)).status).toBe(200);
+    const rows = await testDb.select().from(pullRequestMergeObservations);
+    expect(rows).toHaveLength(1);
+    // Stored lowercased from head.sha — never the merge commit SHA.
+    expect(rows[0].headSha).toBe('a'.repeat(40));
+    expect(rows[0].observedAt).toBeInstanceOf(Date);
+
+    // Redelivery preserves the first observation wholesale.
+    const changedHead = variant(PR_MERGED_RAW, (p) => {
+      p.pull_request.head.sha = 'c'.repeat(40);
+    });
+    expect((await postWebhook(changedHead)).status).toBe(200);
+    const after = await testDb.select().from(pullRequestMergeObservations);
+    expect(after).toHaveLength(1);
+    expect(after[0].headSha).toBe('a'.repeat(40));
+    expect(after[0].id).toBe(rows[0].id);
+  });
+
+  it('observation is stored even when no issue is linked (4B)', async () => {
+    const { project } = await seedProjectAndRepo();
+    await seedIssue15(project.id);
+
+    const raw = variant(PR_MERGED_RAW, (p) => {
+      p.pull_request.title = 'Unrelated fix';
+      p.pull_request.body = 'No keys here.';
+      p.pull_request.head.ref = 'unrelated-branch';
+      p.pull_request.head.sha = 'd'.repeat(40);
+    });
+    expect((await postWebhook(raw)).status).toBe(200);
+
+    expect(await testDb.select().from(issuePullRequests)).toHaveLength(0);
+    const rows = await testDb.select().from(pullRequestMergeObservations);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].headSha).toBe('d'.repeat(40));
+    const [pr] = await testDb.select().from(pullRequests);
+    expect(rows[0].pullRequestId).toBe(pr.id);
   });
 });

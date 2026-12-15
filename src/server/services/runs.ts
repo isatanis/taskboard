@@ -99,7 +99,7 @@ export interface RunsService {
 /** Minimal executor surface shared by the Db and a transaction handle. */
 type Executor = Pick<Db, 'select' | 'insert' | 'update' | 'delete'>;
 
-interface LockedRunContext {
+export interface LockedRunContext {
   issue: IssueRow;
   order: WorkOrderRow;
   run: RunRow;
@@ -176,7 +176,7 @@ export async function assertTokenLive(executor: Executor, tokenId: number): Prom
  * is decided by callers because heartbeat/progress must commit the
  * expiry transition before refusing.
  */
-async function assertRunFence(
+export async function assertRunFence(
   executor: Executor,
   ctx: LockedRunContext,
   owner: NormalizedTokenOwner,

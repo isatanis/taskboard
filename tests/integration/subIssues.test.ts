@@ -2,8 +2,9 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { eq, asc } from 'drizzle-orm';
 import { setupTestDb, truncateAll, testDb, closeTestDb } from '../setup/testDb.js';
 import { createApp } from '../../src/server/app.js';
-import { apiTokens, issues, activities, issuePullRequests, pullRequests } from '../../src/server/db/schema.js';
+import { apiTokens, issues, activities, issuePullRequests, projects, pullRequests } from '../../src/server/db/schema.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
+import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
 import { createPullRequestsService } from '../../src/server/services/pullRequests.js';
 import { hashToken } from '../../src/server/auth/tokens.js';
 import { ApiError } from '../../src/server/lib/errors.js';
@@ -388,6 +389,40 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('sub-issues (TB-3)', () => {
     await service.updateIssue(subA.id, { status: 'done' });
     expect(await rollupActivities(parent.id)).toHaveLength(1);
     expect((await getDetail(session, 'IS-1')).status).toBe('done');
+  });
+
+  it('managed parent: no automatic rollup; explicit acknowledgment completes it (4C)', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    await testDb.update(projects).set({ executionMode: 'managed' }).where(eq(projects.id, project.id));
+    const parent = await createIssueOk(session, { projectId: project.id, title: 'Managed parent' });
+    const subA = await createIssueOk(session, { projectId: project.id, parentId: parent.id, title: 'A' });
+    const subB = await createIssueOk(session, { projectId: project.id, parentId: parent.id, title: 'B' });
+    await testDb.update(issues).set({ status: 'done' }).where(eq(issues.id, subA.id));
+
+    const svc = createWorkOrdersService(testDb);
+    const { randomUUID } = await import('node:crypto');
+    // subB still open: acknowledgment refuses and nothing moves.
+    const early = await svc
+      .acknowledgeChildren(parent.id, 'user:1', randomUUID(), {
+        childIds: [subA.id, subB.id],
+        cancelledChildIds: [],
+      })
+      .catch((e) => e);
+    expect(early).toBeInstanceOf(ApiError);
+    expect((early as ApiError).status).toBe(409);
+
+    await testDb.update(issues).set({ status: 'cancelled' }).where(eq(issues.id, subB.id));
+    // No automatic managed rollup even with every child terminal.
+    expect((await getDetail(session, parent.key)).status).toBe('backlog');
+    expect(await rollupActivities(parent.id)).toHaveLength(0);
+
+    const ack = await svc.acknowledgeChildren(parent.id, 'user:1', randomUUID(), {
+      childIds: [subB.id, subA.id],
+      cancelledChildIds: [subB.id],
+    });
+    expect(ack).toMatchObject({ issueStatus: 'done', total: 2, done: 1, cancelled: 1 });
+    expect((await getDetail(session, parent.key)).status).toBe('done');
   });
 
   it('manual parent done does NOT close open subs', async () => {

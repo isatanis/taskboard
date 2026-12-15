@@ -6,6 +6,7 @@ import { verifyGithubSignature } from '../github/client.js';
 import { classifyPrIssueKeys } from '../lib/prLink.js';
 import { createProjectsService } from '../services/projects.js';
 import { createPullRequestsService } from '../services/pullRequests.js';
+import { createReconcileDeliveryService } from '../services/reconcileDelivery.js';
 import type { PrState } from '../../shared/contracts.js';
 
 const HANDLED_ACTIONS = new Set(['opened', 'reopened', 'synchronize', 'closed']);
@@ -131,6 +132,10 @@ export function createWebhookRoutes(
     const body = stringOrNull(prPayload.body);
     const head = isRecord(prPayload.head) ? prPayload.head : {};
     const branch = stringOrNull(head.ref);
+    // Immutable source identity for the verified merge observation
+    // (4B): the PR's head SHA at merge time — never the merge commit
+    // SHA, which lives elsewhere in the payload and is ignored here.
+    const headSha = stringOrNull(head.sha) ?? '';
     const user = isRecord(prPayload.user) ? prPayload.user : {};
     const authorLogin = stringOrNull(user.login);
 
@@ -175,6 +180,20 @@ export function createWebhookRoutes(
     // redeliveries are unaffected (the upsert updates the stored row).
     const staleAfterMerge = pr.state === 'merged' && state !== 'merged';
 
+    // Verified merge observation (4B): persisted on every valid merged
+    // delivery for a registered repository, even when no issue is
+    // linked yet, so a later submission can converge against it. The
+    // recorder keeps the first observation; redeliveries and stale
+    // non-merged payloads never overwrite it. Display enrichment and
+    // manual links never write observations.
+    if (!staleAfterMerge && state === 'merged') {
+      await prService.recordVerifiedMergeObservation({
+        pullRequestId: pr.id,
+        headSha,
+        observedAt: new Date(),
+      });
+    }
+
     if (!staleAfterMerge) {
       for (const key of candidates) {
         const [issue] = await db
@@ -197,6 +216,22 @@ export function createWebhookRoutes(
       // automation failure still returns this route's normal `{ ok: true }`.
       if (state === 'merged') {
         await prService.applyPullRequestMerged(pr.id, transitionKeys);
+      }
+    }
+
+    // Managed delivery reconciliation (4B) runs after the apply above
+    // has committed — never while holding the pull-request lock, which
+    // reconciliation must not wait on while taking project-first
+    // lifecycle locks. It runs on every merged delivery, including
+    // redeliveries where the PR fact (and observation) already exists,
+    // so an interrupted first pass still converges. Failures are
+    // logged: the webhook facts are committed and a redelivery or the
+    // explicit admin retry re-runs reconciliation idempotently.
+    if (!staleAfterMerge && state === 'merged') {
+      try {
+        await createReconcileDeliveryService(db).reconcileSubmittedForPullRequest(pr.id);
+      } catch (err) {
+        console.error('Delivery reconciliation failed for PR', pr.id, err);
       }
     }
 

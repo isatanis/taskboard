@@ -9,11 +9,19 @@ import {
 
 export type Agent = typeof agents.$inferSelect;
 
+/** An agent row plus its paired token's public metadata (never secrets). */
+export type AgentWithToken = Agent & {
+  tokenName: string | null;
+  tokenRevoked: boolean;
+};
+
 /** Service-only registration input (validated against the shared schema). */
 export type RegisterAgentInput = RegisterAgentRequest;
 
 export interface AgentsService {
   registerAgent(input: RegisterAgentInput): Promise<Agent>;
+  /** Registered profiles with paired-token metadata, in id order (4C). */
+  listAgents(): Promise<AgentWithToken[]>;
 }
 
 /** Minimal executor surface shared by the Db and a transaction handle. */
@@ -28,7 +36,7 @@ function dedupe<T>(values: readonly T[]): T[] {
 }
 
 /**
- * Agent registration (2B, service-level only; public activation is 4C).
+ * Agent registration (2B service; owner-facing pairing in 4C).
  * One agent per API token/profile: the token id is unique, so a second
  * registration for the same token conflicts (409) rather than creating a
  * shadow identity. Allowlist project/repository references are deduped
@@ -48,11 +56,18 @@ export function createAgentsService(db: Db): AgentsService {
 
     return db.transaction(async (tx) => {
       const [token] = await tx
-        .select({ id: apiTokens.id })
+        .select({ id: apiTokens.id, revokedAt: apiTokens.revokedAt })
         .from(apiTokens)
         .where(eq(apiTokens.id, data.tokenId))
         .limit(1);
       if (!token) throw new ApiError(422, `Unknown token id(s): ${data.tokenId}`);
+      // Revocation recheck (4C carry-forward): a revoked credential can
+      // never be paired with a new agent profile. Acquisition rechecks
+      // the same fact on every claim, so revoking after registration
+      // still fences the machine out.
+      if (token.revokedAt !== null) {
+        throw new ApiError(403, `Token ${data.tokenId} has been revoked; agent registration is refused`);
+      }
 
       const [existing] = await tx
         .select({ id: agents.id })
@@ -93,7 +108,20 @@ export function createAgentsService(db: Db): AgentsService {
     });
   }
 
-  return { registerAgent };
+  async function listAgents(): Promise<AgentWithToken[]> {
+    const rows = await db
+      .select({ agent: agents, tokenName: apiTokens.name, tokenRevokedAt: apiTokens.revokedAt })
+      .from(agents)
+      .leftJoin(apiTokens, eq(agents.tokenId, apiTokens.id))
+      .orderBy(agents.id);
+    return rows.map((row) => ({
+      ...row.agent,
+      tokenName: row.tokenName,
+      tokenRevoked: row.tokenRevokedAt !== null,
+    }));
+  }
+
+  return { registerAgent, listAgents };
 }
 
 async function assertRefsExist(

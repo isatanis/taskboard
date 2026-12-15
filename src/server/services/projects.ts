@@ -1,11 +1,24 @@
-import { asc, eq, inArray } from 'drizzle-orm';
+import { and, asc, eq, inArray } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
-import { projectRepositories, projects, repositories } from '../db/schema.js';
+import {
+  agentRuns,
+  issueQuestions,
+  issues,
+  projectRepositories,
+  projects,
+  repositories,
+  workOrders,
+} from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
+import { lockIssueRow, lockProjectRow } from './issueTransitions.js';
+import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import {
   createProjectRequestSchema,
+  ownerKeySchema,
   updateProjectRequestSchema,
+  type ExecutionMode,
   type OnPrMerged,
+  type SetProjectExecutionModeRequest,
 } from '../../shared/contracts.js';
 
 export type { OnPrMerged };
@@ -35,6 +48,15 @@ export interface ProjectsService {
   createProject(input: CreateProjectInput): Promise<Project>;
   listProjects(): Promise<Project[]>;
   updateProject(id: number, patch: UpdateProjectPatch): Promise<Project>;
+  /**
+   * Owner-only execution-mode switch (4C activation). Receipted and
+   * project-lock-first; see the implementation for the switch guards.
+   */
+  setExecutionMode(
+    id: number,
+    input: SetProjectExecutionModeRequest,
+    ownerKey: string,
+  ): Promise<Project>;
 }
 
 type ProjectRow = typeof projects.$inferSelect;
@@ -245,5 +267,183 @@ export function createProjectsService(db: Db): ProjectsService {
     return withRepositoryIds(db, row);
   }
 
-  return { createProject, listProjects, updateProject };
+  /**
+   * Execution-mode switch (4C). Guards, in order:
+   * - Human owner only (`user:<id>` from the session); token owners are
+   *   refused — a machine may never opt its own project into managed
+   *   execution.
+   * - Same-mode requests are idempotent no-ops.
+   * - Managed/paused → legacy is always refused: there is no automatic
+   *   return to legacy and no emergency downgrade (rollback is pause,
+   *   drain/cancel, fix forward — see docs/deployment.md).
+   * - Legacy → managed/paused requires explicit confirmation and an
+   *   empty legacy queue: no `in_progress` issue, no unresolved
+   *   `blocked` issue, no open question, no live legacy lease stamp,
+   *   no queued agent-assigned work, no running run and no current
+   *   work order may remain. The owner reconciles those by hand first;
+   *   the switch never synthesizes ownership or strands a claim.
+   * - Managed ↔ paused is always allowed (pause is the admission
+   *   stop; resume re-enables it).
+   * The mutation runs under the project lock with every issue row
+   * locked in ascending id order, so the blocker re-read cannot race a
+   * claim completing inside the switch transaction.
+   */
+  async function setExecutionMode(
+    id: number,
+    input: SetProjectExecutionModeRequest,
+    ownerKey: string,
+  ): Promise<Project> {
+    const parsedOwner = ownerKeySchema.safeParse(ownerKey);
+    if (!parsedOwner.success) throw new ApiError(400, 'Owner key must be user:<id> or token:<id>');
+    if (!parsedOwner.data.startsWith('user:')) {
+      throw new ApiError(403, 'Execution-mode changes require a human user');
+    }
+    if (!Number.isInteger(id) || id < 1) {
+      throw new ApiError(404, `Project ${id} not found`);
+    }
+    const target: ExecutionMode = input.mode;
+
+    async function loadProjectByRef(
+      executor: ReceiptExecutor,
+      resultRef: string,
+    ): Promise<Project> {
+      const match = /^project:([1-9][0-9]*)$/.exec(resultRef);
+      if (!match) throw new ApiError(409, `Recorded result "${resultRef}" is not a project reference`);
+      const [row] = await executor
+        .select()
+        .from(projects)
+        .where(eq(projects.id, Number(match[1])))
+        .limit(1);
+      if (!row) throw new ApiError(409, 'Recorded project no longer exists');
+      return withRepositoryIds(executor as Executor, row);
+    }
+
+    const outcome = await withReceipt(
+      db,
+      {
+        ownerKey,
+        operation: 'set_execution_mode',
+        requestId: input.requestId,
+        input: { projectId: id, mode: target, confirm: input.confirm },
+      },
+      async (tx) => {
+        await lockProjectRow(tx, id);
+        const [project] = await tx.select().from(projects).where(eq(projects.id, id)).limit(1);
+        if (!project) throw new ApiError(404, `Project ${id} not found`);
+        const current = project.executionMode as ExecutionMode;
+
+        if (target === current) {
+          return {
+            resultRef: `project:${id}`,
+            value: await withRepositoryIds(tx, project),
+          };
+        }
+        if (target === 'legacy') {
+          throw new ApiError(
+            409,
+            `Project ${project.keyPrefix} cannot return to legacy execution automatically; ` +
+              'keep it managed or paused, drain or cancel active work, and fix forward',
+          );
+        }
+        if (!input.confirm) {
+          throw new ApiError(
+            400,
+            `Switching project ${project.keyPrefix} from ${current} to ${target} requires explicit confirmation`,
+          );
+        }
+
+        if (current === 'legacy') {
+          const idRows = await tx
+            .select({ id: issues.id })
+            .from(issues)
+            .where(eq(issues.projectId, id))
+            .orderBy(asc(issues.id));
+          const locked: (typeof issues.$inferSelect)[] = [];
+          for (const row of idRows) {
+            locked.push(await lockIssueRow(tx, row.id));
+          }
+          const blockers: string[] = [];
+          for (const issue of locked) {
+            if (issue.status === 'in_progress') {
+              blockers.push(`${issue.key} is in_progress`);
+            }
+            if (issue.status === 'blocked') {
+              blockers.push(`${issue.key} is blocked (unresolved blocked work)`);
+            }
+            if (issue.claimedAt !== null || issue.heartbeatAt !== null) {
+              blockers.push(`${issue.key} carries a live legacy claim lease`);
+            }
+            if (
+              issue.assigneeKind === 'agent' &&
+              (issue.status === 'todo' || issue.status === 'backlog')
+            ) {
+              blockers.push(`${issue.key} is queued agent work (${issue.status} + agent)`);
+            }
+          }
+          const openQuestions = await tx
+            .select({ key: issues.key })
+            .from(issueQuestions)
+            .innerJoin(issues, eq(issueQuestions.issueId, issues.id))
+            .where(
+              and(eq(issues.projectId, id), eq(issueQuestions.status, 'open')),
+            );
+          for (const row of openQuestions) {
+            blockers.push(`${row.key} has an open question`);
+          }
+          const [liveOrder] = await tx
+            .select({ id: workOrders.id })
+            .from(workOrders)
+            .innerJoin(issues, eq(workOrders.issueId, issues.id))
+            .where(
+              and(
+                eq(issues.projectId, id),
+                inArray(workOrders.state, [
+                  'queued',
+                  'running',
+                  'waiting_answer',
+                  'retry_wait',
+                  'held',
+                  'submitted',
+                ]),
+              ),
+            )
+            .limit(1);
+          if (liveOrder) {
+            blockers.push(`work order ${liveOrder.id} is still current`);
+          }
+          const [liveRun] = await tx
+            .select({ id: agentRuns.id })
+            .from(agentRuns)
+            .innerJoin(issues, eq(agentRuns.issueId, issues.id))
+            .where(and(eq(issues.projectId, id), eq(agentRuns.state, 'running')))
+            .limit(1);
+          if (liveRun) {
+            blockers.push(`run ${liveRun.id} is still running`);
+          }
+          if (blockers.length > 0) {
+            throw new ApiError(
+              409,
+              `Cannot switch project ${project.keyPrefix} to ${target}: the legacy queue is not empty ` +
+                `(${blockers.length} blocker${blockers.length === 1 ? '' : 's'}: ${blockers.join('; ')}). ` +
+                'Stop legacy polling, then drain, cancel, reassign or complete those issues by hand first',
+            );
+          }
+        }
+
+        const [updated] = await tx
+          .update(projects)
+          .set({ executionMode: target })
+          .where(eq(projects.id, id))
+          .returning();
+        return {
+          resultRef: `project:${id}`,
+          value: await withRepositoryIds(tx, updated),
+        };
+      },
+      loadProjectByRef,
+    );
+    return outcome.value;
+  }
+
+  return { createProject, listProjects, updateProject, setExecutionMode };
 }

@@ -81,6 +81,8 @@ interface FakeIssue {
   repositories: ContextRepositoryPayload[];
   comments: CommentPayload[];
   questions: FakeQuestion[];
+  /** Project execution mode reported in list responses (4C). */
+  executionMode?: string;
 }
 
 class FakeTaskboard implements TaskboardClient {
@@ -219,6 +221,7 @@ class FakeTaskboard implements TaskboardClient {
         status: i.status,
         assigneeKind: i.assigneeKind,
         priority: i.priority,
+        executionMode: i.executionMode,
       }));
   }
 
@@ -988,6 +991,25 @@ describe('runner core', () => {
     expect(call.env.RUNNER_API_TOKEN).toBeUndefined();
     expect(JSON.stringify(call.env)).not.toContain('tb_runner-test-token');
     expect(fake.issues.get('IS-1')).toMatchObject({ status: 'in_progress', assigneeKind: 'agent' });
+  });
+
+  it('legacy polling skips managed-family issues by explicit project mode (4C)', async () => {
+    const fake = new FakeTaskboard();
+    const managed = seedIssue(fake, { key: 'IS-1', executionMode: 'managed' });
+    const paused = seedIssue(fake, { key: 'IS-2', executionMode: 'paused' });
+    const legacy = seedIssue(fake, { key: 'IS-3', executionMode: 'legacy' });
+    const spawner = new FakeSpawner();
+    spawner.handler = async () => okOutcome();
+    const runner = makeRunner(fake, spawner);
+
+    const summary = await runner.pollOnce();
+
+    expect(summary.skippedManaged).toBe(2);
+    expect(summary.claimed).toBe(1);
+    expect(spawner.calls.map((c) => c.issueKey)).toEqual(['IS-3']);
+    expect(managed.status).toBe('todo');
+    expect(paused.status).toBe('todo');
+    expect(legacy.status).toBe('in_progress');
   });
 
   it('fails before claiming when tools/list does not advertise get_capabilities (old server)', async () => {

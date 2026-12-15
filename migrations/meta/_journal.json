@@ -71,6 +71,20 @@
       "when": 1797297150044,
       "tag": "0009_concerned_groot",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797305876349,
+      "tag": "0010_quiet_gladiator",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1797307655704,
+      "tag": "0011_broad_wolfsbane",
+      "breakpoints": true
     }
   ]
 }

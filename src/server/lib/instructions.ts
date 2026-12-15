@@ -10,7 +10,7 @@ export function buildInteractiveWorkInstructions(key: string): string {
     `You acquired ${key} with start_work (named acquisition) exactly once. If start_work reports a conflict, stop: do not retry blindly or work from a stale context.`,
     'Refresh your context with get_work_context (run_id) during long work and heartbeat this run regularly with heartbeat_run so the lease stays live; report progress with report_progress.',
     'Managed runs are fenced by token: if heartbeat, progress or context reports this run expired (STALE_RUN) or owned by another token (NOT_OWNER), stop immediately and do not write against this issue.',
-    'When blocked on a human decision, call ask_question from this run (run_id, request_id, handoff_md) and end the attempt. When finished, release with release_work or submit your delivery from this run when the submit operation is available; never use the legacy claim or complete tools for managed work.',
+    'When blocked on a human decision, call ask_question from this run (run_id, request_id, handoff_md) and end the attempt. When finished, submit exactly one delivery from this run with submit_work (run_id, request_id, submission with one check per approved criterion and one artifact per required role; a pr artifact needs repository_id and head_sha) or release with release_work; never use the legacy claim or complete tools for managed work.',
   ].join('\n');
 }
 

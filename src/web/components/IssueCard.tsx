@@ -7,7 +7,7 @@ import RepoChips from './RepoChips.js';
 export function subIssueProgressLabel(issue: IssueListItemResponse): string | null {
   const { total, done, cancelled } = issue.subIssueCounts;
   if (total === 0) return null;
-  return `${done + cancelled}/${total} done`;
+  return `${done} done · ${cancelled} cancelled / ${total}`;
 }
 
 export default function IssueCard({
