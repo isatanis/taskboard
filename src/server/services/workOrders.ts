@@ -12,6 +12,7 @@ import {
   workOrders,
 } from '../db/schema.js';
 import { countSubIssues } from '../lib/subIssues.js';
+import { isStrictProfileTask } from '../lib/modelPolicy.js';
 import { ApiError } from '../lib/errors.js';
 import {
   snapshotRequiredFieldBytes,
@@ -212,6 +213,56 @@ function assertSnapshotFitsBudget(args: {
       409,
       `CONTEXT_BUDGET_EXCEEDED: the required scope for ${args.issueKey} is about ${total} bytes, over the 24 KiB (${WORK_PROMPT_BUDGET_BYTES} bytes) context budget; largest required fields: ${largest}. Shorten the named fields (objective, criteria, exclusions, or the pinned project guidance) and approve again`,
       'CONTEXT_BUDGET_EXCEEDED',
+    );
+  }
+}
+
+/**
+ * Strict model-policy approval gate (7A). Important child/review
+ * tasks (see `isStrictProfileTask`) must carry `inherit` with an
+ * explicit parent (controller) profile, or — when no parent identity
+ * exists — an explicit `exact` profile. Absent and `allowed`
+ * policies are refused for them, so important work can never be
+ * routed to a merely-substitutable profile. A monetary ceiling additionally
+ * requires supported preflight pricing asserted by the owner;
+ * unsupported pricing is never assumed zero, and estimates cannot
+ * guarantee final provider charges. Runs inside the approval
+ * transaction before anything is inserted, so a refusal leaves the
+ * issue exactly as it was.
+ */
+function assertModelPolicyForApproval(args: {
+  issueKey: string;
+  parentId: number | null;
+  priority: string;
+  kind: WorkOrderKind;
+  snapshot: WorkOrderSnapshot;
+}): void {
+  const policy = args.snapshot.modelPolicy;
+  if (
+    isStrictProfileTask({
+      kind: args.kind,
+      parentId: args.parentId,
+      priority: args.priority,
+    })
+  ) {
+    if (policy === undefined) {
+      throw new ApiError(
+        409,
+        `Issue ${args.issueKey} is an important child/review task and requires a strict model policy before approval: use modelPolicy inherit with the explicit parent (controller) profile, or exact with an explicit profile when no parent identity exists — a different model profile is never substituted for this work`,
+      );
+    }
+    if (policy.mode === 'allowed') {
+      throw new ApiError(
+        409,
+        `Issue ${args.issueKey} is an important child/review task and cannot be approved with an allowed-profile list: use modelPolicy inherit with the explicit parent (controller) profile, or exact with an explicit profile when no parent identity exists`,
+      );
+    }
+  }
+  const limits = args.snapshot.cycleLimits;
+  if (limits?.maxCostMicros !== undefined && limits.pricingSupported !== true) {
+    throw new ApiError(
+      409,
+      `Issue ${args.issueKey} carries a monetary ceiling, which requires supported preflight pricing for the chosen model profile: set cycleLimits.pricingSupported only when the local command mapping can estimate cost before spawn (estimates cannot guarantee final provider charges), or remove the ceiling — unsupported pricing is never assumed to be zero`,
     );
   }
 }
@@ -461,6 +512,13 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
         if (resolvedKind === 'implement' && parsedSnapshot.allowedRepositoryIds.length === 0) {
           throw new ApiError(409, 'An implementation work order requires at least one allowed repository');
         }
+        assertModelPolicyForApproval({
+          issueKey: issue.key,
+          parentId: issue.parentId,
+          priority: issue.priority,
+          kind: resolvedKind,
+          snapshot: parsedSnapshot,
+        });
         let repoRows: { id: number; slug: string; folderHint: string | null; defaultBranch: string }[] = [];
         if (parsedSnapshot.allowedRepositoryIds.length > 0) {
           repoRows = await tx
@@ -824,6 +882,13 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
         if (resolvedKind === 'implement' && parsedSnapshot.allowedRepositoryIds.length === 0) {
           throw new ApiError(409, 'An implementation work order requires at least one allowed repository');
         }
+        assertModelPolicyForApproval({
+          issueKey: issue.key,
+          parentId: issue.parentId,
+          priority: issue.priority,
+          kind: resolvedKind,
+          snapshot: parsedSnapshot,
+        });
 
         // Pin the newest guidance revision into the replacement snapshot
         // and run the same approval budget guard (5B) — before the old

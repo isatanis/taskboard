@@ -67,6 +67,10 @@ The standalone runner (`runner/`) reads its own `RUNNER_*` variables — none of
 | `RUNNER_OUTCOME_ROOT` | No | Managed root's `.outcomes/` | Root for per-run private outcome directories (`TASKBOARD_RESULT_PATH`). |
 | `RUNNER_MANAGED_HEARTBEAT_INTERVAL_MS` | No | `180000` | Managed lease renewal cadence (3 minutes). Minimum `1000`. |
 | `RUNNER_MANAGED_REQUEST_TIMEOUT_MS` | No | `30000` | Per-request deadline for managed calls, always before lease expiry. Minimum `1000`. |
+| `RUNNER_MODEL_PROFILE_ID` | With `RUNNER_MODEL_PROVIDER` + `RUNNER_MODEL` | None | This machine's verified local model profile id (strict profiles, 7A). All-or-nothing with provider + model: a partial mapping fails runner config parsing instead of being guessed. Must match the profile the agent registration declares; strict work requiring a different profile is held, never substituted. |
+| `RUNNER_MODEL_PROVIDER` | With `RUNNER_MODEL_PROFILE_ID` + `RUNNER_MODEL` | None | Provider of the local profile (part of its exact identity). |
+| `RUNNER_MODEL` | With `RUNNER_MODEL_PROFILE_ID` + `RUNNER_MODEL_PROVIDER` | None | Exact model/version the agent command runs. An alias or unknown model is not evidence of equivalence. |
+| `RUNNER_MODEL_REASONING_EFFORT` | No | None | Reasoning setting of the local profile, where the provider supports one. |
 | `RUNNER_MAX_RETRIES` | No | `3` | Consecutive crash/timeout attempts before retrying stops. |
 | `RUNNER_RETRY_BACKOFF_MS` / `RUNNER_RETRY_MAX_BACKOFF_MS` | No | `60000` / `900000` | Exponential retry backoff and its cap. |
 

@@ -2,6 +2,7 @@ import { eq, inArray } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import { agents, apiTokens, projects, repositories } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
+import { modelProfileCapabilityLabel } from '../lib/modelPolicy.js';
 import {
   registerAgentRequestSchema,
   type RegisterAgentRequest,
@@ -52,7 +53,13 @@ export function createAgentsService(db: Db): AgentsService {
     const data = parsed.data;
     const allowedProjectIds = dedupe(data.allowedProjectIds ?? []);
     const allowedRepositoryIds = dedupe(data.allowedRepositoryIds ?? []);
-    const capabilityLabels = dedupe(data.capabilityLabels ?? []);
+    // A registered model profile (7A) also derives its exact identity
+    // label into `capabilityLabels`, so label-based consumers see the
+    // profile alongside operator-declared capabilities.
+    const capabilityLabels = dedupe([
+      ...(data.capabilityLabels ?? []),
+      ...(data.modelProfile ? [modelProfileCapabilityLabel(data.modelProfile.profileId)] : []),
+    ]);
 
     return db.transaction(async (tx) => {
       const [token] = await tx
@@ -93,6 +100,7 @@ export function createAgentsService(db: Db): AgentsService {
             allowedProjectIds,
             allowedRepositoryIds,
             capabilityLabels,
+            modelProfile: data.modelProfile ?? null,
             runnerLabel: data.runnerLabel ?? null,
           })
           .returning();

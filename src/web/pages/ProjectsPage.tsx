@@ -7,6 +7,7 @@ import type {
   ProjectResponse,
   RepositoryResponse,
   UpdateProjectRequest,
+  WorkAgentResponse,
 } from '../../shared/contracts.js';
 
 function executionModeLabel(mode: ExecutionMode): string {
@@ -333,6 +334,89 @@ function ProjectGuidancePanel({ project }: { project: ProjectResponse }) {
   );
 }
 
+/**
+ * Registered strict execution profiles (7A): a read-only reference
+ * for the exact profile ids approval can name. Registration and
+ * pairing happen under Settings → Managed agents; profiles are
+ * immutable once registered, and strict work naming one is never
+ * given to a different profile.
+ */
+function RegisteredProfilesPanel() {
+  const [agents, setAgents] = useState<WorkAgentResponse[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      setAgents(await api<WorkAgentResponse[]>('/api/v1/work/agents'));
+      setError(null);
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const profiled = (agents ?? []).filter((a) => a.modelProfile !== null);
+
+  return (
+    <section className="detail-section" aria-labelledby="project-profiles-title">
+      <h2 id="project-profiles-title">Registered execution profiles</h2>
+      <p className="state-message">
+        Exact model profiles registered for managed agents. When approving work you may require
+        one of these profiles (inherit, exact, or an allowed list) — work naming a profile waits
+        until an agent carrying exactly it is available; it is never substituted. Register or
+        change profiles under Settings → Managed agents.
+      </p>
+      {error !== null && (
+        <p className="inline-error" role="alert">
+          {error}{' '}
+          <button type="button" className="secondary-button" onClick={() => void load()}>
+            Retry
+          </button>
+        </p>
+      )}
+      {agents === null && error === null && (
+        <p className="state-message" aria-busy="true">
+          Loading profiles…
+        </p>
+      )}
+      {agents !== null && profiled.length === 0 && (
+        <p className="state-message">
+          No agent has registered a model profile yet — managed work without a model policy stays
+          with any eligible agent.
+        </p>
+      )}
+      {profiled.length > 0 && (
+        <div className="entity-list">
+          {profiled.map((agent) => (
+            <article key={agent.id} className="entity-card">
+              <div className="entity-top">
+                <span className="entity-title">{agent.modelProfile!.profileId}</span>
+                <span className="chip">
+                  {agent.modelProfile!.provider}/{agent.modelProfile!.model}
+                </span>
+                {agent.modelProfile!.reasoningEffort !== undefined && (
+                  <span className="chip">reasoning {agent.modelProfile!.reasoningEffort}</span>
+                )}
+                <span className="chip">{agent.enabled ? 'enabled' : 'disabled'}</span>
+              </div>
+              <p className="entity-slug">
+                Agent: {agent.displayName} · kinds:{' '}
+                {agent.modelProfile!.allowedKinds.join(', ')}
+                {agent.modelProfile!.pricingSupported === true
+                  ? ' · preflight pricing supported'
+                  : ''}
+              </p>
+            </article>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
 export default function ProjectsPage() {
   const [projects, setProjects] = useState<ProjectResponse[]>([]);
   const [repositories, setRepositories] = useState<RepositoryResponse[]>([]);
@@ -447,6 +531,8 @@ export default function ProjectsPage() {
           onSave={createProject}
         />
       </section>
+
+      <RegisteredProfilesPanel />
 
       <section aria-labelledby="project-list-title">
         <h2 id="project-list-title" className="section-heading">

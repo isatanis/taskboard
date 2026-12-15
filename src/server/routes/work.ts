@@ -88,6 +88,7 @@ function agentOut(agent: Agent, tokenName: string | null, tokenRevoked: boolean)
     allowedProjectIds: [...agent.allowedProjectIds],
     allowedRepositoryIds: [...agent.allowedRepositoryIds],
     capabilityLabels: [...agent.capabilityLabels],
+    modelProfile: agent.modelProfile ?? null,
     runnerLabel: agent.runnerLabel,
     lastSeenAt: iso(agent.lastSeenAt),
     createdAt: agent.createdAt.toISOString(),
@@ -141,6 +142,8 @@ function runOut(run: AgentRunRow): AgentRunResponse {
     progressMd: run.progressMd,
     agentDisplayName: run.agentDisplayName,
     runnerLabel: run.runnerLabel,
+    requestedModelProfileId: run.requestedModelProfileId,
+    observedModelProfileId: run.observedModelProfileId,
     createdAt: run.createdAt.toISOString(),
     updatedAt: run.updatedAt.toISOString(),
   };

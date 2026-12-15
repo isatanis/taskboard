@@ -352,6 +352,108 @@ export const workBaseCommitSchema = z.object({
   commitSha: z.string().trim().min(1, 'Commit SHA is required'),
 });
 
+// Strict model profiles (Phase 7, 7A). A registered profile names one
+// exact local command mapping: immutable profile id, provider, exact
+// model/version string, and the reasoning setting where the provider
+// supports one. Matching is exact identity only — a provider alias,
+// a differently-cased id, or an unknown model is never evidence of
+// equivalence, and a requested profile is never silently downgraded
+// or substituted. The order snapshot carries the approved policy;
+// acquisition refuses any agent whose registered profile does not
+// match it exactly.
+export const modelProfileIdSchema = z
+  .string()
+  .trim()
+  .min(1, 'Model profile id is required')
+  .max(64, 'Model profile id is too long')
+  .regex(
+    /^[A-Za-z0-9][A-Za-z0-9._:-]*$/,
+    'Model profile id may contain only letters, digits, and . _ : -',
+  );
+
+export const agentModelProfileSchema = z.object({
+  profileId: modelProfileIdSchema,
+  provider: z.string().trim().min(1, 'Model provider is required').max(64),
+  // The exact model/version string the local command runs (for example
+  // a dated snapshot id). An empty or alias value cannot register.
+  model: z.string().trim().min(1, 'Exact model/version is required').max(128),
+  reasoningEffort: z.string().trim().min(1).max(32).optional(),
+  allowedKinds: z
+    .array(workOrderKindSchema)
+    .min(1, 'At least one allowed task kind is required'),
+  // Whether this local mapping can produce a preflight cost estimate
+  // before spawn. Unsupported pricing never implies a zero ceiling.
+  pricingSupported: z.boolean().optional(),
+});
+
+// The approved execution-profile policy snapshotted at approval:
+// `inherit` names the controller (parent) profile explicitly, `exact`
+// names the single required profile, and `allowed` is the
+// owner-selected list any one of which may run the work.
+export const modelPolicySchema = z
+  .discriminatedUnion('mode', [
+    z.object({
+      mode: z.literal('inherit'),
+      parent: modelProfileIdSchema,
+    }),
+    z.object({
+      mode: z.literal('exact'),
+      profileId: modelProfileIdSchema,
+    }),
+    z.object({
+      mode: z.literal('allowed'),
+      profileIds: z
+        .array(modelProfileIdSchema)
+        .min(1, 'At least one allowed profile is required'),
+    }),
+  ])
+  .superRefine((policy, ctx) => {
+    if (policy.mode === 'allowed' && new Set(policy.profileIds).size !== policy.profileIds.length) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['profileIds'],
+        message: 'Allowed profile ids must not contain duplicates',
+      });
+    }
+  });
+
+// Optional operator-approved cycle limits (7A). Attempts remain the
+// snapshot's `maxAttempts`; this records the wall-time bound carried
+// to the runner and a monetary ceiling that is valid only with
+// supported preflight pricing — estimates cannot guarantee final
+// provider charges, and an unsupported ceiling is never assumed zero.
+export const cycleLimitsSchema = z
+  .object({
+    maxWallTimeMs: z
+      .number()
+      .int('Wall-time limit must be an integer')
+      .positive('Wall-time limit must be positive')
+      .optional(),
+    maxCostMicros: z
+      .number()
+      .int('Cost ceiling must be an integer')
+      .nonnegative('Cost ceiling must not be negative')
+      .optional(),
+    currency: z
+      .string()
+      .regex(/^[A-Z]{3}$/, 'Currency must be a three-letter uppercase code')
+      .optional(),
+    pricingSupported: z.boolean().optional(),
+  })
+  .superRefine((limits, ctx) => {
+    if (limits.maxCostMicros !== undefined && limits.currency === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['currency'],
+        message: 'A monetary ceiling requires a currency',
+      });
+    }
+  });
+
+export type AgentModelProfile = z.infer<typeof agentModelProfileSchema>;
+export type ModelPolicy = z.infer<typeof modelPolicySchema>;
+export type CycleLimits = z.infer<typeof cycleLimitsSchema>;
+
 // The immutable snapshot captured at approval. Duplicate criterion ids,
 // duplicate artifact roles, and repository references outside
 // `allowedRepositoryIds` are rejected here so no stored snapshot can be
@@ -378,6 +480,11 @@ export const workOrderSnapshotSchema = z
       .int('Max attempts must be an integer')
       .min(1, 'Max attempts must be at least 1')
       .default(3),
+    // Strict model policy and cycle limits captured at approval (7A).
+    // Optional so pre-7A snapshots parse; when present, acquisition
+    // honors the policy exactly and never substitutes another profile.
+    modelPolicy: modelPolicySchema.optional(),
+    cycleLimits: cycleLimitsSchema.optional(),
     initialBaseCommits: z.array(workBaseCommitSchema).default([]),
     // Explicit out-of-scope lines captured at approval (5B); rendered
     // directly after the objective. Optional so pre-5B snapshots parse.
@@ -461,6 +568,9 @@ export const agentResponseSchema = z.object({
   allowedProjectIds: z.array(z.number()),
   allowedRepositoryIds: z.array(z.number()),
   capabilityLabels: z.array(z.string()),
+  // Registered exact model profile (7A); null for pre-7A registrations
+  // and agents that declared no local profile mapping.
+  modelProfile: agentModelProfileSchema.nullable(),
   runnerLabel: z.string().nullable(),
   lastSeenAt: z.string().nullable(),
   createdAt: z.string(),
@@ -480,6 +590,10 @@ export const registerAgentRequestSchema = z.object({
   allowedProjectIds: z.array(positiveIntSchema('Project id')).optional(),
   allowedRepositoryIds: z.array(positiveIntSchema('Repository id')).optional(),
   capabilityLabels: z.array(z.string().trim().min(1)).optional(),
+  // Immutable at registration: there is no agent-profile update path,
+  // so a changed local mapping is a new registration, and a live run
+  // whose registered profile drifts is refused stale on replay (7A).
+  modelProfile: agentModelProfileSchema.nullable().optional(),
   runnerLabel: z.string().trim().min(1).nullable().optional(),
 });
 
@@ -520,6 +634,12 @@ export const agentRunResponseSchema = z.object({
   progressMd: z.string().nullable(),
   agentDisplayName: z.string(),
   runnerLabel: z.string().nullable(),
+  // Requested vs observed model-profile identities (7A), recorded
+  // separately at acquisition: requested is the snapshot policy's
+  // resolved profile, observed is the acquiring agent's registered
+  // profile. Both null when the order carries no model policy.
+  requestedModelProfileId: z.string().nullable(),
+  observedModelProfileId: z.string().nullable(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -585,6 +705,12 @@ export const workSchema = z.object({
   contextVersion: z.number().int().min(1),
   prompt: z.string(),
   repositories: z.array(workRepositorySchema),
+  // Strict model policy carried to the runner (7A). Optional for
+  // pre-7A payloads; when the snapshot carries a policy the work
+  // names the single resolved profile this run must use.
+  modelPolicy: modelPolicySchema.nullable().optional(),
+  requiredModelProfileId: z.string().nullable().optional(),
+  cycleLimits: cycleLimitsSchema.nullable().optional(),
 });
 
 export const acquisitionResponseSchema = z.object({
@@ -1402,6 +1528,10 @@ export const workContextOrderSchema = z.object({
   requiresHumanReview: z.boolean(),
   maxAttempts: z.number().int().min(1),
   allowedRepositoryIds: z.array(z.number()),
+  // Approved strict model policy and cycle limits (7A); null when the
+  // snapshot carries none.
+  modelPolicy: modelPolicySchema.nullable().optional(),
+  cycleLimits: cycleLimitsSchema.nullable().optional(),
 });
 
 export const workContextResponseSchema = workSchema.extend({
@@ -2140,6 +2270,9 @@ export const workOverviewAttentionKindSchema = z.enum([
   'missing_repository',
   'retry_cooldown',
   'context_budget_hold',
+  // 7A: queued strict work whose required model profile no registered
+  // enabled agent carries — it waits, never substituted.
+  'model_profile_unavailable',
 ]);
 
 export const workOverviewRunSchema = z.object({

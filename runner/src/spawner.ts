@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import type { RunnerModelProfile } from './config.js';
 
 /**
  * Agent-process spawning.
@@ -32,6 +33,13 @@ export interface SpawnRequest {
   resultPath?: string;
   /** Managed run id, substitutable as `{run_id}`. */
   runId?: number;
+  /**
+   * Verified local model profile passed to the child exactly as
+   * configured (7A), substitutable as `{model_profile}`, `{model}`,
+   * `{model_provider}` and `{reasoning_effort}`. There is no fallback
+   * chain: absent means those placeholders expand empty.
+   */
+  modelProfile?: RunnerModelProfile;
 }
 
 export interface SpawnOutcome {
@@ -56,6 +64,7 @@ export interface CommandSubstitutions {
   folder: string;
   resultPath?: string;
   runId?: number;
+  modelProfile?: RunnerModelProfile;
 }
 
 /**
@@ -123,10 +132,14 @@ export function parseCommandTemplate(
     folder: substitutions.folder,
     result_path: substitutions.resultPath ?? '',
     run_id: substitutions.runId !== undefined ? String(substitutions.runId) : '',
+    model_profile: substitutions.modelProfile?.profileId ?? '',
+    model_provider: substitutions.modelProfile?.provider ?? '',
+    model: substitutions.modelProfile?.model ?? '',
+    reasoning_effort: substitutions.modelProfile?.reasoningEffort ?? '',
   };
   return rawTokens.map((token) =>
     token.replace(
-      /\{(prompt|issue_key|folder|result_path|run_id)\}/g,
+      /\{(prompt|issue_key|folder|result_path|run_id|model_profile|model_provider|model|reasoning_effort)\}/g,
       (_match, name: string) => values[name]!,
     ),
   );
@@ -164,6 +177,7 @@ export class NodeAgentSpawner implements AgentSpawner {
           folder: request.folder,
           resultPath: request.resultPath,
           runId: request.runId,
+          modelProfile: request.modelProfile,
         });
       } catch (err) {
         resolve({

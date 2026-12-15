@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import type {
+  ModelPolicy,
   RepositoryResponse,
+  WorkAgentResponse,
   WorkArtifactKind,
   WorkIssueViewResponse,
   WorkOrderKind,
@@ -26,8 +28,10 @@ function newRequestId(): string {
   return crypto.randomUUID();
 }
 
+type ModelPolicyMode = ModelPolicy['mode'] | 'none';
+
 interface SnapshotFormState {
-  objective: string;
+    objective: string;
   description: string;
   /** One criterion per line: `id: text`. */
   criteriaText: string;
@@ -36,6 +40,67 @@ interface SnapshotFormState {
   repositoryIds: number[];
   requiresHumanReview: boolean;
   kind: WorkOrderKind;
+  // Strict model policy (7A): none | inherit(parent) | exact | allowed(list).
+  modelPolicyMode: ModelPolicyMode;
+  modelPolicyParent: string;
+  modelPolicyProfile: string;
+  modelPolicyAllowedText: string;
+  // Optional cycle limits (7A).
+  maxWallTimeMsText: string;
+  maxCostMicrosText: string;
+  currencyText: string;
+  pricingSupported: boolean;
+}
+
+function emptyPolicyForm(): Pick<
+  SnapshotFormState,
+  | 'modelPolicyMode'
+  | 'modelPolicyParent'
+  | 'modelPolicyProfile'
+  | 'modelPolicyAllowedText'
+  | 'maxWallTimeMsText'
+  | 'maxCostMicrosText'
+  | 'currencyText'
+  | 'pricingSupported'
+> {
+  return {
+    modelPolicyMode: 'none',
+    modelPolicyParent: '',
+    modelPolicyProfile: '',
+    modelPolicyAllowedText: '',
+    maxWallTimeMsText: '',
+    maxCostMicrosText: '',
+    currencyText: '',
+    pricingSupported: false,
+  };
+}
+
+function policyToForm(snapshot: WorkOrderSnapshot): Partial<SnapshotFormState> {
+  const policy = snapshot.modelPolicy;
+  const limits = snapshot.cycleLimits;
+  return {
+    modelPolicyMode: policy?.mode ?? 'none',
+    modelPolicyParent: policy?.mode === 'inherit' ? policy.parent : '',
+    modelPolicyProfile: policy?.mode === 'exact' ? policy.profileId : '',
+    modelPolicyAllowedText:
+      policy?.mode === 'allowed' ? policy.profileIds.join(', ') : '',
+    maxWallTimeMsText: limits?.maxWallTimeMs !== undefined ? String(limits.maxWallTimeMs) : '',
+    maxCostMicrosText: limits?.maxCostMicros !== undefined ? String(limits.maxCostMicros) : '',
+    currencyText: limits?.currency ?? '',
+    pricingSupported: limits?.pricingSupported === true,
+  };
+}
+
+function modelPolicyLabel(policy: ModelPolicy | undefined): string {
+  if (policy === undefined) return 'no model policy';
+  switch (policy.mode) {
+    case 'inherit':
+      return `inherit ${policy.parent}`;
+    case 'exact':
+      return `exact ${policy.profileId}`;
+    case 'allowed':
+      return `one of ${policy.profileIds.join(', ')}`;
+  }
 }
 
 function criteriaToText(snapshot: WorkOrderSnapshot): string {
@@ -91,6 +156,66 @@ function parseSnapshotForm(form: SnapshotFormState): WorkOrderSnapshot {
   if (requiredArtifactRoles.length === 0) {
     throw new Error('At least one required artifact role is required.');
   }
+  // Strict model policy (7A): built only when a mode is chosen; the
+  // server remains authoritative for child/review forcing rules.
+  let modelPolicy: ModelPolicy | undefined;
+  if (form.modelPolicyMode === 'inherit') {
+    const parent = form.modelPolicyParent.trim();
+    if (parent === '') {
+      throw new Error('Inherit policy needs the explicit parent (controller) profile id.');
+    }
+    modelPolicy = { mode: 'inherit', parent };
+  } else if (form.modelPolicyMode === 'exact') {
+    const profileId = form.modelPolicyProfile.trim();
+    if (profileId === '') {
+      throw new Error('Exact policy needs the required profile id.');
+    }
+    modelPolicy = { mode: 'exact', profileId };
+  } else if (form.modelPolicyMode === 'allowed') {
+    const profileIds = form.modelPolicyAllowedText
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s !== '');
+    if (profileIds.length === 0) {
+      throw new Error('Allowed policy needs at least one profile id (comma-separated).');
+    }
+    modelPolicy = { mode: 'allowed', profileIds };
+  }
+
+  // Optional cycle limits (7A): attempts stay maxAttempts above.
+  const hasLimits =
+    form.maxWallTimeMsText.trim() !== '' ||
+    form.maxCostMicrosText.trim() !== '' ||
+    form.pricingSupported;
+  let cycleLimits: WorkOrderSnapshot['cycleLimits'];
+  if (hasLimits) {
+    const currency = form.currencyText.trim().toUpperCase();
+    const maxCostMicros =
+      form.maxCostMicrosText.trim() === '' ? undefined : Number(form.maxCostMicrosText);
+    if (
+      maxCostMicros !== undefined &&
+      (!Number.isInteger(maxCostMicros) || maxCostMicros < 0)
+    ) {
+      throw new Error('Cost ceiling must be a non-negative integer (micros).');
+    }
+    if (maxCostMicros !== undefined && currency === '') {
+      throw new Error('A monetary ceiling needs a currency (e.g. USD) — never assumed zero.');
+    }
+    const maxWallTimeMs =
+      form.maxWallTimeMsText.trim() === '' ? undefined : Number(form.maxWallTimeMsText);
+    if (
+      maxWallTimeMs !== undefined &&
+      (!Number.isInteger(maxWallTimeMs) || maxWallTimeMs < 1)
+    ) {
+      throw new Error('Wall-time limit must be a positive integer (milliseconds).');
+    }
+    cycleLimits = {
+      ...(maxWallTimeMs !== undefined ? { maxWallTimeMs } : {}),
+      ...(maxCostMicros !== undefined ? { maxCostMicros, currency } : {}),
+      pricingSupported: form.pricingSupported,
+    };
+  }
+
   return {
     objective: form.objective.trim(),
     description: form.description,
@@ -101,6 +226,8 @@ function parseSnapshotForm(form: SnapshotFormState): WorkOrderSnapshot {
     requiresHumanReview: form.requiresHumanReview,
     maxAttempts: 3,
     initialBaseCommits: [],
+    ...(modelPolicy !== undefined ? { modelPolicy } : {}),
+    ...(cycleLimits !== undefined ? { cycleLimits } : {}),
   };
 }
 
@@ -124,6 +251,8 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [repositories, setRepositories] = useState<RepositoryResponse[]>([]);
+  // Registered exact profiles (7A), shown as the choices approval can name.
+  const [agents, setAgents] = useState<WorkAgentResponse[]>([]);
 
   const [approveForm, setApproveForm] = useState<SnapshotFormState | null>(null);
   const [reviseOpen, setReviseOpen] = useState(false);
@@ -144,6 +273,9 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
     api<RepositoryResponse[]>('/api/v1/repositories')
       .then(setRepositories)
       .catch(() => setRepositories([]));
+    api<WorkAgentResponse[]>('/api/v1/work/agents')
+      .then(setAgents)
+      .catch(() => setAgents([]));
   }, [load]);
 
   useEffect(() => {
@@ -163,6 +295,7 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
       repositoryIds: [],
       requiresHumanReview: true,
       kind: 'research',
+      ...emptyPolicyForm(),
     });
   }, [view, approveForm]);
 
@@ -303,6 +436,8 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
       repositoryIds: [...snapshot.allowedRepositoryIds],
       requiresHumanReview: snapshot.requiresHumanReview,
       kind: view.currentOrder.kind,
+      ...emptyPolicyForm(),
+      ...policyToForm(snapshot),
     });
     setReviseOpen(true);
   }
@@ -411,6 +546,120 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
             <span>Requires human review</span>
           </label>
         </div>
+        <div className="field-row">
+          <div className="field">
+            <label htmlFor={`${idPrefix}-model-policy`}>Model policy (strict profile)</label>
+            <select
+              id={`${idPrefix}-model-policy`}
+              value={form.modelPolicyMode}
+              onChange={(e) =>
+                setForm({ ...form, modelPolicyMode: e.target.value as ModelPolicyMode })
+              }
+            >
+              <option value="none">none — any eligible agent</option>
+              <option value="inherit">inherit — controller's own profile</option>
+              <option value="exact">exact — one required profile</option>
+              <option value="allowed">allowed — owner-selected list</option>
+            </select>
+            <span className="field-hint">
+              A named profile is never substituted when unavailable. Registered:{' '}
+              {agents.some((a) => a.modelProfile !== null)
+                ? agents
+                    .filter((a) => a.modelProfile !== null)
+                    .map((a) => a.modelProfile!.profileId)
+                    .join(', ')
+                : 'none yet'}
+              . Important (urgent/high) child/review work must inherit or name an exact profile.
+            </span>
+          </div>
+          {form.modelPolicyMode === 'inherit' && (
+            <div className="field">
+              <label htmlFor={`${idPrefix}-model-parent`}>Parent (controller) profile id</label>
+              <input
+                id={`${idPrefix}-model-parent`}
+                type="text"
+                className="mono-input"
+                value={form.modelPolicyParent}
+                onChange={(e) => setForm({ ...form, modelPolicyParent: e.target.value })}
+                required
+              />
+            </div>
+          )}
+          {form.modelPolicyMode === 'exact' && (
+            <div className="field">
+              <label htmlFor={`${idPrefix}-model-profile`}>Required profile id</label>
+              <input
+                id={`${idPrefix}-model-profile`}
+                type="text"
+                className="mono-input"
+                value={form.modelPolicyProfile}
+                onChange={(e) => setForm({ ...form, modelPolicyProfile: e.target.value })}
+                required
+              />
+            </div>
+          )}
+          {form.modelPolicyMode === 'allowed' && (
+            <div className="field">
+              <label htmlFor={`${idPrefix}-model-allowed`}>Allowed profile ids (comma-separated)</label>
+              <input
+                id={`${idPrefix}-model-allowed`}
+                type="text"
+                className="mono-input"
+                value={form.modelPolicyAllowedText}
+                onChange={(e) => setForm({ ...form, modelPolicyAllowedText: e.target.value })}
+                required
+              />
+            </div>
+          )}
+        </div>
+        <div className="field-row">
+          <div className="field">
+            <label htmlFor={`${idPrefix}-wall-ms`}>
+              Wall-time limit ms (optional cycle limit)
+            </label>
+            <input
+              id={`${idPrefix}-wall-ms`}
+              type="number"
+              min={1}
+              value={form.maxWallTimeMsText}
+              onChange={(e) => setForm({ ...form, maxWallTimeMsText: e.target.value })}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-cost-micros`}>
+              Cost ceiling (micros, optional)
+            </label>
+            <input
+              id={`${idPrefix}-cost-micros`}
+              type="number"
+              min={0}
+              value={form.maxCostMicrosText}
+              onChange={(e) => setForm({ ...form, maxCostMicrosText: e.target.value })}
+            />
+            <span className="field-hint">
+              Estimates only — they cannot guarantee final provider charges.
+            </span>
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-currency`}>Ceiling currency (e.g. USD)</label>
+            <input
+              id={`${idPrefix}-currency`}
+              type="text"
+              className="mono-input"
+              value={form.currencyText}
+              onChange={(e) => setForm({ ...form, currencyText: e.target.value })}
+            />
+          </div>
+          <label className="repo-check work-review-check" htmlFor={`${idPrefix}-pricing`}>
+            <input
+              id={`${idPrefix}-pricing`}
+              type="checkbox"
+              checked={form.pricingSupported}
+              onChange={(e) => setForm({ ...form, pricingSupported: e.target.checked })}
+            />
+            <span>Preflight pricing estimates supported for this profile</span>
+          </label>
+        </div>
       </>
     );
   }
@@ -511,6 +760,27 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
             {order.snapshot.requiresHumanReview ? 'human review required' : 'no human review required'}
             {' · '}
             merge policy at approval: {order.snapshot.onPrMerged ?? view.project.onPrMerged}
+            {' · '}
+            model policy: {modelPolicyLabel(order.snapshot.modelPolicy)}
+            {order.snapshot.cycleLimits !== undefined && (
+              <>
+                {' · '}
+                cycle limits: maxAttempts {String(order.snapshot.maxAttempts)}
+                {order.snapshot.cycleLimits.maxWallTimeMs !== undefined && (
+                  <>
+                    {' · '}
+                    wall {String(order.snapshot.cycleLimits.maxWallTimeMs)} ms
+                  </>
+                )}
+                {order.snapshot.cycleLimits.maxCostMicros !== undefined && (
+                  <>
+                    {' · '}
+                    cost ceiling {String(order.snapshot.cycleLimits.maxCostMicros)} micros (
+                    {order.snapshot.cycleLimits.currency ?? '—'}, estimate only)
+                  </>
+                )}
+              </>
+            )}
           </p>
         </div>
       )}
@@ -520,6 +790,10 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
           Last run: attempt {String(view.lastRun.attempt)} by {view.lastRun.agentDisplayName} —{' '}
           {view.lastRun.state}
           {view.lastRun.expiresAt !== null ? `, lease until ${view.lastRun.expiresAt}` : ''}
+          {view.lastRun.requestedModelProfileId !== null &&
+            `, requested profile ${view.lastRun.requestedModelProfileId}`}
+          {view.lastRun.observedModelProfileId !== null &&
+            `, observed profile ${view.lastRun.observedModelProfileId}`}
         </p>
       )}
 

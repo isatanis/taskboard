@@ -31,6 +31,7 @@ import {
   buildRunnerWorkInstructions,
 } from '../lib/instructions.js';
 import { countSubIssues } from '../lib/subIssues.js';
+import { resolveRequiredProfileId } from '../lib/modelPolicy.js';
 import { bumpContext, lockIssueRow, lockProjectRow } from './issueTransitions.js';
 
 // Re-exported so existing `bumpContext` importers keep one surface; the
@@ -942,6 +943,15 @@ export async function buildWorkContext(
       contextVersion: issue.contextVersion,
       prompt: assembled.prompt,
       repositories: workRepos,
+      // Strict model policy carried in the work (7A): the runner
+      // verifies its local configured profile against the required
+      // identity before spawn and holds (never substitutes) on
+      // mismatch. Requested identity falls back to the policy's
+      // single resolved profile for runs recorded before 7A columns.
+      modelPolicy: snapshot.modelPolicy ?? null,
+      requiredModelProfileId:
+        run.requestedModelProfileId ?? resolveRequiredProfileId(snapshot.modelPolicy),
+      cycleLimits: snapshot.cycleLimits ?? null,
     },
     decisions,
     issueDecisions: issueDecisionsView,
@@ -965,6 +975,8 @@ export async function buildWorkContext(
       requiresHumanReview: snapshot.requiresHumanReview,
       maxAttempts: snapshot.maxAttempts ?? 3,
       allowedRepositoryIds: snapshot.allowedRepositoryIds ?? [],
+      modelPolicy: snapshot.modelPolicy ?? null,
+      cycleLimits: snapshot.cycleLimits ?? null,
     },
     omittedHistory,
   };

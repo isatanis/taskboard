@@ -885,6 +885,61 @@ describe('managed runner supervisor', () => {
     expect(h.cleanups).toHaveLength(1);
   });
 
+  it('model profile mismatch -> held, never spawns another command (7A)', async () => {
+    const h = harness({
+      config: {
+        modelProfile: {
+          profileId: 'profile-B',
+          provider: 'anthropic',
+          model: 'claude-opus-4-1-2026-01-01',
+        },
+      },
+    });
+    h.client.claimQueue = [work(42, h.clock, { requiredModelProfileId: 'profile-A' })];
+    const summary = await h.runner.pollOnce();
+    expect(h.spawner.requests).toHaveLength(0);
+    expect(summary.policyBlocked).toBe(1);
+    expect(h.client.releases).toEqual([
+      expect.objectContaining({ runId: 42, reason: 'invalid_result', retryable: false }),
+    ]);
+    expect(h.client.asks).toHaveLength(0);
+    expect(h.submitCalls).toHaveLength(0);
+  });
+
+  it('strict work with no local profile configured is held unverified, never spawned (7A)', async () => {
+    const h = harness();
+    h.client.claimQueue = [work(42, h.clock, { requiredModelProfileId: 'profile-A' })];
+    const summary = await h.runner.pollOnce();
+    expect(h.spawner.requests).toHaveLength(0);
+    expect(summary.policyBlocked).toBe(1);
+    expect(h.client.releases).toEqual([
+      expect.objectContaining({ runId: 42, reason: 'invalid_result', retryable: false }),
+    ]);
+  });
+
+  it('matching local profile is passed to the child spawn exactly as configured (7A)', async () => {
+    const profile = {
+      profileId: 'profile-A',
+      provider: 'openai',
+      model: 'gpt-5.2-2026-01-01',
+      reasoningEffort: 'high',
+    };
+    const h = harness({ config: { modelProfile: profile } });
+    h.client.claimQueue = [work(42, h.clock, { requiredModelProfileId: 'profile-A' })];
+    h.spawner.onSpawn = (req) => writeOutcome(req, questionDoc(42));
+    const p = h.runner.pollOnce();
+    await flush();
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    const summary = await p;
+    expect(summary.questioned).toBe(1);
+    expect(summary.policyBlocked).toBe(0);
+    expect(h.spawner.requests).toHaveLength(1);
+    expect(h.spawner.requests[0]!.modelProfile).toEqual(profile);
+    expect(h.spawner.requests[0]!.env.TASKBOARD_MODEL_PROFILE_ID).toBe('profile-A');
+    expect(h.spawner.requests[0]!.env.TASKBOARD_MODEL).toBe('gpt-5.2-2026-01-01');
+    expect(h.client.releases).toHaveLength(0);
+  });
+
   it('uncertain claim replays one requestId bounded times and spawns nothing', async () => {
     const h = harness();
     h.client.claimQueue = [transient('claim reply lost')];

@@ -17,6 +17,7 @@ import {
   type AnyPgColumn,
 } from 'drizzle-orm/pg-core';
 import type {
+  AgentModelProfile,
   AutomationAction,
   AutomationConditions,
   AutomationTrigger,
@@ -346,6 +347,12 @@ export const agents = pgTable(
       .notNull()
       .default(sql`'{}'::integer[]`),
     capabilityLabels: text('capability_labels').array().notNull().default(sql`'{}'::text[]`),
+    // Registered exact model profile (7A): immutable profile id,
+    // provider, exact model/version, reasoning setting, allowed task
+    // kinds and pricing support for one local command mapping. Null
+    // for pre-7A registrations; there is no update path, so a changed
+    // mapping is a new registration.
+    modelProfile: jsonb('model_profile').$type<AgentModelProfile>(),
     runnerLabel: text('runner_label'),
     lastSeenAt: timestamp('last_seen_at', { withTimezone: true }),
     ...timestamps,
@@ -423,6 +430,13 @@ export const agentRuns = pgTable(
     progressMd: text('progress_md'),
     agentDisplayName: text('agent_display_name').notNull(),
     runnerLabel: text('runner_label'),
+    // Requested vs observed strict model-profile identities (7A),
+    // stored separately: requested is the snapshot policy's resolved
+    // profile (the matched list entry for `allowed`), observed is the
+    // acquiring agent's registered profile. Both null when the order
+    // carries no model policy.
+    requestedModelProfileId: text('requested_model_profile_id'),
+    observedModelProfileId: text('observed_model_profile_id'),
     // Optional observed usage (6B): SELF-REPORTED by the reporting
     // agent/runner and UNVERIFIED — the server validates shape and
     // ranges only and cannot verify values against any provider or

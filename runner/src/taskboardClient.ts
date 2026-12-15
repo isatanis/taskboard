@@ -244,6 +244,20 @@ export interface ManagedWorkPayload {
   prompt: string;
   repositories: ManagedWorkRepositoryPayload[];
   /**
+   * Strict model profile required by the approved snapshot (7A):
+   * the single resolved profile this run must use, or null/absent
+   * when the order carries no policy. The supervisor verifies its
+   * locally configured profile against it before spawn.
+   */
+  requiredModelProfileId?: string | null;
+  /** Approved cycle limits (7A), when the snapshot carries them. */
+  cycleLimits?: {
+    maxWallTimeMs?: number;
+    maxCostMicros?: number;
+    currency?: string;
+    pricingSupported?: boolean;
+  } | null;
+  /**
    * Known-good commit references from earlier deliveries (5B), carried
    * only by the full `get_work_context` response — acquisition work
    * omits the field. Data for 3B resume provisioning (5C), never
@@ -395,6 +409,26 @@ function validWorkPayload(value: unknown, tool: string): ManagedWorkPayload {
     value.prompt.trim() === ''
   ) {
     throw bad('work fields are malformed');
+  }
+  // Strict profile fields (7A) are optional for older servers, but a
+  // present malformed value must never be read as "no requirement".
+  if (
+    value.requiredModelProfileId !== undefined &&
+    value.requiredModelProfileId !== null &&
+    (typeof value.requiredModelProfileId !== 'string' ||
+      value.requiredModelProfileId.trim() === '')
+  ) {
+    throw bad('requiredModelProfileId is malformed');
+  }
+  if (value.cycleLimits !== undefined && value.cycleLimits !== null) {
+    if (!isRecord(value.cycleLimits)) throw bad('cycleLimits is malformed');
+    const limits = value.cycleLimits;
+    if (
+      limits.maxWallTimeMs !== undefined &&
+      (typeof limits.maxWallTimeMs !== 'number' || !(limits.maxWallTimeMs > 0))
+    ) {
+      throw bad('cycleLimits.maxWallTimeMs is malformed');
+    }
   }
   return value as unknown as ManagedWorkPayload;
 }

@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import {
   agentRuns,
@@ -24,6 +24,12 @@ import {
 } from './runs.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import { insertWorkEvent } from './workEvents.js';
+import {
+  agentMatchesModelPolicy,
+  describeModelPolicyRequirement,
+  requiredProfileIds,
+  resolveRequiredProfileId,
+} from '../lib/modelPolicy.js';
 import { loadDuplicateCanonical, loadUnmetPredecessors } from './issueLinks.js';
 import {
   acquireWorkRequestSchema,
@@ -213,7 +219,16 @@ async function peekCandidates(
         (id) => allowedRepos.has(id) && existingRepoIds.has(id),
       );
       const capsOk = (snapshot.requiredCapabilities ?? []).every((c) => capabilities.has(c));
-      return reposOk && capsOk;
+      // Strict model profile (7A): filtered before ranking, exactly
+      // like repositories/capabilities — an agent whose registered
+      // profile does not match the snapshot policy (or whose profile
+      // excludes this order kind) is never even a candidate.
+      const profileOk = agentMatchesModelPolicy(
+        snapshot.modelPolicy,
+        agent.modelProfile,
+        r.order.kind,
+      );
+      return reposOk && capsOk && profileOk;
     })
     .map((r) => ({
       issueId: r.issue.id,
@@ -318,6 +333,40 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                   throw new ApiError(
                     409,
                     `Issue ${input.issueKey} is a duplicate of ${namedDuplicate.key}; automatic selection is disabled until the duplicate link is resolved`,
+                    'NOT_ELIGIBLE',
+                  );
+                }
+                // Strict model profile (7A): name the exact requirement
+                // instead of the generic ineligibility text when this
+                // agent's registered profile is why the named work
+                // waits — a different profile is never substituted.
+                const [namedOrder] = await tx
+                  .select({ snapshot: workOrders.snapshot, kind: workOrders.kind })
+                  .from(workOrders)
+                  .where(
+                    and(
+                      eq(workOrders.issueId, namedIssue.id),
+                      sql`${workOrders.state}::text not in ('accepted', 'superseded', 'cancelled')`,
+                    ),
+                  )
+                  .orderBy(desc(workOrders.id))
+                  .limit(1);
+                const namedRow = await tx
+                  .select({ modelProfile: agents.modelProfile })
+                  .from(agents)
+                  .where(eq(agents.id, input.agentId))
+                  .limit(1);
+                if (
+                  namedOrder &&
+                  !agentMatchesModelPolicy(
+                    namedOrder.snapshot.modelPolicy,
+                    namedRow[0]?.modelProfile ?? null,
+                    namedOrder.kind,
+                  )
+                ) {
+                  throw new ApiError(
+                    409,
+                    `Issue ${input.issueKey} requires ${describeModelPolicyRequirement(namedOrder.snapshot.modelPolicy)} (required profile: ${requiredProfileIds(namedOrder.snapshot.modelPolicy).join(', ')}), but agent ${input.agentId} is registered with ${namedRow[0]?.modelProfile?.profileId ?? 'no model profile'}; strict model profiles are never substituted, so this work stays queued until an agent with a matching profile acquires it`,
                     'NOT_ELIGIBLE',
                   );
                 }
@@ -476,6 +525,14 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                 `Agent ${agent.id} lacks required capabilities for ${issue.key}: ${missingCaps.join(', ')}`,
               );
             }
+            // Strict model profile rechecked under lock (7A): the
+            // peek is only a hint, and a profile/kind drift between
+            // peek and lock must still refuse — never substituted.
+            if (!agentMatchesModelPolicy(snapshot.modelPolicy, agent.modelProfile, order.kind)) {
+              failCandidate(
+                `Agent ${agent.id} model profile ${agent.modelProfile?.profileId ?? 'none declared'} does not match the strict model policy for ${issue.key} (required: ${describeModelPolicyRequirement(snapshot.modelPolicy)}); a different model profile is never substituted`,
+              );
+            }
             const [slotRow] = await tx
               .select({ value: sql<number>`count(*)::int` })
               .from(agentRuns)
@@ -521,6 +578,17 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                   expiresAt,
                   agentDisplayName: agent.displayName,
                   runnerLabel: agent.runnerLabel,
+                  // Requested vs observed profile identities (7A),
+                  // stored separately at acquisition: requested is
+                  // the snapshot policy's resolved profile (the
+                  // matched list entry for `allowed`), observed is
+                  // this agent's registered profile.
+                  requestedModelProfileId: snapshot.modelPolicy
+                    ? (resolveRequiredProfileId(snapshot.modelPolicy) ??
+                      agent.modelProfile?.profileId ??
+                      null)
+                    : null,
+                  observedModelProfileId: agent.modelProfile?.profileId ?? null,
                 })
                 .returning();
               runRow = inserted;
@@ -683,6 +751,14 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                 !reposExist ||
                 !(snapshot.requiredCapabilities ?? []).every((c) =>
                   lockedAgent.capabilityLabels.includes(c),
+                ) ||
+                // Strict profile drift since acquisition (7A): a
+                // replayed lease whose registered profile no longer
+                // matches the snapshot policy is stale, never re-served.
+                !agentMatchesModelPolicy(
+                  snapshot.modelPolicy,
+                  lockedAgent.modelProfile,
+                  order.kind,
                 )
               ) {
                 throw stale();

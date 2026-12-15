@@ -101,6 +101,8 @@ export interface ManagedPollSummary {
   invalidResult: number;
   failed: number;
   setupBlocked: number;
+  /** Strict model-profile mismatch held before spawn (7A). */
+  policyBlocked: number;
   lostLease: number;
   duplicateRejected: number;
   uncertain: number;
@@ -163,6 +165,7 @@ interface EntryResult {
   invalidResult: number;
   failed: number;
   setupBlocked: number;
+  policyBlocked: number;
   lostLease: number;
   uncertain: number;
   errors: number;
@@ -180,6 +183,7 @@ function emptyEntry(): EntryResult {
     invalidResult: 0,
     failed: 0,
     setupBlocked: 0,
+    policyBlocked: 0,
     lostLease: 0,
     uncertain: 0,
     errors: 0,
@@ -843,6 +847,21 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         return entry;
       }
 
+      // Strict model profile verification before spawn (7A): the
+      // locally configured profile must exactly match the work's
+      // required profile. A mismatch (or no local profile for strict
+      // work) holds the run — released non-retryable as an invalid
+      // result — and never starts another command or profile.
+      const requiredProfileId = freshWork.requiredModelProfileId ?? null;
+      if (requiredProfileId !== null && config.modelProfile?.profileId !== requiredProfileId) {
+        entry.policyBlocked = 1;
+        logger.error(
+          `run ${control.runId}: model profile mismatch — work requires ${requiredProfileId}, local runner profile is ${config.modelProfile?.profileId ?? 'none configured'}; holding without spawning (profiles are never substituted)`,
+        );
+        await dispatchRelease('invalid_result', false);
+        return entry;
+      }
+
       if (control.expiresAtMs - now() <= safetyMarginMs) {
         const renewed = await heartbeatNow(control);
         if (!renewed || control.leaseLost) {
@@ -916,7 +935,27 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         TASKBOARD_ISSUE_KEY: freshWork.issueKey,
         TASKBOARD_RUN_ID: String(freshWork.runId),
         TASKBOARD_RESULT_PATH: resultPath,
+        // The verified local profile, passed exactly as configured
+        // (7A) — non-secret identifiers only, never a fallback chain.
+        ...(config.modelProfile
+          ? {
+              TASKBOARD_MODEL_PROFILE_ID: config.modelProfile.profileId,
+              TASKBOARD_MODEL_PROVIDER: config.modelProfile.provider,
+              TASKBOARD_MODEL: config.modelProfile.model,
+              ...(config.modelProfile.reasoningEffort !== undefined
+                ? { TASKBOARD_MODEL_REASONING_EFFORT: config.modelProfile.reasoningEffort }
+                : {}),
+            }
+          : {}),
       });
+
+      // Approved wall-time cycle limit (7A) caps the local spawn
+      // timeout; it can only shorten, never extend, the runner's own.
+      const wallCapMs = freshWork.cycleLimits?.maxWallTimeMs;
+      const effectiveTimeoutMs =
+        typeof wallCapMs === 'number' && wallCapMs > 0
+          ? Math.min(config.runTimeoutMs, wallCapMs)
+          : config.runTimeoutMs;
 
       entry.spawned = 1;
       const outcome: SpawnOutcome = await spawner.spawn({
@@ -926,11 +965,12 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         folder: workspace.cwd,
         cwd: workspace.cwd,
         env: childEnv,
-        timeoutMs: config.runTimeoutMs,
+        timeoutMs: effectiveTimeoutMs,
         killGraceMs: config.killGraceMs,
         signal: control.childAbort.signal,
         resultPath,
         runId: freshWork.runId,
+        modelProfile: config.modelProfile,
       });
 
       if (control.leaseLost || outcome.aborted === true) {
@@ -1190,6 +1230,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         summary.invalidResult += r.invalidResult;
         summary.failed += r.failed;
         summary.setupBlocked += r.setupBlocked;
+        summary.policyBlocked += r.policyBlocked;
         summary.lostLease += r.lostLease;
         summary.uncertain += r.uncertain;
         summary.errors += r.errors;
