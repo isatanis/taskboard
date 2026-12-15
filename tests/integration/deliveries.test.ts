@@ -723,6 +723,89 @@ describe.skipIf(!url)('deliveries and submit_work (4A)', () => {
     expect(await testDb.select().from(pullRequests)).toHaveLength(1);
   });
 
+  it('pr artifact URLs naming a foreign host or another repository are rejected; the stored URL is always canonical', async () => {
+    const { repo, issue, order, a, work } = await seedImplement();
+
+    const evilValues = [
+      'https://evil.example/owner/repo/pull/12',
+      'https://github.com/other/repo/pull/12',
+      'other/repo#12',
+    ];
+    for (const value of evilValues) {
+      const outcome = await submit(
+        a.raw,
+        work.runId,
+        implementSubmission(repo.id, (s) => {
+          s.artifacts.find((x) => x.role === 'patch')!.value = value;
+        }),
+      );
+      expect(outcome.isError, value).toBe(true);
+      expect(outcome.errorCode, value).toBe('INVALID_RESULT');
+      expect(await deliveryRows()).toHaveLength(0);
+      // Never bind (or store verbatim) a foreign PR URL.
+      expect(await testDb.select().from(pullRequests)).toHaveLength(0);
+      expect((await runRow(work.runId)).state).toBe('running');
+      expect((await orderRow(order.id)).state).toBe('running');
+    }
+    void issue;
+
+    // A matching-layout value on www.github.com is accepted, but the
+    // stored URL is constructed from the repository row — never the
+    // submitted string — and a padded head_sha is trimmed before its
+    // 40-hex check and storage.
+    const ok = await submit(
+      a.raw,
+      work.runId,
+      implementSubmission(repo.id, (s) => {
+        const patch = s.artifacts.find((x) => x.role === 'patch')!;
+        patch.value = 'https://www.github.com/Owner/Repo/pull/12?plain=1';
+        patch.head_sha = `  ${'a'.repeat(40)}  `;
+      }),
+    );
+    expect(ok.isError).toBe(false);
+    const [pr] = await testDb.select().from(pullRequests);
+    expect(pr).toMatchObject({
+      repositoryId: repo.id,
+      number: 12,
+      url: 'https://github.com/owner/repo/pull/12',
+    });
+    const arts = await artifactRows();
+    expect(arts.find((x) => x.role === 'patch')).toMatchObject({
+      headSha: 'a'.repeat(40),
+      pullRequestId: pr!.id,
+    });
+  });
+
+  it('summary comment fires no agent_comment automation — only the status_changed hook (controller ruling)', async () => {
+    const { issue, a, work } = await seedResearch();
+    const automationsSvc = createAutomationsService(testDb);
+    const commentRule = await automationsSvc.createAutomation({
+      name: 'label on agent comment',
+      trigger: { type: 'agent_comment' },
+      actions: [{ type: 'add_label', label: 'agent-commented' }],
+    });
+    const statusRule = await automationsSvc.createAutomation({
+      name: 'label on review',
+      trigger: { type: 'status_changed', status: 'review' },
+      actions: [{ type: 'add_label', label: 'submitted' }],
+    });
+
+    const outcome = await submit(a.raw, work.runId, researchSubmission());
+    expect(outcome.isError).toBe(false);
+
+    // The documented post-commit hook is the status_changed evaluation;
+    // the summary is an agent_completed comment, not a plain agent
+    // comment, so legacy agent_comment semantics are not triggered.
+    const labels = (await issueRow(issue.id)).labels;
+    expect(labels).toContain('submitted');
+    expect(labels).not.toContain('agent-commented');
+    const acts = await testDb.select().from(activities).where(eq(activities.issueId, issue.id));
+    const applied = acts.filter((x) => x.kind === 'automation_applied');
+    expect(applied).toHaveLength(1);
+    expect(applied[0]!.payload).toMatchObject({ automationId: statusRule.id });
+    expect(applied[0]!.payload).not.toMatchObject({ automationId: commentRule.id });
+  });
+
   it('pr artifact pointing at a different in-scope repository than its role requires fails INVALID_RESULT', async () => {
     const project = await seedProject();
     const [repoA] = await testDb
@@ -758,7 +841,16 @@ describe.skipIf(!url)('deliveries and submit_work (4A)', () => {
     expect(await deliveryRows()).toHaveLength(0);
     expect(await testDb.select().from(pullRequests)).toHaveLength(0);
 
-    const ok = await submit(a.raw, work.runId, implementSubmission(repoA.id));
+    const ok = await submit(
+      a.raw,
+      work.runId,
+      implementSubmission(repoA.id, (s) => {
+        // The value must name repoA (owner/repo-a); a mismatched explicit
+        // owner/repo segment is rejected by the URL binding check.
+        s.artifacts.find((x) => x.role === 'patch')!.value =
+          'https://github.com/owner/repo-a/pull/12';
+      }),
+    );
     expect(ok.isError).toBe(false);
   });
 
@@ -916,6 +1008,24 @@ describe.skipIf(!url)('deliveries and submit_work (4A)', () => {
     name: string;
     mutate: (repoId: number, s: WireSubmission) => void;
   }> = [
+    {
+      name: 'pr artifact with short head_sha',
+      mutate: (_repoId, s) => {
+        s.artifacts.find((x) => x.role === 'patch')!.head_sha = 'abc123';
+      },
+    },
+    {
+      name: 'pr artifact with non-hex head_sha',
+      mutate: (_repoId, s) => {
+        s.artifacts.find((x) => x.role === 'patch')!.head_sha = 'g'.repeat(40);
+      },
+    },
+    {
+      name: 'pr artifact with overlong head_sha',
+      mutate: (_repoId, s) => {
+        s.artifacts.find((x) => x.role === 'patch')!.head_sha = 'a'.repeat(41);
+      },
+    },
     {
       name: 'pr artifact without head_sha',
       mutate: (_repoId, s) => {

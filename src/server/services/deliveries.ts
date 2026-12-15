@@ -79,6 +79,9 @@ function byteLength(text: string): number {
   return new TextEncoder().encode(text).byteLength;
 }
 
+/** A full commit SHA as reported by GitHub (`pull_request.head.sha`). */
+export const HEAD_SHA_PATTERN = /^[0-9a-f]{40}$/i;
+
 /**
  * Extracts the pull-request number from a pr artifact value. Accepted
  * shapes are a GitHub pull URL (`.../pull/12`), an `owner/repo#12`
@@ -96,24 +99,60 @@ export function parsePullRequestNumber(value: string): number | null {
   return null;
 }
 
+/**
+ * The `owner/repo` segment a pr artifact value explicitly names, when it
+ * carries one: a pull URL's path, a schemeless `.../owner/repo/pull/N`
+ * form, or an `owner/repo#N` reference. Bare `#N`/number values name no
+ * repository (`null`). The segment is used only to reject values that
+ * name a different repository than the artifact's validated
+ * `repository_id` — binding always goes through that id.
+ */
+export function parseExplicitPullOwnerRepo(value: string): string | null {
+  const trimmed = value.trim();
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol === 'http:' || url.protocol === 'https:') {
+      const match = /^\/([^/\s]+)\/([^/\s]+)\/pull\/\d+(?:[/?#]|$)/.exec(url.pathname);
+      return match ? `${match[1]}/${match[2]}` : null;
+    }
+  } catch {
+    // Not a URL: fall through to the reference forms below.
+  }
+  const pathMatch = /([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/\d+\s*(?:[?#].*)?$/.exec(trimmed);
+  if (pathMatch) return `${pathMatch[1]}/${pathMatch[2]}`;
+  const hashMatch = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#\d+\s*$/.exec(trimmed);
+  if (hashMatch) return `${hashMatch[1]}/${hashMatch[2]}`;
+  return null;
+}
+
+/** True when the value parses as a URL on a non-GitHub host/scheme. */
+function hasForeignPullUrlHost(value: string): boolean {
+  try {
+    const url = new URL(value.trim());
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return true;
+    const host = url.hostname.toLowerCase();
+    return host !== 'github.com' && host !== 'www.github.com';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The URL stored for a bound pull request, always constructed — never
+ * the submitted value verbatim, so a foreign-host URL can never be
+ * stored against this repository's PR row. The repository's registered
+ * `githubFullName` wins when known (callers reject an explicit segment
+ * that disagrees with it); otherwise an explicit segment from the value
+ * is canonicalized onto github.com, and number-only values keep the
+ * `repository://<id>/pull/<n>` placeholder form.
+ */
 function canonicalPullRequestUrl(
   value: string,
   number: number,
   repositoryId: number,
   githubFullName: string | null,
 ): string {
-  try {
-    const url = new URL(value.trim());
-    if (url.protocol === 'http:' || url.protocol === 'https:') return url.toString();
-  } catch {
-    // Not a URL: fall through to the canonical forms below.
-  }
-  const trimmed = value.trim();
-  const hashIndex = trimmed.indexOf('#');
-  const ownerRepo =
-    hashIndex > 0 && trimmed.slice(0, hashIndex).includes('/')
-      ? trimmed.slice(0, hashIndex)
-      : githubFullName;
+  const ownerRepo = githubFullName ?? parseExplicitPullOwnerRepo(value);
   if (ownerRepo) return `https://github.com/${ownerRepo}/pull/${number}`;
   return `repository://${repositoryId}/pull/${number}`;
 }
@@ -224,8 +263,13 @@ export function validateSubmission(
         );
       }
     }
-    if (artifact.headSha !== undefined && artifact.headSha.trim() === '') {
-      throw invalidResult(`Artifact "${artifact.role}" head_sha must not be empty`);
+    if (artifact.headSha !== undefined && !HEAD_SHA_PATTERN.test(artifact.headSha.trim())) {
+      // The claimed head is later matched against the webhook's
+      // `pull_request.head.sha` — a full 40-hex commit SHA, never a
+      // short or free-form reference.
+      throw invalidResult(
+        `Artifact "${artifact.role}" head_sha must be a 40-character hex SHA`,
+      );
     }
     if (artifact.kind === 'pr') {
       if (artifact.repositoryId === undefined) {
@@ -233,6 +277,11 @@ export function validateSubmission(
       }
       if (!artifact.headSha) {
         throw invalidResult(`PR artifact "${artifact.role}" requires a head_sha`);
+      }
+      if (hasForeignPullUrlHost(artifact.value)) {
+        throw invalidResult(
+          `PR artifact "${artifact.role}" URL must be on github.com; foreign-host URLs are never bound to a repository PR`,
+        );
       }
       const number = parsePullRequestNumber(artifact.value);
       if (number === null || number < 1) {
@@ -330,6 +379,21 @@ export function createDeliveriesService(
               `Artifact "${artifact.role}" references unknown repository ${repositoryId}`,
             );
           }
+          // An explicit owner/repo in the value must agree with the
+          // repository the artifact binds to: a URL or `#N` reference
+          // naming another repository must never store this
+          // repository's PR number under a foreign identity (and the
+          // stored URL is always constructed from the repository row).
+          const explicitOwnerRepo = parseExplicitPullOwnerRepo(artifact.value);
+          if (
+            repoRow.githubFullName !== null &&
+            explicitOwnerRepo !== null &&
+            explicitOwnerRepo.toLowerCase() !== repoRow.githubFullName.toLowerCase()
+          ) {
+            throw invalidResult(
+              `PR artifact "${artifact.role}" references ${explicitOwnerRepo} but repository ${repositoryId} is ${repoRow.githubFullName}`,
+            );
+          }
           const pr = await linkPullRequestByRepoNumberTx(tx, {
             issueId: ctx.issue.id,
             repositoryId,
@@ -364,7 +428,7 @@ export function createDeliveriesService(
             value: artifact.value,
             repositoryId: artifact.repositoryId ?? null,
             pullRequestId: pullRequestIdByRole.get(artifact.role) ?? null,
-            headSha: artifact.headSha ?? null,
+            headSha: artifact.headSha?.trim() ?? null,
           })),
         );
 
@@ -470,6 +534,11 @@ export function createDeliveriesService(
     // review move evaluates automations on the committed state. A
     // replayed delivery (same request UUID, or the loser of a receipt
     // race) returns above with `replayed` set and never refires.
+    // Controller ruling (4A review): this status_changed evaluation is
+    // the documented hook — legacy trigger names/semantics are kept,
+    // and the summary comment must NOT also fire `agent_comment` (it is
+    // recorded as `agent_completed`, and the inbox derives exactly one
+    // completion item from it, never a plain agent comment).
     if (!outcome.replayed && submittedIssueId !== undefined && submittedFromStatus !== undefined) {
       try {
         await automations.runForEvent(

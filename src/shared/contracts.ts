@@ -632,8 +632,10 @@ export type ReleaseRunResponse = z.infer<typeof releaseRunResponseSchema>;
 // adapter can surface the stable error code). Bounds enforced by the
 // service: at most 32 checks, 16 artifacts, 32 KiB per report value and
 // 64 KiB total. A `pr` artifact requires `repositoryId` and the immutable
-// `headSha` it claims; non-pr artifacts may carry a repository only
-// inside the approved scope. Fail/unknown checks are valid evidence for
+// `headSha` it claims (a full 40-hex commit SHA, trimmed and
+// shape-checked by the deliveries service); non-pr artifacts may carry
+// a repository only inside the approved scope. Fail/unknown checks
+// are valid evidence for
 // review — submission is never acceptance.
 export const deliveryCheckResultSchema = z.enum(['pass', 'fail', 'unknown']);
 
