@@ -1,3 +1,5 @@
+import type { CamelSubmission } from './outcome.js';
+
 /**
  * Minimal Taskboard MCP client used by the runner.
  *
@@ -184,11 +186,19 @@ export function managedErrorCodeOf(err: unknown): string | undefined {
 
 // ---------------------------------------------------------------------------
 // Managed work operations (3A surface, consumed by the 3C supervisor).
-// Snake_case on the wire, camelCase payloads here. `submit_work` is
-// deliberately absent: it arrives with 4A and the 3C supervisor takes
-// an injected submit adapter instead. The runner never imports
-// `src/server`/`src/shared` — these shapes are validated by hand.
+// Snake_case on the wire, camelCase payloads here. `submit_work` joined
+// with 4A: the supervisor's default submit adapter is this HTTP method
+// (an injected adapter may still override it in tests). The runner never
+// imports `src/server`/`src/shared` — shapes are validated by hand; the
+// submission payload mirrors the outcome module's camelCase shape.
 // ---------------------------------------------------------------------------
+
+export type { CamelSubmission } from './outcome.js';
+
+export interface ManagedSubmitPayload {
+  deliveryId: number;
+  issueStatus: string;
+}
 
 export interface ManagedWorkRepositoryPayload {
   id: number;
@@ -258,6 +268,11 @@ export interface ManagedTaskboardClient {
     requestId: string,
     input: ManagedAskQuestionInput,
   ): Promise<QuestionPayload>;
+  submitWork(
+    runId: number,
+    requestId: string,
+    submission: CamelSubmission,
+  ): Promise<ManagedSubmitPayload>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -611,6 +626,47 @@ export class HttpMcpClient implements TaskboardClient, ManagedTaskboardClient {
       throw new TaskboardToolError('Malformed ask_question response: missing question id');
     }
     return structured as unknown as QuestionPayload;
+  }
+
+  async submitWork(
+    runId: number,
+    requestId: string,
+    submission: CamelSubmission,
+  ): Promise<ManagedSubmitPayload> {
+    const structured = await this.callTool('submit_work', {
+      run_id: runId,
+      request_id: requestId,
+      submission: {
+        summary: submission.summary,
+        checks: submission.checks.map((check) => ({
+          criterion_id: check.criterionId,
+          result: check.result,
+          evidence: check.evidence,
+        })),
+        artifacts: submission.artifacts.map((artifact) => ({
+          role: artifact.role,
+          kind: artifact.kind,
+          value: artifact.value,
+          ...(artifact.repositoryId !== undefined
+            ? { repository_id: artifact.repositoryId }
+            : {}),
+          ...(artifact.headSha !== undefined ? { head_sha: artifact.headSha } : {}),
+        })),
+      },
+    });
+    if (
+      typeof structured.deliveryId !== 'number' ||
+      !Number.isInteger(structured.deliveryId) ||
+      structured.deliveryId < 1 ||
+      typeof structured.issueStatus !== 'string' ||
+      structured.issueStatus === ''
+    ) {
+      throw new TaskboardToolError('Malformed submit_work response');
+    }
+    return {
+      deliveryId: structured.deliveryId,
+      issueStatus: structured.issueStatus,
+    };
   }
 
   /** One JSON-RPC round trip; returns the `result` object. */

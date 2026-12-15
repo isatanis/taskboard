@@ -17,6 +17,7 @@ import type {
 import type { PullRequestsService, PullRequest } from '../services/pullRequests.js';
 import type { RunsService, RunOwner } from '../services/runs.js';
 import type { WorkQueueService } from '../services/workQueue.js';
+import type { DeliveriesService } from '../services/deliveries.js';
 import {
   toAutomationResponse,
   type Automation,
@@ -56,12 +57,14 @@ import {
   mcpRegisterRepositoryInputSchema,
   mcpReleaseWorkInputSchema,
   mcpReportProgressInputSchema,
+  mcpSubmitWorkInputSchema,
   mcpStartWorkInputSchema,
   mcpUpdateIssueInputSchema,
   mcpUpdateRepositoryInputSchema,
   progressRunResponseSchema,
   projectResponseSchema,
   releaseRunResponseSchema,
+  submitWorkResponseSchema,
   pullRequestResponseSchema,
   repositoryResponseSchema,
   workContextResponseSchema,
@@ -87,6 +90,7 @@ export interface McpServices {
   automations: AutomationsService;
   runs: RunsService;
   workQueue: WorkQueueService;
+  deliveries: DeliveriesService;
 }
 
 /**
@@ -424,7 +428,7 @@ function renderIssueContextPrompt(ctx: IssueContext): string {
 }
 
 /**
- * Registers all 27 MCP tools plus the `work_on_issue` prompt on a fresh
+ * Registers all 28 MCP tools plus the `work_on_issue` prompt on a fresh
  * server instance. Every handler parses through its snake_case zod schema
  * (the SDK validates tool inputs and surfaces failures as `isError`
  * results), translates to the camelCase service inputs, and returns the
@@ -923,6 +927,45 @@ export function registerTools(
           args.retryable,
         );
         return toolSuccess(release);
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  registerTool(
+    'submit_work',
+    {
+      title: 'Submit a managed delivery',
+      description:
+        'Submit exactly one evidence-backed delivery for your live managed run: `summary`, one check per approved criterion, and one artifact per required role (`repository_id` stays inside the approved scope; a `pr` artifact also requires `head_sha` and binds by repository + pull number). Only the owning token may submit; the run ends succeeded, the order becomes `submitted` and the issue moves to `review` — submission is not acceptance. Replaying the same `request_id` with the same body returns the recorded delivery; a stale attempt is refused with a machine-readable `errorCode`.',
+      inputSchema: mcpSubmitWorkInputSchema,
+      outputSchema: submitWorkResponseSchema,
+    },
+    async (args) => {
+      try {
+        const result = await services.deliveries.submit(
+          runOwner,
+          { runId: args.run_id, requestId: args.request_id },
+          {
+            summary: args.submission.summary,
+            checks: args.submission.checks.map((check) => ({
+              criterionId: check.criterion_id,
+              result: check.result,
+              evidence: check.evidence,
+            })),
+            artifacts: args.submission.artifacts.map((artifact) => ({
+              role: artifact.role,
+              kind: artifact.kind,
+              value: artifact.value,
+              ...(artifact.repository_id !== undefined
+                ? { repositoryId: artifact.repository_id }
+                : {}),
+              ...(artifact.head_sha !== undefined ? { headSha: artifact.head_sha } : {}),
+            })),
+          },
+        );
+        return toolSuccess(result);
       } catch (err) {
         return toolFailure(err);
       }

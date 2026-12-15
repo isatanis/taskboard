@@ -624,6 +624,50 @@ export type ReleaseReason = z.infer<typeof releaseReasonSchema>;
 export type ReleaseRunRequest = z.infer<typeof releaseRunRequestSchema>;
 export type ReleaseRunResponse = z.infer<typeof releaseRunResponseSchema>;
 
+// Delivery submission (Phase 4, 4A). One run submits exactly once: the
+// submission carries one check per approved criterion and one artifact
+// per required role (exact sets, validated against the order snapshot in
+// the deliveries service — duplicate/missing/unknown criteria or roles
+// and out-of-scope repositories are `INVALID_RESULT` there, so the MCP
+// adapter can surface the stable error code). Bounds enforced by the
+// service: at most 32 checks, 16 artifacts, 32 KiB per report value and
+// 64 KiB total. A `pr` artifact requires `repositoryId` and the immutable
+// `headSha` it claims; non-pr artifacts may carry a repository only
+// inside the approved scope. Fail/unknown checks are valid evidence for
+// review — submission is never acceptance.
+export const deliveryCheckResultSchema = z.enum(['pass', 'fail', 'unknown']);
+
+export const deliveryCheckSchema = z.object({
+  criterionId: z.string(),
+  result: deliveryCheckResultSchema,
+  evidence: z.string(),
+});
+
+export const deliveryArtifactInputSchema = z.object({
+  role: z.string(),
+  kind: workArtifactKindSchema,
+  value: z.string(),
+  repositoryId: positiveIntSchema('Repository id').optional(),
+  headSha: z.string().optional(),
+});
+
+export const deliverySubmissionSchema = z.object({
+  summary: z.string(),
+  checks: z.array(deliveryCheckSchema),
+  artifacts: z.array(deliveryArtifactInputSchema),
+});
+
+export const submitWorkResponseSchema = z.object({
+  deliveryId: z.number().int().positive(),
+  issueStatus: issueStatusSchema,
+});
+
+export type DeliveryCheckResult = z.infer<typeof deliveryCheckResultSchema>;
+export type DeliveryCheck = z.infer<typeof deliveryCheckSchema>;
+export type DeliveryArtifactInput = z.infer<typeof deliveryArtifactInputSchema>;
+export type DeliverySubmission = z.infer<typeof deliverySubmissionSchema>;
+export type SubmitWorkResponse = z.infer<typeof submitWorkResponseSchema>;
+
 // Run-bound structured questions (Phase 2, 2D; service-level only until
 // activation in 4C). Only the fenced live run owner may ask: the owner
 // comes from the authenticated token server-side, never from the
@@ -1035,6 +1079,37 @@ export const mcpReleaseWorkInputSchema = z.object({
   retryable: z.boolean(),
 });
 
+// `submit_work` wire input (4A): snake_case per CONTRACT, including the
+// nested submission (`criterion_id`, `repository_id`, `head_sha`). The
+// handler translates to the camelCase service submission; exact-set and
+// bound validation lives in the deliveries service so failures carry
+// `INVALID_RESULT` in `_meta.errorCode` over the transport. Owner fields
+// are never accepted: ownership comes from the bearer token server-side.
+export const mcpDeliveryCheckInputSchema = z.object({
+  criterion_id: z.string(),
+  result: deliveryCheckResultSchema,
+  evidence: z.string(),
+});
+
+export const mcpDeliveryArtifactInputSchema = z.object({
+  role: z.string(),
+  kind: workArtifactKindSchema,
+  value: z.string(),
+  repository_id: positiveIntSchema('Repository id').optional(),
+  head_sha: z.string().optional(),
+});
+
+export const mcpSubmitWorkInputSchema = z.object({
+  run_id: positiveIntSchema('Run id'),
+  request_id: z.uuid(),
+  submission: z.object({
+    summary: z.string(),
+    checks: z.array(mcpDeliveryCheckInputSchema),
+    artifacts: z.array(mcpDeliveryArtifactInputSchema),
+  }),
+});
+
+export type McpSubmitWorkInput = z.infer<typeof mcpSubmitWorkInputSchema>;
 export type McpStartWorkInput = z.infer<typeof mcpStartWorkInputSchema>;
 export type McpClaimNextIssueInput = z.infer<typeof mcpClaimNextIssueInputSchema>;
 export type McpGetWorkContextInput = z.infer<typeof mcpGetWorkContextInputSchema>;

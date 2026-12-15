@@ -37,13 +37,14 @@ export type ManagedWorkItem = ManagedWorkPayload;
  * guards from 3B are per-process too — a second supervisor process is
  * out of scope, not silently safe). Production spawning is not wired
  * in `index.ts` and `managed_v2` is neither required nor advertised
- * until 4A–4C; the submit step is an injected adapter (fake in tests,
- * the real `submit_work` call arrives in 4A).
+ * until 4C; since 4A the default submit step is the real `submit_work`
+ * HTTP call on the client (an injected adapter may still override it in
+ * tests, and a client with no submit capability holds the run).
  *
  * Per attempt: claim → start lease renewal → provision the 3B
  * workspace → revalidate the lease → spawn the child with a per-run
- * `TASKBOARD_RESULT_PATH` → map exactly one outcome (ask / injected
- * submit / release) → clean the workspace per 3B rules. Lost
+ * `TASKBOARD_RESULT_PATH` → map exactly one outcome (ask / submit /
+ * release) → clean the workspace per 3B rules. Lost
  * acknowledgements replay the same operation `requestId` only; a
  * definite refusal or an uncertain outcome never falls through to a
  * contradictory failure action, and a lost lease is never released.
@@ -77,7 +78,10 @@ export interface ManagedRunnerDeps {
   homeDir?: string;
   cwd?: string;
   prepareWorkspace?: typeof defaultPrepareWorkspace;
-  /** Injected submit adapter (4A supplies the real one). Absent = hold. */
+  /**
+   * Optional submit-adapter override (tests). Absent = the client's real
+   * `submitWork` HTTP call; a client without one holds the run.
+   */
   submitWork?: ManagedSubmitFn;
 }
 
@@ -114,6 +118,7 @@ const REQUIRED_MANAGED_TOOLS = [
   'report_progress',
   'release_work',
   'ask_question',
+  'submit_work',
 ] as const;
 
 const DEFINITE_ERROR_CODES = new Set([
@@ -811,11 +816,18 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         return entry;
       }
 
-      if (!deps.submitWork) {
-        // 4A owns the real submit; without an injected adapter a valid
-        // submission is held as an invalid result, never half-submitted.
+      // Real submit adapter (4A): the client's `submitWork` HTTP call is
+      // the default; an injected adapter (tests) overrides it. A client
+      // with no submit capability at all holds the run as an invalid
+      // result — a valid submission is never half-submitted.
+      const submitFn: ManagedSubmitFn | undefined =
+        deps.submitWork ??
+        (typeof client.submitWork === 'function'
+          ? (input) => client.submitWork(input.runId, input.requestId, input.submission)
+          : undefined);
+      if (!submitFn) {
         logger.error(
-          `run ${control.runId}: valid submission received but no submit adapter is configured; holding as invalid_result`,
+          `run ${control.runId}: valid submission received but the client has no submit capability; holding as invalid_result`,
         );
         await dispatchRelease('invalid_result', false, () => {
           entry.invalidResult++;
@@ -823,7 +835,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         return entry;
       }
       const result = await dispatchOnce('submit', (requestId) =>
-        deps.submitWork!({
+        submitFn({
           runId: childOutcome.runId,
           requestId,
           submission: childOutcome.submission,

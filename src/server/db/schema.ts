@@ -20,6 +20,7 @@ import type {
   AutomationAction,
   AutomationConditions,
   AutomationTrigger,
+  DeliveryCheck,
   WorkOrderSnapshot,
 } from '../../shared/contracts.js';
 
@@ -112,6 +113,16 @@ export const agentRunStateEnum = pgEnum('agent_run_state', [
   'expired',
   'cancelled',
   'released',
+]);
+
+// Typed delivery evidence kinds (4A). Same literals as the snapshot's
+// artifact roles, as their own column enum: a stored artifact's kind is
+// checked by the database, not only by the service validator.
+export const deliveryArtifactKindEnum = pgEnum('delivery_artifact_kind', [
+  'pr',
+  'report',
+  'commit',
+  'test',
 ]);
 
 const timestamps = {
@@ -430,6 +441,68 @@ export const workReceipts = pgTable(
       'work_receipts_owner_key_format',
       sql`${table.ownerKey} ~ '^(user|token):[1-9][0-9]*$'`,
     ),
+  ],
+);
+
+// One immutable delivery per successful run (4A). `run_id` is unique: a
+// run can submit exactly once, however the transport retries; distinct
+// request UUIDs racing one run serialize on the run fence and the loser
+// is refused stale before it can insert. `checks` is the agent-reported
+// per-criterion evidence as submitted (pass/fail/unknown are all valid
+// evidence for review; none of it is edited afterwards — services expose
+// no delivery mutation). No updated_at: deliveries never change.
+export const deliveries = pgTable(
+  'deliveries',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    runId: integer('run_id')
+      .notNull()
+      .unique()
+      .references(() => agentRuns.id, { onDelete: 'cascade' }),
+    orderId: integer('order_id')
+      .notNull()
+      .references(() => workOrders.id, { onDelete: 'cascade' }),
+    scopeVersion: integer('scope_version').notNull(),
+    summary: text('summary').notNull(),
+    checks: jsonb('checks').$type<DeliveryCheck[]>().notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('deliveries_order_id_idx').on(table.orderId),
+    check('deliveries_scope_version_positive', sql`${table.scopeVersion} >= 1`),
+  ],
+);
+
+// One typed artifact per required role on a delivery (unique per
+// delivery + role). A `pr` artifact is bound by repository + pull-request
+// number to the stored pull_requests row (pull_request_id), never by
+// title, and records the immutable head SHA it claims (`head_sha` on the
+// wire) so later reconciliation can match the verified merge observation
+// against exactly that head. Report values are bounded text stored
+// directly; commit/test values are evidence references, never commands.
+// Repository/PR references SET NULL on delete so the evidence text itself
+// survives reference-row removal.
+export const deliveryArtifacts = pgTable(
+  'delivery_artifacts',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    deliveryId: integer('delivery_id')
+      .notNull()
+      .references(() => deliveries.id, { onDelete: 'cascade' }),
+    role: text('role').notNull(),
+    kind: deliveryArtifactKindEnum('kind').notNull(),
+    value: text('value').notNull(),
+    repositoryId: integer('repository_id').references(() => repositories.id, {
+      onDelete: 'set null',
+    }),
+    pullRequestId: integer('pull_request_id').references(() => pullRequests.id, {
+      onDelete: 'set null',
+    }),
+    headSha: text('head_sha'),
+  },
+  (table) => [
+    unique('delivery_artifacts_delivery_role_unique').on(table.deliveryId, table.role),
+    index('delivery_artifacts_pull_request_idx').on(table.pullRequestId),
   ],
 );
 

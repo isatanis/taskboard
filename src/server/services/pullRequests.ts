@@ -249,6 +249,42 @@ async function insertPrForLink(executor: Executor, values: PullRequestValues): P
   return existing;
 }
 
+export interface LinkPullRequestByRepoNumberInput {
+  issueId: number;
+  repositoryId: number;
+  /** Pull-request number in that repository — the only match key. */
+  number: number;
+  url: string;
+  actorKind?: AuthorKind;
+  actor?: AgentTokenActor;
+}
+
+/**
+ * Transaction-taking PR association by repository + number (4A): inserts
+ * the PR row or returns the existing `(repository_id, number)` row
+ * untouched — observed merged state and webhook-filled fields are never
+ * clobbered by a re-link — then links it to the issue. Callers run this
+ * inside their own transaction; it performs no network I/O (GitHub
+ * enrichment stays outside, on the manual-link path only), and titles
+ * play no part in matching.
+ */
+export async function linkPullRequestByRepoNumberTx(
+  executor: Executor,
+  input: LinkPullRequestByRepoNumberInput,
+): Promise<PullRequestRow> {
+  const pr = await insertPrForLink(executor, {
+    repositoryId: input.repositoryId,
+    number: input.number,
+    title: null,
+    url: input.url,
+    state: 'open',
+    branch: null,
+    authorLogin: null,
+  });
+  await linkIssueToPr(executor, input.issueId, pr, input.actor, input.actorKind ?? 'agent');
+  return pr;
+}
+
 async function linkIssueToPr(
   executor: Executor,
   issueId: number,

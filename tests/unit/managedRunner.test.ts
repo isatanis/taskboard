@@ -33,6 +33,7 @@ const MANAGED_TOOLS = [
   'report_progress',
   'release_work',
   'ask_question',
+  'submit_work',
 ];
 
 function coded(code: string, message = code): Error {
@@ -123,12 +124,14 @@ class FakeManagedClient implements ManagedTaskboardClient {
   getWorkContextImpl: ((runId: number) => Promise<ManagedWorkItem>) | null = null;
   askImpl: (() => Promise<QuestionPayload>) | null = null;
   releaseImpl: (() => Promise<{ orderState: string }>) | null = null;
+  submitImpl: ((call: { runId: number; requestId: string; submission: CamelSubmission }, n: number) => Promise<unknown>) | null = null;
 
   readonly claims: Array<{ agentId: number; projectKey?: string; requestId: string }> = [];
   readonly heartbeats: Array<{ runId: number; requestId: string }> = [];
   readonly releases: Array<{ runId: number; requestId: string; reason: string; retryable: boolean }> = [];
   readonly asks: Array<{ runId: number; requestId: string; input: Record<string, unknown> }> = [];
   readonly progresses: Array<{ runId: number; requestId: string; summary: string }> = [];
+  readonly submits: Array<{ runId: number; requestId: string; submission: CamelSubmission }> = [];
   readonly works = new Map<number, ManagedWorkItem>();
   listToolsCalls = 0;
   getCapabilitiesCalls = 0;
@@ -176,6 +179,14 @@ class FakeManagedClient implements ManagedTaskboardClient {
     this.releases.push({ runId, requestId, reason, retryable });
     if (this.releaseImpl) return this.releaseImpl();
     return { orderState: retryable ? 'retry_wait' : 'held' };
+  }
+  async submitWork(runId: number, requestId: string, submission: CamelSubmission) {
+    const call = { runId, requestId, submission };
+    this.submits.push(call);
+    if (this.submitImpl) {
+      await this.submitImpl(call, this.submits.length);
+    }
+    return { deliveryId: 1, issueStatus: 'review' };
   }
   async askRunQuestion(runId: number, requestId: string, input: { questionMd: string; options?: string[]; recommendedDefaultMd?: string | null; handoffMd: string }) {
     this.asks.push({ runId, requestId, input: input as unknown as Record<string, unknown> });
@@ -370,6 +381,16 @@ function makeHarness(opts: {
     },
   };
 
+  client.submitImpl = async (input) => {
+    submitCalls.push(input);
+    events.push(`submit:${input.runId}`);
+    submitCounter++;
+    return submitImpl(input, submitCounter);
+  };
+  if (opts.omitSubmit) {
+    (client as unknown as { submitWork: unknown }).submitWork = undefined;
+  }
+
   const runner = createManagedRunner({
     client,
     spawner: spawnerWrapper,
@@ -394,14 +415,8 @@ function makeHarness(opts: {
       if (workspaceImpl) return workspaceImpl(w, mappings, o);
       return defaultWorkspace(w, mappings, o);
     },
-    submitWork: opts.omitSubmit
-      ? undefined
-      : async (input) => {
-          submitCalls.push(input);
-          events.push(`submit:${input.runId}`);
-          submitCounter++;
-          return submitImpl(input, submitCounter);
-        },
+    // (submit flows through the fake client's submitWork by default;
+    // omitSubmit removes that capability entirely below.)
   });
   // Record ask/release events for ordering assertions via client arrays.
 
@@ -509,7 +524,7 @@ describe('managed runner supervisor', () => {
     expect(h.events.indexOf('cleanup:42')).toBeGreaterThan(h.events.indexOf('submit:42'));
   });
 
-  it('valid submission with no injected submit adapter is held, never submitted', async () => {
+  it('valid submission with no submit capability on the client is held, never submitted', async () => {
     const h = harness({ omitSubmit: true });
     h.client.claimQueue = [work(42, h.clock)];
     h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(42));
@@ -960,6 +975,49 @@ describe('HttpMcpClient managed methods (wire mapping + validation)', () => {
     await client.askRunQuestion(42, 'r2', { questionMd: 'Q?', handoffMd: 'H' });
     expect(calls[0]!.args).toEqual({ run_id: 42, request_id: 'r1', reason: 'invalid_result', retryable: false });
     expect(calls[1]!.args).toEqual({ run_id: 42, request_id: 'r2', question_md: 'Q?', handoff_md: 'H' });
+  });
+});
+
+describe('HttpMcpClient submitWork mapping', () => {
+  it('submit_work sends snake_case nested fields and validates the delivery payload', async () => {
+    const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    const fetchFn = (async (_url: unknown, init: { body: string }) => {
+      const body = JSON.parse(init.body) as { params: { name: string; arguments: Record<string, unknown> } };
+      calls.push({ tool: body.params.name, args: body.params.arguments });
+      return new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: { structuredContent: { deliveryId: 9, issueStatus: 'review' } },
+        }),
+        { headers: { 'content-type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+    const client = new HttpMcpClient({ baseUrl: 'http://localhost:8787', token: 'tb_t', fetchFn });
+    const result = await client.submitWork(42, 'req-sub', {
+      summary: 'Done',
+      checks: [{ criterionId: 'C1', result: 'pass', evidence: 'ev' }],
+      artifacts: [
+        { role: 'patch', kind: 'pr', value: 'owner/repo#7', repositoryId: 7, headSha: 'a'.repeat(40) },
+        { role: 'notes', kind: 'report', value: 'text' },
+      ],
+    });
+    expect(result).toEqual({ deliveryId: 9, issueStatus: 'review' });
+    expect(calls[0]).toEqual({
+      tool: 'submit_work',
+      args: {
+        run_id: 42,
+        request_id: 'req-sub',
+        submission: {
+          summary: 'Done',
+          checks: [{ criterion_id: 'C1', result: 'pass', evidence: 'ev' }],
+          artifacts: [
+            { role: 'patch', kind: 'pr', value: 'owner/repo#7', repository_id: 7, head_sha: 'a'.repeat(40) },
+            { role: 'notes', kind: 'report', value: 'text' },
+          ],
+        },
+      },
+    });
   });
 });
 

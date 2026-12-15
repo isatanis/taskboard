@@ -41,6 +41,8 @@ export async function truncateAll(db: Db): Promise<void> {
     'activities',
     'issue_questions',
     'work_receipts',
+    'delivery_artifacts',
+    'deliveries',
     'agent_runs',
     'work_orders',
     'agents',

@@ -1,0 +1,492 @@
+import { eq } from 'drizzle-orm';
+import type { Db } from '../db/client.js';
+import {
+  activities,
+  agentRuns,
+  comments,
+  deliveries,
+  deliveryArtifacts,
+  issues,
+  repositories,
+  workOrders,
+} from '../db/schema.js';
+import { ApiError } from '../lib/errors.js';
+import { agentTokenAttribution, type AgentTokenActor } from '../lib/attribution.js';
+import { transitionIssue } from './issueTransitions.js';
+import { linkPullRequestByRepoNumberTx } from './pullRequests.js';
+import {
+  assertRunFence,
+  applyExpiry,
+  isExpiredByClock,
+  lockRunContext,
+  normalizeTokenOwner,
+  type RunOwner,
+} from './runs.js';
+import {
+  createAutomationRunContext,
+  createAutomationsService,
+  type AutomationsService,
+} from './automations.js';
+import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
+import {
+  deliverySubmissionSchema,
+  runRefSchema,
+  type DeliverySubmission,
+  type RunRef,
+  type SubmitWorkResponse,
+  type WorkOrderSnapshot,
+} from '../../shared/contracts.js';
+
+export type DeliveryRow = typeof deliveries.$inferSelect;
+export type DeliveryArtifactRow = typeof deliveryArtifacts.$inferSelect;
+
+/** Evidence bounds from CONTRACT/4A, enforced server-side on every submit. */
+export const MAX_DELIVERY_CHECKS = 32;
+export const MAX_DELIVERY_ARTIFACTS = 16;
+export const MAX_REPORT_BYTES = 32 * 1024;
+export const MAX_DELIVERY_TOTAL_BYTES = 64 * 1024;
+
+export interface DeliveriesServiceDeps {
+  now?: () => Date;
+  automations?: AutomationsService;
+}
+
+export interface DeliveriesService {
+  /**
+   * Submit exactly one delivery for a live managed run (4A). Fenced by
+   * the run-owner token, receipt-replayed by request UUID, and recorded
+   * atomically: delivery + artifacts, run succeeded, order submitted,
+   * issue projected to review with the lease cleared, summary comment
+   * and `agent_completed` activity. Submission is never acceptance —
+   * the order waits in `submitted` for the 4B/4C acceptance path.
+   */
+  submit(
+    owner: RunOwner,
+    ref: RunRef,
+    submission: DeliverySubmission,
+  ): Promise<SubmitWorkResponse>;
+}
+
+function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
+  return errorObj.issues[0]?.message ?? 'Invalid request';
+}
+
+function invalidResult(message: string): ApiError {
+  return new ApiError(400, message, 'INVALID_RESULT');
+}
+
+function byteLength(text: string): number {
+  return new TextEncoder().encode(text).byteLength;
+}
+
+/**
+ * Extracts the pull-request number from a pr artifact value. Accepted
+ * shapes are a GitHub pull URL (`.../pull/12`), an `owner/repo#12`
+ * reference, `#12`, or a bare number — titles are never consulted, so a
+ * value cannot bind a PR by matching its title text.
+ */
+export function parsePullRequestNumber(value: string): number | null {
+  const trimmed = value.trim();
+  const urlMatch = /\/pull\/(\d+)(?:[/?#]|$)/.exec(trimmed);
+  if (urlMatch) return Number(urlMatch[1]);
+  const hashMatch = /#(\d+)\s*$/.exec(trimmed);
+  if (hashMatch) return Number(hashMatch[1]);
+  const bareMatch = /^(\d+)$/.exec(trimmed);
+  if (bareMatch) return Number(bareMatch[1]);
+  return null;
+}
+
+function canonicalPullRequestUrl(
+  value: string,
+  number: number,
+  repositoryId: number,
+  githubFullName: string | null,
+): string {
+  try {
+    const url = new URL(value.trim());
+    if (url.protocol === 'http:' || url.protocol === 'https:') return url.toString();
+  } catch {
+    // Not a URL: fall through to the canonical forms below.
+  }
+  const trimmed = value.trim();
+  const hashIndex = trimmed.indexOf('#');
+  const ownerRepo =
+    hashIndex > 0 && trimmed.slice(0, hashIndex).includes('/')
+      ? trimmed.slice(0, hashIndex)
+      : githubFullName;
+  if (ownerRepo) return `https://github.com/${ownerRepo}/pull/${number}`;
+  return `repository://${repositoryId}/pull/${number}`;
+}
+
+/**
+ * Pure submission validation against the approved snapshot. Structural
+ * shape was checked by `deliverySubmissionSchema` before the transaction;
+ * everything here is semantic and throws `INVALID_RESULT` so the MCP
+ * adapter surfaces the stable code. Checks/artifacts must match the
+ * snapshot's criteria/roles exactly — no missing, unknown, or duplicate
+ * entries — kinds must match the required roles, repositories must stay
+ * inside the approved scope, and pr artifacts must carry both a
+ * repository id and the immutable head SHA they claim.
+ */
+export function validateSubmission(
+  snapshot: WorkOrderSnapshot,
+  submission: DeliverySubmission,
+): Map<string, number> {
+  if (submission.summary.trim() === '') {
+    throw invalidResult('Submission summary is required');
+  }
+  if (submission.checks.length > MAX_DELIVERY_CHECKS) {
+    throw invalidResult(
+      `Submission carries ${submission.checks.length} checks; at most ${MAX_DELIVERY_CHECKS} criteria are allowed`,
+    );
+  }
+  if (submission.artifacts.length > MAX_DELIVERY_ARTIFACTS) {
+    throw invalidResult(
+      `Submission carries ${submission.artifacts.length} artifacts; at most ${MAX_DELIVERY_ARTIFACTS} roles are allowed`,
+    );
+  }
+  const totalBytes = byteLength(JSON.stringify(submission));
+  if (totalBytes > MAX_DELIVERY_TOTAL_BYTES) {
+    throw invalidResult(
+      `Submission is ${totalBytes} bytes; at most ${MAX_DELIVERY_TOTAL_BYTES} bytes are allowed`,
+    );
+  }
+  for (const artifact of submission.artifacts) {
+    if (artifact.kind === 'report' && byteLength(artifact.value) > MAX_REPORT_BYTES) {
+      throw invalidResult(
+        `Report artifact "${artifact.role}" exceeds ${MAX_REPORT_BYTES} bytes`,
+      );
+    }
+  }
+
+  const requiredCriteria = new Map(snapshot.criteria.map((c) => [c.id, c]));
+  const seenCriteria = new Set<string>();
+  for (const check of submission.checks) {
+    if (check.criterionId.trim() === '') {
+      throw invalidResult('Check criterion_id must not be empty');
+    }
+    if (seenCriteria.has(check.criterionId)) {
+      throw invalidResult(`Duplicate check for criterion "${check.criterionId}"`);
+    }
+    seenCriteria.add(check.criterionId);
+    if (!requiredCriteria.has(check.criterionId)) {
+      throw invalidResult(
+        `Check references unknown criterion "${check.criterionId}" outside the approved scope`,
+      );
+    }
+  }
+  for (const criterionId of requiredCriteria.keys()) {
+    if (!seenCriteria.has(criterionId)) {
+      throw invalidResult(`Missing check for required criterion "${criterionId}"`);
+    }
+  }
+
+  const allowedRepositories = new Set(snapshot.allowedRepositoryIds ?? []);
+  const requiredRoles = new Map(snapshot.requiredArtifactRoles.map((r) => [r.role, r]));
+  const prNumbers = new Map<string, number>();
+  const seenRoles = new Set<string>();
+  for (const artifact of submission.artifacts) {
+    if (artifact.role.trim() === '') {
+      throw invalidResult('Artifact role must not be empty');
+    }
+    if (artifact.value.trim() === '') {
+      throw invalidResult(`Artifact "${artifact.role}" value must not be empty`);
+    }
+    if (seenRoles.has(artifact.role)) {
+      throw invalidResult(`Duplicate artifact for role "${artifact.role}"`);
+    }
+    seenRoles.add(artifact.role);
+    const required = requiredRoles.get(artifact.role);
+    if (!required) {
+      throw invalidResult(
+        `Artifact references unknown role "${artifact.role}" outside the approved scope`,
+      );
+    }
+    if (artifact.kind !== required.kind) {
+      throw invalidResult(
+        `Artifact "${artifact.role}" must be kind "${required.kind}" per the approved scope, got "${artifact.kind}"`,
+      );
+    }
+    if (artifact.repositoryId !== undefined && !allowedRepositories.has(artifact.repositoryId)) {
+      throw invalidResult(
+        `Artifact "${artifact.role}" references repository ${artifact.repositoryId} outside the approved scope`,
+      );
+    }
+    if (required.repositoryId !== undefined) {
+      if (artifact.repositoryId === undefined) {
+        throw invalidResult(
+          `Artifact "${artifact.role}" requires repository ${required.repositoryId} per the approved scope`,
+        );
+      }
+      if (artifact.repositoryId !== required.repositoryId) {
+        throw invalidResult(
+          `Artifact "${artifact.role}" must reference repository ${required.repositoryId} per the approved scope, got ${artifact.repositoryId}`,
+        );
+      }
+    }
+    if (artifact.headSha !== undefined && artifact.headSha.trim() === '') {
+      throw invalidResult(`Artifact "${artifact.role}" head_sha must not be empty`);
+    }
+    if (artifact.kind === 'pr') {
+      if (artifact.repositoryId === undefined) {
+        throw invalidResult(`PR artifact "${artifact.role}" requires a repository_id`);
+      }
+      if (!artifact.headSha) {
+        throw invalidResult(`PR artifact "${artifact.role}" requires a head_sha`);
+      }
+      const number = parsePullRequestNumber(artifact.value);
+      if (number === null || number < 1) {
+        throw invalidResult(
+          `PR artifact "${artifact.role}" value does not name a pull-request number`,
+        );
+      }
+      prNumbers.set(artifact.role, number);
+    }
+  }
+  for (const role of requiredRoles.keys()) {
+    if (!seenRoles.has(role)) {
+      throw invalidResult(`Missing required artifact for role "${role}"`);
+    }
+  }
+  return prNumbers;
+}
+
+export function createDeliveriesService(
+  db: Db,
+  deps?: DeliveriesServiceDeps,
+): DeliveriesService {
+  const now = deps?.now ?? (() => new Date());
+  const automations = deps?.automations ?? createAutomationsService(db);
+
+  async function submit(
+    owner: RunOwner,
+    ref: RunRef,
+    rawSubmission: DeliverySubmission,
+  ): Promise<SubmitWorkResponse> {
+    const parsedRef = runRefSchema.safeParse(ref);
+    if (!parsedRef.success) {
+      throw new ApiError(400, firstIssueMessage(parsedRef.error), 'INVALID_RESULT');
+    }
+    const parsedSubmission = deliverySubmissionSchema.safeParse(rawSubmission);
+    if (!parsedSubmission.success) {
+      throw new ApiError(400, firstIssueMessage(parsedSubmission.error), 'INVALID_RESULT');
+    }
+    const submission = parsedSubmission.data;
+    const normalized = normalizeTokenOwner(owner);
+    const actor: AgentTokenActor | undefined = normalized.tokenName
+      ? { tokenId: normalized.tokenId, tokenName: normalized.tokenName }
+      : undefined;
+    const transitionActor = actor
+      ? { kind: 'agent' as const, token: actor }
+      : { kind: 'agent' as const };
+
+    // Captured inside the winning transaction for the one post-commit
+    // rule evaluation; a replay never reaches it (withReceipt reports
+    // `replayed`), so hooks fire exactly once per recorded delivery.
+    let submittedIssueId: number | undefined;
+    let submittedFromStatus: string | undefined;
+
+    type SubmitOutcome = SubmitWorkResponse | { expired: true };
+    const outcome = await withReceipt<SubmitOutcome>(
+      db,
+      {
+        ownerKey: normalized.ownerKey,
+        operation: 'submit_work',
+        requestId: parsedRef.data.requestId,
+        input: { runId: parsedRef.data.runId, submission },
+      },
+      async (tx) => {
+        const ctx = await lockRunContext(tx, parsedRef.data.runId);
+        const at = now();
+        // Owner/lease/order fence (2C): a stale or transferred attempt
+        // is refused here and can never emit a summary, whatever its
+        // payload says. Identity comes from the bearer token only.
+        await assertRunFence(tx, ctx, normalized);
+        if (isExpiredByClock(ctx.run, at)) {
+          // Expiry wins at/past the deadline: commit it exactly once
+          // (recorded as `run_expired:<id>`) and refuse the submit only
+          // after withReceipt returns, mirroring runs.ask.
+          await applyExpiry(tx, ctx, at);
+          return { resultRef: `run_expired:${ctx.run.id}`, value: { expired: true as const } };
+        }
+
+        const prNumbers = validateSubmission(ctx.order.snapshot, submission);
+
+        // PR artifacts bind by repository + number inside this
+        // transaction (no network): the shared helper returns any
+        // existing row untouched, preserving observed merged state.
+        const pullRequestIdByRole = new Map<string, number>();
+        for (const artifact of submission.artifacts) {
+          if (artifact.kind !== 'pr') continue;
+          const number = prNumbers.get(artifact.role)!;
+          const repositoryId = artifact.repositoryId!;
+          const [repoRow] = await tx
+            .select({ githubFullName: repositories.githubFullName })
+            .from(repositories)
+            .where(eq(repositories.id, repositoryId))
+            .limit(1);
+          if (!repoRow) {
+            throw invalidResult(
+              `Artifact "${artifact.role}" references unknown repository ${repositoryId}`,
+            );
+          }
+          const pr = await linkPullRequestByRepoNumberTx(tx, {
+            issueId: ctx.issue.id,
+            repositoryId,
+            number,
+            url: canonicalPullRequestUrl(
+              artifact.value,
+              number,
+              repositoryId,
+              repoRow.githubFullName,
+            ),
+            actorKind: 'agent',
+            actor,
+          });
+          pullRequestIdByRole.set(artifact.role, pr.id);
+        }
+
+        const [delivery] = await tx
+          .insert(deliveries)
+          .values({
+            runId: ctx.run.id,
+            orderId: ctx.order.id,
+            scopeVersion: ctx.order.scopeVersion,
+            summary: submission.summary,
+            checks: submission.checks,
+          })
+          .returning();
+        await tx.insert(deliveryArtifacts).values(
+          submission.artifacts.map((artifact) => ({
+            deliveryId: delivery.id,
+            role: artifact.role,
+            kind: artifact.kind,
+            value: artifact.value,
+            repositoryId: artifact.repositoryId ?? null,
+            pullRequestId: pullRequestIdByRole.get(artifact.role) ?? null,
+            headSha: artifact.headSha ?? null,
+          })),
+        );
+
+        await tx
+          .update(agentRuns)
+          .set({ state: 'succeeded', finishedAt: at, failureCode: null })
+          .where(eq(agentRuns.id, ctx.run.id));
+        await tx
+          .update(workOrders)
+          .set({
+            state: 'submitted',
+            submittedAt: at,
+            retryAt: null,
+            holdReason: null,
+            consecutiveFailures: 0,
+          })
+          .where(eq(workOrders.id, ctx.order.id));
+
+        // Submission is context-visible (summary comment + review move).
+        await tx
+          .update(issues)
+          .set({ contextVersion: ctx.issue.contextVersion + 1 })
+          .where(eq(issues.id, ctx.issue.id));
+
+        const [comment] = await tx
+          .insert(comments)
+          .values({ issueId: ctx.issue.id, authorKind: 'agent', bodyMd: submission.summary })
+          .returning();
+        // The agent_completed activity keyed by commentId is what the
+        // inbox derives its single completion item from — the summary
+        // comment is never also counted as a plain agent comment.
+        await tx.insert(activities).values({
+          issueId: ctx.issue.id,
+          kind: 'agent_completed',
+          actorKind: 'agent',
+          payload: {
+            commentId: comment.id,
+            deliveryId: delivery.id,
+            runId: ctx.run.id,
+            orderId: ctx.order.id,
+            workOrderId: ctx.order.id,
+            ...agentTokenAttribution(actor),
+          },
+        });
+
+        submittedIssueId = ctx.issue.id;
+        submittedFromStatus = ctx.issue.status;
+        await transitionIssue(tx, ctx.issue, {
+          actor: transitionActor,
+          cause: 'work_order',
+          toStatus: 'review',
+          at,
+          statusPayloadExtra: {
+            workOrderId: ctx.order.id,
+            runId: ctx.run.id,
+            deliveryId: delivery.id,
+            managedSubmit: true,
+          },
+        });
+
+        return {
+          resultRef: `delivery:${delivery.id}`,
+          value: { deliveryId: delivery.id, issueStatus: 'review' },
+        };
+      },
+      async (executor: ReceiptExecutor, resultRef: string): Promise<SubmitOutcome> => {
+        if (resultRef.startsWith('run_expired:')) return { expired: true as const };
+        const match = /^delivery:([1-9][0-9]*)$/.exec(resultRef);
+        if (!match) {
+          throw new ApiError(409, `Recorded result "${resultRef}" is not a delivery reference`);
+        }
+        const [delivery] = await executor
+          .select({ id: deliveries.id, orderId: deliveries.orderId })
+          .from(deliveries)
+          .where(eq(deliveries.id, Number(match[1])))
+          .limit(1);
+        if (!delivery) throw new ApiError(409, 'Recorded delivery no longer exists', 'STALE_RUN');
+        const [order] = await executor
+          .select({ issueId: workOrders.issueId })
+          .from(workOrders)
+          .where(eq(workOrders.id, delivery.orderId))
+          .limit(1);
+        if (!order) throw new ApiError(409, 'Recorded work order no longer exists', 'STALE_RUN');
+        const [issue] = await executor
+          .select({ status: issues.status })
+          .from(issues)
+          .where(eq(issues.id, order.issueId))
+          .limit(1);
+        if (!issue) throw new ApiError(409, 'Recorded issue no longer exists', 'STALE_RUN');
+        return { deliveryId: delivery.id, issueStatus: issue.status };
+      },
+    );
+
+    if ('expired' in outcome.value) {
+      throw new ApiError(
+        409,
+        `Run ${parsedRef.data.runId} expired at its deadline; the delivery was not recorded`,
+        'STALE_RUN',
+      );
+    }
+
+    // Post-commit rule hook, exactly once per recorded delivery: the
+    // review move evaluates automations on the committed state. A
+    // replayed delivery (same request UUID, or the loser of a receipt
+    // race) returns above with `replayed` set and never refires.
+    if (!outcome.replayed && submittedIssueId !== undefined && submittedFromStatus !== undefined) {
+      try {
+        await automations.runForEvent(
+          {
+            type: 'status_changed',
+            issueId: submittedIssueId,
+            from: submittedFromStatus as SubmitWorkResponse['issueStatus'],
+            to: 'review',
+          },
+          createAutomationRunContext(),
+        );
+      } catch (err) {
+        console.error('Automation evaluation failed', err);
+      }
+    }
+    return outcome.value;
+  }
+
+  return { submit };
+}
