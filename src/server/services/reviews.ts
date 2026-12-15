@@ -768,6 +768,12 @@ export function createReviewsService(
       kind: 'review',
     });
 
+    // Inserted unparsed by design: the review snapshot derives from the
+    // source order's already-validated snapshot — criteria copied as-is
+    // (≤32 by the capped approval schema; a legacy oversized source keeps
+    // its count and still fail-closes at submission), artifact roles
+    // replaced by the single verdict role, repos ⊆ allowed set — so it
+    // satisfies the stored-snapshot invariants without a re-parse.
     const [reviewOrder] = await tx
       .insert(workOrders)
       .values({

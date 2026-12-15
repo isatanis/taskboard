@@ -541,23 +541,36 @@ export const MAX_WORK_ORDER_ARTIFACT_ROLES = 16;
 // duplicate artifact roles, and repository references outside
 // `allowedRepositoryIds` are rejected here so no stored snapshot can be
 // internally inconsistent.
-export const workOrderSnapshotSchema = z
+//
+// Read/write split: the capped variant validates new approvals/revisions
+// (input schemas), while the uncapped stored variant parses rows already
+// in the database (response schemas) so a legacy oversized snapshot stays
+// readable forever — submission still fail-closes against it. Same shape,
+// same refinements; only the two `.max(...)` caps differ.
+function createWorkOrderSnapshotSchema(capped: boolean) {
+  const criteriaSchema = capped
+    ? z
+        .array(workOrderCriterionSchema)
+        .min(1, 'At least one criterion is required')
+        .max(MAX_WORK_ORDER_CRITERIA, `At most ${MAX_WORK_ORDER_CRITERIA} criteria are allowed`)
+    : z.array(workOrderCriterionSchema).min(1, 'At least one criterion is required');
+  const requiredArtifactRolesSchema = capped
+    ? z
+        .array(workArtifactRoleSchema)
+        .min(1, 'At least one required artifact role is required')
+        .max(
+          MAX_WORK_ORDER_ARTIFACT_ROLES,
+          `At most ${MAX_WORK_ORDER_ARTIFACT_ROLES} required artifact roles are allowed`,
+        )
+    : z.array(workArtifactRoleSchema).min(1, 'At least one required artifact role is required');
+  return z
   .object({
     objective: z.string().trim().min(1, 'Objective is required'),
     description: z.string(),
-    criteria: z
-      .array(workOrderCriterionSchema)
-      .min(1, 'At least one criterion is required')
-      .max(MAX_WORK_ORDER_CRITERIA, `At most ${MAX_WORK_ORDER_CRITERIA} criteria are allowed`),
+    criteria: criteriaSchema,
     allowedRepositoryIds: z.array(positiveIntSchema('Repository id')).default([]),
     requiredCapabilities: z.array(z.string().trim().min(1)).default([]),
-    requiredArtifactRoles: z
-      .array(workArtifactRoleSchema)
-      .min(1, 'At least one required artifact role is required')
-      .max(
-        MAX_WORK_ORDER_ARTIFACT_ROLES,
-        `At most ${MAX_WORK_ORDER_ARTIFACT_ROLES} required artifact roles are allowed`,
-      ),
+    requiredArtifactRoles: requiredArtifactRolesSchema,
     requiresHumanReview: z.boolean().default(true),
     // Independent-review gate (7C), preapproved at approval: when true,
     // neither auto-acceptance nor manual owner acceptance may complete
@@ -653,6 +666,14 @@ export const workOrderSnapshotSchema = z
       }
     });
   });
+}
+
+/** Approval/revision input snapshot: submission caps enforced. */
+export const workOrderSnapshotSchema = createWorkOrderSnapshotSchema(true);
+
+/** Stored-row snapshot for responses: identical shape, caps lifted so
+ * legacy oversized rows parse safely (reads never fail closed). */
+export const storedWorkOrderSnapshotSchema = createWorkOrderSnapshotSchema(false);
 
 export const ownerKeySchema = z
   .string()
@@ -705,7 +726,9 @@ export const workOrderResponseSchema = z.object({
   state: workOrderStateSchema,
   kind: workOrderKindSchema,
   scopeVersion: z.number().int().min(1),
-  snapshot: workOrderSnapshotSchema,
+  // Stored-row read variant: uncapped so legacy oversized snapshots
+  // remain readable (see createWorkOrderSnapshotSchema).
+  snapshot: storedWorkOrderSnapshotSchema,
   consecutiveFailures: z.number().int().nonnegative(),
   retryAt: z.string().nullable(),
   holdReason: z.string().nullable(),

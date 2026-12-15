@@ -23,7 +23,10 @@ import { createAutomationsService } from '../../src/server/services/automations.
 import { createInboxService } from '../../src/server/services/inbox.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
-import type { WorkOrderSnapshot } from '../../src/shared/contracts.js';
+import {
+  workOrderResponseSchema,
+  type WorkOrderSnapshot,
+} from '../../src/shared/contracts.js';
 
 const url = process.env.TEST_DATABASE_URL;
 
@@ -1085,4 +1088,85 @@ describe.skipIf(!url)('deliveries and submit_work (4A)', () => {
       expect(await deliveryRows()).toHaveLength(1);
     });
   }
+
+  // Fix E follow-up: stored snapshots stay readable forever (uncapped read
+  // schema) even when a legacy oversized row exists; submission still
+  // fail-closes with INVALID_RESULT and records nothing.
+  it('legacy oversized order (33 criteria, direct insert) reads everywhere but cannot submit', async () => {
+    const project = await seedProject();
+    const issue = await createIssuesService(testDb).createIssue({
+      projectId: project.id,
+      title: 'Legacy oversized scope',
+    });
+    const oversized: WorkOrderSnapshot = {
+      ...RESEARCH_SNAPSHOT,
+      criteria: Array.from({ length: 33 }, (_, i) => ({
+        id: `c${i + 1}`,
+        text: `Criterion ${i + 1}`,
+      })),
+    };
+    const [order] = await testDb
+      .insert(workOrders)
+      .values({
+        issueId: issue.id,
+        kind: 'research',
+        scopeVersion: issue.scopeVersion,
+        snapshot: oversized,
+      })
+      .returning();
+    // Approval normally projects queued work to todo+agent; mimic it so
+    // acquisition can proceed exactly as for an approved order.
+    await testDb
+      .update(issuesTable)
+      .set({ status: 'todo', assigneeKind: 'agent' })
+      .where(eq(issuesTable.id, issue.id));
+
+    const a = await seedIdentity({ projectIds: [project.id], label: 'oversized' });
+    const work = await startRun(a.raw, a.agent.id, issue.key);
+
+    const ctx = await callTool(a.raw, 'get_work_context', { run_id: work.runId });
+    expect(ctx.isError).toBe(false);
+    expect(ctx.structured.order.criteria).toHaveLength(33);
+
+    const setupRes = await app.request('/api/v1/auth/setup', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'owner@example.com', password: 'correct horse battery staple' }),
+    });
+    expect(setupRes.status).toBe(201);
+    const cookieParts = (setupRes.headers.get('set-cookie') ?? '')
+      .split(/,(?=[^;]+?=)/)
+      .map((line) => line.split(';')[0]!.trim())
+      .filter((pair) => pair.startsWith('tb_session=') || pair.startsWith('tb_csrf='));
+    const cookie = cookieParts.join('; ');
+
+    const issueViewRes = await app.request(`/api/v1/work/issues/${issue.id}`, {
+      headers: { cookie },
+    });
+    expect(issueViewRes.status).toBe(200);
+    const issueView = (await issueViewRes.json()) as any;
+    expect(issueView.currentOrder.id).toBe(order!.id);
+    expect(issueView.currentOrder.snapshot.criteria).toHaveLength(33);
+    // The stored row must parse through the response (read) contract.
+    expect(() => workOrderResponseSchema.parse(issueView.currentOrder)).not.toThrow();
+
+    const overviewRes = await app.request('/api/v1/work/overview', { headers: { cookie } });
+    expect(overviewRes.status).toBe(200);
+
+    const outcome = await submit(
+      a.raw,
+      work.runId,
+      researchSubmission((s) => {
+        s.checks = oversized.criteria.map((c) => ({
+          criterion_id: c.id,
+          result: 'pass',
+          evidence: 'evidence',
+        }));
+      }),
+    );
+    expect(outcome.isError).toBe(true);
+    expect(outcome.errorCode).toBe('INVALID_RESULT');
+    expect(await deliveryRows()).toHaveLength(0);
+    expect((await runRow(work.runId)).state).toBe('running');
+  });
 });
