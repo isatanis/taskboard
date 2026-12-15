@@ -973,18 +973,26 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
     await expect(service.heartbeatIssue('IS-1')).rejects.toMatchObject({ status: 409 });
     await expect(service.heartbeatIssue('IS-999')).rejects.toMatchObject({ status: 404 });
 
-    // Manual move into in_progress stamps the lease.
+    // Manual move into in_progress is NOT a lease (1D deliberate legacy
+    // change): it stamps nothing, heartbeat conflicts, and the row is not
+    // reclaimable — a human reset to todo is required first.
     const manual = await service.updateIssue(created.id, { status: 'in_progress' });
-    expect(manual.heartbeatAt?.toISOString()).toBe(current.toISOString());
+    expect(manual.claimedAt).toBeNull();
+    expect(manual.heartbeatAt).toBeNull();
+    await expect(service.heartbeatIssue('IS-1')).rejects.toMatchObject({ status: 409 });
+    await expect(service.claimIssue('IS-1')).rejects.toMatchObject({ status: 409 });
 
-    // Legacy row: heartbeat null, stale by updated_at fallback → reclaimable.
+    // Legacy row with unknown provenance (no heartbeat/claim stamps, old
+    // updated_at): not reclaimable by updatedAt guessing — human reset only.
     // Raw SQL because the ORM update would refresh updated_at via $onUpdateFn.
     await testDb.execute(
-      sql`update issues set heartbeat_at = null, updated_at = '2025-12-31T23:00:00.000Z' where id = ${created.id}`,
+      sql`update issues set heartbeat_at = null, claimed_at = null, assignee_kind = 'agent', updated_at = '2025-12-31T23:00:00.000Z' where id = ${created.id}`,
     );
-    const legacy = await service.claimIssue('IS-1');
-    expect(legacy.status).toBe('in_progress');
-    expect(legacy.heartbeatAt?.toISOString()).toBe(current.toISOString());
+    await expect(service.claimIssue('IS-1')).rejects.toMatchObject({ status: 409 });
+    await service.updateIssue(created.id, { status: 'todo' });
+    const afterReset = await service.claimIssue('IS-1');
+    expect(afterReset.claimedAt?.toISOString()).toBe(current.toISOString());
+    expect(afterReset.heartbeatAt?.toISOString()).toBe(current.toISOString());
 
     // Asking a question moves to blocked and clears the lease; answering keeps it clear.
     await service.askQuestion('IS-1', { questionMd: 'Block?' });
@@ -997,6 +1005,56 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
     expect(answeredDetail.status).toBe('todo');
     expect(answeredDetail.claimedAt).toBeNull();
     expect(answeredDetail.heartbeatAt).toBeNull();
+  });
+
+  it('lifecycle: reassignment away from agent clears lease stamps; assigning back is not a claim', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const created = await createIssueOk(session, { projectId: project.id, title: 'Reassign me' });
+    const service = createIssuesService(testDb);
+
+    const claimed = await service.claimIssue('IS-1');
+    expect(claimed.claimedAt).not.toBeNull();
+    expect(claimed.heartbeatAt).not.toBeNull();
+
+    // Staying in_progress but leaving agent assignment retires the lease.
+    const reassigned = await service.updateIssue(created.id, { assigneeKind: 'user' });
+    expect(reassigned).toMatchObject({
+      status: 'in_progress',
+      assigneeKind: 'user',
+      claimedAt: null,
+      heartbeatAt: null,
+    });
+    await expect(service.heartbeatIssue('IS-1')).rejects.toMatchObject({ status: 409 });
+
+    // Assignment alone never stamps a lease, and a stamp-less in_progress
+    // row cannot be reclaimed as stale — only claim_issue from todo can.
+    const back = await service.updateIssue(created.id, { assigneeKind: 'agent' });
+    expect(back).toMatchObject({ claimedAt: null, heartbeatAt: null });
+    await expect(service.claimIssue('IS-1')).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('lifecycle: a manual terminal move withdraws an open question without fabricating an answer', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const created = await createIssueOk(session, { projectId: project.id, title: 'Withdraw me' });
+    const service = createIssuesService(testDb);
+
+    const question = await service.askQuestion('IS-1', { questionMd: 'Which format?' });
+    expect((await service.getIssueByKey('IS-1')).status).toBe('blocked');
+
+    await service.updateIssue(created.id, { status: 'done' });
+    const questions = await service.listQuestions(created.id);
+    expect(questions).toHaveLength(1);
+    expect(questions[0]).toMatchObject({
+      id: question.id,
+      status: 'withdrawn',
+      answerMd: null,
+      answeredAt: null,
+    });
+    const ctx = await service.getIssueContext('IS-1');
+    expect(ctx.pendingQuestion).toBeNull();
+    expect(ctx.lastAnsweredQuestion).toBeNull();
   });
 
   it('getIssueContext returns pinned shape: issue subset, repo/PR subsets, last-10 comments ascending, instruction', async () => {

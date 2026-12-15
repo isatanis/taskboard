@@ -8,6 +8,7 @@ import {
   activities,
   issues,
   issuePullRequests,
+  issueQuestions,
   pullRequests,
 } from '../../src/server/db/schema.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
@@ -280,6 +281,45 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('POST /webhooks/github (pull_req
     expect(pr.state).toBe('merged');
     expect(await issueStatus(issue.id)).toBe('cancelled');
     expect(await rowsOfKind(issue.id, 'pr_merged')).toHaveLength(0);
+  });
+
+  it('lifecycle: merged → review clears claimedAt/heartbeatAt (regression from 35f0b89)', async () => {
+    const { project } = await seedProjectAndRepo();
+    const issue = await seedIssue15(project.id, 'in_progress');
+    const stamp = new Date('2026-01-01T00:00:00.000Z');
+    await testDb
+      .update(issues)
+      .set({ assigneeKind: 'agent', claimedAt: stamp, heartbeatAt: stamp })
+      .where(eq(issues.id, issue.id));
+
+    expect((await postWebhook(PR_OPENED_RAW)).status).toBe(200);
+    expect((await postWebhook(PR_MERGED_RAW)).status).toBe(200);
+
+    const [row] = await testDb.select().from(issues).where(eq(issues.id, issue.id));
+    expect(row).toMatchObject({ status: 'review', claimedAt: null, heartbeatAt: null });
+  });
+
+  it('lifecycle: merged while blocked withdraws the open question (no fabricated answer)', async () => {
+    const { project } = await seedProjectAndRepo();
+    const issue = await seedIssue15(project.id, 'blocked');
+    const [question] = await testDb
+      .insert(issueQuestions)
+      .values({ issueId: issue.id, authorKind: 'agent', questionMd: 'Which format?' })
+      .returning();
+
+    expect((await postWebhook(PR_OPENED_RAW)).status).toBe(200);
+    expect((await postWebhook(PR_MERGED_RAW)).status).toBe(200);
+
+    const [row] = await testDb.select().from(issues).where(eq(issues.id, issue.id));
+    expect(row.status).toBe('review');
+    const [after] = await testDb
+      .select()
+      .from(issueQuestions)
+      .where(eq(issueQuestions.id, question.id));
+    expect(after).toMatchObject({ status: 'withdrawn', answerMd: null, answeredAt: null });
+    const ctx = await createIssuesService(testDb).getIssueContext('IS-15');
+    expect(ctx.pendingQuestion).toBeNull();
+    expect(ctx.lastAnsweredQuestion).toBeNull();
   });
 
   it('merged as the first delivery links first, then applies the merge rule', async () => {

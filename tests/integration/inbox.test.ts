@@ -6,6 +6,7 @@ import { setupTestDb, truncateAll, testDb, closeTestDb } from '../setup/testDb.j
 import { createApp } from '../../src/server/app.js';
 import { inboxStates, issues as issuesTable } from '../../src/server/db/schema.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
+import { createAutomationsService } from '../../src/server/services/automations.js';
 import { createProjectsService } from '../../src/server/services/projects.js';
 import { createRepositoriesService } from '../../src/server/services/repositories.js';
 import type { InboxItemResponse } from '../../src/shared/contracts.js';
@@ -419,5 +420,35 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('personal inbox (TB-2)', () => {
     expect(unreadFirst[0].read).toBe(false);
     expect(unreadFirst[0].snippet).toContain('older note');
     expect(unreadFirst[1].read).toBe(true);
+  });
+
+  it('lifecycle: automation move after a claim clears the lease and adds no agent inbox item', async () => {
+    const session = await setupSession();
+    const project = await createProjectsService(testDb).createProject({
+      name: 'Infra',
+      slug: 'infra',
+      keyPrefix: 'IS',
+    });
+    await createAutomationsService(testDb).createAutomation({
+      name: 'Review on claim',
+      trigger: { type: 'agent_claimed' },
+      actions: [{ type: 'set_status', status: 'review' }],
+    });
+    const issuesService = createIssuesService(testDb);
+    const issue = await issuesService.createIssue({ projectId: project.id, title: 'Claim me' });
+
+    const detail = await issuesService.claimIssue(issue.key);
+    expect(detail).toMatchObject({ status: 'review', claimedAt: null, heartbeatAt: null });
+    const [row] = await testDb
+      .select()
+      .from(issuesTable)
+      .where(eq(issuesTable.id, issue.id));
+    expect(row).toMatchObject({ status: 'review', claimedAt: null, heartbeatAt: null });
+
+    // The claim itself is the only agent inbox event: the automation's
+    // status change keeps its non-agent actor, so no second item appears.
+    const items = await getInbox(session);
+    expect(items.map((item) => item.kind)).toEqual(['agent_claimed']);
+    expect(await getUnreadCount(session)).toBe(1);
   });
 });

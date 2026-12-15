@@ -14,6 +14,7 @@ import { agentTokenAttribution, type AgentTokenActor } from '../lib/attribution.
 import { createAutomationsService } from './automations.js';
 import { ApiError } from '../lib/errors.js';
 import { maybeCompleteParent } from '../lib/subIssues.js';
+import { lockIssueRow, lockProjectRows, transitionIssue } from './issueTransitions.js';
 import {
   linkPullRequestByUrlRequestSchema,
   prStateSchema,
@@ -423,8 +424,22 @@ export function createPullRequestsService(
         .where(eq(issuePullRequests.pullRequestId, pullRequestId))
         .orderBy(asc(issues.id));
 
+      // Project locks (ascending) before any issue row: a merge that
+      // completes a sub-issue rolls its parent up inside this transaction,
+      // and that hierarchy must serialize with competing completions.
+      await lockProjectRows(tx, linked.map((row) => row.issue.projectId));
+
       const appliedIssueIds: number[] = [];
-      for (const { issue, onPrMerged } of linked) {
+      for (const linkedRow of linked) {
+        // Re-read under lock: the joined row above predates the project
+        // locks, and the merge rule must apply to current state.
+        const issue = await lockIssueRow(tx, linkedRow.issue.id);
+        const [projectRow] = await tx
+          .select({ onPrMerged: projects.onPrMerged })
+          .from(projects)
+          .where(eq(projects.id, issue.projectId))
+          .limit(1);
+        const onPrMerged = projectRow?.onPrMerged ?? linkedRow.onPrMerged;
         if (transitionKeySet !== null && !transitionKeySet.has(issue.key.toUpperCase())) {
           continue;
         }
@@ -452,16 +467,16 @@ export function createPullRequestsService(
         // consumers can see the merge.
         const target = targetStatusOnPrMerged(issue.status, onPrMerged);
         if (target !== null && issue.status !== target) {
-          await tx.update(issues).set({ status: target }).where(eq(issues.id, issue.id));
-          // Record the transition like every other status change (same
-          // {from,to} payload): Insights derives time-in-status and lead
-          // time from status_changed activities, and this merge-driven
-          // move previously left no trace, silently stretching the prior
-          // status interval. The pr_merged payload below is unchanged.
-          await tx.insert(activities).values({
-            issueId: issue.id,
-            kind: 'status_changed',
-            payload: { from: issue.status, to: target },
+          // Through the shared helper, so the move records the same
+          // {from,to} status_changed Insights derives durations from,
+          // clears any claim lease, and withdraws an open question when
+          // a merged-while-blocked issue leaves blocked. The pr_merged
+          // payload below is unchanged.
+          await transitionIssue(tx, issue, {
+            actor: { kind: null },
+            cause: 'pr_merge',
+            toStatus: target,
+            at: new Date(),
           });
         }
         await tx.insert(activities).values({

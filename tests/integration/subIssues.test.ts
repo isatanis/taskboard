@@ -559,4 +559,59 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('sub-issues (TB-3)', () => {
     expect(parentCtx.structured.subIssues).toMatchObject([{ key: 'IS-2' }]);
     expect(parentCtx.structured.subIssueCounts).toEqual({ total: 1, done: 0, cancelled: 0 });
   });
+
+  it('lifecycle: final-child rollup to done clears the claimed parent lease', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const service = createIssuesService(testDb);
+    const parent = await createIssueOk(session, { projectId: project.id, title: 'Claimed parent' });
+    const claimed = await service.claimIssue(parent.key);
+    expect(claimed.claimedAt).not.toBeNull();
+    const subA = await createIssueOk(session, {
+      projectId: project.id,
+      parentId: parent.id,
+      title: 'A',
+    });
+    const subB = await createIssueOk(session, {
+      projectId: project.id,
+      parentId: parent.id,
+      title: 'B',
+    });
+
+    await service.updateIssue(subA.id, { status: 'done' });
+    await service.updateIssue(subB.id, { status: 'done' });
+
+    const parentAfter = await getDetail(session, parent.key);
+    expect(parentAfter).toMatchObject({
+      status: 'done',
+      claimedAt: null,
+      heartbeatAt: null,
+    });
+    expect(await rollupActivities(parent.id)).toHaveLength(1);
+  });
+
+  it('lifecycle: concurrent last-child completions roll up exactly once', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const service = createIssuesService(testDb);
+    const parent = await createIssueOk(session, { projectId: project.id, title: 'Race parent' });
+    const subA = await createIssueOk(session, {
+      projectId: project.id,
+      parentId: parent.id,
+      title: 'A',
+    });
+    const subB = await createIssueOk(session, {
+      projectId: project.id,
+      parentId: parent.id,
+      title: 'B',
+    });
+
+    const settled = await Promise.allSettled([
+      service.updateIssue(subA.id, { status: 'done' }),
+      service.updateIssue(subB.id, { status: 'done' }),
+    ]);
+    expect(settled.filter((r) => r.status === 'fulfilled')).toHaveLength(2);
+    expect((await getDetail(session, parent.key)).status).toBe('done');
+    expect(await rollupActivities(parent.id)).toHaveLength(1);
+  });
 });

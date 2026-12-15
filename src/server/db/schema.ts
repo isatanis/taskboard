@@ -61,6 +61,10 @@ export const authorKindEnum = pgEnum('author_kind', [
 export const questionStatusEnum = pgEnum('question_status', [
   'open',
   'answered',
+  // Closed without an answer when a system transition (PR merge, parent
+  // rollup) or a manual terminal move retires the block; never counts as
+  // answered and never fabricates a human answer.
+  'withdrawn',
 ]);
 
 export const activityKindEnum = pgEnum('activity_kind', [

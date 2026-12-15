@@ -57,6 +57,13 @@
       "when": 1797294355321,
       "tag": "0007_curious_whiplash",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797295690322,
+      "tag": "0008_naive_korath",
+      "breakpoints": true
     }
   ]
 }

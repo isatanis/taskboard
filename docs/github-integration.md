@@ -63,6 +63,8 @@ The rule runs only when the stored pull request state is `merged`, and only for 
 
 Applying a merge is idempotent per issue and pull request. A second delivery for the same pair does not change status again and does not insert another `pr_merged` activity. That covers a redelivery after a crash between saving the pull request and applying the rule.
 
+When the merge does move an issue, it goes through the shared lifecycle transition logic: any claim lease stamps are cleared, and an issue that was `blocked` with an open structured question has that question closed as `withdrawn` (never recorded as answered) because the merge retires the block. Under `none` there is no status move, so an open question stays open and only the merge is recorded.
+
 `complete_issue` on the MCP server does not set status. It posts a summary comment and can link pull request URLs. The webhook is what applies `onPrMerged`.
 
 ## Test delivery

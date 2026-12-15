@@ -739,7 +739,7 @@ export function registerTools(
     'claim_issue',
     {
       title: 'Claim issue',
-      description: 'Claim an issue by key: status becomes `in_progress` and the assignee becomes the agent. Only a `backlog`/`todo` issue, or an `in_progress` issue whose claim heartbeat is stale (older than 15 minutes), can be claimed — and never while a structured question is open, even if the status was moved manually. Heartbeat periodically with heartbeat_issue so your claim is not reclaimed.',
+      description: 'Claim an issue by key: status becomes `in_progress` and the assignee becomes the agent. Only a `backlog`/`todo` issue, or an `in_progress` issue whose stamped agent claim heartbeat is stale (older than 15 minutes), can be claimed — an `in_progress` issue without claim stamps (e.g. moved there manually) cannot be reclaimed and needs a human reset to `todo` first. Never while a structured question is open, even if the status was moved manually. Heartbeat periodically with heartbeat_issue so your claim is not reclaimed.',
       inputSchema: mcpClaimIssueInputSchema,
       outputSchema: issueDetailResponseSchema,
     },
@@ -757,7 +757,7 @@ export function registerTools(
     'heartbeat_issue',
     {
       title: 'Heartbeat claim',
-      description: 'Extend the claim lease on an in-progress issue by recording a heartbeat. Call periodically during long work so another agent does not reclaim the issue as stale.',
+      description: 'Extend an active agent claim lease on an in-progress issue by recording a heartbeat (only a stamped claim_issue lease can be heartbeated). Call periodically during long work so another agent does not reclaim the issue as stale.',
       inputSchema: mcpHeartbeatIssueInputSchema,
       outputSchema: issueDetailResponseSchema,
     },

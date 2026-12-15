@@ -307,4 +307,54 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP token attribution (TB-9)', 
       expect(created.activity.payload).toEqual({});
     }
   });
+
+  it('lifecycle: MCP manual in_progress carries token attribution but stamps no lease; reassignment away clears a real claim', async () => {
+    await createProjectsService(testDb).createProject({
+      name: 'Infra',
+      slug: 'infra',
+      keyPrefix: 'IS',
+    });
+    const created = await observedCallTool(
+      'create_issue',
+      { project_key: 'IS', title: 'Manual move' },
+      RAW_TOKEN_A,
+    );
+
+    // A manual move to in_progress over MCP (not claim_issue) must not be
+    // read as an agent lease, but the status change is still attributed.
+    const manual = await observedCallTool(
+      'update_issue',
+      { issue_key: 'IS-1', status: 'in_progress' },
+      RAW_TOKEN_A,
+    );
+    expect(manual.structured).toMatchObject({
+      status: 'in_progress',
+      claimedAt: null,
+      heartbeatAt: null,
+    });
+    expect(activityPayload(manual.structured, 'status_changed')).toMatchObject({
+      from: 'backlog',
+      to: 'in_progress',
+      agentTokenId: tokenAId,
+      agentTokenName: 'agent-a',
+    });
+
+    // Reset, take a real claim, then reassign away over MCP: lease clears.
+    await observedCallTool('update_issue', { issue_key: 'IS-1', status: 'todo' }, RAW_TOKEN_A);
+    const claimed = await observedCallTool('claim_issue', { issue_key: 'IS-1' }, RAW_TOKEN_B);
+    expect(claimed.structured.claimedAt).not.toBeNull();
+    expect(claimed.structured.heartbeatAt).not.toBeNull();
+    const reassigned = await observedCallTool(
+      'update_issue',
+      { issue_key: 'IS-1', assignee_kind: 'user' },
+      RAW_TOKEN_B,
+    );
+    expect(reassigned.structured).toMatchObject({
+      status: 'in_progress',
+      assigneeKind: 'user',
+      claimedAt: null,
+      heartbeatAt: null,
+    });
+    expect(created.structured.key).toBe('IS-1');
+  });
 });

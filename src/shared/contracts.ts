@@ -257,7 +257,10 @@ export const completeIssueRequestSchema = z.object({
 // At most one question per issue is `open` at a time (enforced in the
 // service + a partial unique index).
 
-export const questionStatusSchema = z.enum(['open', 'answered']);
+// `withdrawn` closes a question without an answer when a transition
+// retires the block (PR merge, parent rollup, manual terminal move); it is
+// excluded from both pending and last-answered.
+export const questionStatusSchema = z.enum(['open', 'answered', 'withdrawn']);
 
 export const askQuestionRequestSchema = z.object({
   questionMd: z.string().trim().min(1, 'Question is required'),

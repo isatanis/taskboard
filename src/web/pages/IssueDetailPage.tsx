@@ -413,11 +413,17 @@ export default function IssueDetailPage() {
   }
 
   const pendingQuestion = questions.find((q) => q.status === 'open') ?? null;
-  // Same fallback as the server reclaim predicate: legacy rows have no heartbeat.
-  const claimSeenAt = issue.heartbeatAt ?? issue.updatedAt;
+  // Mirrors the server reclaim predicate: only an accepted agent claim
+  // (agent assignment + both lease stamps) can be stale. Legacy rows
+  // without claim stamps are unknown provenance, not stale claims.
   const isStaleClaim =
-    issue.status === 'in_progress' && Date.now() - new Date(claimSeenAt).getTime() > 15 * 60 * 1000;
+    issue.status === 'in_progress' &&
+    issue.assigneeKind === 'agent' &&
+    issue.claimedAt !== null &&
+    issue.heartbeatAt !== null &&
+    Date.now() - new Date(issue.heartbeatAt).getTime() > 15 * 60 * 1000;
   const answeredQuestions = questions.filter((q) => q.status === 'answered');
+  const withdrawnQuestions = questions.filter((q) => q.status === 'withdrawn');
   const hasDescription = issue.descriptionMd.trim() !== '';
   const hasAcceptance =
     issue.acceptanceCriteriaMd !== null && issue.acceptanceCriteriaMd.trim() !== '';
@@ -557,6 +563,15 @@ export default function IssueDetailPage() {
               <Markdown>{question.questionMd}</Markdown>
               <p className="question-recommended">Answer:</p>
               <Markdown>{question.answerMd ?? ''}</Markdown>
+            </div>
+          ))}
+          {withdrawnQuestions.map((question) => (
+            <div key={question.id} className="question-card">
+              <Markdown>{question.questionMd}</Markdown>
+              <p className="state-message">
+                Withdrawn — the issue moved past this question before it was answered, so no
+                answer was recorded.
+              </p>
             </div>
           ))}
         </section>

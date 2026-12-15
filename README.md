@@ -34,7 +34,7 @@ The timeline is where the back-and-forth happens: a human comment, the recorded 
 
 ## Following an agent's work
 
-- **`claim_issue`** moves an issue to `in_progress` and sets the agent as assignee — that is what puts the `AGENT` badge on the board and the list.
+- **`claim_issue`** moves an issue to `in_progress` and sets the agent as assignee — that is what puts the `AGENT` badge on the board and the list. The claim stamps a lease (`claimedAt`/`heartbeatAt`) that only `claim_issue` creates: leaving `in_progress` or losing the agent assignment clears it, dragging a card to **In progress** yourself stamps nothing (and such a card can't be heartbeat-reclaimed until reset to `todo` and claimed), and the detail page's "Stale claim" badge appears only for a stamped, agent-assigned claim gone quiet for 15 minutes.
 - **Comments** the agent posts over MCP appear in the issue timeline, attributed to the agent. If the agent needs your input, it asks there; you answer in the same thread.
 - **`complete_issue`** posts the agent's summary as a comment and links its pull requests. It deliberately does not move the status: the merge webhook owns that step and applies the project's `onPrMerged` target (`review` or `done`).
 - You can move any issue yourself at any time — drag the card on the board, or use the status changer on the detail page.

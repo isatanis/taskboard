@@ -47,6 +47,8 @@ Services are factories (`createIssuesService` and the others). They signal expec
 
 `keyPrefix` is immutable after a project is created. It is omitted from the project update schema so a client cannot change a prefix that is already embedded in issue keys.
 
+Every issue status/assignment write — manual patches, claims, automations, PR merges, parent rollup, and question block/answer — goes through one transaction-scoped transition helper (`src/server/services/issueTransitions.ts`) instead of updating the row directly. Callers lock in one order (project row, then issue row, then the open question) and re-read under lock; the helper applies the change, keeps the claim lease in step, records the `status_changed` activity, and returns before/after facts without firing automations (post-commit rule events stay with the caller). Only an accepted `claim_issue` stamps `claimedAt`/`heartbeatAt`; leaving `in_progress` or agent assignment — by hand, by rule, by merge, or by rollup — clears both, and a manual move into `in_progress` stamps nothing, so it is never heartbeat-reclaimable. Stale reclaim requires agent assignment plus both stamps with an old heartbeat; legacy rows without stamps need a human reset to `todo`, never an `updated_at` guess. Automations never move an issue past an open structured question, and a system transition (merge, rollup) or manual terminal move that retires a block closes the question as `withdrawn` — never as answered.
+
 ## Data model
 
 Identity primary keys, timestamps, and cascade deletes are defined in `src/server/db/schema.ts`.
