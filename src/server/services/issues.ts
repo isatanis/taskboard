@@ -656,11 +656,23 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         .returning();
 
       await insertActivity(tx, inserted.id, 'created', agentTokenAttribution(actor), actorKind);
-      // A new sub-issue changes its parent's family facts (5B): the
-      // adjacent parent's context advances in the same transaction
+      // A new sub-issue changes its parent's sub-issue list and every
+      // existing sibling's sibling list (5B family adjacency, review
+      // fix): parent and siblings advance in this transaction
       // (no-op for legacy projects, whose counters never move).
       if (parent !== null) {
-        await bumpContext(tx, parent.id);
+        const siblingRows = await tx
+          .select({ id: issues.id })
+          .from(issues)
+          .where(
+            and(eq(issues.parentId, parent.id), sql`${issues.id} <> ${inserted.id}`),
+          );
+        const familyIds = [parent.id, ...siblingRows.map((row) => row.id)].sort(
+          (a, b) => a - b,
+        );
+        for (const familyId of familyIds) {
+          await bumpContext(tx, familyId);
+        }
       }
       if (repositoryIds.length > 0) {
         await tx
@@ -959,34 +971,46 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       // A real scope change (title/description/criteria) advances the
       // scope revision so a stale approval conflicts instead of silently
       // approving different work; family moves advance only the context
-      // revision — for the issue and both adjacent parents (5B), whose
-      // family facts changed too. Status/assignment changes are
-      // context-visible as well. All bumps go through the one helper in
-      // this transaction. No-ops and legacy projects never bump.
+      // revision — for the issue and both adjacent families (5B family
+      // adjacency, review fix): a move changes the old/new parents'
+      // sub-issue lists and every sibling's sibling list, and a child
+      // title edit renders in those same lists. Status/assignment
+      // changes are context-visible as well. When a patch changes the
+      // status for real, `transitionIssue` below bumps the (new) family
+      // itself, so the bump sets here cover the old family always and
+      // the new family only on the no-status-change paths — exactly
+      // once each. All bumps go through the one helper in this
+      // transaction. No-ops and legacy projects never bump.
       let bumpIds: number[] = [];
+      const familyQueryParents = new Set<number>();
       if (managed && !liveOrder) {
+        const titleChanged = data.title !== undefined && data.title !== existing.title;
         const scopeChanged =
-          (data.title !== undefined && data.title !== existing.title) ||
+          titleChanged ||
           (data.descriptionMd !== undefined && data.descriptionMd !== existing.descriptionMd) ||
           (data.acceptanceCriteriaMd !== undefined &&
             data.acceptanceCriteriaMd !== existing.acceptanceCriteriaMd);
         const familyChanged =
           data.parentId !== undefined && data.parentId !== existing.parentId;
-        const statusOrAssigneeChanged =
-          (data.status !== undefined && data.status !== existing.status) ||
-          (data.assigneeKind !== undefined && data.assigneeKind !== existing.assigneeKind);
+        const statusChanged = data.status !== undefined && data.status !== existing.status;
+        const assigneeChanged =
+          data.assigneeKind !== undefined && data.assigneeKind !== existing.assigneeKind;
+        const statusOrAssigneeChanged = statusChanged || assigneeChanged;
         if (scopeChanged) {
           updates.scopeVersion = existing.scopeVersion + 1;
           bumpIds = [id];
         }
         if (familyChanged) {
           bumpIds.push(id);
-          if (existing.parentId !== null) bumpIds.push(existing.parentId);
-          if (data.parentId !== undefined && data.parentId !== null) {
-            bumpIds.push(data.parentId);
+          if (existing.parentId !== null) familyQueryParents.add(existing.parentId);
+          if (!statusChanged && data.parentId !== undefined && data.parentId !== null) {
+            familyQueryParents.add(data.parentId);
           }
         } else if (!scopeChanged && statusOrAssigneeChanged) {
           bumpIds = [id];
+        }
+        if (titleChanged && !statusChanged && existing.parentId !== null) {
+          familyQueryParents.add(existing.parentId);
         }
       }
 
@@ -996,6 +1020,26 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       }
       for (const bumpId of [...new Set(bumpIds)].sort((a, b) => a - b)) {
         await bumpContext(tx, bumpId);
+      }
+      if (familyQueryParents.size > 0) {
+        // Sibling sets are read after the update above settled the new
+        // parentage, so old-family and new-family lists are exact.
+        const familyIds = [...familyQueryParents];
+        for (const familyParentId of [...familyQueryParents]) {
+          const siblingRows = await tx
+            .select({ id: issues.id })
+            .from(issues)
+            .where(
+              and(
+                eq(issues.parentId, familyParentId),
+                sql`${issues.id} <> ${id}`,
+              ),
+            );
+          familyIds.push(...siblingRows.map((row) => row.id));
+        }
+        for (const familyId of [...new Set(familyIds)].sort((a, b) => a - b)) {
+          await bumpContext(tx, familyId);
+        }
       }
 
       // Status/assignment (and the lease stamps that ride with them) go
@@ -1753,10 +1797,25 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           );
         }
       }
-      // Deleting a sub-issue changes its surviving parent's family
-      // facts (5B); bump before the cascade removes this row.
+      // Deleting a sub-issue changes its surviving parent's sub-issue
+      // list and every remaining sibling's sibling list (5B family
+      // adjacency, review fix); bump before the cascade removes the row.
       if (existing.parentId !== null) {
-        await bumpContext(tx, existing.parentId);
+        const siblingRows = await tx
+          .select({ id: issues.id })
+          .from(issues)
+          .where(
+            and(
+              eq(issues.parentId, existing.parentId),
+              sql`${issues.id} <> ${id}`,
+            ),
+          );
+        const familyIds = [existing.parentId, ...siblingRows.map((row) => row.id)].sort(
+          (a, b) => a - b,
+        );
+        for (const familyId of familyIds) {
+          await bumpContext(tx, familyId);
+        }
       }
       await tx.delete(issues).where(eq(issues.id, id));
     });

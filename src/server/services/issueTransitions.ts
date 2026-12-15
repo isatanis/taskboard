@@ -1,4 +1,4 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import { activities, issues, issueQuestions, projects } from '../db/schema.js';
 import { agentTokenAttribution, type AgentTokenActor } from '../lib/attribution.js';
@@ -104,6 +104,44 @@ export async function lockProjectRow(
     .for('update')
     .limit(1);
   if (!row) throw new ApiError(404, `Project ${projectId} not found`);
+}
+
+/**
+ * The one context-version bumper (5B, review fix: housed here so the
+ * transition writer below can bump adjacent family rows without an
+ * import cycle; re-exported from `workContext.ts`). Every
+ * context-visible writer — REST edits and comments, merge sync,
+ * automations, questions, progress, family moves, dependency links —
+ * advances the issue's `contextVersion` through here, inside its own
+ * transaction (callers already hold the project lock first, so a
+ * `get_work_context` snapshot taken under the same lock can never
+ * observe bumped-or-not halves). The increment is atomic
+ * (`contextVersion + 1` in SQL) rather than a read-modify-write of a
+ * possibly stale row copy. Legacy-family issues never move: their
+ * version counters are inert by design (2B), so the mode guard lives
+ * here once instead of at every call site. Heartbeat never calls this.
+ */
+export async function bumpContext(
+  executor: TransitionExecutor,
+  issueId: number,
+): Promise<number> {
+  const [row] = await executor
+    .select({
+      contextVersion: issues.contextVersion,
+      executionMode: projects.executionMode,
+    })
+    .from(issues)
+    .innerJoin(projects, eq(projects.id, issues.projectId))
+    .where(eq(issues.id, issueId))
+    .limit(1);
+  if (!row) throw new ApiError(404, `Issue ${issueId} not found`);
+  if (row.executionMode === 'legacy') return row.contextVersion;
+  const [updated] = await executor
+    .update(issues)
+    .set({ contextVersion: sql`${issues.contextVersion} + 1` })
+    .where(eq(issues.id, issueId))
+    .returning({ contextVersion: issues.contextVersion });
+  return updated?.contextVersion ?? row.contextVersion + 1;
 }
 
 /** Lock several project rows in ascending id order (deterministic order). */
@@ -252,6 +290,32 @@ export async function transitionIssue(
         ...agentTokenAttribution(request.actor.token),
       },
     });
+  }
+
+  // Family adjacency (review fix): a child's status is a rendered fact
+  // in its parent's sub-issue list and its siblings' sibling lists, so
+  // a status change on a sub-issue advances the parent's and siblings'
+  // context versions in this same transaction (ascending ids; the
+  // helper is legacy-inert, and managed status writers all hold the
+  // project lock first, so the equal-version snapshot stays sound).
+  // The transitioning issue itself is NOT bumped here — callers that
+  // own the operation bump it exactly once via `bumpContext`.
+  if (statusChanged && before.parentId !== null) {
+    const siblingRows = await executor
+      .select({ id: issues.id })
+      .from(issues)
+      .where(
+        and(
+          eq(issues.parentId, before.parentId),
+          sql`${issues.id} <> ${before.id}`,
+        ),
+      );
+    const familyIds = [before.parentId, ...siblingRows.map((row) => row.id)].sort(
+      (a, b) => a - b,
+    );
+    for (const familyId of familyIds) {
+      await bumpContext(executor, familyId);
+    }
   }
 
   return {

@@ -46,10 +46,30 @@ describe('truncateUtf8', () => {
     expect(truncateUtf8('caf\u00e9x', 5)).toBe('caf\u00e9');
   });
 
-  it('keeps a combining sequence prefix valid when the mark would be split off', () => {
-    // e + combining acute = 1 + 2 bytes; a 2-byte budget keeps only "e".
-    expect(truncateUtf8('e\u0301x', 2)).toBe('e');
+  it('never splits a combining sequence away from its base character', () => {
+    // e + combining acute is ONE grapheme cluster of 3 UTF-8 bytes: a
+    // 2-byte budget cannot keep the bare base — the cluster goes whole
+    // or not at all.
+    expect(truncateUtf8('e\u0301x', 2)).toBe('');
     expect(truncateUtf8('e\u0301x', 3)).toBe('e\u0301');
+    expect(truncateUtf8('e\u0301x', 4)).toBe('e\u0301x');
+    expect(truncateUtf8('xe\u0301y', 3)).toBe('x');
+    expect(truncateUtf8('xe\u0301y', 4)).toBe('xe\u0301');
+  });
+
+  it('never splits ZWJ emoji sequences or regional-indicator pairs', () => {
+    const family = '\u{1f468}\u200d\u{1f469}\u200d\u{1f467}';
+    expect(utf8ByteLength(family)).toBe(18);
+    expect(truncateUtf8(`a${family}b`, 5)).toBe('a');
+    expect(truncateUtf8(`a${family}b`, 18)).toBe('a');
+    expect(truncateUtf8(`a${family}b`, 19)).toBe(`a${family}`);
+    expect(truncateUtf8(`a${family}b`, 20)).toBe(`a${family}b`);
+
+    const flag = '\u{1f1fa}\u{1f1f8}';
+    expect(utf8ByteLength(flag)).toBe(8);
+    expect(truncateUtf8(`x${flag}y`, 5)).toBe('x');
+    expect(truncateUtf8(`x${flag}y`, 8)).toBe('x');
+    expect(truncateUtf8(`x${flag}y`, 9)).toBe(`x${flag}`);
   });
 
   it('returns the input untouched when it fits', () => {

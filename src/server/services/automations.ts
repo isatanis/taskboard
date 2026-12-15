@@ -9,7 +9,7 @@ import {
   projects,
 } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
-import { lockIssueRow, transitionIssue } from './issueTransitions.js';
+import { lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { bumpContext } from './workContext.js';
 import {
   createAutomationRequestSchema,
@@ -244,6 +244,16 @@ export function createAutomationsService(
     ctx: AutomationRunContext,
   ): Promise<void> {
     await db.transaction(async (tx) => {
+      // Project lock first (review fix): the same lock every managed
+      // `get_work_context` snapshot takes, so the receipt, effects,
+      // bump, and marker below commit atomically against readers.
+      const [peek] = await tx
+        .select({ projectId: issues.projectId })
+        .from(issues)
+        .where(eq(issues.id, event.issueId))
+        .limit(1);
+      if (!peek) return;
+      await lockProjectRow(tx, peek.projectId);
       const locked = await lockIssueRow(tx, event.issueId);
       if (!conditionsMatch(rule.conditions ?? {}, locked)) return;
       const [receipt] = await tx
@@ -324,6 +334,100 @@ export function createAutomationsService(
     });
   }
 
+  /**
+   * Managed generic rule application (review fix): the issue-mutating
+   * actions (labels, priority, system notes), the context bump, and
+   * the `automation_applied` marker commit in ONE transaction under
+   * the project lock — mirroring the managed `pr_merged` path above —
+   * so a concurrent `get_work_context` can never observe the effects
+   * without the version advance (or vice versa). Conditions are
+   * rechecked against the locked row (the issue as earlier rules in
+   * this cascade left it). Status/assignment actions are skipped and
+   * recorded, as everywhere on managed work; no secondary events arise
+   * from the managed-safe actions, so none are fired. There is no
+   * receipt here: only `pr_merged` rules are redelivery-scoped, and
+   * the per-operation context guard in `runForEvent` bounds re-entry.
+   */
+  async function applyManagedRule(
+    rule: Automation,
+    event: AutomationEvent,
+    ctx: AutomationRunContext,
+  ): Promise<void> {
+    await db.transaction(async (tx) => {
+      const [peek] = await tx
+        .select({ projectId: issues.projectId })
+        .from(issues)
+        .where(eq(issues.id, event.issueId))
+        .limit(1);
+      if (!peek) return;
+      await lockProjectRow(tx, peek.projectId);
+      const locked = await lockIssueRow(tx, event.issueId);
+      if (!conditionsMatch(rule.conditions ?? {}, locked)) return;
+
+      const skippedActionTypes: string[] = [];
+      let appliedAny = false;
+      let current: IssueRow = locked;
+      for (const action of rule.actions) {
+        if (ctx.actionCount >= MAX_AUTOMATION_ACTIONS_PER_EVENT) break;
+        ctx.actionCount += 1;
+        switch (action.type) {
+          case 'set_status':
+          case 'set_assignee_kind': {
+            skippedActionTypes.push(action.type);
+            break;
+          }
+          case 'set_priority': {
+            if (current.priority !== action.priority) {
+              await tx
+                .update(issues)
+                .set({ priority: action.priority })
+                .where(eq(issues.id, current.id));
+              current = { ...current, priority: action.priority };
+              appliedAny = true;
+            }
+            break;
+          }
+          case 'add_label': {
+            if (!current.labels.includes(action.label)) {
+              const labels = [...current.labels, action.label];
+              await tx.update(issues).set({ labels }).where(eq(issues.id, current.id));
+              current = { ...current, labels };
+              appliedAny = true;
+            }
+            break;
+          }
+          case 'post_comment': {
+            await tx.insert(comments).values({
+              issueId: current.id,
+              authorKind: 'system',
+              bodyMd: action.bodyMd,
+            });
+            appliedAny = true;
+            break;
+          }
+        }
+      }
+      if (appliedAny) {
+        await bumpContext(tx, locked.id);
+      }
+
+      const payload: Record<string, unknown> = {
+        automationId: rule.id,
+        ruleId: rule.id,
+        name: rule.name,
+        trigger: event.type,
+        actionTypes: rule.actions.map((a) => a.type),
+      };
+      if (event.type === 'pr_merged') payload.pullRequestId = event.pullRequestId;
+      if (skippedActionTypes.length > 0) payload.skippedActionTypes = skippedActionTypes;
+      await tx.insert(activities).values({
+        issueId: locked.id,
+        kind: 'automation_applied',
+        payload,
+      });
+    });
+  }
+
   async function loadIssue(issueId: number): Promise<IssueRow | undefined> {
     const [row] = await db.select().from(issues).where(eq(issues.id, issueId)).limit(1);
     return row;
@@ -378,7 +482,6 @@ export function createAutomationsService(
         ctx.appliedAutomationIds.add(rule.id);
         const secondary: AutomationEvent[] = [];
         const skippedActionTypes: string[] = [];
-        let appliedAny = false;
         let current: IssueRow = issue;
         // Managed projects (2B): rules may only add labels, set priority,
         // and post system notes. Status/assignment actions are skipped —
@@ -392,10 +495,15 @@ export function createAutomationsService(
         const managed = modeRow !== undefined && modeRow.executionMode !== 'legacy';
 
         // Managed PR-merge rules apply through the receipted
-        // transactional path (4B); other events and legacy projects
-        // keep the generic engine below unchanged.
+        // transactional path (4B); other managed events apply through
+        // the single-transaction managed path (review fix); legacy
+        // projects keep the generic engine below unchanged.
         if (managed && event.type === 'pr_merged') {
           await applyManagedPrMergedRule(rule, event, ctx);
+          continue;
+        }
+        if (managed) {
+          await applyManagedRule(rule, event, ctx);
           continue;
         }
 
@@ -430,7 +538,6 @@ export function createAutomationsService(
                   .set({ priority: action.priority })
                   .where(eq(issues.id, current.id));
                 current = { ...current, priority: action.priority };
-                appliedAny = true;
               }
               break;
             }
@@ -443,7 +550,6 @@ export function createAutomationsService(
                   .set({ labels })
                   .where(eq(issues.id, current.id));
                 current = { ...current, labels };
-                appliedAny = true;
               }
               break;
             }
@@ -473,18 +579,9 @@ export function createAutomationsService(
                 authorKind: 'system',
                 bodyMd: action.bodyMd,
               });
-              appliedAny = true;
               break;
             }
           }
-        }
-
-        // Managed automation effects are context-visible (5B). The
-        // engine is post-commit best-effort by design, so this bump is
-        // a follow-up write on the same executor rather than part of a
-        // new transaction around the whole rule.
-        if (managed && appliedAny) {
-          await bumpContext(db, current.id);
         }
 
         const payload: Record<string, unknown> = {

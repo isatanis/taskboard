@@ -2,9 +2,11 @@
  * Byte-budgeted prompt assembly for managed work context (5B).
  *
  * The budget is measured in UTF-8 bytes, never UTF-16 code units. All
- * slicing goes through `truncateUtf8`, which walks code points, so a cut
- * can never split a surrogate pair or a multi-byte sequence into invalid
- * UTF-8. Section assembly is deterministic: mandatory items are reserved
+ * slicing goes through `truncateUtf8`, which cuts on grapheme-cluster
+ * boundaries (`Intl.Segmenter`, with a code-point walk as fallback), so
+ * a cut can never split a surrogate pair, a multi-byte sequence, a
+ * combining sequence, a ZWJ emoji, or a regional-indicator pair into
+ * invalid or visibly broken UTF-8. Section assembly is deterministic: mandatory items are reserved
  * first and are never truncated — when mandatory content alone exceeds
  * the budget the assembler throws `ContextBudgetExceededError` so the
  * caller can return a typed hold for human consolidation instead of a
@@ -33,15 +35,42 @@ export function utf8ByteLength(text: string): number {
   return bytes;
 }
 
+let graphemeSegmenter: Intl.Segmenter | null | undefined;
+
+function getGraphemeSegmenter(): Intl.Segmenter | null {
+  if (graphemeSegmenter === undefined) {
+    graphemeSegmenter =
+      typeof Intl !== 'undefined' && 'Segmenter' in Intl
+        ? new Intl.Segmenter('en', { granularity: 'grapheme' })
+        : null;
+  }
+  return graphemeSegmenter;
+}
+
 /**
- * Longest prefix of `text` fitting in `maxBytes` UTF-8 bytes. Iterating
- * code points keeps surrogate pairs together; lone surrogates pass
- * through as single units (3 bytes, matching UTF-8 replacement width).
+ * Longest prefix of `text` fitting in `maxBytes` UTF-8 bytes, cut only
+ * on grapheme-cluster boundaries: combining marks stay with their base,
+ * ZWJ emoji sequences and regional-indicator flag pairs stay whole.
+ * Byte widths are summed per cluster (identical totals to the
+ * code-point walk); without `Intl.Segmenter` the walk falls back to
+ * code points, which still never splits a surrogate pair or a
+ * multi-byte sequence. Lone surrogates pass through as single units
+ * (3 bytes, matching UTF-8 replacement width).
  */
 export function truncateUtf8(text: string, maxBytes: number): string {
   if (maxBytes <= 0) return '';
   let bytes = 0;
   let end = 0;
+  const segmenter = getGraphemeSegmenter();
+  if (segmenter !== null) {
+    for (const part of segmenter.segment(text)) {
+      const width = utf8ByteLength(part.segment);
+      if (bytes + width > maxBytes) break;
+      bytes += width;
+      end = part.index + part.segment.length;
+    }
+    return text.slice(0, end);
+  }
   for (const char of text) {
     const width = codePointBytes(char.codePointAt(0) ?? 0xfffd);
     if (bytes + width > maxBytes) break;
@@ -71,7 +100,7 @@ export interface PromptSectionItem {
   /** Mandatory items are reserved whole, before every optional item. */
   mandatory?: boolean;
   /**
-   * A truncatable optional item is cut (code-point safe) to the remaining
+   * A truncatable optional item is cut (grapheme safe) to the remaining
    * budget instead of being dropped whole — for one large quoted text
    * (issue description/acceptance), where a prefix beats absence.
    */
@@ -268,7 +297,7 @@ export function assemblePromptSections(
       utf8ByteLength(renderSections(secs, [...current, { ...candidate, text }], null)) <= limit;
     if (!fits(marker)) return null;
     // Binary search the largest byte prefix whose render (with the
-    // marker) fits; truncateUtf8 keeps every prefix code-point safe.
+    // marker) fits; truncateUtf8 keeps every prefix grapheme safe.
     let low = 0;
     let high = utf8ByteLength(candidate.item.text);
     while (low < high) {

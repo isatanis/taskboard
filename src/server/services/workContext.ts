@@ -31,7 +31,11 @@ import {
   buildRunnerWorkInstructions,
 } from '../lib/instructions.js';
 import { countSubIssues } from '../lib/subIssues.js';
-import { lockIssueRow, lockProjectRow } from './issueTransitions.js';
+import { bumpContext, lockIssueRow, lockProjectRow } from './issueTransitions.js';
+
+// Re-exported so existing `bumpContext` importers keep one surface; the
+// implementation lives with the transition writer (review fix).
+export { bumpContext };
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import {
   appendIssueDecisionRequestSchema,
@@ -81,39 +85,6 @@ export const KNOWN_GOOD_COMMIT_LIMIT = 10;
 
 function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
   return errorObj.issues[0]?.message ?? 'Invalid request';
-}
-
-/**
- * The one context-version bumper (5B). Every context-visible writer —
- * REST edits and comments, merge sync, automations, questions,
- * progress, family moves, dependency links — advances the issue's
- * `contextVersion` through here, inside its own transaction (callers
- * already hold the project lock first, so a `get_work_context` snapshot
- * taken under the same lock can never observe bumped-or-not halves).
- * The increment is atomic (`contextVersion + 1` in SQL) rather than a
- * read-modify-write of a possibly stale row copy. Legacy-family issues
- * never move: their version counters are inert by design (2B), so the
- * mode guard lives here once instead of at every call site. Heartbeat
- * never calls this.
- */
-export async function bumpContext(executor: Executor, issueId: number): Promise<number> {
-  const [row] = await executor
-    .select({
-      contextVersion: issues.contextVersion,
-      executionMode: projects.executionMode,
-    })
-    .from(issues)
-    .innerJoin(projects, eq(projects.id, issues.projectId))
-    .where(eq(issues.id, issueId))
-    .limit(1);
-  if (!row) throw new ApiError(404, `Issue ${issueId} not found`);
-  if (row.executionMode === 'legacy') return row.contextVersion;
-  const [updated] = await executor
-    .update(issues)
-    .set({ contextVersion: sql`${issues.contextVersion} + 1` })
-    .where(eq(issues.id, issueId))
-    .returning({ contextVersion: issues.contextVersion });
-  return updated?.contextVersion ?? row.contextVersion + 1;
 }
 
 function assertHumanOwner(ownerKey: string): void {

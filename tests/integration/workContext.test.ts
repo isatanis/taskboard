@@ -4,6 +4,7 @@ import { eq } from 'drizzle-orm';
 import { setupTestDb, testDb, truncateAll, closeTestDb } from '../setup/testDb.js';
 import { createApp } from '../../src/server/app.js';
 import {
+  activities,
   agentRuns,
   apiTokens,
   issues as issuesTable,
@@ -13,10 +14,13 @@ import {
   workOrders,
 } from '../../src/server/db/schema.js';
 import { createAgentsService } from '../../src/server/services/agents.js';
+import { createAutomationsService } from '../../src/server/services/automations.js';
 import { createDeliveriesService } from '../../src/server/services/deliveries.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
+import { createIssueLinksService } from '../../src/server/services/issueLinks.js';
 import { createProjectsService } from '../../src/server/services/projects.js';
 import { createPullRequestsService } from '../../src/server/services/pullRequests.js';
+import { createRepositoriesService } from '../../src/server/services/repositories.js';
 import { createRunsService } from '../../src/server/services/runs.js';
 import { createWorkContextService } from '../../src/server/services/workContext.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
@@ -759,5 +763,244 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
     });
     expect(decisions.status).toBe(200);
     expect(((await decisions.json()) as unknown[]).length).toBe(1);
+  });
+
+  // Review fixes (5B): every context writer must advance the version of
+  // every issue whose rendered context it changes — equal `since_version`
+  // must never answer unchanged after one of these writers commits.
+
+  it('review fix 1: dependency create/delete bumps both endpoints, so neither answers unchanged', async () => {
+    const { project, issue: a, user } = await approvedIssue();
+    const issuesSvc = createIssuesService(testDb, { now });
+    const b = await issuesSvc.createIssue({ projectId: project.id, title: 'Dependent B' });
+    const c = await issuesSvc.createIssue({ projectId: project.id, title: 'Duplicate C' });
+    const { agent, owner } = await seedAgent([project.id]);
+    const workA = await acquireNext(owner, agent.id, a.key);
+    const queue = createWorkQueueService(testDb, { now });
+    const linksSvc = createIssueLinksService(testDb, { now });
+    const userKey = `user:${user.id}`;
+
+    const vA0 = (await issueRow(a.id)).contextVersion;
+    const vB0 = (await issueRow(b.id)).contextVersion;
+    const blocks = await linksSvc.createLink(a.id, userKey, randomUUID(), {
+      otherIssueId: b.id,
+      relation: 'blocks',
+    });
+    expect((await issueRow(a.id)).contextVersion).toBe(vA0 + 1);
+    expect((await issueRow(b.id)).contextVersion).toBe(vB0 + 1);
+    const refreshed = await queue.getWorkContext(owner, workA.runId, vA0);
+    if ('unchanged' in refreshed) throw new Error('predecessor endpoint answered unchanged');
+    expect(refreshed.dependencies).toContainEqual(
+      expect.objectContaining({ otherKey: b.key, relation: 'blocks' }),
+    );
+
+    const vA1 = (await issueRow(a.id)).contextVersion;
+    const vB1 = (await issueRow(b.id)).contextVersion;
+    await linksSvc.deleteLink(a.id, blocks.id, userKey, randomUUID(), { confirmUnresolved: true });
+    expect((await issueRow(a.id)).contextVersion).toBe(vA1 + 1);
+    expect((await issueRow(b.id)).contextVersion).toBe(vB1 + 1);
+    const afterDelete = await queue.getWorkContext(owner, workA.runId, vA1);
+    if ('unchanged' in afterDelete) throw new Error('predecessor answered unchanged after delete');
+
+    const vA2 = (await issueRow(a.id)).contextVersion;
+    const vC0 = (await issueRow(c.id)).contextVersion;
+    const duplicate = await linksSvc.createLink(c.id, userKey, randomUUID(), {
+      otherIssueId: a.id,
+      relation: 'duplicate_of',
+    });
+    expect((await issueRow(a.id)).contextVersion).toBe(vA2 + 1);
+    expect((await issueRow(c.id)).contextVersion).toBe(vC0 + 1);
+    const vA3 = (await issueRow(a.id)).contextVersion;
+    const vC1 = (await issueRow(c.id)).contextVersion;
+    await linksSvc.deleteLink(c.id, duplicate.id, userKey, randomUUID(), { confirmUnresolved: true });
+    expect((await issueRow(a.id)).contextVersion).toBe(vA3 + 1);
+    expect((await issueRow(c.id)).contextVersion).toBe(vC1 + 1);
+  });
+
+  it('review fix 2: repository rendered-field edits bump linked managed issues; unrendered edits do not', async () => {
+    const repo = await seedRepo('repo');
+    const { project, issue } = await approvedIssue({ repoId: repo.id });
+    const { agent, owner } = await seedAgent([project.id], [repo.id]);
+    const work = await acquireNext(owner, agent.id, issue.key);
+    const queue = createWorkQueueService(testDb, { now });
+    const reposSvc = createRepositoriesService(testDb);
+
+    const v0 = (await issueRow(issue.id)).contextVersion;
+    // Name renders nowhere in managed context: no bump, unchanged holds.
+    await reposSvc.updateRepository(repo.id, { name: 'Renamed Repo' });
+    expect((await issueRow(issue.id)).contextVersion).toBe(v0);
+    expect(await queue.getWorkContext(owner, work.runId, v0)).toEqual({
+      unchanged: true,
+      contextVersion: v0,
+    });
+
+    // folder_hint renders in the prompt: bump same-tx, refresh shows it.
+    await reposSvc.updateRepository(repo.id, { folderHint: 'repos/repo' });
+    expect((await issueRow(issue.id)).contextVersion).toBe(v0 + 1);
+    const refreshed = await queue.getWorkContext(owner, work.runId, v0);
+    if ('unchanged' in refreshed) throw new Error('answered unchanged after repository edit');
+    expect(refreshed.prompt).toContain('folder_hint: repos/repo');
+
+    // Re-supplying the same value changes nothing rendered: no bump.
+    await reposSvc.updateRepository(repo.id, { folderHint: 'repos/repo' });
+    expect((await issueRow(issue.id)).contextVersion).toBe(v0 + 1);
+    expect(await queue.getWorkContext(owner, work.runId, v0 + 1)).toEqual({
+      unchanged: true,
+      contextVersion: v0 + 1,
+    });
+
+    // A legacy issue linked to the same repo stays inert.
+    const legacyProject = await seedProject('legacy', 'LG');
+    const legacyIssue = await createIssuesService(testDb, { now }).createIssue({
+      projectId: legacyProject.id,
+      title: 'Legacy linked',
+      repositoryIds: [repo.id],
+    });
+    await reposSvc.updateRepository(repo.id, { defaultBranch: 'develop' });
+    expect((await issueRow(legacyIssue.id)).contextVersion).toBe(1);
+    expect((await issueRow(issue.id)).contextVersion).toBe(v0 + 2);
+  });
+
+  it('review fix 3: family adjacency bumps parent and siblings exactly once per child writer', async () => {
+    const project = await seedProject('managed');
+    const issuesSvc = createIssuesService(testDb, { now });
+    const parent = await issuesSvc.createIssue({ projectId: project.id, title: 'Parent P' });
+    const parent2 = await issuesSvc.createIssue({ projectId: project.id, title: 'Parent P2' });
+    const a = await issuesSvc.createIssue({ projectId: project.id, title: 'Child A', parentId: parent.id });
+    const b = await issuesSvc.createIssue({ projectId: project.id, title: 'Child B', parentId: parent.id });
+    const c = await issuesSvc.createIssue({ projectId: project.id, title: 'Child C', parentId: parent.id });
+    const e = await issuesSvc.createIssue({ projectId: project.id, title: 'Child E', parentId: parent2.id });
+    const user = await seedUser(`approver-${randomUUID()}@example.com`);
+    await createWorkOrdersService(testDb, { now }).approve(
+      a.id,
+      (await issueRow(a.id)).scopeVersion,
+      researchSnapshot(),
+      `user:${user.id}`,
+      randomUUID(),
+    );
+    const { agent, owner } = await seedAgent([project.id]);
+    const workA = await acquireNext(owner, agent.id, a.key);
+    const queue = createWorkQueueService(testDb, { now });
+    const versionOf = async (id: number) => (await issueRow(id)).contextVersion;
+
+    // Child title edit: self (scope), parent, and every sibling +1.
+    let before = {
+      p: await versionOf(parent.id),
+      a: await versionOf(a.id),
+      b: await versionOf(b.id),
+      c: await versionOf(c.id),
+    };
+    await issuesSvc.updateIssue(b.id, { title: 'Child B renamed' });
+    expect(await versionOf(parent.id)).toBe(before.p + 1);
+    expect(await versionOf(a.id)).toBe(before.a + 1);
+    expect(await versionOf(b.id)).toBe(before.b + 1);
+    expect(await versionOf(c.id)).toBe(before.c + 1);
+    const afterTitle = await queue.getWorkContext(owner, workA.runId, before.a);
+    if ('unchanged' in afterTitle) throw new Error('sibling answered unchanged after title edit');
+    expect(afterTitle.prompt).toContain('Child B renamed');
+
+    // Child status edit: transition-driven family bump, still exactly +1.
+    before = { ...before, p: await versionOf(parent.id), a: await versionOf(a.id), b: await versionOf(b.id), c: await versionOf(c.id) };
+    await issuesSvc.updateIssue(b.id, { status: 'todo' });
+    expect(await versionOf(parent.id)).toBe(before.p + 1);
+    expect(await versionOf(a.id)).toBe(before.a + 1);
+    expect(await versionOf(b.id)).toBe(before.b + 1);
+    expect(await versionOf(c.id)).toBe(before.c + 1);
+
+    // Sub-create under the same parent: parent + existing siblings +1.
+    before = { ...before, p: await versionOf(parent.id), a: await versionOf(a.id), b: await versionOf(b.id), c: await versionOf(c.id) };
+    const d = await issuesSvc.createIssue({
+      projectId: project.id,
+      title: 'Child D',
+      parentId: parent.id,
+    });
+    expect(await versionOf(parent.id)).toBe(before.p + 1);
+    expect(await versionOf(a.id)).toBe(before.a + 1);
+    expect(await versionOf(b.id)).toBe(before.b + 1);
+    expect(await versionOf(c.id)).toBe(before.c + 1);
+    expect(await versionOf(d.id)).toBe(1);
+
+    // Move B to the other parent: B, both parents, old siblings, new sibling +1.
+    const moveBefore = {
+      p: await versionOf(parent.id),
+      p2: await versionOf(parent2.id),
+      a: await versionOf(a.id),
+      b: await versionOf(b.id),
+      c: await versionOf(c.id),
+      d: await versionOf(d.id),
+      e: await versionOf(e.id),
+    };
+    await issuesSvc.updateIssue(b.id, { parentId: parent2.id });
+    expect(await versionOf(b.id)).toBe(moveBefore.b + 1);
+    expect(await versionOf(parent.id)).toBe(moveBefore.p + 1);
+    expect(await versionOf(parent2.id)).toBe(moveBefore.p2 + 1);
+    expect(await versionOf(a.id)).toBe(moveBefore.a + 1);
+    expect(await versionOf(c.id)).toBe(moveBefore.c + 1);
+    expect(await versionOf(d.id)).toBe(moveBefore.d + 1);
+    expect(await versionOf(e.id)).toBe(moveBefore.e + 1);
+
+    // Delete C: surviving parent + remaining siblings +1; moved-away B untouched.
+    const deleteBefore = {
+      p: await versionOf(parent.id),
+      a: await versionOf(a.id),
+      b: await versionOf(b.id),
+      d: await versionOf(d.id),
+    };
+    await issuesSvc.deleteIssue(c.id);
+    expect(await versionOf(parent.id)).toBe(deleteBefore.p + 1);
+    expect(await versionOf(a.id)).toBe(deleteBefore.a + 1);
+    expect(await versionOf(d.id)).toBe(deleteBefore.d + 1);
+    expect(await versionOf(b.id)).toBe(deleteBefore.b);
+
+    const afterAll = await queue.getWorkContext(owner, workA.runId, deleteBefore.a);
+    if ('unchanged' in afterAll) throw new Error('sibling answered unchanged after family writes');
+
+    // Legacy family counters stay inert through the same writers.
+    const legacyProject = await seedProject('legacy', 'ZZ');
+    const legacyParent = await issuesSvc.createIssue({ projectId: legacyProject.id, title: 'Legacy P' });
+    const legacyChild = await issuesSvc.createIssue({
+      projectId: legacyProject.id,
+      title: 'Legacy child',
+      parentId: legacyParent.id,
+    });
+    await issuesSvc.updateIssue(legacyChild.id, { title: 'Legacy child renamed' });
+    expect(await versionOf(legacyParent.id)).toBe(1);
+    expect(await versionOf(legacyChild.id)).toBe(1);
+  });
+
+  it('review fix 4: managed automation effects, marker, and bump commit in one transaction', async () => {
+    const { project, issue } = await approvedIssue();
+    const { agent, owner } = await seedAgent([project.id]);
+    const work = await acquireNext(owner, agent.id, issue.key);
+    const queue = createWorkQueueService(testDb, { now });
+    const automationsSvc = createAutomationsService(testDb);
+    await automationsSvc.createAutomation({
+      name: 'note managed work',
+      trigger: { type: 'agent_comment' },
+      actions: [{ type: 'post_comment', bodyMd: 'AUTO-NOTE system' }],
+    });
+
+    const v0 = (await issueRow(issue.id)).contextVersion;
+    const [racedRead, racedRule] = await Promise.allSettled([
+      queue.getWorkContext(owner, work.runId, v0),
+      automationsSvc.runForEvent({ type: 'agent_comment', issueId: issue.id, commentId: 999 }),
+    ]);
+    expect(racedRule.status).toBe('fulfilled');
+    expect(racedRead.status).toBe('fulfilled');
+    if (racedRead.status === 'fulfilled' && !('unchanged' in racedRead.value)) {
+      expect(racedRead.value.prompt).toContain('AUTO-NOTE system');
+    }
+    // Postcondition: effects, bump, and marker are all visible together.
+    expect((await issueRow(issue.id)).contextVersion).toBe(v0 + 1);
+    const after = await queue.getWorkContext(owner, work.runId, v0);
+    if ('unchanged' in after) throw new Error('answered unchanged after managed automation');
+    expect(after.prompt).toContain('AUTO-NOTE system');
+    const markers = await testDb
+      .select()
+      .from(activities)
+      .where(eq(activities.issueId, issue.id));
+    expect(
+      markers.some((m) => m.kind === 'automation_applied'),
+    ).toBe(true);
   });
 });

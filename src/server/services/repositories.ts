@@ -1,7 +1,9 @@
-import { asc, eq } from 'drizzle-orm';
+import { asc, eq, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
-import { repositories } from '../db/schema.js';
+import { issueRepositories, issues, repositories, workOrders } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
+import { lockProjectRows } from './issueTransitions.js';
+import { bumpContext } from './workContext.js';
 import {
   createRepositoryRequestSchema,
   updateRepositoryRequestSchema,
@@ -139,10 +141,17 @@ export function createRepositoriesService(db: Db): RepositoriesService {
     let row: RepositoryRow;
     try {
       row = await db.transaction(async (tx) => {
+        // Lock the repository row first: the rendered-facts comparison
+        // below and the context bumps must observe one stable row. Lock
+        // order from here is project rows ascending, then issue rows
+        // via `bumpContext` — no project-first writer ever waits on a
+        // repository row lock (their repository reads are plain
+        // selects), so this cannot invert against them.
         const [existing] = await tx
           .select()
           .from(repositories)
           .where(eq(repositories.id, id))
+          .for('update')
           .limit(1);
         if (!existing) throw new ApiError(404, `Repository ${id} not found`);
 
@@ -197,6 +206,57 @@ export function createRepositoriesService(db: Db): RepositoriesService {
             .set(updates)
             .where(eq(repositories.id, id))
             .returning();
+        }
+
+        // Context-version bump (review fix): the managed prompt renders
+        // slug / folder_hint / default_branch for every repository in
+        // the approved scope, so an actual change to one of those
+        // fields advances `contextVersion` for every affected issue —
+        // issues linked via `issue_repositories` plus issues whose
+        // live order snapshot names this repository (the builder
+        // renders from the snapshot, not the link table). Project-
+        // default linkage alone renders nothing extra in the prompt
+        // and is not bumped. Name/description/GitHub-id edits render
+        // nowhere in managed context and do not bump. Projects lock
+        // ascending before any issue bump, inside this transaction;
+        // legacy-family issues are inert in the helper.
+        const renderedChanged =
+          (data.slug !== undefined && data.slug !== existing.slug) ||
+          (data.folderHint !== undefined && data.folderHint !== existing.folderHint) ||
+          (data.defaultBranch !== undefined && data.defaultBranch !== existing.defaultBranch);
+        if (renderedChanged) {
+          const affected = new Map<number, number>();
+          const linkedRows = await tx
+            .select({ issueId: issueRepositories.issueId, projectId: issues.projectId })
+            .from(issueRepositories)
+            .innerJoin(issues, eq(issues.id, issueRepositories.issueId))
+            .where(eq(issueRepositories.repositoryId, id));
+          for (const linked of linkedRows) affected.set(linked.issueId, linked.projectId);
+
+          const snapshotIssueIds = new Set(
+            (
+              await tx
+                .select({ issueId: workOrders.issueId, snapshot: workOrders.snapshot })
+                .from(workOrders)
+                .where(sql`${workOrders.state} NOT IN ('accepted', 'superseded', 'cancelled')`)
+            )
+              .filter((order) => (order.snapshot.allowedRepositoryIds ?? []).includes(id))
+              .map((order) => order.issueId),
+          );
+          for (const issueId of snapshotIssueIds) {
+            if (affected.has(issueId)) continue;
+            const [issueRow] = await tx
+              .select({ projectId: issues.projectId })
+              .from(issues)
+              .where(eq(issues.id, issueId))
+              .limit(1);
+            if (issueRow) affected.set(issueId, issueRow.projectId);
+          }
+
+          await lockProjectRows(tx, [...new Set(affected.values())]);
+          for (const issueId of [...affected.keys()].sort((a, b) => a - b)) {
+            await bumpContext(tx, issueId);
+          }
         }
 
         return updated;

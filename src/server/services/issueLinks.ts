@@ -536,7 +536,10 @@ export function createIssueLinksService(db: Db, deps?: IssueLinksServiceDeps): I
         // A scheduling edge changes the dependent's scope: without a
         // current order (supersede was required above when one exists)
         // the scope revision advances so stale approvals conflict.
-        // related_to is context only and advances context on both ends.
+        // The edge itself is a rendered dependency fact on BOTH
+        // endpoints' contexts (review fix): predecessor and dependent,
+        // duplicate and canonical, each see the other in their prompt,
+        // so both context versions advance here, in this transaction.
         // Legacy projects are untouched: their versions never move and
         // legacy claims ignore links entirely.
         if (!managedFamily) {
@@ -550,16 +553,14 @@ export function createIssueLinksService(db: Db, deps?: IssueLinksServiceDeps): I
             .update(issues)
             .set({ scopeVersion: target.scopeVersion + 1 })
             .where(eq(issues.id, target.id));
-          await bumpContext(tx, target.id);
         } else if (canonical.kind === 'duplicate_of') {
           await tx
             .update(issues)
             .set({ scopeVersion: source.scopeVersion + 1 })
             .where(eq(issues.id, source.id));
-          await bumpContext(tx, source.id);
-        } else {
-          await bumpContext(tx, source.id);
-          await bumpContext(tx, target.id);
+        }
+        for (const endpointId of [source.id, target.id].sort((a, b) => a - b)) {
+          await bumpContext(tx, endpointId);
         }
 
         return {
@@ -653,8 +654,10 @@ export function createIssueLinksService(db: Db, deps?: IssueLinksServiceDeps): I
         }
 
         await tx.delete(issueLinks).where(eq(issueLinks.id, linkId));
-        // Removing a scheduling edge changes the dependent's scope; a
-        // related_to removal is context only. Legacy versions never move.
+        // Removing a scheduling edge changes the dependent's scope; the
+        // edge was a rendered fact on both endpoints, so both context
+        // versions advance here too (review fix). Legacy versions
+        // never move.
         if (!managedFamily) {
           return {
             resultRef: `issue_link:${linkId}`,
@@ -666,16 +669,14 @@ export function createIssueLinksService(db: Db, deps?: IssueLinksServiceDeps): I
             .update(issues)
             .set({ scopeVersion: target.scopeVersion + 1 })
             .where(eq(issues.id, target.id));
-          await bumpContext(tx, target.id);
         } else if (linkPeek.kind === 'duplicate_of') {
           await tx
             .update(issues)
             .set({ scopeVersion: source.scopeVersion + 1 })
             .where(eq(issues.id, source.id));
-          await bumpContext(tx, source.id);
-        } else {
-          await bumpContext(tx, source.id);
-          await bumpContext(tx, target.id);
+        }
+        for (const endpointId of [source.id, target.id].sort((a, b) => a - b)) {
+          await bumpContext(tx, endpointId);
         }
         return {
           resultRef: `issue_link:${linkId}`,
