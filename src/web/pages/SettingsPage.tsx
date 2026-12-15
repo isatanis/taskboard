@@ -10,6 +10,8 @@ import type {
   CreateApiTokenResponse,
   GitHubStatusResponse,
   ProjectResponse,
+  RepositoryResponse,
+  WorkAgentResponse,
 } from '../../shared/contracts.js';
 import { api, ApiError } from '../api/client.js';
 import { githubInstallationLabel } from '../lib/githubInstallationLabel.js';
@@ -141,6 +143,23 @@ export default function SettingsPage() {
   const [automationBusy, setAutomationBusy] = useState(false);
   const automationSubmitting = useRef(false);
 
+  // Managed agents (4C): registered machine profiles paired with an
+  // existing API token. Secrets never appear here — only token metadata.
+  const [agents, setAgents] = useState<WorkAgentResponse[] | null>(null);
+  const [agentsError, setAgentsError] = useState<string | null>(null);
+  const [repositories, setRepositories] = useState<RepositoryResponse[]>([]);
+  const [agentTokenId, setAgentTokenId] = useState('');
+  const [agentDisplayName, setAgentDisplayName] = useState('');
+  const [agentKind, setAgentKind] = useState<'runner' | 'interactive'>('runner');
+  const [agentCapacity, setAgentCapacity] = useState('1');
+  const [agentRunnerLabel, setAgentRunnerLabel] = useState('');
+  const [agentCapabilities, setAgentCapabilities] = useState('');
+  const [agentProjectIds, setAgentProjectIds] = useState<number[]>([]);
+  const [agentRepositoryIds, setAgentRepositoryIds] = useState<number[]>([]);
+  const [agentCreateError, setAgentCreateError] = useState<string | null>(null);
+  const [agentCreating, setAgentCreating] = useState(false);
+  const agentSubmitting = useRef(false);
+
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [passwordError, setPasswordError] = useState<string | null>(null);
@@ -183,12 +202,76 @@ export default function SettingsPage() {
     }
   }, []);
 
+  const loadAgents = useCallback(async () => {
+    try {
+      setAgents(await api<WorkAgentResponse[]>('/api/v1/work/agents'));
+      setAgentsError(null);
+    } catch (err) {
+      setAgentsError(errorMessage(err));
+    }
+  }, []);
+
+  const loadRepositories = useCallback(async () => {
+    try {
+      setRepositories(await api<RepositoryResponse[]>('/api/v1/repositories'));
+    } catch {
+      setRepositories([]);
+    }
+  }, []);
+
+  async function onCreateAgent(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (agentSubmitting.current) return;
+    const tokenId = Number(agentTokenId);
+    if (!Number.isInteger(tokenId) || tokenId < 1) {
+      setAgentCreateError('Choose an existing unrevoked token to pair with this agent.');
+      return;
+    }
+    const capacity = Number(agentCapacity);
+    if (!Number.isInteger(capacity) || capacity < 1 || capacity > 16) {
+      setAgentCreateError('Slots (capacity) must be between 1 and 16.');
+      return;
+    }
+    agentSubmitting.current = true;
+    setAgentCreating(true);
+    setAgentCreateError(null);
+    try {
+      await api<WorkAgentResponse>(
+        '/api/v1/work/agents',
+        jsonInit('POST', {
+          tokenId,
+          displayName: agentDisplayName.trim(),
+          kind: agentKind,
+          capacity,
+          allowedProjectIds: agentProjectIds,
+          allowedRepositoryIds: agentRepositoryIds,
+          capabilityLabels: agentCapabilities
+            .split(',')
+            .map((s) => s.trim())
+            .filter((s) => s !== ''),
+          runnerLabel: agentRunnerLabel.trim() === '' ? null : agentRunnerLabel.trim(),
+        }),
+      );
+      setAgentDisplayName('');
+      setAgentRunnerLabel('');
+      setAgentCapabilities('');
+      await loadAgents();
+    } catch (err) {
+      setAgentCreateError(errorMessage(err));
+    } finally {
+      agentSubmitting.current = false;
+      setAgentCreating(false);
+    }
+  }
+
   useEffect(() => {
     void loadTokens();
     void loadGithubStatus();
     void loadAutomations();
     void loadProjects();
-  }, [loadTokens, loadGithubStatus, loadAutomations, loadProjects]);
+    void loadAgents();
+    void loadRepositories();
+  }, [loadTokens, loadGithubStatus, loadAutomations, loadProjects, loadAgents, loadRepositories]);
 
   function resetAutomationForm() {
     setEditingAutomationId(null);
@@ -627,6 +710,225 @@ export default function SettingsPage() {
                 </div>
               );
             })}
+          </div>
+        )}
+      </section>
+
+      <section className="detail-section" aria-labelledby="settings-agents-title">
+        <h2 id="settings-agents-title">Managed agents</h2>
+        <p className="state-message">
+          A managed agent profile pairs one machine/runner identity with an existing MCP token
+          above. It may acquire work only in the projects and repositories you allow, up to its
+          slot count. Revoked tokens can never be paired, and revoking a token fences its agent
+          out of every future claim. The token secret itself is never shown here.
+        </p>
+
+        <form className="auth-form" onSubmit={onCreateAgent} noValidate>
+          {agentCreateError !== null && (
+            <p className="inline-error" role="alert">
+              {agentCreateError}
+            </p>
+          )}
+          <div className="field-row">
+            <div className="field">
+              <label htmlFor="settings-agent-token">Paired token</label>
+              <select
+                id="settings-agent-token"
+                value={agentTokenId}
+                onChange={(event) => setAgentTokenId(event.target.value)}
+                required
+              >
+                <option value="">Choose a token…</option>
+                {(tokens ?? [])
+                  .filter((token) => token.revokedAt === null)
+                  .map((token) => (
+                    <option key={token.id} value={token.id}>
+                      {token.name} (#{String(token.id)})
+                    </option>
+                  ))}
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="settings-agent-name">Machine / profile name</label>
+              <input
+                id="settings-agent-name"
+                type="text"
+                autoComplete="off"
+                placeholder="e.g. Laptop runner"
+                value={agentDisplayName}
+                disabled={agentCreating}
+                onChange={(event) => setAgentDisplayName(event.target.value)}
+                required
+              />
+            </div>
+          </div>
+          <div className="field-row">
+            <div className="field">
+              <label htmlFor="settings-agent-kind">Kind</label>
+              <select
+                id="settings-agent-kind"
+                value={agentKind}
+                onChange={(event) => setAgentKind(event.target.value as 'runner' | 'interactive')}
+              >
+                <option value="runner">runner</option>
+                <option value="interactive">interactive</option>
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="settings-agent-capacity">Slots (capacity)</label>
+              <input
+                id="settings-agent-capacity"
+                type="number"
+                min={1}
+                max={16}
+                value={agentCapacity}
+                disabled={agentCreating}
+                onChange={(event) => setAgentCapacity(event.target.value)}
+                required
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="settings-agent-runner-label">Runner label (optional)</label>
+              <input
+                id="settings-agent-runner-label"
+                type="text"
+                autoComplete="off"
+                value={agentRunnerLabel}
+                disabled={agentCreating}
+                onChange={(event) => setAgentRunnerLabel(event.target.value)}
+              />
+            </div>
+          </div>
+          <div className="field">
+            <label htmlFor="settings-agent-capabilities">Capability labels (comma-separated)</label>
+            <input
+              id="settings-agent-capabilities"
+              type="text"
+              autoComplete="off"
+              placeholder="e.g. git, docker"
+              value={agentCapabilities}
+              disabled={agentCreating}
+              onChange={(event) => setAgentCapabilities(event.target.value)}
+            />
+          </div>
+          <fieldset className="check-fieldset">
+            <legend>Allowed projects</legend>
+            {projects.length === 0 ? (
+              <p className="state-message">No projects yet.</p>
+            ) : (
+              <div className="repo-check-list">
+                {projects.map((project) => (
+                  <label key={project.id} className="repo-check" htmlFor={`settings-agent-project-${String(project.id)}`}>
+                    <input
+                      id={`settings-agent-project-${String(project.id)}`}
+                      type="checkbox"
+                      checked={agentProjectIds.includes(project.id)}
+                      onChange={(event) =>
+                        setAgentProjectIds((current) =>
+                          event.target.checked
+                            ? [...current, project.id]
+                            : current.filter((id) => id !== project.id),
+                        )
+                      }
+                    />
+                    <span>
+                      {project.name} <span className="field-hint">({project.keyPrefix})</span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            )}
+          </fieldset>
+          <fieldset className="check-fieldset">
+            <legend>Allowed repositories</legend>
+            {repositories.length === 0 ? (
+              <p className="state-message">No repositories yet.</p>
+            ) : (
+              <div className="repo-check-list">
+                {repositories.map((repository) => (
+                  <label key={repository.id} className="repo-check" htmlFor={`settings-agent-repo-${String(repository.id)}`}>
+                    <input
+                      id={`settings-agent-repo-${String(repository.id)}`}
+                      type="checkbox"
+                      checked={agentRepositoryIds.includes(repository.id)}
+                      onChange={(event) =>
+                        setAgentRepositoryIds((current) =>
+                          event.target.checked
+                            ? [...current, repository.id]
+                            : current.filter((id) => id !== repository.id),
+                        )
+                      }
+                    />
+                    <span>{repository.name}</span>
+                  </label>
+                ))}
+              </div>
+            )}
+          </fieldset>
+          <div className="form-actions">
+            <button type="submit" className="primary-button" disabled={agentCreating}>
+              {agentCreating ? 'Registering…' : 'Register agent'}
+            </button>
+          </div>
+        </form>
+
+        {agentsError !== null && (
+          <div className="inline-error" role="alert">
+            <p>{agentsError}</p>
+            <button type="button" className="secondary-button" onClick={() => void loadAgents()}>
+              Retry
+            </button>
+          </div>
+        )}
+        {agents === null && agentsError === null && (
+          <p className="state-message" aria-busy="true">
+            Loading agents…
+          </p>
+        )}
+        {agents !== null && agents.length === 0 && (
+          <p className="state-message">No managed agents registered yet.</p>
+        )}
+        {agents !== null && agents.length > 0 && (
+          <div className="entity-list">
+            {agents.map((agent) => (
+              <article key={agent.id} className="entity-card">
+                <div className="entity-top">
+                  <span className="entity-title">{agent.displayName}</span>
+                  <span className="chip">{agent.kind}</span>
+                  <span className="chip">{agent.enabled ? 'enabled' : 'disabled'}</span>
+                  <span className="chip">
+                    {String(agent.capacity)} slot{agent.capacity === 1 ? '' : 's'}
+                  </span>
+                </div>
+                <div className="entity-meta">
+                  <span className="chip">
+                    Token: {agent.tokenName ?? `#${String(agent.tokenId)}`}
+                    {agent.tokenRevoked ? ' (revoked — claims refused)' : ''}
+                  </span>
+                  {agent.runnerLabel !== null && <span className="chip">{agent.runnerLabel}</span>}
+                  {agent.capabilityLabels.map((label) => (
+                    <span key={label} className="chip">
+                      {label}
+                    </span>
+                  ))}
+                </div>
+                <p className="entity-slug">
+                  Projects:{' '}
+                  {agent.allowedProjectIds.length === 0
+                    ? 'none'
+                    : agent.allowedProjectIds
+                        .map((id) => projects.find((p) => p.id === id)?.name ?? `#${String(id)}`)
+                        .join(', ')}
+                  {' · '}
+                  Repositories:{' '}
+                  {agent.allowedRepositoryIds.length === 0
+                    ? 'none'
+                    : agent.allowedRepositoryIds
+                        .map((id) => repositories.find((r) => r.id === id)?.name ?? `#${String(id)}`)
+                        .join(', ')}
+                </p>
+              </article>
+            ))}
           </div>
         )}
       </section>

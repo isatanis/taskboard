@@ -19,6 +19,7 @@ import RepoChips from '../components/RepoChips.js';
 import PriorityPill, { PRIORITIES, priorityLabel } from '../components/PriorityPill.js';
 import StatusPill, { ISSUE_STATUSES, statusLabel } from '../components/StatusPill.js';
 import Timeline from '../components/Timeline.js';
+import WorkControls from '../components/WorkControls.js';
 
 function errorMessage(err: unknown): string {
   return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
@@ -446,8 +447,8 @@ export default function IssueDetailPage() {
           <PriorityPill priority={issue.priority} />
           {issue.subIssueCounts.total > 0 && (
             <span className="sub-progress">
-              {issue.subIssueCounts.done + issue.subIssueCounts.cancelled}/
-              {issue.subIssueCounts.total} done
+              {issue.subIssueCounts.done} done · {issue.subIssueCounts.cancelled} cancelled /{' '}
+              {issue.subIssueCounts.total}
             </span>
           )}
           {issue.parentKey !== null && (
@@ -464,6 +465,11 @@ export default function IssueDetailPage() {
           </ul>
         )}
       </header>
+
+      <WorkControls
+        issueId={issue.id}
+        onChanged={() => void refetch().catch(() => undefined)}
+      />
 
       <section className="detail-section" aria-labelledby="issue-status-title">
         <h2 id="issue-status-title">Status</h2>
@@ -617,10 +623,8 @@ export default function IssueDetailPage() {
           <h2 id="issue-subs-title">Sub-issues</h2>
           {issue.subIssueCounts.total > 0 ? (
             <p className="sub-progress-line" aria-label="Sub-issue progress">
-              {issue.subIssueCounts.done + issue.subIssueCounts.cancelled}/
-              {issue.subIssueCounts.total} done
-              {issue.subIssueCounts.cancelled > 0 &&
-                ` (${String(issue.subIssueCounts.cancelled)} cancelled)`}
+              {issue.subIssueCounts.done} done · {issue.subIssueCounts.cancelled} cancelled /{' '}
+              {issue.subIssueCounts.total} total
             </p>
           ) : (
             <p className="state-message">No sub-issues yet.</p>

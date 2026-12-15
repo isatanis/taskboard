@@ -2,6 +2,7 @@ import { and, asc, desc, eq, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import {
   activities,
+  agentRuns,
   deliveries,
   deliveryArtifacts,
   issuePullRequests,
@@ -9,8 +10,12 @@ import {
   issues,
   pullRequestMergeObservations,
   pullRequests,
+  projects,
   workOrders,
 } from '../db/schema.js';
+import { countSubIssues } from '../lib/subIssues.js';
+import { lockIssueRow, lockProjectRow } from './issueTransitions.js';
+import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import { ApiError } from '../lib/errors.js';
 import { parsePullRequestNumber } from './pullRequests.js';
 import { transitionIssue } from './issueTransitions.js';
@@ -20,9 +25,12 @@ import {
   type AutomationsService,
 } from './automations.js';
 import { lockWorkOrderContext, type LockedOrderContext } from './workOrders.js';
-import type {
-  OnPrMerged,
-  WorkOrderSnapshot,
+import {
+  ownerKeySchema,
+  type ExecutionMode,
+  type OnPrMerged,
+  type WorkAction,
+  type WorkOrderSnapshot,
 } from '../../shared/contracts.js';
 
 export interface ReconcileDeliveryDeps {
@@ -56,6 +64,59 @@ export interface ReconcileProjectResult {
   accepted: number;
 }
 
+/**
+ * Reasons that block automatic acceptance but are exactly what manual
+ * owner acceptance exists to satisfy: the owner *is* the human review,
+ * a `review`/`none` merge policy means "wait for the owner", and a
+ * non-implement order has no PR requirement. Every other reason —
+ * above all `required_pr_unverified`, `checks_not_passing`,
+ * `missing_artifact`, `open_decision`, `scope_changed` — is missing
+ * or mismatched evidence and blocks manual acceptance too; the remedy
+ * is revision with feedback, never an override.
+ */
+export const AUTO_ACCEPT_ONLY_REASONS: ReadonlySet<string> = new Set([
+  'human_review_required',
+  'policy_not_done',
+  'not_implement',
+  'no_required_pr',
+]);
+
+export function manualAcceptBlockedReasons(blockedReasons: readonly string[]): string[] {
+  return blockedReasons.filter((reason) => !AUTO_ACCEPT_ONLY_REASONS.has(reason));
+}
+
+export interface EvaluateDeliveryOutcome extends ReconcileOutcome {
+  acceptBlockedReasons: string[];
+}
+
+export interface AcceptDeliveryResult {
+  orderId: number;
+  deliveryId: number;
+  orderState: string;
+  issueStatus: string;
+}
+
+export interface WorkIssueView {
+  issue: typeof issues.$inferSelect & { executionMode: ExecutionMode };
+  project: {
+    id: number;
+    keyPrefix: string;
+    executionMode: ExecutionMode;
+    onPrMerged: OnPrMerged;
+  };
+  currentOrder: typeof workOrders.$inferSelect | null;
+  lastRun: typeof agentRuns.$inferSelect | null;
+  delivery: (typeof deliveries.$inferSelect & {
+    artifacts: (typeof deliveryArtifacts.$inferSelect)[];
+  }) | null;
+  openQuestion: typeof issueQuestions.$inferSelect | null;
+  blockedReasons: string[];
+  acceptBlockedReasons: string[];
+  availableActions: WorkAction[];
+  children: Array<{ id: number; key: string; title: string; status: string }>;
+  subIssueCounts: ReturnType<typeof countSubIssues>;
+}
+
 export interface ReconcileDeliveryService {
   /**
    * Load and lock the current order and its delivery, recheck every
@@ -84,6 +145,21 @@ export interface ReconcileDeliveryService {
    * reconciliation pass was interrupted after their facts committed.
    */
   reconcileProject(projectId: number, limit?: number): Promise<ReconcileProjectResult>;
+  /** Read-only gate verdict for one order (auto + manual reasons). */
+  evaluateDelivery(orderId: number): Promise<EvaluateDeliveryOutcome>;
+  /**
+   * Manual owner acceptance (4C): the same blocked-reasons gate minus
+   * the auto-only reasons. Incomplete evidence is refused (409) — it
+   * needs revision, not an override. Receipted per owner/request.
+   */
+  acceptDelivery(input: {
+    orderId: number;
+    ownerKey: string;
+    requestId: string;
+    expectedDeliveryId: number;
+  }): Promise<AcceptDeliveryResult>;
+  /** Owner issue view for the 4C controls (read-only). */
+  getIssueWork(issueId: number): Promise<WorkIssueView>;
 }
 
 /** Small-batch bound for the explicit admin reconciliation retry. */
@@ -278,6 +354,13 @@ export function createReconcileDeliveryService(
     }
 
     if (!delivery) blockedReasons.push('no_delivery');
+    // Execution-mode recheck (4C carry-forward): acceptance — automatic
+    // or manual — is a managed-family act. A project that is somehow
+    // back in legacy mode (or was never switched) must not accept
+    // managed deliveries; the order needs a human mode decision first.
+    // `paused` stays acceptable: pausing stops admission, and draining
+    // already-verified evidence is exactly what a pause is for.
+    if (project.executionMode === 'legacy') blockedReasons.push('project_not_managed');
     if (order.kind !== 'implement') blockedReasons.push('not_implement');
     // Immutable scope: the order, the delivery, and the issue must all
     // still describe the same approved scope revision.
@@ -490,5 +573,318 @@ export function createReconcileDeliveryService(
     return { scanned: rows.length, accepted };
   }
 
-  return { reconcileDelivery, reconcileSubmittedForPullRequest, reconcileProject };
+  async function evaluateDelivery(orderId: number): Promise<EvaluateDeliveryOutcome> {
+    return db.transaction(async (tx) => {
+      const ctx = await lockWorkOrderContext(tx, orderId);
+      const evaluation = await evaluate(tx, ctx);
+      return {
+        ...evaluation.outcome,
+        acceptBlockedReasons: manualAcceptBlockedReasons(
+          evaluation.outcome.blockedReasons,
+        ),
+      };
+    });
+  }
+
+  function assertHumanOwner(ownerKey: string): void {
+    const parsed = ownerKeySchema.safeParse(ownerKey);
+    if (!parsed.success) throw new ApiError(400, 'Owner key must be user:<id> or token:<id>');
+    if (!parsed.data.startsWith('user:')) {
+      throw new ApiError(403, 'Delivery acceptance requires a human user');
+    }
+  }
+
+  async function loadAcceptedDelivery(
+    executor: ReceiptExecutor,
+    resultRef: string,
+  ): Promise<AcceptDeliveryResult> {
+    const match = /^work_order:([1-9][0-9]*)$/.exec(resultRef);
+    if (!match) throw new ApiError(409, `Recorded result "${resultRef}" is not a work order reference`);
+    const orderId = Number(match[1]);
+    const [order] = await executor
+      .select()
+      .from(workOrders)
+      .where(eq(workOrders.id, orderId))
+      .limit(1);
+    if (!order) throw new ApiError(409, 'Recorded work order no longer exists');
+    const [delivery] = await executor
+      .select()
+      .from(deliveries)
+      .where(eq(deliveries.orderId, orderId))
+      .orderBy(desc(deliveries.id))
+      .limit(1);
+    if (!delivery) throw new ApiError(409, 'Recorded acceptance has no delivery');
+    return {
+      orderId,
+      deliveryId: delivery.id,
+      orderState: order.state,
+      issueStatus: 'done',
+    };
+  }
+
+  /**
+   * Manual owner acceptance (4C). The order must be the current
+   * submitted order, the expected delivery must be the delivery under
+   * review, and every evidence gate from `evaluate` must pass once
+   * the auto-only reasons (human review, merge policy, kind, missing
+   * PR requirement) are removed — the owner personally supplies those
+   * four. Missing or mismatched required-PR evidence
+   * (`required_pr_unverified`), failing checks, missing artifacts,
+   * open decisions and scope drift still refuse with 409 naming the
+   * reasons; the fix is `revise`, never an override. Receipted: a
+   * replay returns the recorded acceptance without a second
+   * transition or automation pass.
+   */
+  async function acceptDelivery(input: {
+    orderId: number;
+    ownerKey: string;
+    requestId: string;
+    expectedDeliveryId: number;
+  }): Promise<AcceptDeliveryResult> {
+    assertHumanOwner(input.ownerKey);
+    let acceptedIssueId: number | undefined;
+    const outcome = await withReceipt(
+      db,
+      {
+        ownerKey: input.ownerKey,
+        operation: 'accept_delivery',
+        requestId: input.requestId,
+        input: { orderId: input.orderId, expectedDeliveryId: input.expectedDeliveryId },
+      },
+      async (tx) => {
+        const ctx = await lockWorkOrderContext(tx, input.orderId);
+        const evaluation = await evaluate(tx, ctx);
+        if (ctx.order.state === 'accepted') {
+          throw new ApiError(
+            409,
+            `Work order ${input.orderId} is already accepted; an eligible acceptance cannot be performed twice`,
+          );
+        }
+        if (ctx.order.state !== 'submitted') {
+          throw new ApiError(
+            409,
+            `Work order ${input.orderId} is ${ctx.order.state}; only a submitted delivery can be accepted`,
+          );
+        }
+        const deliveryRow = evaluation.delivery;
+        if (!deliveryRow || deliveryRow.id !== input.expectedDeliveryId) {
+          throw new ApiError(
+            409,
+            `Delivery ${input.expectedDeliveryId} is not the current delivery of work order ${input.orderId}; re-read the issue before accepting`,
+          );
+        }
+        const acceptBlocked = manualAcceptBlockedReasons(evaluation.outcome.blockedReasons);
+        if (acceptBlocked.length > 0) {
+          throw new ApiError(
+            409,
+            `Delivery cannot be accepted yet (${acceptBlocked.join(', ')}); revise the order with feedback instead of overriding incomplete evidence`,
+          );
+        }
+        const at = now();
+        await tx
+          .update(issues)
+          .set({ contextVersion: ctx.issue.contextVersion + 1 })
+          .where(eq(issues.id, ctx.issue.id));
+        await transitionIssue(tx, ctx.issue, {
+          actor: { kind: 'user' },
+          cause: 'work_order',
+          toStatus: 'done',
+          at,
+          statusPayloadExtra: {
+            workOrderId: ctx.order.id,
+            deliveryId: deliveryRow.id,
+            managedAccept: true,
+          },
+        });
+        await tx
+          .update(workOrders)
+          .set({ state: 'accepted', acceptedAt: at, endedAt: at, retryAt: null, holdReason: null })
+          .where(eq(workOrders.id, ctx.order.id));
+        acceptedIssueId = ctx.issue.id;
+        return {
+          resultRef: `work_order:${ctx.order.id}`,
+          value: {
+            orderId: ctx.order.id,
+            deliveryId: deliveryRow.id,
+            orderState: 'accepted',
+            issueStatus: 'done',
+          } satisfies AcceptDeliveryResult,
+        };
+      },
+      loadAcceptedDelivery,
+    );
+
+    if (!outcome.replayed && acceptedIssueId !== undefined) {
+      try {
+        await automations.runForEvent(
+          { type: 'status_changed', issueId: acceptedIssueId, from: 'review', to: 'done' },
+          createAutomationRunContext(),
+        );
+      } catch (err) {
+        console.error('Automation evaluation failed', err);
+      }
+    }
+    return outcome.value;
+  }
+
+  /**
+   * Owner issue view (4C): current order + scope, last run, delivery
+   * under review, gate verdicts and available actions. Read-only —
+   * locks are taken only to serialize the snapshot against lifecycle
+   * writers; nothing here launches, expires or accepts work.
+   */
+  async function getIssueWork(issueId: number): Promise<WorkIssueView> {
+    return db.transaction(async (tx) => {
+      const [peek] = await tx
+        .select({ projectId: issues.projectId })
+        .from(issues)
+        .where(eq(issues.id, issueId))
+        .limit(1);
+      if (!peek) throw new ApiError(404, `Issue ${issueId} not found`);
+      await lockProjectRow(tx, peek.projectId);
+      const issue = await lockIssueRow(tx, issueId);
+      const [projectRow] = await tx
+        .select()
+        .from(projects)
+        .where(eq(projects.id, peek.projectId))
+        .limit(1);
+      if (!projectRow) throw new ApiError(404, `Project ${peek.projectId} not found`);
+      const executionMode = projectRow.executionMode as ExecutionMode;
+      const managedFamily = executionMode !== 'legacy';
+
+      const orders = await tx
+        .select()
+        .from(workOrders)
+        .where(eq(workOrders.issueId, issueId))
+        .orderBy(desc(workOrders.id));
+      const endedStates = ['accepted', 'superseded', 'cancelled'];
+      const liveOrder = orders.find((o) => !endedStates.includes(o.state)) ?? null;
+      const currentOrder = liveOrder ?? orders[0] ?? null;
+
+      let lastRun: typeof agentRuns.$inferSelect | null = null;
+      let delivery:
+        | (typeof deliveries.$inferSelect & {
+            artifacts: (typeof deliveryArtifacts.$inferSelect)[];
+          })
+        | null = null;
+      if (currentOrder) {
+        const [run] = await tx
+          .select()
+          .from(agentRuns)
+          .where(eq(agentRuns.orderId, currentOrder.id))
+          .orderBy(desc(agentRuns.attempt), desc(agentRuns.id))
+          .limit(1);
+        lastRun = run ?? null;
+        const [deliveryRow] = await tx
+          .select()
+          .from(deliveries)
+          .where(eq(deliveries.orderId, currentOrder.id))
+          .orderBy(desc(deliveries.id))
+          .limit(1);
+        if (deliveryRow) {
+          const artifacts = await tx
+            .select()
+            .from(deliveryArtifacts)
+            .where(eq(deliveryArtifacts.deliveryId, deliveryRow.id))
+            .orderBy(asc(deliveryArtifacts.id));
+          delivery = { ...deliveryRow, artifacts };
+        }
+      }
+
+      const [openQuestionRow] = await tx
+        .select()
+        .from(issueQuestions)
+        .where(
+          and(eq(issueQuestions.issueId, issueId), eq(issueQuestions.status, 'open')),
+        )
+        .limit(1);
+
+      const childRows = await tx
+        .select({ id: issues.id, key: issues.key, title: issues.title, status: issues.status })
+        .from(issues)
+        .where(eq(issues.parentId, issueId))
+        .orderBy(asc(issues.id));
+      const subIssueCounts = countSubIssues(childRows.map((c) => c.status));
+
+      let blockedReasons: string[] = [];
+      let acceptBlockedReasons: string[] = [];
+      if (currentOrder && liveOrder && liveOrder.state === 'submitted') {
+        const ctx: LockedOrderContext = {
+          issue,
+          order: liveOrder,
+          project: projectRow,
+        };
+        const evaluation = await evaluate(tx, ctx);
+        blockedReasons = evaluation.outcome.blockedReasons;
+        acceptBlockedReasons = manualAcceptBlockedReasons(blockedReasons);
+      } else if (currentOrder && !liveOrder && currentOrder.state !== 'accepted') {
+        blockedReasons = ['order_not_submitted'];
+        acceptBlockedReasons = ['order_not_submitted'];
+      }
+
+      const actions: WorkAction[] = [];
+      if (managedFamily) {
+        const hasOpenQuestion = openQuestionRow !== undefined;
+        if (
+          !liveOrder &&
+          (issue.status === 'backlog' || issue.status === 'todo') &&
+          childRows.length === 0 &&
+          !hasOpenQuestion
+        ) {
+          actions.push('approve');
+        }
+        if (liveOrder) {
+          if (liveOrder.state !== 'submitted') actions.push('stop');
+          actions.push('cancel', 'supersede');
+          if (
+            (liveOrder.state === 'held' || liveOrder.state === 'retry_wait') &&
+            !hasOpenQuestion
+          ) {
+            actions.push('retry');
+          }
+          if (liveOrder.state === 'submitted') {
+            actions.push('revise');
+            if (acceptBlockedReasons.length === 0) actions.push('accept');
+          }
+        }
+        if (
+          !liveOrder &&
+          childRows.length > 0 &&
+          childRows.every((c) => c.status === 'done' || c.status === 'cancelled') &&
+          issue.status !== 'done' &&
+          issue.status !== 'cancelled'
+        ) {
+          actions.push('acknowledge_children');
+        }
+      }
+
+      return {
+        issue: { ...issue, executionMode },
+        project: {
+          id: projectRow.id,
+          keyPrefix: projectRow.keyPrefix,
+          executionMode,
+          onPrMerged: projectRow.onPrMerged,
+        },
+        currentOrder,
+        lastRun,
+        delivery,
+        openQuestion: openQuestionRow ?? null,
+        blockedReasons,
+        acceptBlockedReasons,
+        availableActions: actions,
+        children: childRows,
+        subIssueCounts,
+      };
+    });
+  }
+
+  return {
+    reconcileDelivery,
+    reconcileSubmittedForPullRequest,
+    reconcileProject,
+    evaluateDelivery,
+    acceptDelivery,
+    getIssueWork,
+  };
 }

@@ -63,6 +63,8 @@ A first-time browser visit and `/setup` are covered in [Getting started](getting
 
 6. **Backups (optional).** Schedule Postgres backups for the `db` service using Coolify's database backup scheduling. The data lives in the `pgdata` volume. `docker compose down -v`, or redeploying onto a fresh volume, deletes it.
 
+7. **Managed execution (opt-in, no deploy step).** Deploying this version changes no project: every project stays `legacy` until its owner switches it from the Projects page. There are no new server env vars and no new migrations for activation. Order matters for runners: deploy/upgrade the **server first** (it advertises `managed_v2` only with the complete managed tool set), then start upgraded runners with `RUNNER_MODE=managed`; a managed runner refuses an older server instead of claiming against it, and a legacy runner skips managed-family issues by the explicit `executionMode` in list responses. Before switching a project, stop its legacy polling and drain the legacy queue — the server refuses the switch while any legacy work is in flight. Rollback posture: pause the project (admission stops; verified evidence can still be accepted by the owner), drain or explicitly cancel active attempts, and reconcile expired leases from the issue/project controls — never force a project back to `legacy` (the server refuses), never downgrade to a binary that ignores managed mode, and never drop data to "undo" activation. See [Agent runner](runner.md) and [Architecture](architecture.md).
+
 ## Verify after deploy
 
 Use this after a deploy. Nothing here is pre-checked.

@@ -338,7 +338,8 @@ describe.skipIf(!url)('deliveries and submit_work (4A)', () => {
     expect(tools.map((t) => t.name)).toContain('submit_work');
     const caps = await callTool(a.raw, 'get_capabilities', {});
     expect(caps.structured.tools).toContain('submit_work');
-    expect(caps.structured.features).not.toContain('managed_v2');
+    // 4C activation: managed_v2 is advertised with the full tool set.
+    expect(caps.structured.features).toContain('managed_v2');
   });
 
   it('records one immutable delivery, projects review/submitted, and derives exactly one inbox completion', async () => {

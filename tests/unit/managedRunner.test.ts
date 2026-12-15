@@ -115,7 +115,7 @@ class FakeManagedClient implements ManagedTaskboardClient {
   advertisedTools = [...MANAGED_TOOLS];
   capabilities: CapabilitiesPayload = {
     protocolVersion: 1,
-    features: ['server_prompt', 'structured_questions', 'conditional_release'],
+    features: ['server_prompt', 'structured_questions', 'conditional_release', 'managed_v2'],
     tools: [...MANAGED_TOOLS],
   };
   claimQueue: Array<ManagedWorkItem | null | Error> = [];
@@ -463,6 +463,18 @@ describe('managed runner supervisor', () => {
     h2.client.claimQueue = [work(42, h2.clock)];
     await h2.runner.pollOnce();
     expect(h2.client.claims).toHaveLength(0);
+  });
+
+  it('capability gate refuses a server without the managed_v2 feature (4C activation)', async () => {
+    const h = harness();
+    h.client.capabilities.features = h.client.capabilities.features.filter(
+      (f) => f !== 'managed_v2',
+    );
+    h.client.claimQueue = [work(42, h.clock)];
+    const summary = await h.runner.pollOnce();
+    expect(summary.errors).toBeGreaterThan(0);
+    expect(h.client.claims).toHaveLength(0);
+    expect(h.logs.join('\n')).toContain('managed_v2');
   });
 
   it('idle board: first null stops filling (0/20/200 blocked cards all look like null)', async () => {
@@ -878,6 +890,38 @@ describe('managed runner supervisor', () => {
 });
 
 describe('managed config additions', () => {
+  it('RUNNER_MODE defaults to legacy, accepts managed, and managed requires RUNNER_AGENT_ID (4C)', () => {
+    const legacy = parseRunnerConfig({
+      RUNNER_API_TOKEN: 'tb_x',
+      RUNNER_AGENT_COMMAND: 'agent',
+    });
+    expect(legacy.mode).toBe('legacy');
+
+    const managed = parseRunnerConfig({
+      RUNNER_API_TOKEN: 'tb_x',
+      RUNNER_AGENT_COMMAND: 'agent',
+      RUNNER_MODE: 'managed',
+      RUNNER_AGENT_ID: '9',
+    });
+    expect(managed.mode).toBe('managed');
+    expect(managed.managedAgentId).toBe(9);
+
+    expect(() =>
+      parseRunnerConfig({
+        RUNNER_API_TOKEN: 'tb_x',
+        RUNNER_AGENT_COMMAND: 'agent',
+        RUNNER_MODE: 'managed',
+      }),
+    ).toThrow(/RUNNER_AGENT_ID is required/);
+    expect(() =>
+      parseRunnerConfig({
+        RUNNER_API_TOKEN: 'tb_x',
+        RUNNER_AGENT_COMMAND: 'agent',
+        RUNNER_MODE: 'turbo',
+      }),
+    ).toThrow(/RUNNER_MODE/);
+  });
+
   it('parses RUNNER_AGENT_ID / project / outcome root / heartbeat settings', () => {
     const cfg = parseRunnerConfig({
       RUNNER_API_TOKEN: 'tb_x',

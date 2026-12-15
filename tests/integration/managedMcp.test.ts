@@ -226,7 +226,7 @@ describe.skipIf(!url)('managed MCP operations (3A)', () => {
     app = createApp({ db: testDb });
   });
 
-  it('tools/list and get_capabilities agree on the exact registry, without managed_v2', async () => {
+  it('tools/list and get_capabilities agree on the exact registry, with managed_v2 (4C)', async () => {
     const project = await seedManagedProject();
     const a = await seedIdentity({ projectIds: [project.id], label: 'a' });
 
@@ -238,8 +238,8 @@ describe.skipIf(!url)('managed MCP operations (3A)', () => {
     expect(caps.isError).toBe(false);
     expect(caps.structured.protocolVersion).toBe(1);
     expect([...(caps.structured.tools as string[])].sort()).toEqual(EXPECTED_MANAGED_TOOLS);
-    // Managed mode stays test-only until 4C: never advertised publicly.
-    expect(caps.structured.features).not.toContain('managed_v2');
+    // 4C activation: managed_v2 is advertised with the full tool set.
+    expect(caps.structured.features).toContain('managed_v2');
   });
 
   it('named start_work and claim_next_issue agree on the Work shape; replay returns the same run', async () => {

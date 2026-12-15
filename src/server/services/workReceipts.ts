@@ -157,6 +157,14 @@ export async function withReceipt<T>(
   const digest = digestForInput(request.input);
   assertValidDigest(digest);
 
+  // Only a unique violation on the reservation insert itself means
+  // "lost the race for this receipt". A 23505 raised later by `execute`
+  // (e.g. the one-live-order index during approval) is a domain
+  // conflict belonging to the caller: it must propagate untouched and
+  // never be misread as a receipt replay (which would loop the whole
+  // execution and mask the real error behind a generic 409).
+  class ReservationConflict extends Error {}
+
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       return await db.transaction(async (tx) => {
@@ -173,16 +181,23 @@ export async function withReceipt<T>(
         // unique index here (holding no other locks) until this
         // transaction commits or rolls back, then either replays the
         // committed result or becomes the reservation holder itself.
-        const [reserved] = await tx
-          .insert(workReceipts)
-          .values({
-            ownerKey: request.ownerKey,
-            operation: request.operation,
-            requestId: request.requestId,
-            digest,
-            resultRef: PENDING_RESULT_REF,
-          })
-          .returning();
+        let reserved: { id: number };
+        try {
+          const [row] = await tx
+            .insert(workReceipts)
+            .values({
+              ownerKey: request.ownerKey,
+              operation: request.operation,
+              requestId: request.requestId,
+              digest,
+              resultRef: PENDING_RESULT_REF,
+            })
+            .returning();
+          reserved = row;
+        } catch (err) {
+          if (isUniqueViolation(err)) throw new ReservationConflict();
+          throw err;
+        }
         const { resultRef, value } = await execute(tx);
         assertValidResultRef(resultRef);
         await tx
@@ -192,7 +207,7 @@ export async function withReceipt<T>(
         return { value, resultRef, replayed: false };
       });
     } catch (err) {
-      if (!isUniqueViolation(err)) throw err;
+      if (!(err instanceof ReservationConflict)) throw err;
       // Lost the reservation race: read the winner's committed receipt
       // and replay it (digest-checked) instead of repeating effects.
       const committed = await findReceipt(db, request);

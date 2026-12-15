@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { parseRunnerConfig } from './config.js';
+import { createManagedRunner } from './managedRunner.js';
 import { createRunner } from './runner.js';
 import { NodeAgentSpawner } from './spawner.js';
 import { HttpMcpClient } from './taskboardClient.js';
@@ -15,6 +16,13 @@ import { HttpMcpClient } from './taskboardClient.js';
  * Configuration is environment-only (`RUNNER_*`, see `config.ts`); the
  * token is read here and handed to the MCP client — never logged and
  * stripped from agent child environments by the runner core.
+ *
+ * `RUNNER_MODE` (4C) selects the supervisor: `legacy` (default) polls
+ * legacy projects only; `managed` runs the managed supervisor, which
+ * claims owner-approved work in managed projects and supervises each
+ * attempt (isolated worktrees, lease renewal, one structured outcome
+ * per run). `--once` is a real execution cycle in both modes — it
+ * fills capacity, drains, and exits; it is never a dry run.
  */
 
 export async function main(
@@ -27,15 +35,28 @@ export async function main(
   }
 
   const config = parseRunnerConfig(env);
+  const mode = config.mode ?? 'legacy';
   const client = new HttpMcpClient({ baseUrl: config.baseUrl, token: config.apiToken });
-  const runner = createRunner({
-    client,
-    spawner: new NodeAgentSpawner(),
-    config,
-    exists: existsSync,
-    homeDir: homedir(),
-    cwd: process.cwd(),
-  });
+  const spawner = new NodeAgentSpawner();
+  const runner =
+    mode === 'managed'
+      ? createManagedRunner({
+          client,
+          spawner,
+          config,
+          agentId: config.managedAgentId,
+          projectKey: config.managedProjectKey,
+          homeDir: homedir(),
+          cwd: process.cwd(),
+        })
+      : createRunner({
+          client,
+          spawner,
+          config,
+          exists: existsSync,
+          homeDir: homedir(),
+          cwd: process.cwd(),
+        });
 
   let signals = 0;
   const onSignal = (): void => {
@@ -56,10 +77,10 @@ export async function main(
   try {
     if (argv.includes('--once')) {
       const summary = await runner.pollOnce();
-      console.log(`[runner] one poll cycle: ${JSON.stringify(summary)}`);
+      console.log(`[runner] one ${mode} poll cycle: ${JSON.stringify(summary)}`);
     } else {
       console.log(
-        `[runner] polling ${config.baseUrl}/mcp every ${config.pollIntervalMs} ms (maxConcurrent=${config.maxConcurrent}, timeout=${config.runTimeoutMs} ms)`,
+        `[runner:${mode}] polling ${config.baseUrl}/mcp every ${config.pollIntervalMs} ms (maxConcurrent=${config.maxConcurrent}, timeout=${config.runTimeoutMs} ms)`,
       );
       await runner.run();
     }

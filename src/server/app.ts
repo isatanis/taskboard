@@ -20,6 +20,7 @@ import { createProjectsRoutes } from './routes/projects.js';
 import { createRepositoriesRoutes } from './routes/repositories.js';
 import { createSettingsRoutes } from './routes/settings.js';
 import { createWebhookRoutes } from './routes/webhook.js';
+import { createWorkRoutes } from './routes/work.js';
 import { createMcpServer } from './mcp/server.js';
 
 export interface AppDeps {
@@ -96,6 +97,10 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
   app.route('/api/v1/automations', createAutomationsRoutes());
   app.route('/api/v1/inbox', createInboxRoutes());
   app.route('/api/v1/github', createGithubRoutes(githubClient));
+  // Human work controls (4C): session + CSRF surface for managed-mode
+  // activation and delivery decisions. Registered after csrfProtection
+  // like every other /api/v1 route above; never move it above that line.
+  app.route('/api/v1/work', createWorkRoutes());
 
   // Authenticated by HMAC signature, not session/CSRF: mounted outside
   // `/api/v1` so the CSRF middleware above never applies to it.

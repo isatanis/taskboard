@@ -137,6 +137,7 @@ function toProjectOutput(p: Project): ProjectResponse {
     keyPrefix: p.keyPrefix,
     issueCounter: p.issueCounter,
     onPrMerged: p.onPrMerged,
+    executionMode: p.executionMode,
     defaultRepositoryIds: p.defaultRepositoryIds,
     createdAt: p.createdAt.toISOString(),
     updatedAt: p.updatedAt.toISOString(),
@@ -236,6 +237,7 @@ function toIssueListItemOutput(item: IssueListItem): IssueListItemResponse {
     parentId: item.parentId,
     parentKey: item.parentKey,
     subIssueCounts: item.subIssueCounts,
+    executionMode: item.executionMode,
     createdAt: item.createdAt.toISOString(),
     updatedAt: item.updatedAt.toISOString(),
     repositories: item.repositories.map(toRepositoryOutput),
@@ -410,7 +412,7 @@ function renderIssueContextPrompt(ctx: IssueContext): string {
   if (ctx.subIssues.length > 0) {
     lines.push(
       '',
-      `Sub-issues (${ctx.subIssueCounts.done + ctx.subIssueCounts.cancelled}/${ctx.subIssueCounts.total} done):`,
+      `Sub-issues (${ctx.subIssueCounts.done} done, ${ctx.subIssueCounts.cancelled} cancelled, ${ctx.subIssueCounts.total} total):`,
     );
     for (const s of ctx.subIssues) {
       lines.push(`- ${s.key}: ${s.title} [${s.status}]`);
@@ -471,7 +473,17 @@ export function registerTools(
       try {
         const output: CapabilitiesResponse = {
           protocolVersion: 1,
-          features: ['server_prompt', 'structured_questions', 'conditional_release'],
+          // `managed_v2` (4C activation): advertised only because every
+          // managed tool above is registered in this same registry —
+          // the managed runner refuses to claim without the feature
+          // plus the full managed tool set, so an older server can
+          // never be claimed against by an upgraded runner.
+          features: [
+            'server_prompt',
+            'structured_questions',
+            'conditional_release',
+            'managed_v2',
+          ],
           // Read at call time: registration of every tool below has
           // completed by the time any handler runs.
           tools: [...toolNames],
@@ -804,7 +816,7 @@ export function registerTools(
     {
       title: 'Start managed work on an issue',
       description:
-        'Acquire managed work on the named issue for your agent profile: atomically creates a fenced run when the issue has current approved work, returning the server-built Work (prompt, repositories, versions). A named ineligible start is a conflict error (machine-readable `errorCode` in result metadata); stop on conflict instead of working from stale context. Reuse the same `request_id` only to replay the same logical start. Managed projects only; test-only until activation.',
+        'Acquire managed work on the named issue for your agent profile: atomically creates a fenced run when the issue has current approved work, returning the server-built Work (prompt, repositories, versions). A named ineligible start is a conflict error (machine-readable `errorCode` in result metadata); stop on conflict instead of working from stale context. Reuse the same `request_id` only to replay the same logical start. Managed projects only (the project owner enables managed mode per project).',
       inputSchema: mcpStartWorkInputSchema,
       outputSchema: acquisitionResponseSchema,
     },
@@ -827,7 +839,7 @@ export function registerTools(
     {
       title: 'Claim the next managed issue',
       description:
-        'Poll for the next acquirable managed work item for your agent profile (optionally scoped to `project_key`). Returns `{ work, retryAfterMs }`; an empty queue is a successful `{ work: null }` poll, not an error. Reuse the same `request_id` only to replay the same logical claim. Managed projects only; test-only until activation.',
+        'Poll for the next acquirable managed work item for your agent profile (optionally scoped to `project_key`). Returns `{ work, retryAfterMs }`; an empty queue is a successful `{ work: null }` poll, not an error. Reuse the same `request_id` only to replay the same logical claim. Managed projects only (the project owner enables managed mode per project).',
       inputSchema: mcpClaimNextIssueInputSchema,
       outputSchema: acquisitionResponseSchema,
     },

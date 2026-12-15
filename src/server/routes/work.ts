@@ -1,0 +1,440 @@
+import { Hono } from 'hono';
+import type { ContentfulStatusCode } from 'hono/utils/http-status';
+import { requireSession, type AuthContext, type AuthEnv } from '../auth/middleware.js';
+import { ApiError } from '../lib/errors.js';
+import { createAgentsService, type Agent, type AgentWithToken } from '../services/agents.js';
+import { createProjectsService, type Project } from '../services/projects.js';
+import { createRunsService } from '../services/runs.js';
+import {
+  createReconcileDeliveryService,
+  type WorkIssueView,
+} from '../services/reconcileDelivery.js';
+import { createWorkOrdersService, type WorkOrder } from '../services/workOrders.js';
+import type { agentRuns } from '../db/schema.js';
+import {
+  acknowledgeChildrenRequestSchema,
+  acceptDeliveryRequestSchema,
+  approveWorkOrderRequestSchema,
+  reconcileProjectWorkRequestSchema,
+  registerAgentRequestSchema,
+  reviseDeliveryRequestSchema,
+  setProjectExecutionModeRequestSchema,
+  workOrderActionRequestSchema,
+  type AgentRunResponse,
+  type WorkAgentResponse,
+  type WorkOrderResponse,
+} from '../../shared/contracts.js';
+
+function error(c: AuthContext, status: ContentfulStatusCode, message: string) {
+  return c.json({ error: message }, status);
+}
+
+async function parseJsonBody(c: AuthContext): Promise<unknown> {
+  return c.req.json().catch(() => null);
+}
+
+function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
+  return errorObj.issues[0]?.message ?? 'Invalid request';
+}
+
+/** Translates a service `ApiError` into the `{ error }` body; null otherwise. */
+function apiErrorResponse(c: AuthContext, err: unknown) {
+  if (err instanceof ApiError) {
+    return error(c, err.status as ContentfulStatusCode, err.message);
+  }
+  return null;
+}
+
+function parseId(c: AuthContext, raw: string | undefined): number | null {
+  if (raw === undefined) return null;
+  const id = Number(raw);
+  if (!Number.isInteger(id) || id <= 0) return null;
+  return id;
+}
+
+function ownerKeyOf(c: AuthContext): string {
+  return `user:${c.get('user').id}`;
+}
+
+function iso(value: Date | null): string | null {
+  return value === null ? null : value.toISOString();
+}
+
+function agentOut(agent: Agent, tokenName: string | null, tokenRevoked: boolean): WorkAgentResponse {
+  return {
+    id: agent.id,
+    tokenId: agent.tokenId,
+    displayName: agent.displayName,
+    enabled: agent.enabled,
+    kind: agent.kind,
+    capacity: agent.capacity,
+    allowedProjectIds: [...agent.allowedProjectIds],
+    allowedRepositoryIds: [...agent.allowedRepositoryIds],
+    capabilityLabels: [...agent.capabilityLabels],
+    runnerLabel: agent.runnerLabel,
+    lastSeenAt: iso(agent.lastSeenAt),
+    createdAt: agent.createdAt.toISOString(),
+    updatedAt: agent.updatedAt.toISOString(),
+    tokenName,
+    tokenRevoked,
+  };
+}
+
+function agentWithTokenOut(agent: AgentWithToken): WorkAgentResponse {
+  return agentOut(agent, agent.tokenName, agent.tokenRevoked);
+}
+
+function orderOut(order: WorkOrder): WorkOrderResponse {
+  return {
+    id: order.id,
+    issueId: order.issueId,
+    state: order.state,
+    kind: order.kind,
+    scopeVersion: order.scopeVersion,
+    snapshot: order.snapshot,
+    consecutiveFailures: order.consecutiveFailures,
+    retryAt: iso(order.retryAt),
+    holdReason: order.holdReason,
+    approvedAt: order.approvedAt.toISOString(),
+    submittedAt: iso(order.submittedAt),
+    acceptedAt: iso(order.acceptedAt),
+    endedAt: iso(order.endedAt),
+    createdAt: order.createdAt.toISOString(),
+    updatedAt: order.updatedAt.toISOString(),
+  };
+}
+
+type AgentRunRow = typeof agentRuns.$inferSelect;
+
+function runOut(run: AgentRunRow): AgentRunResponse {
+  return {
+    id: run.id,
+    orderId: run.orderId,
+    issueId: run.issueId,
+    agentId: run.agentId,
+    ownerTokenId: run.ownerTokenId,
+    attempt: run.attempt,
+    state: run.state,
+    startedAt: run.startedAt.toISOString(),
+    heartbeatAt: iso(run.heartbeatAt),
+    expiresAt: iso(run.expiresAt),
+    finishedAt: iso(run.finishedAt),
+    failureCode: run.failureCode,
+    handoffMd: run.handoffMd,
+    progressMd: run.progressMd,
+    agentDisplayName: run.agentDisplayName,
+    runnerLabel: run.runnerLabel,
+    createdAt: run.createdAt.toISOString(),
+    updatedAt: run.updatedAt.toISOString(),
+  };
+}
+
+function issueViewOut(view: WorkIssueView) {
+  return {
+    issue: {
+      id: view.issue.id,
+      key: view.issue.key,
+      title: view.issue.title,
+      descriptionMd: view.issue.descriptionMd,
+      acceptanceCriteriaMd: view.issue.acceptanceCriteriaMd,
+      status: view.issue.status,
+      assigneeKind: view.issue.assigneeKind,
+      scopeVersion: view.issue.scopeVersion,
+      contextVersion: view.issue.contextVersion,
+      executionMode: view.issue.executionMode,
+    },
+    project: view.project,
+    currentOrder: view.currentOrder ? orderOut(view.currentOrder) : null,
+    lastRun: view.lastRun ? runOut(view.lastRun) : null,
+    delivery: view.delivery
+      ? {
+          id: view.delivery.id,
+          runId: view.delivery.runId,
+          orderId: view.delivery.orderId,
+          scopeVersion: view.delivery.scopeVersion,
+          summary: view.delivery.summary,
+          checks: view.delivery.checks,
+          artifacts: view.delivery.artifacts.map((a) => ({
+            role: a.role,
+            kind: a.kind,
+            value: a.value,
+            repositoryId: a.repositoryId,
+            pullRequestId: a.pullRequestId,
+            headSha: a.headSha,
+          })),
+          createdAt: view.delivery.createdAt.toISOString(),
+        }
+      : null,
+    openQuestion: view.openQuestion
+      ? {
+          id: view.openQuestion.id,
+          issueId: view.openQuestion.issueId,
+          authorKind: view.openQuestion.authorKind,
+          questionMd: view.openQuestion.questionMd,
+          options: [...view.openQuestion.options],
+          recommendedDefaultMd: view.openQuestion.recommendedDefaultMd,
+          answerMd: view.openQuestion.answerMd,
+          answeredByKind: view.openQuestion.answeredByKind,
+          answeredAt: iso(view.openQuestion.answeredAt),
+          status: view.openQuestion.status,
+          runId: view.openQuestion.runId,
+          createdAt: view.openQuestion.createdAt.toISOString(),
+          updatedAt: view.openQuestion.updatedAt.toISOString(),
+        }
+      : null,
+    blockedReasons: view.blockedReasons,
+    acceptBlockedReasons: view.acceptBlockedReasons,
+    availableActions: view.availableActions,
+    children: view.children,
+    subIssueCounts: view.subIssueCounts,
+  };
+}
+
+function projectOut(project: Project) {
+  return {
+    id: project.id,
+    name: project.name,
+    slug: project.slug,
+    descriptionMd: project.descriptionMd,
+    keyPrefix: project.keyPrefix,
+    issueCounter: project.issueCounter,
+    onPrMerged: project.onPrMerged,
+    executionMode: project.executionMode,
+    defaultRepositoryIds: project.defaultRepositoryIds,
+    createdAt: project.createdAt.toISOString(),
+    updatedAt: project.updatedAt.toISOString(),
+  };
+}
+
+/**
+ * Human work controls (4C). Mounted at `/api/v1/work` after
+ * `csrfProtection` in `createApp`, so every route requires a session
+ * and mutations additionally require the CSRF header. Handlers are
+ * thin adapters: parse with the shared schemas, derive the owner key
+ * from the session (`user:<id>` — token owners are refused by the
+ * services), delegate to the services, serialize. No destructive
+ * action is reachable via GET; reconcile never launches work.
+ */
+export function createWorkRoutes(): Hono<AuthEnv> {
+  const routes = new Hono<AuthEnv>();
+
+  routes.post('/agents', requireSession, async (c) => {
+    const parsed = registerAgentRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const svc = createAgentsService(db);
+      const agent = await svc.registerAgent(parsed.data);
+      const listed = await svc.listAgents();
+      const paired = listed.find((a) => a.id === agent.id);
+      return c.json(
+        paired ? agentWithTokenOut(paired) : agentOut(agent, null, false),
+        201,
+      );
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.get('/agents', requireSession, async (c) => {
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const agents = await createAgentsService(db).listAgents();
+      return c.json(agents.map(agentWithTokenOut));
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.post('/projects/:id/mode', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = setProjectExecutionModeRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const project = await createProjectsService(db).setExecutionMode(
+        id,
+        parsed.data,
+        ownerKeyOf(c),
+      );
+      return c.json(projectOut(project));
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.post('/projects/:id/reconcile', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = reconcileProjectWorkRequestSchema.safeParse(
+      (await parseJsonBody(c)) ?? {},
+    );
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const limit = parsed.data.limit ?? 25;
+      // Bounded expiry first (the service's own batch cap applies),
+      // then submitted-delivery reconciliation with the same guards
+      // as the webhook/submission paths. Neither launches work.
+      const expiredRuns = await createRunsService(db).expireDue(id, limit);
+      const result = await createReconcileDeliveryService(db).reconcileProject(id, limit);
+      return c.json({ expiredRuns, scanned: result.scanned, accepted: result.accepted });
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.get('/issues/:id', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const view = await createReconcileDeliveryService(db).getIssueWork(id);
+      return c.json(issueViewOut(view));
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.post('/issues/:id/approve', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = approveWorkOrderRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const order = await createWorkOrdersService(db).approve(
+        id,
+        parsed.data.expectedScopeVersion,
+        parsed.data.snapshot,
+        ownerKeyOf(c),
+        parsed.data.requestId,
+        parsed.data.kind,
+      );
+      return c.json(orderOut(order), 201);
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.post('/issues/:id/acknowledge-children', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = acknowledgeChildrenRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const result = await createWorkOrdersService(db).acknowledgeChildren(
+        id,
+        ownerKeyOf(c),
+        parsed.data.requestId,
+        {
+          childIds: parsed.data.childIds,
+          cancelledChildIds: parsed.data.cancelledChildIds,
+        },
+      );
+      return c.json(result);
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  const orderAction =
+    (action: 'stop' | 'cancel' | 'retry' | 'supersede') =>
+    async (c: AuthContext) => {
+      const id = parseId(c, c.req.param('id'));
+      if (id === null) return error(c, 404, 'Not found');
+      const parsed = workOrderActionRequestSchema.safeParse(await parseJsonBody(c));
+      if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+      const db = c.get('db');
+      if (!db) return error(c, 500, 'Internal server error');
+      try {
+        const svc = createWorkOrdersService(db);
+        const order = await svc[action](id, ownerKeyOf(c), parsed.data.requestId);
+        return c.json(orderOut(order));
+      } catch (err) {
+        const response = apiErrorResponse(c, err);
+        if (response) return response;
+        throw err;
+      }
+    };
+
+  routes.post('/orders/:id/stop', requireSession, orderAction('stop'));
+  routes.post('/orders/:id/cancel', requireSession, orderAction('cancel'));
+  routes.post('/orders/:id/retry', requireSession, orderAction('retry'));
+  routes.post('/orders/:id/supersede', requireSession, orderAction('supersede'));
+
+  routes.post('/orders/:id/accept', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = acceptDeliveryRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const result = await createReconcileDeliveryService(db).acceptDelivery({
+        orderId: id,
+        ownerKey: ownerKeyOf(c),
+        requestId: parsed.data.requestId,
+        expectedDeliveryId: parsed.data.expectedDeliveryId,
+      });
+      return c.json(result);
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.post('/orders/:id/revise', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = reviseDeliveryRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const order = await createWorkOrdersService(db).revise(
+        id,
+        ownerKeyOf(c),
+        parsed.data.requestId,
+        {
+          feedbackMd: parsed.data.feedbackMd,
+          expectedScopeVersion: parsed.data.expectedScopeVersion,
+          expectedDeliveryId: parsed.data.expectedDeliveryId,
+          snapshot: parsed.data.snapshot,
+          kind: parsed.data.kind,
+        },
+      );
+      return c.json(orderOut(order), 201);
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  return routes;
+}

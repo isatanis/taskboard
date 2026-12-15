@@ -1973,3 +1973,76 @@ code {
     min-width: 160px;
   }
 }
+
+/* Managed work controls (4C): owner approval, delivery review and
+   parent acknowledgment on the issue page. Mobile-first stacking,
+   matching the existing print-inspired language. */
+.work-chip-row {
+  margin-bottom: 12px;
+}
+
+.work-subsection {
+  border-top: 1px solid #e3ddd0;
+  margin-top: 16px;
+  padding-top: 12px;
+}
+
+.work-subsection h3 {
+  font-size: 15px;
+  margin: 0 0 8px;
+}
+
+.work-scope-list,
+.work-check-list {
+  margin: 8px 0;
+  padding-left: 20px;
+}
+
+.work-scope-list li,
+.work-check-list li {
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+
+.work-check--pass {
+  border-color: #5b7d5a;
+}
+
+.work-check--fail {
+  border-color: #a44a3f;
+}
+
+.work-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.work-actions .primary-button,
+.work-actions .secondary-button {
+  width: auto;
+}
+
+.work-form {
+  border-top: 1px solid #e3ddd0;
+  margin-top: 20px;
+  padding-top: 12px;
+}
+
+.work-form h3 {
+  font-size: 15px;
+  margin: 0 0 4px;
+}
+
+.work-review-check {
+  align-self: flex-end;
+  padding-bottom: 10px;
+}
+
+@media (max-width: 719px) {
+  .work-actions .primary-button,
+  .work-actions .secondary-button {
+    width: 100%;
+  }
+}

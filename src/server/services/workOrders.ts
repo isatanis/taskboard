@@ -1,14 +1,17 @@
-import { and, eq, inArray, notInArray } from 'drizzle-orm';
+import { and, desc, eq, inArray, notInArray } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import {
   activities,
   agentRuns,
+  comments,
+  deliveries,
   issues,
   issueQuestions,
   projects,
   repositories,
   workOrders,
 } from '../db/schema.js';
+import { countSubIssues } from '../lib/subIssues.js';
 import { ApiError } from '../lib/errors.js';
 import { lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
@@ -48,6 +51,50 @@ export interface WorkOrdersService {
   retry(orderId: number, ownerKey: string, requestId: string): Promise<WorkOrder>;
   /** End current work back to backlog so scope can be edited and reapproved. */
   supersede(orderId: number, ownerKey: string, requestId: string): Promise<WorkOrder>;
+  /**
+   * Revise a submitted delivery (4C): record written feedback, supersede
+   * the submitted order and approve the inspected replacement snapshot
+   * in one transaction. Returns the new queued order.
+   */
+  revise(
+    orderId: number,
+    ownerKey: string,
+    requestId: string,
+    input: ReviseWorkOrderInput,
+  ): Promise<WorkOrder>;
+  /**
+   * Acknowledge a managed parent's terminal children (4C): exact
+   * current child ids, every child terminal, explicit cancelled-id
+   * acknowledgment. All-cancelled children cancel the parent; any
+   * done child completes it. No automatic managed rollup exists.
+   */
+  acknowledgeChildren(
+    issueId: number,
+    ownerKey: string,
+    requestId: string,
+    input: AcknowledgeChildrenInput,
+  ): Promise<AcknowledgeChildrenResult>;
+}
+
+export interface ReviseWorkOrderInput {
+  feedbackMd: string;
+  expectedScopeVersion: number;
+  expectedDeliveryId?: number;
+  snapshot: WorkOrderSnapshot;
+  kind?: WorkOrderKind;
+}
+
+export interface AcknowledgeChildrenInput {
+  childIds: number[];
+  cancelledChildIds: number[];
+}
+
+export interface AcknowledgeChildrenResult {
+  issueId: number;
+  issueStatus: string;
+  total: number;
+  done: number;
+  cancelled: number;
 }
 
 /** Minimal executor surface shared by the Db and a transaction handle. */
@@ -174,6 +221,44 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
     });
   }
 
+  /**
+   * Insert the queued order row for an already-validated snapshot.
+   * The caller holds the project→issue locks and has superseded any
+   * prior live order in the same transaction (revise), so the
+   * one-live-order index remains the backstop, mapped to a 409.
+   */
+  async function insertApprovedOrder(
+    tx: Executor,
+    issueId: number,
+    issueKey: string,
+    scopeVersion: number,
+    resolvedKind: WorkOrderKind,
+    effectiveSnapshot: WorkOrderSnapshot,
+    at: Date,
+  ): Promise<WorkOrder> {
+    try {
+      const [inserted] = await tx
+        .insert(workOrders)
+        .values({
+          issueId,
+          state: 'queued',
+          kind: resolvedKind,
+          scopeVersion,
+          snapshot: effectiveSnapshot,
+          approvedAt: at,
+        })
+        .returning();
+      return inserted;
+    } catch (err) {
+      const code = (err as { code?: unknown; cause?: { code?: unknown } })?.code
+        ?? (err as { cause?: { code?: unknown } })?.cause?.code;
+      if (code === '23505') {
+        throw new ApiError(409, `Issue ${issueKey} already has a current work order; stop, cancel or supersede it before approving new work`);
+      }
+      throw err;
+    }
+  }
+
   async function approve(
     issueId: number,
     expectedScopeVersion: number,
@@ -257,37 +342,26 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
         }
 
         const at = now();
-        // Snapshot the approved `onPrMerged` policy (4B): the caller's
-        // explicit value when present, otherwise the project's policy
-        // in force at approval. Stored once and never updated, so a
-        // later project policy change can tighten auto-acceptance but
+        // Snapshot the approved `onPrMerged` policy server-side (4C
+        // carry-forward of the 4B minor): always the project's policy
+        // in force at approval, never a caller-supplied value — a
+        // client cannot stamp a more permissive policy than the
+        // project currently carries. Stored once and never updated,
+        // so a later project change can tighten auto-acceptance but
         // never silently relax what was approved.
         const effectiveSnapshot: WorkOrderSnapshot = {
           ...parsedSnapshot,
-          onPrMerged: parsedSnapshot.onPrMerged ?? project.onPrMerged,
+          onPrMerged: project.onPrMerged,
         };
-        let order: WorkOrder;
-        try {
-          const [inserted] = await tx
-            .insert(workOrders)
-            .values({
-              issueId,
-              state: 'queued',
-              kind: resolvedKind,
-              scopeVersion: issue.scopeVersion,
-              snapshot: effectiveSnapshot,
-              approvedAt: at,
-            })
-            .returning();
-          order = inserted;
-        } catch (err) {
-          const code = (err as { code?: unknown; cause?: { code?: unknown } })?.code
-            ?? (err as { cause?: { code?: unknown } })?.cause?.code;
-          if (code === '23505') {
-            throw new ApiError(409, `Issue ${issue.key} already has a current work order; stop, cancel or supersede it before approving new work`);
-          }
-          throw err;
-        }
+        const order = await insertApprovedOrder(
+          tx,
+          issueId,
+          issue.key,
+          issue.scopeVersion,
+          resolvedKind,
+          effectiveSnapshot,
+          at,
+        );
 
         const result = await transitionIssue(tx, issue, {
           actor: { kind: 'user' },
@@ -454,5 +528,314 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
     return outcome.value;
   }
 
-  return { approve, stop, cancel, retry, supersede };
+  /**
+   * Revise a submitted delivery (4C). The submitted order is the only
+   * revisable state: its evidence stays immutable and reachable
+   * through the superseded order, the written feedback lands as a
+   * user comment on the issue timeline, and the replacement snapshot
+   * the owner inspected is approved against the current scope
+   * version — all in one receipted transaction, so a crash cannot
+   * leave the issue order-less or double-approved. Revision is the
+   * answer to incomplete evidence; it never overrides the gate.
+   */
+  async function revise(
+    orderId: number,
+    ownerKey: string,
+    requestId: string,
+    input: ReviseWorkOrderInput,
+  ): Promise<WorkOrder> {
+    assertHumanOwner(ownerKey);
+    const feedbackMd = input.feedbackMd?.trim() ?? '';
+    if (feedbackMd === '') {
+      throw new ApiError(400, 'Revision feedback is required');
+    }
+    const parsed = workOrderSnapshotSchema.safeParse(input.snapshot);
+    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
+    const parsedSnapshot = parsed.data;
+    const resolvedKind: WorkOrderKind =
+      input.kind ?? (parsedSnapshot.allowedRepositoryIds.length > 0 ? 'implement' : 'research');
+
+    const outcome = await withReceipt(
+      db,
+      {
+        ownerKey,
+        operation: 'revise_work_order',
+        requestId,
+        input: {
+          orderId,
+          feedbackMd,
+          expectedScopeVersion: input.expectedScopeVersion,
+          expectedDeliveryId: input.expectedDeliveryId ?? null,
+          kind: resolvedKind,
+          snapshot: parsedSnapshot,
+        },
+      },
+      async (tx) => {
+        const { issue, order, project } = await lockOrderContext(tx, orderId);
+        if (project.executionMode === 'legacy') {
+          throw new ApiError(
+            409,
+            `Project ${project.keyPrefix} uses legacy execution; managed revision requires a managed project`,
+          );
+        }
+        if (order.state !== 'submitted') {
+          throw new ApiError(
+            409,
+            `Work order ${orderId} is ${order.state}; only a submitted delivery can be revised`,
+          );
+        }
+        if (input.expectedScopeVersion !== issue.scopeVersion) {
+          throw new ApiError(
+            409,
+            `Stale scope version for issue ${issue.key}: expected ${input.expectedScopeVersion}, current is ${issue.scopeVersion}; re-read the issue and revise the current scope`,
+          );
+        }
+        if (input.expectedDeliveryId !== undefined) {
+          const [delivery] = await tx
+            .select({ id: deliveries.id })
+            .from(deliveries)
+            .where(eq(deliveries.orderId, orderId))
+            .orderBy(desc(deliveries.id))
+            .limit(1);
+          if (!delivery || delivery.id !== input.expectedDeliveryId) {
+            throw new ApiError(
+              409,
+              `Delivery ${input.expectedDeliveryId} is not the current delivery of work order ${orderId}; re-read the issue before revising`,
+            );
+          }
+        }
+        if (parsedSnapshot.allowedRepositoryIds.length > 0) {
+          const rows = await tx
+            .select({ id: repositories.id })
+            .from(repositories)
+            .where(inArray(repositories.id, parsedSnapshot.allowedRepositoryIds));
+          const found = new Set(rows.map((r) => r.id));
+          const missing = parsedSnapshot.allowedRepositoryIds.filter((id) => !found.has(id));
+          if (missing.length > 0) {
+            throw new ApiError(422, `Unknown repository id(s): ${missing.join(', ')}`);
+          }
+        }
+        if (resolvedKind === 'implement' && parsedSnapshot.allowedRepositoryIds.length === 0) {
+          throw new ApiError(409, 'An implementation work order requires at least one allowed repository');
+        }
+
+        const at = now();
+        await endLiveWork(tx, order, at);
+        await tx
+          .update(workOrders)
+          .set({ state: 'superseded', endedAt: at, retryAt: null, holdReason: null })
+          .where(eq(workOrders.id, orderId));
+        await tx.insert(comments).values({
+          issueId: issue.id,
+          authorKind: 'user',
+          bodyMd: feedbackMd,
+        });
+        const effectiveSnapshot: WorkOrderSnapshot = {
+          ...parsedSnapshot,
+          onPrMerged: project.onPrMerged,
+        };
+        const replacement = await insertApprovedOrder(
+          tx,
+          issue.id,
+          issue.key,
+          issue.scopeVersion,
+          resolvedKind,
+          effectiveSnapshot,
+          at,
+        );
+        const result = await transitionIssue(tx, issue, {
+          actor: { kind: 'user' },
+          cause: 'work_order',
+          toStatus: 'todo',
+          toAssigneeKind: 'agent',
+          at,
+          statusPayloadExtra: {
+            workOrderId: replacement.id,
+            supersedesOrderId: orderId,
+            managedRevise: true,
+          },
+        });
+        await recordFactIfNoop(
+          tx,
+          issue.id,
+          issue.status,
+          { workOrderId: replacement.id, supersedesOrderId: orderId, managedRevise: true },
+          result.changed,
+        );
+        return { resultRef: `work_order:${replacement.id}`, value: replacement };
+      },
+      loadOrderByRef,
+    );
+    return outcome.value;
+  }
+
+  async function loadIssueByRef(
+    executor: ReceiptExecutor,
+    resultRef: string,
+  ): Promise<typeof issues.$inferSelect> {
+    const match = /^issue:([1-9][0-9]*)$/.exec(resultRef);
+    if (!match) throw new ApiError(409, `Recorded result "${resultRef}" is not an issue reference`);
+    const [row] = await executor
+      .select()
+      .from(issues)
+      .where(eq(issues.id, Number(match[1])))
+      .limit(1);
+    if (!row) throw new ApiError(409, 'Recorded issue no longer exists');
+    return row;
+  }
+
+  /**
+   * Managed parent acknowledgment (4C). A managed parent with children
+   * is a planning container — never schedulable and never rolled up
+   * automatically. The owner names the exact current child ids and
+   * explicitly acknowledges the cancelled subset; every child must be
+   * terminal. All-cancelled children cancel the parent (cancellation
+   * is offered, acceptance is not); any done child completes it.
+   * Locks run project → parent → children in ascending id order.
+   */
+  async function acknowledgeChildren(
+    issueId: number,
+    ownerKey: string,
+    requestId: string,
+    input: AcknowledgeChildrenInput,
+  ): Promise<AcknowledgeChildrenResult> {
+    assertHumanOwner(ownerKey);
+    const childIds = [...input.childIds].sort((a, b) => a - b);
+    const cancelledChildIds = [...input.cancelledChildIds].sort((a, b) => a - b);
+    if (childIds.length === 0) {
+      throw new ApiError(400, 'childIds must name the exact current children');
+    }
+
+    const outcome = await withReceipt(
+      db,
+      {
+        ownerKey,
+        operation: 'acknowledge_children',
+        requestId,
+        input: { issueId, childIds, cancelledChildIds },
+      },
+      async (tx) => {
+        const [peek] = await tx
+          .select({ projectId: issues.projectId })
+          .from(issues)
+          .where(eq(issues.id, issueId))
+          .limit(1);
+        if (!peek) throw new ApiError(404, `Issue ${issueId} not found`);
+        await lockProjectRow(tx, peek.projectId);
+        const parent = await lockIssueRow(tx, issueId);
+        const [project] = await tx
+          .select()
+          .from(projects)
+          .where(eq(projects.id, peek.projectId))
+          .limit(1);
+        if (!project) throw new ApiError(404, `Project ${peek.projectId} not found`);
+        if (project.executionMode === 'legacy') {
+          throw new ApiError(
+            409,
+            `Issue ${parent.key} is in a legacy project; legacy parents roll up automatically and need no acknowledgment`,
+          );
+        }
+        if (parent.status === 'done' || parent.status === 'cancelled') {
+          throw new ApiError(
+            409,
+            `Issue ${parent.key} is already ${parent.status}; its children were already acknowledged`,
+          );
+        }
+        const live = await findLiveOrder(tx, issueId);
+        if (live) {
+          throw new ApiError(
+            409,
+            `Issue ${parent.key} has current work order ${live.id} (${live.state}); stop, cancel or supersede it before acknowledging children`,
+          );
+        }
+
+        const childIdRows = await tx
+          .select({ id: issues.id })
+          .from(issues)
+          .where(eq(issues.parentId, issueId))
+          .orderBy(issues.id);
+        const currentIds = childIdRows.map((r) => r.id);
+        if (currentIds.length === 0) {
+          throw new ApiError(409, `Issue ${parent.key} has no sub-issues to acknowledge`);
+        }
+        const children: (typeof issues.$inferSelect)[] = [];
+        for (const childId of currentIds) {
+          children.push(await lockIssueRow(tx, childId));
+        }
+        if (JSON.stringify(childIds) !== JSON.stringify(currentIds)) {
+          throw new ApiError(
+            409,
+            `childIds must be the exact current children of ${parent.key} (${currentIds.join(', ')}); re-read the issue before acknowledging`,
+          );
+        }
+        const nonTerminal = children.filter(
+          (c) => c.status !== 'done' && c.status !== 'cancelled',
+        );
+        if (nonTerminal.length > 0) {
+          throw new ApiError(
+            409,
+            `Every child of ${parent.key} must be terminal before acknowledgment; still open: ${nonTerminal
+              .map((c) => c.key)
+              .join(', ')}`,
+          );
+        }
+        const counts = countSubIssues(children.map((c) => c.status));
+        const actualCancelled = children
+          .filter((c) => c.status === 'cancelled')
+          .map((c) => c.id)
+          .sort((a, b) => a - b);
+        if (JSON.stringify(cancelledChildIds) !== JSON.stringify(actualCancelled)) {
+          throw new ApiError(
+            409,
+            `cancelledChildIds must explicitly acknowledge exactly the cancelled children of ${parent.key} (${actualCancelled.join(', ') || 'none'})`,
+          );
+        }
+
+        const toStatus = counts.cancelled === counts.total ? 'cancelled' : 'done';
+        const at = now();
+        const result = await transitionIssue(tx, parent, {
+          actor: { kind: 'user' },
+          cause: 'work_order',
+          toStatus,
+          at,
+          statusPayloadExtra: {
+            managedParentAcknowledge: true,
+            childIds: currentIds,
+            cancelledChildIds: actualCancelled,
+            doneCount: counts.done,
+            cancelledCount: counts.cancelled,
+          },
+        });
+        await recordFactIfNoop(
+          tx,
+          issueId,
+          parent.status,
+          { managedParentAcknowledge: true, childIds: currentIds },
+          result.changed,
+        );
+        return { resultRef: `issue:${issueId}`, value: result.after };
+      },
+      loadIssueByRef,
+    );
+
+    const [fresh] = await db
+      .select({ status: issues.status })
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .limit(1);
+    const childRows = await db
+      .select({ status: issues.status })
+      .from(issues)
+      .where(eq(issues.parentId, issueId));
+    const counts = countSubIssues(childRows.map((c) => c.status));
+    return {
+      issueId,
+      issueStatus: fresh?.status ?? outcome.value.status,
+      total: counts.total,
+      done: counts.done,
+      cancelled: counts.cancelled,
+    };
+  }
+
+  return { approve, stop, cancel, retry, supersede, revise, acknowledgeChildren };
 }

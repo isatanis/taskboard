@@ -68,6 +68,8 @@ export interface PollSummary {
   claimed: number;
   spawned: number;
   skippedConflict: number;
+  /** Managed-family issues skipped via explicit project mode (4C). */
+  skippedManaged: number;
   deferredBackoff: number;
   capped: number;
   failed: number;
@@ -162,6 +164,7 @@ function emptySummary(): PollSummary {
     claimed: 0,
     spawned: 0,
     skippedConflict: 0,
+    skippedManaged: 0,
     deferredBackoff: 0,
     capped: 0,
     failed: 0,
@@ -510,6 +513,19 @@ export function createRunner(deps: RunnerDeps): Runner {
         if (launches.length >= config.maxConcurrent) break;
         const key = issue.key;
         if (inFlight.has(key)) continue;
+
+        // Managed-family projects are never legacy-polled (4C): the
+        // list response carries the explicit project mode, and the
+        // legacy runner skips anything that is not plainly legacy.
+        // Server guards remain the backstop (legacy claim tools refuse
+        // managed work), but a legacy runner must not even attempt it.
+        if (issue.executionMode !== undefined && issue.executionMode !== 'legacy') {
+          summary.skippedManaged++;
+          logger.info(
+            `${key}: skipping issue in ${issue.executionMode} project; the legacy runner only polls legacy projects (use RUNNER_MODE=managed for managed work)`,
+          );
+          continue;
+        }
 
         const retry = retries.get(key);
         if (retry && retry.count >= config.maxRetries) {

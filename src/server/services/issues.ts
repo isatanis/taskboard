@@ -37,6 +37,7 @@ import {
   updateIssueRequestSchema,
   type AssigneeKind,
   type AuthorKind,
+  type ExecutionMode,
   type IssueStatus,
   type Priority,
 } from '../../shared/contracts.js';
@@ -139,6 +140,9 @@ export interface IssueRelations {
   pullRequests: PullRequest[];
   parentKey: string | null;
   subIssueCounts: SubIssueCounts;
+  // The owning project's execution mode (4C), so REST/MCP list
+  // consumers can skip managed-family work explicitly.
+  executionMode: ExecutionMode;
 }
 
 export type IssueListItem = Issue & IssueRelations;
@@ -289,6 +293,7 @@ async function loadRelations(executor: Executor, row: IssueRow): Promise<IssueRe
     pullRequests: prRows.map((r) => r.pullRequest),
     parentKey,
     subIssueCounts: countSubIssues(childRows.map((c) => c.status)),
+    executionMode: await loadExecutionMode(executor, row.projectId),
   };
 }
 
@@ -411,13 +416,37 @@ async function findIssueById(executor: Executor, id: number): Promise<IssueRow> 
 }
 
 /** Current project execution mode; `paused` counts as managed-family throughout. */
-async function loadExecutionMode(executor: Executor, projectId: number): Promise<string> {
+async function loadExecutionMode(
+  executor: Executor,
+  projectId: number,
+): Promise<ExecutionMode> {
   const [row] = await executor
     .select({ executionMode: projects.executionMode })
     .from(projects)
     .where(eq(projects.id, projectId))
     .limit(1);
-  return row?.executionMode ?? 'legacy';
+  return (row?.executionMode ?? 'legacy') as ExecutionMode;
+}
+
+/**
+ * Project-lock-first mode read for the legacy key-addressed writers
+ * (heartbeat/ask/complete, 4C carry-forward): peek only locates the
+ * immutable project id, then the project row is locked before the
+ * issue row so the mode decision serializes against the 4C mode
+ * switch (which takes the same project lock first) instead of racing
+ * a switch that commits between an unlocked mode read and the write.
+ */
+async function lockProjectForIssueKey(
+  tx: Executor,
+  normalizedKey: string,
+): Promise<void> {
+  if (!normalizedKey) return;
+  const [peek] = await tx
+    .select({ projectId: issues.projectId })
+    .from(issues)
+    .where(eq(issues.key, normalizedKey))
+    .limit(1);
+  if (peek) await lockProjectRow(tx, peek.projectId);
 }
 
 async function findLiveWorkOrder(executor: Executor, issueId: number) {
@@ -852,6 +881,24 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
             'generic completion-like status moves are refused; managed completion requires a submitted delivery and human acceptance',
           );
         }
+        // A managed parent is a planning container with no order to
+        // accept: its terminal move (done or cancelled) happens only
+        // through the explicit acknowledge-children operation (4C),
+        // which names the exact child and cancelled-child ids. An
+        // ordinary patch to `cancelled` here would bypass that check.
+        if (!liveOrder && data.status === 'cancelled') {
+          const [child] = await tx
+            .select({ id: issues.id })
+            .from(issues)
+            .where(eq(issues.parentId, id))
+            .limit(1);
+          if (child) {
+            throw managedDenied(
+              existing.key,
+              'a managed parent with sub-issues is closed by acknowledging its exact terminal children (acknowledge-children), not by an ordinary status patch',
+            );
+          }
+        }
         if (!liveOrder && ifClaimedAtRaw !== undefined) {
           throw managedDenied(existing.key, 'conditional release is a legacy-claim operation and is unavailable');
         }
@@ -1160,6 +1207,9 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       // heartbeats when an accepted agent claim is actually live —
       // in_progress, agent-assigned, and stamped. Manual in_progress work
       // has no claim to extend and conflicts instead of growing a lease.
+      // The project lock comes first (4C carry-forward) so the managed
+      // refusal below cannot race a mode switch.
+      await lockProjectForIssueKey(tx, normalized);
       const existing = await findIssueByKeyLocked(tx, normalized);
       if ((await loadExecutionMode(tx, existing.projectId)) !== 'legacy') {
         throw managedDenied(normalized, 'legacy heartbeats do not extend managed runs; use the managed run heartbeat');
@@ -1193,13 +1243,24 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     const parsed = completeIssueRequestSchema.safeParse(input);
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
     const normalized = normalizeKey(key);
-    const existing = await findIssueByKey(db, normalized);
     // Managed completion is a submitted delivery, never this legacy
     // summary-completion — refused (before any PR linking) even when no
-    // work order is current.
-    if ((await loadExecutionMode(db, existing.projectId)) !== 'legacy') {
-      throw managedDenied(normalized, 'legacy completion cannot complete managed work');
-    }
+    // work order is current. The mode read is project-lock-first (4C
+    // carry-forward): peek → project lock → issue lock → mode, inside
+    // one short transaction, so it cannot race the mode switch the way
+    // the previous unlocked reads on `db` could. (The link/comment
+    // writes below keep their pre-existing per-step transactions; a
+    // switch attempted mid-completion still sees this issue's legacy
+    // claim/blockers under its own project lock.)
+    const existing = await db.transaction(async (tx) => {
+      if (!normalized) throw new ApiError(404, `Issue ${key} not found`);
+      await lockProjectForIssueKey(tx, normalized);
+      const locked = await findIssueByKeyLocked(tx, normalized);
+      if ((await loadExecutionMode(tx, locked.projectId)) !== 'legacy') {
+        throw managedDenied(normalized, 'legacy completion cannot complete managed work');
+      }
+      return locked;
+    });
 
     // URLs link first: linking is idempotent (upsert + PK-ignore link +
     // activity only on a new link), so a failed link persists no summary
@@ -1245,6 +1306,9 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     const normalized = normalizeKey(key);
 
     return db.transaction(async (tx) => {
+      // Project lock first (4C carry-forward), then the issue lock, so
+      // the managed refusal below serializes against the mode switch.
+      await lockProjectForIssueKey(tx, normalized);
       const existing = await findIssueByKeyLocked(tx, normalized);
       // Unscoped legacy questions cannot drive managed work (2B); the
       // run-scoped question path arrives with managed runs.

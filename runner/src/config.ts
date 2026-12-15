@@ -7,7 +7,17 @@
  * the variable but never echo secret values.
  */
 
+export type RunnerMode = 'legacy' | 'managed';
+
 export interface RunnerConfig {
+  /**
+   * Which supervisor this process runs (4C): `legacy` polls legacy
+   * projects only (the default, unchanged for existing setups);
+   * `managed` runs the managed supervisor, which claims only
+   * owner-approved work in managed projects. Unset in hand-built
+   * configs means `legacy`.
+   */
+  mode?: RunnerMode;
   /** Taskboard origin, e.g. `http://localhost:8787` (no trailing slash). */
   baseUrl: string;
   /** Dedicated per-machine MCP API token (`tb_…`). Never logged. */
@@ -38,9 +48,10 @@ export interface RunnerConfig {
   /** Grace between SIGTERM and SIGKILL when a run times out. */
   killGraceMs: number;
   /**
-   * Managed supervisor (3C, test-only until 4C): server agent profile id
-   * sent on `claim_next_issue`. Optional so legacy setups parse unchanged;
-   * the managed supervisor refuses to claim without it.
+   * Managed supervisor: server agent profile id sent on
+   * `claim_next_issue`. Optional in legacy mode so legacy setups parse
+   * unchanged; required when `RUNNER_MODE=managed` (config parsing
+   * refuses managed mode without it).
    */
   managedAgentId?: number;
   /** Managed supervisor: optional project-key scope for claims. */
@@ -214,7 +225,34 @@ export function parseRunnerConfig(
     );
   }
 
+  const rawMode = clean(env.RUNNER_MODE);
+  let mode: RunnerMode = 'legacy';
+  if (rawMode !== undefined) {
+    if (rawMode !== 'legacy' && rawMode !== 'managed') {
+      throw new RunnerConfigError(
+        `RUNNER_MODE must be "legacy" or "managed" (got "${rawMode}")`,
+      );
+    }
+    mode = rawMode;
+  }
+  const managedAgentId = ((): number | undefined => {
+    const raw = clean(env.RUNNER_AGENT_ID);
+    if (raw === undefined) return undefined;
+    if (!/^\d+$/.test(raw) || Number(raw) < 1) {
+      throw new RunnerConfigError(
+        `RUNNER_AGENT_ID must be a positive integer (got "${raw}")`,
+      );
+    }
+    return Number(raw);
+  })();
+  if (mode === 'managed' && managedAgentId === undefined) {
+    throw new RunnerConfigError(
+      'RUNNER_AGENT_ID is required when RUNNER_MODE=managed: register an agent profile for the runner token (Settings → Agents) and set its id in the runner environment only',
+    );
+  }
+
   return {
+    mode,
     baseUrl: normalizeBaseUrl(clean(env.RUNNER_BASE_URL) ?? RUNNER_DEFAULTS.baseUrl),
     apiToken,
     agentCommand,
@@ -245,16 +283,7 @@ export function parseRunnerConfig(
       { min: 0 },
     ),
     killGraceMs: intEnv(env, 'RUNNER_KILL_GRACE_MS', RUNNER_DEFAULTS.killGraceMs, { min: 0 }),
-    managedAgentId: (() => {
-      const raw = clean(env.RUNNER_AGENT_ID);
-      if (raw === undefined) return undefined;
-      if (!/^\d+$/.test(raw) || Number(raw) < 1) {
-        throw new RunnerConfigError(
-          `RUNNER_AGENT_ID must be a positive integer (got "${raw}")`,
-        );
-      }
-      return Number(raw);
-    })(),
+    managedAgentId,
     managedProjectKey: clean(env.RUNNER_PROJECT_KEY),
     managedOutcomeRoot: clean(env.RUNNER_OUTCOME_ROOT),
     managedHeartbeatIntervalMs: intEnv(

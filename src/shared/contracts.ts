@@ -75,6 +75,12 @@ export type ApiTokenMetadata = z.infer<typeof apiTokenMetadataSchema>;
 
 export const onPrMergedSchema = z.enum(['none', 'review', 'done']);
 
+// Project execution mode (managed execution, 2A literals). Declared here
+// because project/issue responses carry it explicitly (4C activation):
+// list consumers (notably the legacy runner) skip managed-family work
+// from the field instead of discovering it by failed claims.
+export const executionModeSchema = z.enum(['legacy', 'managed', 'paused']);
+
 export const keyPrefixSchema = z
   .string()
   .regex(/^[A-Z]{2,5}$/, 'Key prefix must be 2-5 uppercase letters');
@@ -108,6 +114,7 @@ export const projectResponseSchema = z.object({
   keyPrefix: z.string(),
   issueCounter: z.number(),
   onPrMerged: onPrMergedSchema,
+  executionMode: executionModeSchema,
   defaultRepositoryIds: z.array(z.number()),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -296,11 +303,10 @@ export const issueQuestionResponseSchema = z.object({
 // owner fields are deliberately absent from every create/update request
 // schema above (and the MCP inputs below): Zod strips unknown keys, so a
 // patch carrying them can never change mode, versions, or ownership.
-// Managed behavior is service-level only until activation in 4C; these
-// schemas declare the persisted literals, the immutable approval snapshot,
-// and the response shapes for the new tables.
-export const executionModeSchema = z.enum(['legacy', 'managed', 'paused']);
-
+// Mode changes happen only through the explicit 4C work-route request
+// schema at the end of this module. These schemas declare the persisted
+// literals, the immutable approval snapshot, and the response shapes for
+// the new tables.
 export const workOrderStateSchema = z.enum([
   'queued',
   'running',
@@ -748,6 +754,9 @@ export const issueResponseSchema = z.object({
   parentId: z.number().nullable(),
   parentKey: z.string().nullable(),
   subIssueCounts: subIssueCountsSchema,
+  // Its project's execution mode (4C): list consumers skip
+  // managed-family issues explicitly instead of failing legacy claims.
+  executionMode: executionModeSchema,
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -799,7 +808,6 @@ export const issueDetailResponseSchema = issueListItemResponseSchema.extend({
   // Direct sub-issues (TB-3), ordered by id; empty for a sub-issue itself.
   subIssues: z.array(issueListItemResponseSchema),
 });
-
 export type IssueStatus = z.infer<typeof issueStatusSchema>;
 export type Priority = z.infer<typeof prioritySchema>;
 export type AssigneeKind = z.infer<typeof assigneeKindSchema>;
@@ -1496,3 +1504,191 @@ export type InboxItemResponse = z.infer<typeof inboxItemResponseSchema>;
 export type InboxUnreadCountResponse = z.infer<typeof inboxUnreadCountResponseSchema>;
 export type SnoozeInboxItemRequest = z.infer<typeof snoozeInboxItemRequestSchema>;
 export type InboxActionResponse = z.infer<typeof inboxActionResponseSchema>;
+
+// Human work controls (Phase 4, 4C activation). Session-owner surface
+// mounted at `/api/v1/work`: project mode switches, agent pairing,
+// approval of the inspected scope version, order lifecycle actions,
+// manual delivery acceptance/revision, parent acknowledgment, and the
+// explicit project reconcile. Every mutation carries a client-generated
+// `requestId` UUID (reused only to replay the same logical operation);
+// accept/revise additionally pin the expected delivery and scope
+// versions so a stale screen conflicts instead of overwriting newer
+// facts. No route here is destructive via GET, and machine (token)
+// owners can never act through these schemas — the services require a
+// `user:<id>` owner derived from the session server-side.
+export const workActionSchema = z.enum([
+  'approve',
+  'stop',
+  'cancel',
+  'retry',
+  'supersede',
+  'accept',
+  'revise',
+  'acknowledge_children',
+]);
+
+export const setProjectExecutionModeRequestSchema = z.object({
+  mode: executionModeSchema,
+  // Explicit confirmation is required by the service whenever the mode
+  // actually changes; `false` is a client error, not a silent switch.
+  confirm: z.boolean(),
+  requestId: z.uuid(),
+});
+
+export const approveWorkOrderRequestSchema = z.object({
+  requestId: z.uuid(),
+  expectedScopeVersion: positiveIntSchema('Expected scope version'),
+  kind: workOrderKindSchema.optional(),
+  snapshot: workOrderSnapshotSchema,
+});
+
+export const workOrderActionRequestSchema = z.object({
+  requestId: z.uuid(),
+});
+
+export const acceptDeliveryRequestSchema = z.object({
+  requestId: z.uuid(),
+  expectedDeliveryId: positiveIntSchema('Expected delivery id'),
+});
+
+export const reviseDeliveryRequestSchema = z.object({
+  requestId: z.uuid(),
+  expectedScopeVersion: positiveIntSchema('Expected scope version'),
+  expectedDeliveryId: positiveIntSchema('Expected delivery id').optional(),
+  // Written feedback is mandatory: revision is how incomplete evidence
+  // is answered, never an override of the acceptance gate.
+  feedbackMd: z
+    .string()
+    .trim()
+    .min(1, 'Revision feedback is required')
+    .max(8000, 'Revision feedback is too long'),
+  kind: workOrderKindSchema.optional(),
+  snapshot: workOrderSnapshotSchema,
+});
+
+export const acknowledgeChildrenRequestSchema = z.object({
+  requestId: z.uuid(),
+  // The exact current direct child ids, and the exact cancelled subset
+  // the owner is acknowledging. Both are revalidated server-side.
+  childIds: z.array(positiveIntSchema('Child id')).min(1, 'At least one child id is required'),
+  cancelledChildIds: z.array(positiveIntSchema('Cancelled child id')),
+});
+
+export const reconcileProjectWorkRequestSchema = z.object({
+  requestId: z.uuid().optional(),
+  limit: z
+    .number()
+    .int('Limit must be an integer')
+    .min(1, 'Limit must be at least 1')
+    .max(25, 'Limit must be at most 25')
+    .optional(),
+});
+
+export const acceptDeliveryResponseSchema = z.object({
+  orderId: z.number().int().positive(),
+  deliveryId: z.number().int().positive(),
+  orderState: workOrderStateSchema,
+  issueStatus: issueStatusSchema,
+});
+
+export const acknowledgeChildrenResponseSchema = z.object({
+  issueId: z.number().int().positive(),
+  issueStatus: issueStatusSchema,
+  total: z.number().int().nonnegative(),
+  done: z.number().int().nonnegative(),
+  cancelled: z.number().int().nonnegative(),
+});
+
+export const workReconcileResponseSchema = z.object({
+  expiredRuns: z.number().int().nonnegative(),
+  scanned: z.number().int().nonnegative(),
+  accepted: z.number().int().nonnegative(),
+});
+
+// Agent registration view (4C): the stored profile plus the paired
+// token's public metadata (never a hash or plaintext secret).
+export const workAgentResponseSchema = agentResponseSchema.extend({
+  tokenName: z.string().nullable(),
+  tokenRevoked: z.boolean(),
+});
+
+export const deliveryArtifactViewSchema = z.object({
+  role: z.string(),
+  kind: workArtifactKindSchema,
+  value: z.string(),
+  repositoryId: z.number().nullable(),
+  pullRequestId: z.number().nullable(),
+  headSha: z.string().nullable(),
+});
+
+export const workDeliveryViewSchema = z.object({
+  id: z.number(),
+  runId: z.number(),
+  orderId: z.number(),
+  scopeVersion: z.number().int().min(1),
+  summary: z.string(),
+  checks: z.array(deliveryCheckSchema),
+  artifacts: z.array(deliveryArtifactViewSchema),
+  createdAt: z.string(),
+});
+
+export const workIssueChildViewSchema = z.object({
+  id: z.number(),
+  key: z.string(),
+  title: z.string(),
+  status: issueStatusSchema,
+});
+
+// The owner issue view behind GET /work/issues/:id: current order and
+// its immutable scope, last run, the delivery under review, the gate
+// verdicts (automatic vs manual acceptance), and the actions the
+// server says are currently available. `blockedReasons` is the 4B
+// automatic-acceptance verdict; `acceptBlockedReasons` is the manual
+// subset (human-review/policy/kind gates drop out, evidence gates do
+// not). Views are reads only — no GET here launches or mutates work.
+export const workIssueViewResponseSchema = z.object({
+  issue: z.object({
+    id: z.number(),
+    key: z.string(),
+    title: z.string(),
+    descriptionMd: z.string(),
+    acceptanceCriteriaMd: z.string().nullable(),
+    status: issueStatusSchema,
+    assigneeKind: assigneeKindSchema,
+    scopeVersion: z.number().int().min(1),
+    contextVersion: z.number().int().min(1),
+    executionMode: executionModeSchema,
+  }),
+  project: z.object({
+    id: z.number(),
+    keyPrefix: z.string(),
+    executionMode: executionModeSchema,
+    onPrMerged: onPrMergedSchema,
+  }),
+  currentOrder: workOrderResponseSchema.nullable(),
+  lastRun: agentRunResponseSchema.nullable(),
+  delivery: workDeliveryViewSchema.nullable(),
+  openQuestion: issueQuestionResponseSchema.nullable(),
+  blockedReasons: z.array(z.string()),
+  acceptBlockedReasons: z.array(z.string()),
+  availableActions: z.array(workActionSchema),
+  children: z.array(workIssueChildViewSchema),
+  subIssueCounts: subIssueCountsSchema,
+});
+
+export type WorkAction = z.infer<typeof workActionSchema>;
+export type SetProjectExecutionModeRequest = z.infer<
+  typeof setProjectExecutionModeRequestSchema
+>;
+export type ApproveWorkOrderRequest = z.infer<typeof approveWorkOrderRequestSchema>;
+export type WorkOrderActionRequest = z.infer<typeof workOrderActionRequestSchema>;
+export type AcceptDeliveryRequest = z.infer<typeof acceptDeliveryRequestSchema>;
+export type ReviseDeliveryRequest = z.infer<typeof reviseDeliveryRequestSchema>;
+export type AcknowledgeChildrenRequest = z.infer<typeof acknowledgeChildrenRequestSchema>;
+export type ReconcileProjectWorkRequest = z.infer<typeof reconcileProjectWorkRequestSchema>;
+export type AcceptDeliveryResponse = z.infer<typeof acceptDeliveryResponseSchema>;
+export type AcknowledgeChildrenResponse = z.infer<typeof acknowledgeChildrenResponseSchema>;
+export type WorkReconcileResponse = z.infer<typeof workReconcileResponseSchema>;
+export type WorkAgentResponse = z.infer<typeof workAgentResponseSchema>;
+export type WorkDeliveryView = z.infer<typeof workDeliveryViewSchema>;
+export type WorkIssueViewResponse = z.infer<typeof workIssueViewResponseSchema>;

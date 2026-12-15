@@ -84,8 +84,8 @@ export default function BoardColumn({
               <PriorityPill priority={issue.priority} />
               {issue.subIssueCounts.total > 0 && (
                 <span className="sub-progress">
-                  {issue.subIssueCounts.done + issue.subIssueCounts.cancelled}/
-                  {issue.subIssueCounts.total} done
+                  {issue.subIssueCounts.done} done · {issue.subIssueCounts.cancelled} cancelled /{' '}
+                  {issue.subIssueCounts.total}
                 </span>
               )}
               {issue.parentKey !== null && (

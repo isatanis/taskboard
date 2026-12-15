@@ -88,6 +88,14 @@ export interface IssueSummaryPayload {
   priority?: string;
   claimedAt?: string | null;
   heartbeatAt?: string | null;
+  /**
+   * Owning project's execution mode when the server reports it (4C).
+   * The legacy runner skips anything but an explicit `legacy` value
+   * when present; older servers omit it and are treated as legacy
+   * (their lack of managed projects makes the distinction moot), with
+   * server-side managed guards as the backstop.
+   */
+  executionMode?: string;
   [key: string]: unknown;
 }
 
