@@ -238,13 +238,28 @@ describe.skipIf(!url)('work queue acquisition (2C)', () => {
     const { agent, owner } = await seedAgent({ projectIds: [project.id], capacity: 1 });
     const queue = createWorkQueueService(testDb, { now });
 
-    const settled = await Promise.all([
+    // The loser legitimately fails instead of returning empty: a named
+    // acquire at capacity throws CAPACITY, an unnamed one returns
+    // `{ work: null, retryAfterMs }`. Promise.all would surface the
+    // named loss as a rejection; allSettled pins the real invariant —
+    // exactly one winner, exactly one persisted run — either way.
+    const settled = await Promise.allSettled([
       queue.acquire(owner, { agentId: agent.id, issueKey: second.issue.key, requestId: randomUUID() }),
       queue.acquire(owner, { agentId: agent.id, requestId: randomUUID() }),
     ]);
-    // Named-first in program order is not guaranteed; the invariant is one win.
-    const withWork = settled.filter((s) => s.work !== null);
+    const fulfilled = settled.filter((s) => s.status === 'fulfilled');
+    const withWork = fulfilled.filter((s) => s.value.work !== null);
     expect(withWork).toHaveLength(1);
+    const losers = settled.filter((s) => !(s.status === 'fulfilled' && s.value.work !== null));
+    expect(losers).toHaveLength(1);
+    const loser = losers[0]!;
+    if (loser.status === 'rejected') {
+      expect(loser.reason).toBeInstanceOf(ApiError);
+      expect((loser.reason as ApiError).code).toBe('CAPACITY');
+    } else {
+      expect(loser.value.work).toBeNull();
+      expect(loser.value.retryAfterMs).toBe(30_000);
+    }
     const runs = await testDb.select().from(agentRuns);
     expect(runs).toHaveLength(1);
     expect(runs[0].state).toBe('running');

@@ -261,10 +261,14 @@ export function classifyWorkOverviewItem(
   }
 
   if (order?.state === 'held') {
+    // A context-budget hold (I4) is named for what the owner must do,
+    // not left as the raw reason code its summary would otherwise show.
     const detail =
-      order.holdReason !== null && order.holdReason !== ''
-        ? `Held (${order.holdReason})`
-        : 'Held';
+      order.holdReason === 'context_budget_exceeded'
+        ? 'Held — required context exceeds the 24 KiB budget; consolidate with the owner'
+        : order.holdReason !== null && order.holdReason !== ''
+          ? `Held (${order.holdReason})`
+          : 'Held';
     const unmet =
       facts.unmetPredecessors.length > 0
         ? `; prerequisite not done: ${facts.unmetPredecessors.map((p) => p.key).join(', ')}`
@@ -298,6 +302,14 @@ export function classifyWorkOverviewItem(
   }
 
   if (order?.state === 'submitted') {
+    // A submitted review order's verdict is a recorded fact, never an
+    // owner-acceptance item (Fix D I6): the review issue has no valid
+    // owner action (its verdict cannot be accepted as implementation),
+    // so decided reviews are excluded here rather than shown awaiting
+    // the owner. The SOURCE issue carries the acceptance action.
+    if (order.kind === 'review') {
+      return null;
+    }
     // Refinement deliveries are proposals awaiting owner preview,
     // not deliveries awaiting acceptance or a merge (7B).
     if (order.kind === 'refine') {

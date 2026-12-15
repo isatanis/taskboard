@@ -1299,7 +1299,16 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       // plain insert (the bump helper no-ops their inert counters).
       const peek = await findIssueById(tx, issueId);
       await lockProjectRow(tx, peek.projectId);
-      await lockIssueRow(tx, issueId);
+      const lockedIssue = await lockIssueRow(tx, issueId);
+      // Completion-marked comments are the legacy completion act
+      // (completeIssue checks the mode in its own short transaction,
+      // then writes through here): re-read the mode under the project
+      // lock held above so a flip in that gap cannot record an
+      // `agent_completed` fact on managed work (Fix A). Plain comments
+      // stay allowed on managed issues, as below.
+      if (input.completion && (await loadExecutionMode(tx, lockedIssue.projectId)) !== 'legacy') {
+        throw managedDenied(lockedIssue.key, 'legacy completion cannot complete managed work');
+      }
       const [row] = await tx
         .insert(comments)
         .values({
@@ -1490,7 +1499,8 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     // the previous unlocked reads on `db` could. (The link/comment
     // writes below keep their pre-existing per-step transactions; a
     // switch attempted mid-completion still sees this issue's legacy
-    // claim/blockers under its own project lock.)
+    // claim/blockers under its own project lock, and the completion
+    // comment re-reads the mode under its own project lock — Fix A.)
     const existing = await db.transaction(async (tx) => {
       if (!normalized) throw new ApiError(404, `Issue ${key} not found`);
       await lockProjectForIssueKey(tx, normalized);

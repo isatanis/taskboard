@@ -24,6 +24,7 @@ import { loadLatestGuidance } from './projects.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import {
   assertSnapshotFitsBudget,
+  endLiveWorkTx,
   lockWorkOrderContext,
   repositoryLinesBytes,
   resolveModelPolicyForApproval,
@@ -100,6 +101,27 @@ export interface ReviewsService {
 
 function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
   return errorObj.issues[0]?.message ?? 'Invalid request';
+}
+
+/** Full-tuple equality for strict policies (Fix D I5): mode, profile
+ * identity, and every resolved tuple field must match — an explicit
+ * policy that names the same profile with a different tuple is a
+ * different policy and must never silently substitute. */
+function modelPoliciesEqual(a: ModelPolicy, b: ModelPolicy): boolean {
+  if (a.mode !== b.mode) return false;
+  const idOf = (p: ModelPolicy): string =>
+    p.mode === 'exact' ? p.profileId : p.mode === 'inherit' ? p.parent : p.profileIds.join(',');
+  if (idOf(a) !== idOf(b)) return false;
+  const tupleOf = (p: ModelPolicy) =>
+    p.mode === 'allowed'
+      ? null
+      : {
+          provider: p.provider ?? null,
+          model: p.model ?? null,
+          reasoningEffort: p.reasoningEffort ?? null,
+          pricingSupported: p.pricingSupported ?? null,
+        };
+  return JSON.stringify(tupleOf(a)) === JSON.stringify(tupleOf(b));
 }
 
 function invalidResult(message: string): ApiError {
@@ -463,12 +485,17 @@ export function createReviewsService(
   }
 
   /**
-   * Resolve the strict snapshot policy for the new review order:
-   * an explicitly supplied policy is resolved through the same
-   * approval gate as any review approval; otherwise the source
-   * snapshot's inherit/exact policy is reused verbatim (same exact
-   * profile for important work). Allowed/none sources without an
-   * explicit policy refuse as a manual requirement — never lowered.
+   * Resolve the strict snapshot policy for the new review order.
+   * When the source snapshot carries a resolvable exact/inherit
+   * policy, that policy is authoritative: an explicitly supplied
+   * policy is accepted only when it resolves to the SAME full tuple,
+   * otherwise 409 — a review never substitutes a different profile
+   * for the source's (Fix D I5). Explicit selection is allowed only
+   * when the source has no resolvable strict policy (allowed/none),
+   * where it is resolved through the same approval gate as any
+   * review approval. Without an explicit policy the source tuple is
+   * reused verbatim; allowed/none sources refuse as a manual
+   * requirement — never lowered.
    */
   async function resolveReviewPolicy(
     tx: Executor,
@@ -478,6 +505,13 @@ export function createReviewsService(
       explicit: ModelPolicy | undefined;
     },
   ): Promise<ModelPolicy> {
+    const source = args.sourceSnapshot.modelPolicy;
+    const sourceParsed =
+      source?.mode === 'inherit' || source?.mode === 'exact'
+        ? modelPolicySchema.safeParse(source)
+        : null;
+    const sourceStrict =
+      sourceParsed !== null && sourceParsed.success ? sourceParsed.data : undefined;
     if (args.explicit !== undefined) {
       const parsed = modelPolicySchema.safeParse(args.explicit);
       if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
@@ -495,13 +529,33 @@ export function createReviewsService(
       if (resolved === undefined) {
         throw new ApiError(409, 'Review order requires an explicit strict model policy');
       }
+      if (sourceStrict !== undefined) {
+        let sourceResolved: ModelPolicy = sourceStrict;
+        try {
+          const r = await resolveModelPolicyForApproval(tx, {
+            issueKey: args.sourceIssueKey,
+            parentId: null,
+            kind: 'review',
+            snapshot: { ...args.sourceSnapshot, modelPolicy: sourceStrict, cycleLimits: undefined },
+          });
+          if (r !== undefined) sourceResolved = r;
+        } catch {
+          // Unresolvable source tuple (no registration defines it):
+          // keep the verbatim snapshot policy — the equality check
+          // below then refuses any explicit policy that cannot be
+          // proven identical to it.
+        }
+        if (!modelPoliciesEqual(sourceResolved, resolved)) {
+          throw new ApiError(
+            409,
+            `Explicit review model policy does not equal the approved source policy for ${args.sourceIssueKey}: an independent review runs under the same exact profile as its source, and a different profile is never substituted — omit the explicit policy to reuse the source policy`,
+          );
+        }
+        return sourceResolved;
+      }
       return resolved;
     }
-    const source = args.sourceSnapshot.modelPolicy;
-    if (source?.mode === 'inherit' || source?.mode === 'exact') {
-      const parsed = modelPolicySchema.safeParse(source);
-      if (parsed.success) return parsed.data;
-    }
+    if (sourceStrict !== undefined) return sourceStrict;
     throw new ApiError(
       409,
       `Delivery ${args.sourceIssueKey} requires an independent review but its approved scope carries no exact or inherited model profile to reuse (found ${source?.mode ?? 'no model policy'}): independent review is a manual requirement until an explicit exact/inherit modelPolicy is supplied with the review request — the policy is never lowered to an allowed list or a different profile`,
@@ -571,11 +625,36 @@ export function createReviewsService(
         `Stale scope for ${issue.key}: order approved at ${order.scopeVersion}, current scope is ${issue.scopeVersion}; re-read the issue before requesting a review`,
       );
     }
-    const [reviewOfThis] = await tx
-      .select({ id: reviewRequests.id })
+    // Review-of-review guard, scoped to this order (Fix H): a
+    // historical binding for this issue blocks only when it concerns
+    // THIS source order, or when its review order is still live. A
+    // stale binding from a previous source order whose review order
+    // already ended — the issue since reused for replacement work
+    // (Fix F) — must not block reviewing the replacement delivery.
+    // Actual review orders are already rejected by the kind guard
+    // above, so this stays a defense for the binding itself.
+    const bindingsForIssue = await tx
+      .select({
+        sourceOrderId: reviewRequests.sourceOrderId,
+        reviewOrderId: reviewRequests.reviewOrderId,
+      })
       .from(reviewRequests)
-      .where(eq(reviewRequests.reviewIssueId, issue.id))
-      .limit(1);
+      .where(eq(reviewRequests.reviewIssueId, issue.id));
+    let reviewOfThis = bindingsForIssue.some((binding) => binding.sourceOrderId === order.id);
+    if (!reviewOfThis) {
+      const boundReviewOrderIds = bindingsForIssue.flatMap((binding) =>
+        binding.reviewOrderId === null ? [] : [binding.reviewOrderId],
+      );
+      if (boundReviewOrderIds.length > 0) {
+        const boundReviewOrders = await tx
+          .select({ state: workOrders.state })
+          .from(workOrders)
+          .where(inArray(workOrders.id, boundReviewOrderIds));
+        reviewOfThis = boundReviewOrders.some(
+          (bound) => !['accepted', 'superseded', 'cancelled'].includes(bound.state),
+        );
+      }
+    }
     if (reviewOfThis) {
       throw new ApiError(
         409,
@@ -714,6 +793,12 @@ export function createReviewsService(
       kind: 'review',
     });
 
+    // Inserted unparsed by design: the review snapshot derives from the
+    // source order's already-validated snapshot — criteria copied as-is
+    // (≤32 by the capped approval schema; a legacy oversized source keeps
+    // its count and still fail-closes at submission), artifact roles
+    // replaced by the single verdict role, repos ⊆ allowed set — so it
+    // satisfies the stored-snapshot invariants without a re-parse.
     const [reviewOrder] = await tx
       .insert(workOrders)
       .values({
@@ -948,6 +1033,14 @@ export function createReviewsService(
 
         const at = now();
         const reviewIssue = await lockIssueRow(tx, row.reviewIssueId);
+        // Fix I ownership: this cancellation may move the review
+        // issue only when it ends the review order itself below. An
+        // already-ended review order relinquished the issue when it
+        // ended (repurposed, replaced, or reopened since); the
+        // request still cancels, but the issue status is untouched.
+        // One-live-order uniqueness subsumes the former live- and
+        // accepted-replacement guards (Fixes F and H) here too.
+        let endsOrderNow = false;
         if (row.reviewOrderId !== null) {
           const [reviewOrder] = await tx
             .select()
@@ -956,41 +1049,17 @@ export function createReviewsService(
             .for('update')
             .limit(1);
           if (reviewOrder && !['accepted', 'superseded', 'cancelled'].includes(reviewOrder.state)) {
-            const liveRuns = await tx
-              .select({ id: agentRuns.id, state: agentRuns.state })
-              .from(agentRuns)
-              .where(
-                and(
-                  eq(agentRuns.orderId, reviewOrder.id),
-                  eq(agentRuns.state, 'running'),
-                ),
-              );
-            await tx
-              .update(agentRuns)
-              .set({ state: 'cancelled', finishedAt: at })
-              .where(
-                and(
-                  eq(agentRuns.orderId, reviewOrder.id),
-                  eq(agentRuns.state, 'running'),
-                ),
-              );
-            for (const liveRun of liveRuns) {
-              await insertWorkEvent(tx, {
-                issueId: reviewIssue.id,
-                orderId: reviewOrder.id,
-                runId: liveRun.id,
-                kind: 'run_cancelled',
-                at,
-                actorKind: 'user',
-                reason: 'review_cancelled',
-                fromState: liveRun.state,
-                toState: 'cancelled',
-              });
-            }
-            await tx
-              .update(issueQuestions)
-              .set({ status: 'withdrawn' })
-              .where(eq(issueQuestions.issueId, reviewIssue.id));
+            endsOrderNow = true;
+            // Shared termination semantics (Fix D I9): running AND
+            // waiting_answer runs end, and only OPEN questions
+            // withdraw — answered Q&A history is preserved.
+            await endLiveWorkTx(
+              tx,
+              { id: reviewOrder.id, issueId: reviewOrder.issueId },
+              at,
+              'user',
+              'review_cancelled',
+            );
             const endState = reviewOrder.state === 'submitted' ? 'superseded' : 'cancelled';
             await tx
               .update(workOrders)
@@ -1013,13 +1082,15 @@ export function createReviewsService(
           .set({ state: 'cancelled' })
           .where(eq(reviewRequests.id, reviewRequestId))
           .returning();
-        await transitionIssue(tx, reviewIssue, {
-          actor: { kind: 'user' },
-          cause: 'work_order',
-          toStatus: 'cancelled',
-          at,
-          statusPayloadExtra: { reviewRequestId, reviewCancelled: true },
-        });
+        if (endsOrderNow) {
+          await transitionIssue(tx, reviewIssue, {
+            actor: { kind: 'user' },
+            cause: 'work_order',
+            toStatus: 'cancelled',
+            at,
+            statusPayloadExtra: { reviewRequestId, reviewCancelled: true },
+          });
+        }
         await bumpContext(tx, ctx.issue.id);
         await tx.insert(comments).values({
           issueId: ctx.issue.id,

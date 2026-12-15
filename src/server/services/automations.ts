@@ -82,6 +82,19 @@ export interface AutomationsServiceDeps {
   // needs no external clients today.
   logger?: Pick<Console, 'error'>;
   now?: () => Date;
+  /**
+   * Test seam (Fix A regression): invoked after the unlocked legacy
+   * mode peek classifies a project as legacy and before the legacy
+   * rule transaction takes the project lock, so a test can flip the
+   * execution mode on a second connection and force the interleaving
+   * the in-transaction recheck must survive. Never set in production
+   * wiring.
+   */
+  afterLegacyModePeek?: (info: {
+    automationId: number;
+    issueId: number;
+    projectId: number;
+  }) => void | Promise<void>;
 }
 
 export interface AutomationsService {
@@ -189,24 +202,155 @@ export function createAutomationsService(
   const logError = deps?.logger?.error.bind(deps.logger) ?? console.error;
   const now = deps?.now ?? (() => new Date());
 
-  // Status/assignment actions go through the shared transition helper in
-  // their own transaction (the engine has no ambient transaction): the
-  // helper locks the issue, clears lease stamps on exit/reassignment,
-  // records the legacy `{from,to}` activity with no actor, and refuses
-  // to move past an open question. Post-commit rule firing stays here.
-  async function applyTransition(
-    issueId: number,
-    patch: { toStatus?: IssueStatus; toAssigneeKind?: 'unassigned' | 'user' | 'agent' },
-  ) {
+  /**
+   * Legacy rule application (Fix A): one transaction under the PROJECT
+   * lock — never just the issue lock — that re-reads `executionMode`
+   * after locking. The caller classified the project from an unlocked
+   * peek, and the guarded mode switch takes this same project lock, so
+   * either this transaction commits fully legacy before a switch can
+   * start, or the switch committed first and the re-read below sees
+   * managed-family and delegates to the managed paths (status/
+   * assignment actions skipped and recorded there, exactly as a
+   * from-the-start managed rule behaves). Without the re-read, a flip
+   * between peek and transition let a legacy rule complete managed
+   * work with no approved order, delivery, or acceptance. Conditions
+   * and the redelivery/source guards are likewise rechecked against
+   * the locked row, and the `automation_applied` marker commits in
+   * the same transaction as the effects (the managed-path shape);
+   * secondary events are returned for post-commit firing by the
+   * caller, as before.
+   */
+  async function applyLegacyRule(
+    rule: Automation,
+    event: AutomationEvent,
+    ctx: AutomationRunContext,
+  ): Promise<{ flippedToManaged: boolean; secondary: AutomationEvent[] }> {
     return db.transaction(async (tx) => {
-      const locked = await lockIssueRow(tx, issueId);
-      return transitionIssue(tx, locked, {
-        actor: { kind: null },
-        cause: 'automation',
-        toStatus: patch.toStatus,
-        toAssigneeKind: patch.toAssigneeKind,
-        at: now(),
+      const [peek] = await tx
+        .select({ projectId: issues.projectId })
+        .from(issues)
+        .where(eq(issues.id, event.issueId))
+        .limit(1);
+      if (!peek) return { flippedToManaged: false, secondary: [] };
+      await lockProjectRow(tx, peek.projectId);
+      const [modeRow] = await tx
+        .select({ executionMode: projects.executionMode })
+        .from(projects)
+        .where(eq(projects.id, peek.projectId))
+        .limit(1);
+      if (modeRow !== undefined && modeRow.executionMode !== 'legacy') {
+        // Flipped since the peek: write nothing here. The caller
+        // delegates to the managed paths, and managed-family is a
+        // one-way door (the switch refuses a return to legacy), so
+        // the delegation cannot race a flip back.
+        return { flippedToManaged: true, secondary: [] };
+      }
+      const locked = await lockIssueRow(tx, event.issueId);
+      if (!conditionsMatch(rule.conditions ?? {}, locked)) {
+        return { flippedToManaged: false, secondary: [] };
+      }
+      if (await alreadyAppliedForPr(tx, rule, event)) {
+        return { flippedToManaged: false, secondary: [] };
+      }
+      if (await alreadyAppliedForSource(tx, rule, event)) {
+        return { flippedToManaged: false, secondary: [] };
+      }
+
+      const secondary: AutomationEvent[] = [];
+      let current: IssueRow = locked;
+      for (const action of rule.actions) {
+        if (ctx.actionCount >= MAX_AUTOMATION_ACTIONS_PER_EVENT) break;
+        ctx.actionCount += 1;
+        switch (action.type) {
+          case 'set_status': {
+            if (current.status !== action.status) {
+              const from = current.status;
+              const result = await transitionIssue(tx, current, {
+                actor: { kind: null },
+                cause: 'automation',
+                toStatus: action.status,
+                at: now(),
+              });
+              current = result.after;
+              if (result.statusChanged) {
+                secondary.push({
+                  type: 'status_changed',
+                  issueId: current.id,
+                  from,
+                  to: action.status,
+                });
+              }
+            }
+            break;
+          }
+          case 'set_priority': {
+            if (current.priority !== action.priority) {
+              await tx
+                .update(issues)
+                .set({ priority: action.priority })
+                .where(eq(issues.id, current.id));
+              current = { ...current, priority: action.priority };
+            }
+            break;
+          }
+          case 'add_label': {
+            // Union only: automation labels never replace existing ones.
+            if (!current.labels.includes(action.label)) {
+              const labels = [...current.labels, action.label];
+              await tx.update(issues).set({ labels }).where(eq(issues.id, current.id));
+              current = { ...current, labels };
+            }
+            break;
+          }
+          case 'set_assignee_kind': {
+            if (current.assigneeKind !== action.assigneeKind) {
+              const result = await transitionIssue(tx, current, {
+                actor: { kind: null },
+                cause: 'automation',
+                toAssigneeKind: action.assigneeKind,
+                at: now(),
+              });
+              current = result.after;
+              if (action.assigneeKind === 'agent' && result.assigneeChanged) {
+                secondary.push({ type: 'agent_claimed', issueId: current.id });
+              }
+            }
+            break;
+          }
+          case 'post_comment': {
+            // Fixed template text, attributed to `system` so automation
+            // comments stay distinct from user/agent/github ones. The
+            // direct insert (not the issues service) also means a
+            // system comment never fires the `agent_comment` trigger.
+            await tx.insert(comments).values({
+              issueId: current.id,
+              authorKind: 'system',
+              bodyMd: action.bodyMd,
+            });
+            break;
+          }
+        }
+      }
+
+      const payload: Record<string, unknown> = {
+        automationId: rule.id,
+        ruleId: rule.id,
+        name: rule.name,
+        trigger: event.type,
+        actionTypes: rule.actions.map((a) => a.type),
+      };
+      if (event.type === 'pr_merged') payload.pullRequestId = event.pullRequestId;
+      const source = sourceOf(event);
+      if (source) {
+        payload.sourceEvent = source.kind;
+        payload.sourceId = source.id;
+      }
+      await tx.insert(activities).values({
+        issueId: event.issueId,
+        kind: 'automation_applied',
+        payload,
       });
+      return { flippedToManaged: false, secondary };
     });
   }
 
@@ -493,11 +637,12 @@ export function createAutomationsService(
   // `applyPullRequestMerged` is per (issue, PR): a redelivered webhook
   // re-runs this check and finds the recorded application.
   async function alreadyAppliedForPr(
+    executor: Pick<Db, 'select'>,
     rule: Automation,
     event: AutomationEvent,
   ): Promise<boolean> {
     if (event.type !== 'pr_merged') return false;
-    const [row] = await db
+    const [row] = await executor
       .select({ id: activities.id })
       .from(activities)
       .where(
@@ -530,20 +675,21 @@ export function createAutomationsService(
       // one originating operation, even if an action re-triggers it.
       if (ctx.appliedAutomationIds.has(rule.id)) continue;
       try {
-        if (await alreadyAppliedForPr(rule, event)) continue;
+        if (await alreadyAppliedForPr(db, rule, event)) continue;
         if (await alreadyAppliedForSource(db, rule, event)) continue;
         const issue = await loadIssue(event.issueId);
         if (!issue) continue;
         if (!conditionsMatch(rule.conditions ?? {}, issue)) continue;
 
         ctx.appliedAutomationIds.add(rule.id);
-        const secondary: AutomationEvent[] = [];
-        const skippedActionTypes: string[] = [];
-        let current: IssueRow = issue;
         // Managed projects (2B): rules may only add labels, set priority,
         // and post system notes. Status/assignment actions are skipped —
-        // never silently: they are recorded in `skippedActionTypes` on
-        // the automation_applied activity below.
+        // never silently: the managed paths record them in
+        // `skippedActionTypes` on the automation_applied activity.
+        // This peek is unlocked and only dispatches; the legacy path
+        // re-reads the mode under the project lock before mutating
+        // (Fix A), because a switch can commit between this read and
+        // the legacy transaction.
         const [modeRow] = await db
           .select({ executionMode: projects.executionMode })
           .from(projects)
@@ -554,7 +700,7 @@ export function createAutomationsService(
         // Managed PR-merge rules apply through the receipted
         // transactional path (4B); other managed events apply through
         // the single-transaction managed path (review fix); legacy
-        // projects keep the generic engine below unchanged.
+        // projects apply through the project-locked legacy path.
         if (managed && event.type === 'pr_merged') {
           await applyManagedPrMergedRule(rule, event, ctx);
           continue;
@@ -564,104 +710,26 @@ export function createAutomationsService(
           continue;
         }
 
-        for (const action of rule.actions) {
-          if (ctx.actionCount >= MAX_AUTOMATION_ACTIONS_PER_EVENT) break;
-          ctx.actionCount += 1;
-          switch (action.type) {
-            case 'set_status': {
-              if (managed) {
-                skippedActionTypes.push(action.type);
-                break;
-              }
-              if (current.status !== action.status) {
-                const from = current.status;
-                const result = await applyTransition(current.id, { toStatus: action.status });
-                current = result.after;
-                if (result.statusChanged) {
-                  secondary.push({
-                    type: 'status_changed',
-                    issueId: current.id,
-                    from,
-                    to: action.status,
-                  });
-                }
-              }
-              break;
-            }
-            case 'set_priority': {
-              if (current.priority !== action.priority) {
-                await db
-                  .update(issues)
-                  .set({ priority: action.priority })
-                  .where(eq(issues.id, current.id));
-                current = { ...current, priority: action.priority };
-              }
-              break;
-            }
-            case 'add_label': {
-              // Union only: automation labels never replace existing ones.
-              if (!current.labels.includes(action.label)) {
-                const labels = [...current.labels, action.label];
-                await db
-                  .update(issues)
-                  .set({ labels })
-                  .where(eq(issues.id, current.id));
-                current = { ...current, labels };
-              }
-              break;
-            }
-            case 'set_assignee_kind': {
-              if (managed) {
-                skippedActionTypes.push(action.type);
-                break;
-              }
-              if (current.assigneeKind !== action.assigneeKind) {
-                const result = await applyTransition(current.id, {
-                  toAssigneeKind: action.assigneeKind,
-                });
-                current = result.after;
-                if (action.assigneeKind === 'agent' && result.assigneeChanged) {
-                  secondary.push({ type: 'agent_claimed', issueId: current.id });
-                }
-              }
-              break;
-            }
-            case 'post_comment': {
-              // Fixed template text, attributed to `system` so automation
-              // comments stay distinct from user/agent/github ones. The
-              // direct insert (not the issues service) also means a
-              // system comment never fires the `agent_comment` trigger.
-              await db.insert(comments).values({
-                issueId: current.id,
-                authorKind: 'system',
-                bodyMd: action.bodyMd,
-              });
-              break;
-            }
+        await deps?.afterLegacyModePeek?.({
+          automationId: rule.id,
+          issueId: event.issueId,
+          projectId: issue.projectId,
+        });
+        const outcome = await applyLegacyRule(rule, event, ctx);
+        if (outcome.flippedToManaged) {
+          // The mode flipped between the peeks above and the legacy
+          // transaction's project lock: degrade to the managed paths
+          // (receipted for pr_merged, generic otherwise) instead of
+          // applying any legacy transition.
+          if (event.type === 'pr_merged') {
+            await applyManagedPrMergedRule(rule, event, ctx);
+          } else {
+            await applyManagedRule(rule, event, ctx);
           }
+          continue;
         }
 
-        const payload: Record<string, unknown> = {
-          automationId: rule.id,
-          ruleId: rule.id,
-          name: rule.name,
-          trigger: event.type,
-          actionTypes: rule.actions.map((a) => a.type),
-        };
-        if (event.type === 'pr_merged') payload.pullRequestId = event.pullRequestId;
-      const source = sourceOf(event);
-      if (source) {
-        payload.sourceEvent = source.kind;
-        payload.sourceId = source.id;
-      }
-        if (skippedActionTypes.length > 0) payload.skippedActionTypes = skippedActionTypes;
-        await db.insert(activities).values({
-          issueId: event.issueId,
-          kind: 'automation_applied',
-          payload,
-        });
-
-        for (const next of secondary) {
+        for (const next of outcome.secondary) {
           await runForEvent(next, ctx);
         }
       } catch (err) {

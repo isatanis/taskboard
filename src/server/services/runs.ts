@@ -166,6 +166,10 @@ function parseUsage(usage: ObservedUsage | undefined): ObservedUsage | undefined
  * decision is re-read under lock. These project-first paths must never
  * take the agent lock — that is what keeps acquisition's documented
  * agent-before-project exception (see workQueue.ts) deadlock-free.
+ * The one implicit agents-row touch allowed here is FK FOR KEY SHARE
+ * (e.g. recording a review verdict's reviewer_agent_id): it is
+ * compatible with the acquirer's FOR NO KEY UPDATE agent lock by
+ * design (Fix B I2), unlike an explicit FOR UPDATE lock.
  */
 export async function lockRunContext(executor: Executor, runId: number): Promise<LockedRunContext> {
   const [peek] = await executor

@@ -6,7 +6,11 @@ import {
   paginateWorkOverviewSection,
   type WorkOverviewFacts,
 } from '../../src/server/services/workOverview.js';
-import { workItemActionLabel, workSectionTitle } from '../../src/web/lib/workOverview.js';
+import {
+  workItemActionLabel,
+  workItemKindLabel,
+  workSectionTitle,
+} from '../../src/web/lib/workOverview.js';
 import type { WorkOverviewItem } from '../../src/shared/contracts.js';
 
 const NOW = new Date('2026-12-15T12:00:00.000Z');
@@ -77,6 +81,18 @@ describe('classifyWorkOverviewItem', () => {
     expect(result?.blocker).toContain('human_stop');
   });
 
+  it('labels a context-budget hold honestly instead of the raw code alone', () => {
+    const order = facts().order!;
+    const result = classifyWorkOverviewItem(
+      facts({ order: { ...order, state: 'held', holdReason: 'context_budget_exceeded' } }),
+    );
+    expect(result?.section).toBe('needsAttention');
+    expect(result?.attentionKind).toBe('held');
+    expect(result?.summary).toContain('24 KiB');
+    expect(result?.summary).toContain('consolidate');
+    expect(result?.blocker).toBe('context_budget_exceeded');
+  });
+
   it('treats an expired-by-clock live run as attention, not running', () => {
     const order = facts().order!;
     const result = classifyWorkOverviewItem(
@@ -130,6 +146,23 @@ describe('classifyWorkOverviewItem', () => {
     );
     expect(waiting?.section).toBe('delivered');
     expect(waiting?.attentionKind).toBeNull();
+  });
+
+  it('never classifies a submitted review order as awaiting owner acceptance (Fix D I6)', () => {
+    const order = facts().order!;
+    const result = classifyWorkOverviewItem(
+      facts({
+        order: { ...order, state: 'submitted', kind: 'review' },
+        issue: { ...facts().issue, status: 'review' },
+        delivery: {
+          id: 9,
+          checks: [{ criterionId: 'c1', result: 'pass' as const, evidence: 'ok' }],
+          artifacts: [{ role: 'verdict', kind: 'report' as const, value: '{}' }],
+        },
+        manualBlockedReasons: [],
+      }),
+    );
+    expect(result).toBeNull();
   });
 
   it('classifies a live run as running and eligible queued work as ready', () => {
@@ -313,6 +346,18 @@ describe('web work overview labels', () => {
         item({ section: 'needsAttention', attentionKind: 'context_budget_hold' }),
       ),
     ).toBe('Open work controls');
+    expect(
+      workItemKindLabel(
+        item({
+          section: 'needsAttention',
+          attentionKind: 'held',
+          blocker: 'context_budget_exceeded',
+        }),
+      ),
+    ).toBe('Context too large — consolidate with owner');
+    expect(workItemKindLabel(item({ section: 'needsAttention', attentionKind: 'held' }))).toBe(
+      'Held',
+    );
     expect(workItemActionLabel(item({ section: 'ready' }))).toBe('Preview for approval');
     expect(workItemActionLabel(item({ section: 'delivered' }))).toBe('Open delivery');
   });

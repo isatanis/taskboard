@@ -206,6 +206,48 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     expect(acts.some((a) => a.kind === 'agent_completed')).toBe(false);
   });
 
+  // Fix E I8: approval must refuse scopes no submission could ever
+  // satisfy (submission caps: 32 checks / 16 artifacts) — validation
+  // error, zero orders created. Exactly at the caps approves.
+  it('I8: approval rejects >32 criteria / >16 roles with zero orders; 32/16 approves', async () => {
+    const project = await seedProject('managed');
+    const user = await seedUser();
+    const issuesSvc = createIssuesService(testDb);
+    const created = await issuesSvc.createIssue({ projectId: project.id, title: 'Big scope' });
+    const ordersSvc = createWorkOrdersService(testDb);
+    const manyCriteria = Array.from({ length: 33 }, (_, i) => ({ id: `c${i + 1}`, text: `Criterion ${i + 1}` }));
+    const manyRoles = Array.from({ length: 17 }, (_, i) => ({ role: `role-${i + 1}`, kind: 'report' as const }));
+
+    const tooManyCriteria = await ordersSvc
+      .approve(created.id, 1, researchSnapshot({ criteria: manyCriteria }), `user:${user.id}`, randomUUID())
+      .catch((e) => e);
+    expect(tooManyCriteria).toBeInstanceOf(ApiError);
+    expect((tooManyCriteria as ApiError).status).toBe(400);
+    expect(await orderRows(created.id)).toHaveLength(0);
+
+    const tooManyRoles = await ordersSvc
+      .approve(created.id, 1, researchSnapshot({ requiredArtifactRoles: manyRoles }), `user:${user.id}`, randomUUID())
+      .catch((e) => e);
+    expect(tooManyRoles).toBeInstanceOf(ApiError);
+    expect((tooManyRoles as ApiError).status).toBe(400);
+    expect(await orderRows(created.id)).toHaveLength(0);
+
+    const atCaps = await ordersSvc.approve(
+      created.id,
+      1,
+      researchSnapshot({
+        criteria: manyCriteria.slice(0, 32),
+        requiredArtifactRoles: manyRoles.slice(0, 16),
+      }),
+      `user:${user.id}`,
+      randomUUID(),
+    );
+    expect(atCaps.state).toBe('queued');
+    expect(atCaps.snapshot.criteria).toHaveLength(32);
+    expect(atCaps.snapshot.requiredArtifactRoles).toHaveLength(16);
+    expect(await orderRows(created.id)).toHaveLength(1);
+  });
+
   it('parses the snapshot on write and never mutates it afterwards', async () => {
     const project = await seedProject('managed');
     const repo = await seedRepo();
@@ -495,6 +537,29 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
 
     // Ordinary comments remain allowed.
     await issuesSvc.addComment(created.id, { authorKind: 'user', bodyMd: 'Note' });
+  });
+
+  it('Fix A: a completion-marked comment cannot land on managed work (addComment rechecks mode under the project lock)', async () => {
+    // completeIssue checks the mode in its own short transaction and
+    // writes the completion through addComment afterwards; the guard
+    // inside addComment's project-locked transaction is what stops a
+    // mode flip in that gap from recording a legacy completion
+    // (`agent_completed`) on managed work.
+    const project = await seedProject('managed');
+    const issuesSvc = createIssuesService(testDb);
+    const created = await issuesSvc.createIssue({ projectId: project.id, title: 'No legacy completion' });
+
+    await expectApiError(
+      issuesSvc.addComment(created.id, { authorKind: 'agent', bodyMd: 'done by legacy', completion: true }),
+      409,
+    );
+    expect(await testDb.select().from(comments).where(eq(comments.issueId, created.id))).toEqual([]);
+    expect(
+      await testDb
+        .select()
+        .from(activities)
+        .where(and(eq(activities.issueId, created.id), eq(activities.kind, 'agent_completed'))),
+    ).toEqual([]);
   });
 
   it('denies managed completion-like updates without an order; scope edits bump scopeVersion only on real change', async () => {

@@ -363,8 +363,10 @@ function supersedeFirstError(issue: IssueRow, order: typeof workOrders.$inferSel
 }
 
 export function createIssueLinksService(db: Db, deps?: IssueLinksServiceDeps): IssueLinksService {
-  const now = deps?.now ?? (() => new Date());
-  void now;
+  // `deps.now` is accepted for signature parity with the other service
+  // factories but intentionally unused: link timestamps come from DB
+  // defaults, and no path here needs a caller-supplied clock.
+  void deps;
 
   async function loadLinkView(
     executor: Pick<Db, 'select'>,

@@ -396,6 +396,24 @@ describe.skipIf(!url)('managed work schema', () => {
     ).toBe(false);
   });
 
+  // Fix E I8: a snapshot approval permits must stay submittable — the
+  // submission path accepts at most 32 checks / 16 artifacts, so the
+  // snapshot schema enforces the same bounds (shared constants).
+  it('snapshot bounds match submission limits: 32 criteria / 16 roles pass, 33 / 17 fail', () => {
+    const criteria = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({ id: `c${i + 1}`, text: `Criterion ${i + 1}` }));
+    const roles = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({ role: `role-${i + 1}`, kind: 'report' as const }));
+    expect(workOrderSnapshotSchema.safeParse(validSnapshot({ criteria: criteria(32) })).success).toBe(true);
+    expect(workOrderSnapshotSchema.safeParse(validSnapshot({ criteria: criteria(33) })).success).toBe(false);
+    expect(
+      workOrderSnapshotSchema.safeParse(validSnapshot({ requiredArtifactRoles: roles(16) })).success,
+    ).toBe(true);
+    expect(
+      workOrderSnapshotSchema.safeParse(validSnapshot({ requiredArtifactRoles: roles(17) })).success,
+    ).toBe(false);
+  });
+
   it('does not accept mode, version, or owner fields on existing requests', () => {
     const project = updateProjectRequestSchema.parse({
       name: 'Renamed',

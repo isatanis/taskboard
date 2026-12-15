@@ -22,6 +22,7 @@ import {
   workOrders,
 } from '../../src/server/db/schema.js';
 import { hashToken } from '../../src/server/auth/tokens.js';
+import { ApiError } from '../../src/server/lib/errors.js';
 import type { GitHubAppClient } from '../../src/server/github/client.js';
 import { createAgentsService } from '../../src/server/services/agents.js';
 import { createAutomationsService } from '../../src/server/services/automations.js';
@@ -831,6 +832,181 @@ describe.skipIf(!url)('delivery merge reconciliation (4B)', () => {
     const result = await createReconcileDeliveryService(testDb).reconcileProject(s.project.id);
     expect(result.accepted).toBe(1);
     await expectAccepted(s);
+  });
+
+  it('Fix C (I7): reconcileProject cursor pages past a blocked first 25 and eventually reconciles order 26+', async () => {
+    const [project] = await testDb
+      .insert(projects)
+      .values({
+        name: 'Paged',
+        slug: 'paged',
+        keyPrefix: 'IS',
+        executionMode: 'managed',
+        onPrMerged: 'done',
+      })
+      .returning();
+    const [repo] = await testDb
+      .insert(repositories)
+      .values({
+        name: 'A',
+        slug: 'repo-a',
+        githubFullName: 'owner/repo-a',
+        githubRepoId: 111_001,
+        defaultBranch: 'main',
+      })
+      .returning();
+    const [user] = await testDb
+      .insert(users)
+      .values({ email: `approver-${randomUUID()}@example.com`, passwordHash: 'hash' })
+      .returning();
+    const [token] = await testDb
+      .insert(apiTokens)
+      .values({ name: 'paged-agent', tokenHash: hashToken(`tb_${randomUUID()}`) })
+      .returning();
+    const agent = await createAgentsService(testDb).registerAgent({
+      tokenId: token!.id,
+      displayName: 'Paged Agent',
+      kind: 'interactive',
+      capacity: 1,
+      allowedProjectIds: [project!.id],
+      allowedRepositoryIds: [repo!.id],
+      capabilityLabels: [],
+    });
+    const issuesSvc = createIssuesService(testDb);
+    const ordersSvc = createWorkOrdersService(testDb);
+    const deliveriesSvc = createDeliveriesService(testDb);
+
+    // 30 submitted orders in one project: the first 25 require human
+    // review (auto-blocked forever), orders 26-30 become acceptable
+    // once their PR merge observations are planted below.
+    const orders: Array<{ id: number; issueId: number }> = [];
+    for (let i = 0; i < 30; i += 1) {
+      const issue = await issuesSvc.createIssue({
+        projectId: project!.id,
+        title: `Paged ${i}`,
+      });
+      const snapshot: WorkOrderSnapshot = {
+        objective: 'Ship it',
+        description: '',
+        criteria: [{ id: 'c1', text: 'Works' }],
+        allowedRepositoryIds: [repo!.id],
+        requiredCapabilities: [],
+        requiredArtifactRoles: [{ role: 'patch', kind: 'pr', repositoryId: repo!.id }],
+        requiresHumanReview: i < 25,
+        maxAttempts: 3,
+        initialBaseCommits: [],
+      };
+      const [issueNow] = await testDb
+        .select()
+        .from(issuesTable)
+        .where(eq(issuesTable.id, issue.id));
+      const order = await ordersSvc.approve(
+        issue.id,
+        issueNow!.scopeVersion,
+        snapshot,
+        `user:${user!.id}`,
+        randomUUID(),
+      );
+      const [run] = await testDb
+        .insert(agentRuns)
+        .values({
+          orderId: order.id,
+          issueId: issue.id,
+          agentId: agent.id,
+          ownerTokenId: token!.id,
+          attempt: 1,
+          state: 'running',
+          agentDisplayName: 'Paged Agent',
+          expiresAt: new Date(Date.now() + 60 * 60_000),
+        })
+        .returning();
+      await testDb.update(workOrders).set({ state: 'running' }).where(eq(workOrders.id, order.id));
+      await testDb
+        .update(issuesTable)
+        .set({ status: 'in_progress' })
+        .where(eq(issuesTable.id, issue.id));
+      await deliveriesSvc.submit(
+        { tokenId: token!.id, tokenName: token!.name },
+        { runId: run!.id, requestId: randomUUID() },
+        {
+          summary: 'Shipped',
+          checks: [{ criterionId: 'c1', result: 'pass', evidence: 'e' }],
+          artifacts: [
+            {
+              role: 'patch',
+              kind: 'pr',
+              value: `https://github.com/owner/repo-a/pull/${100 + i}`,
+              repositoryId: repo!.id,
+              headSha: HEAD_A,
+            },
+          ],
+        },
+      );
+      expect((await orderRow(order.id)).state).toBe('submitted');
+      orders.push({ id: order.id, issueId: issue.id });
+    }
+
+    const reconciler = createReconcileDeliveryService(testDb);
+    // The first 25 stay human-review-blocked.
+    const firstVerdict = await reconciler.evaluateDelivery(orders[0]!.id);
+    expect(firstVerdict.blockedReasons).toContain('human_review_required');
+    // Order 26 is unverified until its evidence completes.
+    const beforeEvidence = await reconciler.evaluateDelivery(orders[25]!.id);
+    expect(beforeEvidence.blockedReasons).toContain('required_pr_unverified');
+
+    // Evidence completes for orders 26-30 only (merged PR + verified
+    // observation per order, the explicit-binding path).
+    const prs = createPullRequestsService(testDb);
+    for (let i = 25; i < 30; i += 1) {
+      const pr = await prs.upsertGithubPullRequest({
+        repositoryId: repo!.id,
+        number: 100 + i,
+        url: `https://github.com/owner/repo-a/pull/${100 + i}`,
+        state: 'merged',
+        title: `Fix ${i}`,
+        branch: `fix-${i}`,
+      });
+      await prs.recordVerifiedMergeObservation({ pullRequestId: pr.id, headSha: HEAD_A });
+    }
+    const readyVerdict = await reconciler.evaluateDelivery(orders[25]!.id);
+    expect(readyVerdict.blockedReasons).toEqual([]);
+
+    // Page 1 scans the blocked head (bounded at 25) and hands back a
+    // cursor; order 26+ is not reached yet.
+    const page1 = await reconciler.reconcileProject(project!.id);
+    expect(page1.scanned).toBe(25);
+    expect(page1.accepted).toBe(0);
+    expect(page1.nextCursor).toBe(orders[24]!.id);
+    expect((await orderRow(orders[25]!.id)).state).toBe('submitted');
+
+    // Page 2 resumes after the cursor and reconciles 26-30.
+    const page2 = await reconciler.reconcileProject(project!.id, undefined, page1.nextCursor);
+    expect(page2.scanned).toBe(5);
+    expect(page2.accepted).toBe(5);
+    expect(page2.nextCursor).toBeNull();
+    for (let i = 25; i < 30; i += 1) {
+      expect((await orderRow(orders[i]!.id)).state).toBe('accepted');
+      expect((await issueRow(orders[i]!.issueId)).status).toBe('done');
+    }
+    for (let i = 0; i < 25; i += 1) {
+      expect((await orderRow(orders[i]!.id)).state).toBe('submitted');
+    }
+
+    // Restarting from the beginning rescans the still-blocked head;
+    // exactly one full page remains, so the scan end is proven and
+    // the cursor is null. A cursor past the last submitted order
+    // scans nothing.
+    const restart = await reconciler.reconcileProject(project!.id);
+    expect(restart.scanned).toBe(25);
+    expect(restart.accepted).toBe(0);
+    expect(restart.nextCursor).toBeNull();
+    const pastEnd = await reconciler.reconcileProject(project!.id, 25, orders[29]!.id);
+    expect(pastEnd).toMatchObject({ scanned: 0, accepted: 0, nextCursor: null });
+
+    // An invalid cursor is refused, never silently treated as page 1.
+    const badCursor = await reconciler.reconcileProject(project!.id, 25, 0).catch((e) => e);
+    expect(badCursor).toBeInstanceOf(ApiError);
+    expect((badCursor as ApiError).status).toBe(400);
   });
 
   it('managed pr_merged automation: receipted once, set_status skipped, effects together', async () => {

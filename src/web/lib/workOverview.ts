@@ -60,7 +60,11 @@ export function workItemKindLabel(item: WorkOverviewItem): string {
     case 'open_question':
       return 'Waiting for your answer';
     case 'held':
-      return 'Held';
+      // A quarantined over-budget head (I4) names its remedy, like
+      // the still-queued `context_budget_hold` probe label below.
+      return item.blocker === 'context_budget_exceeded'
+        ? 'Context too large — consolidate with owner'
+        : 'Held';
     case 'expired_run':
       return 'Lease expired';
     case 'failed_evidence':

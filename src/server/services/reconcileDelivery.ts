@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import {
   activities,
@@ -25,7 +25,11 @@ import {
   createAutomationsService,
   type AutomationsService,
 } from './automations.js';
-import { lockWorkOrderContext, type LockedOrderContext } from './workOrders.js';
+import {
+  disposeReviewsForSourceOrderTx,
+  lockWorkOrderContext,
+  type LockedOrderContext,
+} from './workOrders.js';
 import {
   hasEligibleReviewer,
   INDEPENDENT_REVIEW_STALE,
@@ -72,6 +76,13 @@ export interface ReconcileOutcome {
 export interface ReconcileProjectResult {
   scanned: number;
   accepted: number;
+  /**
+   * Resumable continuation (I7): the last scanned order id when more
+   * submitted orders remain after this page, else `null`. Pass it
+   * back as `afterOrderId` to continue the ascending-id scan; omit
+   * the cursor to restart from the lowest submitted order.
+   */
+  nextCursor: number | null;
 }
 
 /**
@@ -157,8 +168,16 @@ export interface ReconcileDeliveryService {
    * Explicit admin retry (4B): reconcile the submitted orders of one
    * project, bounded per call. Converges deliveries whose original
    * reconciliation pass was interrupted after their facts committed.
+   * The scan is resumable (I7): `afterOrderId` resumes strictly after
+   * that order id in stable ascending-id order, and the result's
+   * `nextCursor` continues it — a blocked head of 25 can no longer
+   * starve every later submitted order from the admin retry.
    */
-  reconcileProject(projectId: number, limit?: number): Promise<ReconcileProjectResult>;
+  reconcileProject(
+    projectId: number,
+    limit?: number,
+    afterOrderId?: number | null,
+  ): Promise<ReconcileProjectResult>;
   /** Read-only gate verdict for one order (auto + manual reasons). */
   evaluateDelivery(orderId: number): Promise<EvaluateDeliveryOutcome>;
   /**
@@ -518,6 +537,12 @@ export function createReconcileDeliveryService(
         fromState: 'submitted',
         toState: 'accepted',
       });
+      await disposeReviewsForSourceOrderTx(tx, {
+        sourceOrderId: ctx.order.id,
+        at,
+        actorKind: 'system',
+        reason: 'source_accepted',
+      });
       acceptedIssueId = ctx.issue.id;
       return {
         ...evaluation.outcome,
@@ -596,26 +621,46 @@ export function createReconcileDeliveryService(
   async function reconcileProject(
     projectId: number,
     limit = RECONCILE_BATCH_LIMIT,
+    afterOrderId?: number | null,
   ): Promise<ReconcileProjectResult> {
     if (!Number.isInteger(projectId) || projectId < 1) {
       throw new ApiError(400, 'Project id must be a positive integer', 'INVALID_RESULT');
     }
+    if (
+      afterOrderId !== undefined &&
+      afterOrderId !== null &&
+      (!Number.isInteger(afterOrderId) || afterOrderId < 1)
+    ) {
+      throw new ApiError(400, 'After order id must be a positive integer', 'INVALID_RESULT');
+    }
     const effectiveLimit = Math.max(1, Math.min(limit, RECONCILE_BATCH_LIMIT));
+    const conditions = [eq(issues.projectId, projectId), eq(workOrders.state, 'submitted')];
+    if (afterOrderId !== undefined && afterOrderId !== null) {
+      conditions.push(gt(workOrders.id, afterOrderId));
+    }
+    // One extra row proves whether a continuation exists without a
+    // second count query; the returned cursor is the last SCANNED id,
+    // so accepted orders leaving `submitted` mid-scan can never skip
+    // or repeat a page (ids only move forward).
     const rows = await db
       .select({ orderId: workOrders.id })
       .from(workOrders)
       .innerJoin(issues, eq(issues.id, workOrders.issueId))
-      .where(
-        and(eq(issues.projectId, projectId), eq(workOrders.state, 'submitted')),
-      )
+      .where(and(...conditions))
       .orderBy(asc(workOrders.id))
-      .limit(effectiveLimit);
+      .limit(effectiveLimit + 1);
+    const hasMore = rows.length > effectiveLimit;
+    const page = hasMore ? rows.slice(0, effectiveLimit) : rows;
     let accepted = 0;
-    for (const row of rows) {
+    for (const row of page) {
       const outcome = await reconcileDelivery(row.orderId);
       if (outcome.autoAccepted) accepted += 1;
     }
-    return { scanned: rows.length, accepted };
+    return {
+      scanned: page.length,
+      accepted,
+      nextCursor: hasMore ? (page[page.length - 1]?.orderId ?? null) : null,
+    };
   }
 
   async function evaluateDelivery(orderId: number): Promise<EvaluateDeliveryOutcome> {
@@ -767,6 +812,12 @@ export function createReconcileDeliveryService(
           reason: 'manual',
           fromState: 'submitted',
           toState: 'accepted',
+        });
+        await disposeReviewsForSourceOrderTx(tx, {
+          sourceOrderId: ctx.order.id,
+          at,
+          actorKind: 'user',
+          reason: 'source_accepted',
         });
         acceptedIssueId = ctx.issue.id;
         return {

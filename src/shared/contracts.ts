@@ -529,20 +529,48 @@ export type ModelProfileTuple = z.infer<typeof modelProfileTupleSchema>;
 export type ModelPolicy = z.infer<typeof modelPolicySchema>;
 export type CycleLimits = z.infer<typeof cycleLimitsSchema>;
 
+// Submission caps shared by the snapshot schema and the deliveries
+// service (single source): a submission carries one check per approved
+// criterion and one artifact per required role, so an approved scope
+// beyond these bounds could never be submitted against. Approval
+// therefore rejects the same counts the submission path would.
+export const MAX_WORK_ORDER_CRITERIA = 32;
+export const MAX_WORK_ORDER_ARTIFACT_ROLES = 16;
+
 // The immutable snapshot captured at approval. Duplicate criterion ids,
 // duplicate artifact roles, and repository references outside
 // `allowedRepositoryIds` are rejected here so no stored snapshot can be
 // internally inconsistent.
-export const workOrderSnapshotSchema = z
+//
+// Read/write split: the capped variant validates new approvals/revisions
+// (input schemas), while the uncapped stored variant parses rows already
+// in the database (response schemas) so a legacy oversized snapshot stays
+// readable forever — submission still fail-closes against it. Same shape,
+// same refinements; only the two `.max(...)` caps differ.
+function createWorkOrderSnapshotSchema(capped: boolean) {
+  const criteriaSchema = capped
+    ? z
+        .array(workOrderCriterionSchema)
+        .min(1, 'At least one criterion is required')
+        .max(MAX_WORK_ORDER_CRITERIA, `At most ${MAX_WORK_ORDER_CRITERIA} criteria are allowed`)
+    : z.array(workOrderCriterionSchema).min(1, 'At least one criterion is required');
+  const requiredArtifactRolesSchema = capped
+    ? z
+        .array(workArtifactRoleSchema)
+        .min(1, 'At least one required artifact role is required')
+        .max(
+          MAX_WORK_ORDER_ARTIFACT_ROLES,
+          `At most ${MAX_WORK_ORDER_ARTIFACT_ROLES} required artifact roles are allowed`,
+        )
+    : z.array(workArtifactRoleSchema).min(1, 'At least one required artifact role is required');
+  return z
   .object({
     objective: z.string().trim().min(1, 'Objective is required'),
     description: z.string(),
-    criteria: z.array(workOrderCriterionSchema).min(1, 'At least one criterion is required'),
+    criteria: criteriaSchema,
     allowedRepositoryIds: z.array(positiveIntSchema('Repository id')).default([]),
     requiredCapabilities: z.array(z.string().trim().min(1)).default([]),
-    requiredArtifactRoles: z
-      .array(workArtifactRoleSchema)
-      .min(1, 'At least one required artifact role is required'),
+    requiredArtifactRoles: requiredArtifactRolesSchema,
     requiresHumanReview: z.boolean().default(true),
     // Independent-review gate (7C), preapproved at approval: when true,
     // neither auto-acceptance nor manual owner acceptance may complete
@@ -638,6 +666,14 @@ export const workOrderSnapshotSchema = z
       }
     });
   });
+}
+
+/** Approval/revision input snapshot: submission caps enforced. */
+export const workOrderSnapshotSchema = createWorkOrderSnapshotSchema(true);
+
+/** Stored-row snapshot for responses: identical shape, caps lifted so
+ * legacy oversized rows parse safely (reads never fail closed). */
+export const storedWorkOrderSnapshotSchema = createWorkOrderSnapshotSchema(false);
 
 export const ownerKeySchema = z
   .string()
@@ -690,7 +726,9 @@ export const workOrderResponseSchema = z.object({
   state: workOrderStateSchema,
   kind: workOrderKindSchema,
   scopeVersion: z.number().int().min(1),
-  snapshot: workOrderSnapshotSchema,
+  // Stored-row read variant: uncapped so legacy oversized snapshots
+  // remain readable (see createWorkOrderSnapshotSchema).
+  snapshot: storedWorkOrderSnapshotSchema,
   consecutiveFailures: z.number().int().nonnegative(),
   retryAt: z.string().nullable(),
   holdReason: z.string().nullable(),
@@ -920,7 +958,8 @@ export type ReleaseRunResponse = z.infer<typeof releaseRunResponseSchema>;
 // the deliveries service — duplicate/missing/unknown criteria or roles
 // and out-of-scope repositories are `INVALID_RESULT` there, so the MCP
 // adapter can surface the stable error code). Bounds enforced by the
-// service: at most 32 checks, 16 artifacts, 32 KiB per report value and
+// service: at most 32 checks, 16 artifacts (the shared snapshot caps
+// above, so every approved scope stays submittable), 32 KiB per report value and
 // 64 KiB total. A `pr` artifact requires `repositoryId` and the immutable
 // `headSha` it claims (a full 40-hex commit SHA, trimmed and
 // shape-checked by the deliveries service); non-pr artifacts may carry
@@ -2216,6 +2255,11 @@ export const reconcileProjectWorkRequestSchema = z.object({
     .min(1, 'Limit must be at least 1')
     .max(25, 'Limit must be at most 25')
     .optional(),
+  // Resumable scan cursor (I7): resume strictly after this work
+  // order id in the stable ascending-id submitted scan. Omit/null
+  // starts from the lowest submitted order; the response's
+  // `nextCursor` continues the scan until it is null.
+  afterOrderId: positiveIntSchema('After order id').nullable().optional(),
 });
 
 export const acceptDeliveryResponseSchema = z.object({
@@ -2237,6 +2281,9 @@ export const workReconcileResponseSchema = z.object({
   expiredRuns: z.number().int().nonnegative(),
   scanned: z.number().int().nonnegative(),
   accepted: z.number().int().nonnegative(),
+  // Last scanned order id when more submitted orders remain after
+  // this page (pass it back as `afterOrderId`); null at scan end.
+  nextCursor: z.number().int().positive().nullable(),
 });
 
 // Agent registration view (4C): the stored profile plus the paired

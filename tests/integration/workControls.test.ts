@@ -796,6 +796,27 @@ describe.skipIf(!url)('work controls: mode switch, approval, delivery decisions 
     expect((await issueRow(issue.id)).status).toBe('todo');
   });
 
+  it('Fix C (I7): project reconcile forwards afterOrderId and returns nextCursor', async () => {
+    const s = await seedSubmitted({ requiresHumanReview: true });
+    const page = await req('POST', `/api/v1/work/projects/${s.project.id}/reconcile`, {});
+    expect(page.status).toBe(200);
+    expect(page.body.scanned).toBe(1);
+    expect(page.body.nextCursor).toBeNull();
+
+    // Resuming after the only submitted order scans nothing.
+    const after = await req('POST', `/api/v1/work/projects/${s.project.id}/reconcile`, {
+      afterOrderId: s.order.id,
+    });
+    expect(after.status).toBe(200);
+    expect(after.body.scanned).toBe(0);
+    expect(after.body.nextCursor).toBeNull();
+
+    const bad = await req('POST', `/api/v1/work/projects/${s.project.id}/reconcile`, {
+      afterOrderId: 0,
+    });
+    expect(bad.status).toBe(400);
+  });
+
   it('list responses carry explicit executionMode and defaults stay legacy', async () => {
     const created = await req('POST', '/api/v1/projects', {
       name: 'Fresh',
