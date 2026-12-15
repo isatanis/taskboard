@@ -289,6 +289,225 @@ export const issueQuestionResponseSchema = z.object({
   updatedAt: z.string(),
 });
 
+// Managed-execution schemas (Phase 2, 2A). Exact state vocabulary from
+// CONTRACT.md. `executionMode` plus the issue version counters and run
+// owner fields are deliberately absent from every create/update request
+// schema above (and the MCP inputs below): Zod strips unknown keys, so a
+// patch carrying them can never change mode, versions, or ownership.
+// Managed behavior is service-level only until activation in 4C; these
+// schemas declare the persisted literals, the immutable approval snapshot,
+// and the response shapes for the new tables.
+export const executionModeSchema = z.enum(['legacy', 'managed', 'paused']);
+
+export const workOrderStateSchema = z.enum([
+  'queued',
+  'running',
+  'waiting_answer',
+  'retry_wait',
+  'held',
+  'submitted',
+  'accepted',
+  'superseded',
+  'cancelled',
+]);
+
+// 2A persists only the kinds that exist now; later phases add kinds.
+export const workOrderKindSchema = z.enum(['implement', 'research']);
+
+export const agentKindSchema = z.enum(['runner', 'interactive']);
+
+export const agentRunStateSchema = z.enum([
+  'running',
+  'succeeded',
+  'waiting_answer',
+  'failed',
+  'expired',
+  'cancelled',
+  'released',
+]);
+
+export const workOrderCriterionSchema = z.object({
+  id: z.string().trim().min(1, 'Criterion id is required'),
+  text: z.string().trim().min(1, 'Criterion text is required'),
+});
+
+export const workArtifactKindSchema = z.enum(['pr', 'report', 'commit', 'test']);
+
+export const workArtifactRoleSchema = z.object({
+  role: z.string().trim().min(1, 'Artifact role is required'),
+  kind: workArtifactKindSchema,
+  repositoryId: positiveIntSchema('Repository id').optional(),
+});
+
+export const workBaseCommitSchema = z.object({
+  repositoryId: positiveIntSchema('Repository id'),
+  commitSha: z.string().trim().min(1, 'Commit SHA is required'),
+});
+
+// The immutable snapshot captured at approval. Duplicate criterion ids,
+// duplicate artifact roles, and repository references outside
+// `allowedRepositoryIds` are rejected here so no stored snapshot can be
+// internally inconsistent.
+export const workOrderSnapshotSchema = z
+  .object({
+    objective: z.string().trim().min(1, 'Objective is required'),
+    description: z.string(),
+    criteria: z.array(workOrderCriterionSchema).min(1, 'At least one criterion is required'),
+    allowedRepositoryIds: z.array(positiveIntSchema('Repository id')).default([]),
+    requiredCapabilities: z.array(z.string().trim().min(1)).default([]),
+    requiredArtifactRoles: z
+      .array(workArtifactRoleSchema)
+      .min(1, 'At least one required artifact role is required'),
+    requiresHumanReview: z.boolean().default(true),
+    maxAttempts: z
+      .number()
+      .int('Max attempts must be an integer')
+      .min(1, 'Max attempts must be at least 1')
+      .default(3),
+    initialBaseCommits: z.array(workBaseCommitSchema).default([]),
+  })
+  .superRefine((snapshot, ctx) => {
+    const allowed = new Set(snapshot.allowedRepositoryIds);
+    if (allowed.size !== snapshot.allowedRepositoryIds.length) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['allowedRepositoryIds'],
+        message: 'Allowed repository ids must not contain duplicates',
+      });
+    }
+    const criterionIds = new Set<string>();
+    snapshot.criteria.forEach((criterion, index) => {
+      if (criterionIds.has(criterion.id)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['criteria', index, 'id'],
+          message: `Duplicate criterion id "${criterion.id}"`,
+        });
+      }
+      criterionIds.add(criterion.id);
+    });
+    const roles = new Set<string>();
+    snapshot.requiredArtifactRoles.forEach((artifactRole, index) => {
+      if (roles.has(artifactRole.role)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['requiredArtifactRoles', index, 'role'],
+          message: `Duplicate artifact role "${artifactRole.role}"`,
+        });
+      }
+      roles.add(artifactRole.role);
+      if (artifactRole.repositoryId !== undefined && !allowed.has(artifactRole.repositoryId)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['requiredArtifactRoles', index, 'repositoryId'],
+          message: `Artifact role "${artifactRole.role}" references repository ${artifactRole.repositoryId} outside the allowed repositories`,
+        });
+      }
+    });
+    const baseCommitRepos = new Set<number>();
+    snapshot.initialBaseCommits.forEach((baseCommit, index) => {
+      if (baseCommitRepos.has(baseCommit.repositoryId)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['initialBaseCommits', index, 'repositoryId'],
+          message: `Duplicate base commit for repository ${baseCommit.repositoryId}`,
+        });
+      }
+      baseCommitRepos.add(baseCommit.repositoryId);
+      if (!allowed.has(baseCommit.repositoryId)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['initialBaseCommits', index, 'repositoryId'],
+          message: `Base commit references repository ${baseCommit.repositoryId} outside the allowed repositories`,
+        });
+      }
+    });
+  });
+
+export const ownerKeySchema = z
+  .string()
+  .regex(/^(user|token):[1-9]\d*$/, 'Owner key must be user:<id> or token:<id>');
+
+export const agentResponseSchema = z.object({
+  id: z.number(),
+  tokenId: z.number(),
+  displayName: z.string(),
+  enabled: z.boolean(),
+  kind: agentKindSchema,
+  capacity: z.number().int().min(1).max(16),
+  allowedProjectIds: z.array(z.number()),
+  allowedRepositoryIds: z.array(z.number()),
+  capabilityLabels: z.array(z.string()),
+  runnerLabel: z.string().nullable(),
+  lastSeenAt: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const workOrderResponseSchema = z.object({
+  id: z.number(),
+  issueId: z.number(),
+  state: workOrderStateSchema,
+  kind: workOrderKindSchema,
+  scopeVersion: z.number().int().min(1),
+  snapshot: workOrderSnapshotSchema,
+  consecutiveFailures: z.number().int().nonnegative(),
+  retryAt: z.string().nullable(),
+  holdReason: z.string().nullable(),
+  approvedAt: z.string(),
+  submittedAt: z.string().nullable(),
+  acceptedAt: z.string().nullable(),
+  endedAt: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const agentRunResponseSchema = z.object({
+  id: z.number(),
+  orderId: z.number(),
+  issueId: z.number(),
+  agentId: z.number(),
+  ownerTokenId: z.number(),
+  attempt: z.number().int().min(1),
+  state: agentRunStateSchema,
+  startedAt: z.string(),
+  heartbeatAt: z.string().nullable(),
+  expiresAt: z.string().nullable(),
+  finishedAt: z.string().nullable(),
+  failureCode: z.string().nullable(),
+  handoffMd: z.string().nullable(),
+  progressMd: z.string().nullable(),
+  agentDisplayName: z.string(),
+  runnerLabel: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const workReceiptResponseSchema = z.object({
+  id: z.number(),
+  ownerKey: ownerKeySchema,
+  operation: z.string(),
+  requestId: z.uuid(),
+  digest: z.string(),
+  resultRef: z.string(),
+  createdAt: z.string(),
+});
+
+export type ExecutionMode = z.infer<typeof executionModeSchema>;
+export type WorkOrderState = z.infer<typeof workOrderStateSchema>;
+export type WorkOrderKind = z.infer<typeof workOrderKindSchema>;
+export type AgentKind = z.infer<typeof agentKindSchema>;
+export type AgentRunState = z.infer<typeof agentRunStateSchema>;
+export type WorkOrderCriterion = z.infer<typeof workOrderCriterionSchema>;
+export type WorkArtifactKind = z.infer<typeof workArtifactKindSchema>;
+export type WorkArtifactRole = z.infer<typeof workArtifactRoleSchema>;
+export type WorkBaseCommit = z.infer<typeof workBaseCommitSchema>;
+export type WorkOrderSnapshot = z.infer<typeof workOrderSnapshotSchema>;
+export type AgentResponse = z.infer<typeof agentResponseSchema>;
+export type WorkOrderResponse = z.infer<typeof workOrderResponseSchema>;
+export type AgentRunResponse = z.infer<typeof agentRunResponseSchema>;
+export type WorkReceiptResponse = z.infer<typeof workReceiptResponseSchema>;
+
 // Pull-request link schemas (Task 2.5). Manual URL linking is the only
 // REST entry point; `repositoryId` is optional because a GitHub PR URL
 // resolves its repository by `github_full_name` when registered.
