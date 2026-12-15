@@ -117,6 +117,12 @@ type Executor = Pick<Db, 'select' | 'insert' | 'update' | 'delete'>;
 /** Internal control-flow signal: the PR's linked-project set grew while locking. */
 class LinkedProjectsChanged extends Error {}
 
+/**
+ * Bounded retries for linked-set growth: each growth rolls back
+ * and re-peeks, locking the grown set before the PR row.
+ * Exhaustion surfaces as ApiError 409 so the caller can retry
+ * (a webhook redelivery converges).
+ */
 const MAX_LINKED_PROJECT_RETRIES = 10;
 
 /**
@@ -487,7 +493,8 @@ export function createPullRequestsService(
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
     const data = parsed.data;
 
-    for (let attempt = 0; attempt < MAX_LINKED_PROJECT_RETRIES; attempt += 1) {
+    let attempt = 0;
+    while (true) {
       try {
         return await db.transaction(async (tx) => {
           await assertRepositoryExists(tx, data.repositoryId);
@@ -612,16 +619,13 @@ export function createPullRequestsService(
           return updated;
         });
       } catch (err) {
-        if (err instanceof LinkedProjectsChanged && attempt < MAX_LINKED_PROJECT_RETRIES - 1) {
-          continue;
+        if (!(err instanceof LinkedProjectsChanged)) throw err;
+        attempt += 1;
+        if (attempt >= MAX_LINKED_PROJECT_RETRIES) {
+          throw new ApiError(409, 'pull request linked projects changed concurrently; retry');
         }
-        throw err;
       }
     }
-    throw new ApiError(
-      409,
-      `Pull request ${data.number} kept contending with newly linked issues; retry the delivery`,
-    );
   }
 
   async function applyPullRequestMerged(
@@ -632,8 +636,9 @@ export function createPullRequestsService(
       transitionIssueKeys === undefined
         ? null
         : new Set(transitionIssueKeys.map((key) => normalizeKey(key)));
-    let linkedIssueIds: number[] | undefined;
-    for (let attempt = 0; attempt < MAX_LINKED_PROJECT_RETRIES; attempt += 1) {
+    let linkedIssueIds: number[];
+    let attempt = 0;
+    while (true) {
       try {
         linkedIssueIds = await db.transaction(async (tx) => {
           // Lock order (Fix B I1): linked project rows ascending
@@ -779,17 +784,12 @@ export function createPullRequestsService(
         });
         break;
       } catch (err) {
-        if (err instanceof LinkedProjectsChanged && attempt < MAX_LINKED_PROJECT_RETRIES - 1) {
-          continue;
+        if (!(err instanceof LinkedProjectsChanged)) throw err;
+        attempt += 1;
+        if (attempt >= MAX_LINKED_PROJECT_RETRIES) {
+          throw new ApiError(409, 'pull request linked projects changed concurrently; retry');
         }
-        throw err;
       }
-    }
-    if (linkedIssueIds === undefined) {
-      throw new ApiError(
-        409,
-        `Pull request ${pullRequestId} merge application kept contending with newly linked issues; retry the delivery`,
-      );
     }
 
     // Precedence (TB-4): the per-project `onPrMerged` rule above commits

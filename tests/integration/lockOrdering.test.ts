@@ -194,12 +194,16 @@ async function holdRowLock(query: string, params: unknown[]): Promise<HeldRowLoc
   };
 }
 
-async function seedProject(keyPrefix = 'IS') {
+async function seedProject(keyPrefix = 'IS', executionMode: 'managed' | 'legacy' = 'managed') {
   const [project] = await testDb
     .insert(projects)
-    .values({ name: `Project ${keyPrefix}`, slug: keyPrefix.toLowerCase(), keyPrefix, executionMode: 'managed', onPrMerged: 'done' })
+    .values({ name: `Project ${keyPrefix}`, slug: keyPrefix.toLowerCase(), keyPrefix, executionMode, onPrMerged: 'done' })
     .returning();
   return project!;
+}
+
+async function seedPlainIssue(project: typeof projects.$inferSelect, title: string) {
+  return createIssuesService(testDb, { now }).createIssue({ projectId: project.id, title });
 }
 
 async function seedRepo(slug = 'repo', githubFullName = 'owner/repo') {
@@ -552,5 +556,171 @@ describe.skipIf(!url)('lock ordering regressions (Fix B)', () => {
     expect(runs[0].state).toBe('running');
     const orderRows = await testDb.select().from(workOrders).where(eq(workOrders.issueId, issue.id));
     expect(orderRows).toHaveLength(1);
+  });
+
+  it('Fix B I1-growth (upsert): link committed in a new project while upsert waits is retried and included', { timeout: 60_000 }, async () => {
+    const repo = await seedRepo();
+    const projectA = await seedProject('GA');
+    const projectB = await seedProject('GB');
+    const issueA = await seedPlainIssue(projectA, 'First project issue');
+    const issueB = await seedPlainIssue(projectB, 'Second project issue');
+    const prUrl = 'https://github.com/owner/repo/pull/21';
+    const [pr] = await testDb
+      .insert(pullRequests)
+      .values({
+        repositoryId: repo.id,
+        number: 21,
+        title: 'Old title',
+        url: prUrl,
+        state: 'open',
+        branch: 'old-branch',
+        authorLogin: 'dev',
+      })
+      .returning();
+    await testDb.insert(issuePullRequests).values({ issueId: issueA.id, pullRequestId: pr!.id });
+
+    // Holder locks only project A. The upsert peeks linked projects
+    // ({A}), then queues on A's lock holding no PR lock. While it
+    // waits, a link commits in the NEW project B on a separate
+    // connection. Releasing A must retry with the grown set {A, B}:
+    // the PR update lands once and each linked issue bumps once.
+    const holder = await holdRowLock('select id from projects where id = $1 for update', [projectA.id]);
+    let holderB: HeldRowLock | undefined;
+    const other = createDb(url!);
+    try {
+      const opPromise = createPullRequestsService(testDb).upsertGithubPullRequest({
+        repositoryId: repo.id,
+        number: 21,
+        title: 'New title',
+        url: prUrl,
+        state: 'open',
+        branch: 'new-branch',
+        authorLogin: 'dev',
+      });
+      await waitForTupleWaiters('projects', 1, 'upsert queued on first project lock');
+      await createPullRequestsService(other.db as Db).linkPullRequest(issueB.key, {
+        repositoryId: repo.id,
+        number: 21,
+        title: 'Old title',
+        url: prUrl,
+        state: 'open',
+        branch: 'old-branch',
+        authorLogin: 'dev',
+        actorKind: 'github',
+      });
+      const [bBefore] = await testDb.select().from(issuesTable).where(eq(issuesTable.id, issueB.id));
+      expect(bBefore!.contextVersion).toBe(2);
+      const [aBefore] = await testDb.select().from(issuesTable).where(eq(issuesTable.id, issueA.id));
+      expect(aBefore!.contextVersion).toBe(1);
+      // Hold B's project lock before releasing A: completion must
+      // pass through a retry that re-peeks {A, B} and queues on B —
+      // a first attempt that merely re-read the linked set without
+      // retrying would finish without ever waiting on B.
+      holderB = await holdRowLock('select id from projects where id = $1 for update', [projectB.id]);
+      await holder.commit();
+      await waitForTupleWaiters('projects', 1, 'upsert retry queued on new project lock');
+      await holderB.commit();
+
+      const settled = await settleAll([opPromise], 20_000);
+      expectFulfilled(settled[0], 'upsert after linked-set growth');
+
+      const [prRow] = await testDb.select().from(pullRequests).where(eq(pullRequests.id, pr!.id));
+      expect(prRow!.title).toBe('New title');
+      expect(prRow!.branch).toBe('new-branch');
+      expect(prRow!.state).toBe('open');
+      const links = await testDb
+        .select()
+        .from(issuePullRequests)
+        .where(eq(issuePullRequests.pullRequestId, pr!.id));
+      expect(new Set(links.map((l) => l.issueId))).toEqual(new Set([issueA.id, issueB.id]));
+      const [aAfter] = await testDb.select().from(issuesTable).where(eq(issuesTable.id, issueA.id));
+      expect(aAfter!.contextVersion).toBe(2);
+      const [bAfter] = await testDb.select().from(issuesTable).where(eq(issuesTable.id, issueB.id));
+      expect(bAfter!.contextVersion).toBe(3);
+    } finally {
+      await holder.rollbackQuietly();
+      await holderB?.rollbackQuietly();
+      await other.pool.end().catch(() => undefined);
+    }
+  });
+
+  it('Fix B I1-growth (apply): link committed in a new project while merge application waits is retried and included', { timeout: 60_000 }, async () => {
+    const repo = await seedRepo();
+    const projectA = await seedProject('GA', 'legacy');
+    const projectB = await seedProject('GB', 'legacy');
+    const issueA = await seedPlainIssue(projectA, 'First project issue');
+    const issueB = await seedPlainIssue(projectB, 'Second project issue');
+    const prUrl = 'https://github.com/owner/repo/pull/22';
+    const branch = `${issueA.key}-fix`;
+    const [pr] = await testDb
+      .insert(pullRequests)
+      .values({
+        repositoryId: repo.id,
+        number: 22,
+        title: 'Fix',
+        url: prUrl,
+        state: 'merged',
+        branch,
+        authorLogin: 'dev',
+      })
+      .returning();
+    await testDb.insert(issuePullRequests).values({ issueId: issueA.id, pullRequestId: pr!.id });
+
+    // Same growth interleaving as the upsert case: the application
+    // peeks {A}, queues on A's lock holding no PR lock, and a link
+    // commits in new project B meanwhile. The retry must apply the
+    // merge to BOTH issues exactly once, with no partial writes
+    // from the rolled-back first attempt.
+    const holder = await holdRowLock('select id from projects where id = $1 for update', [projectA.id]);
+    let holderB: HeldRowLock | undefined;
+    const other = createDb(url!);
+    try {
+      const opPromise = createPullRequestsService(testDb).applyPullRequestMerged(pr!.id);
+      await waitForTupleWaiters('projects', 1, 'merge application queued on first project lock');
+      await createPullRequestsService(other.db as Db).linkPullRequest(issueB.key, {
+        repositoryId: repo.id,
+        number: 22,
+        title: 'Fix',
+        url: prUrl,
+        state: 'merged',
+        branch,
+        authorLogin: 'dev',
+        actorKind: 'github',
+      });
+      // Hold B's project lock before releasing A: completion must
+      // pass through a retry that re-peeks {A, B} and queues on B —
+      // a first attempt that merely re-read the linked set without
+      // retrying would finish without ever waiting on B.
+      holderB = await holdRowLock('select id from projects where id = $1 for update', [projectB.id]);
+      await holder.commit();
+      await waitForTupleWaiters('projects', 1, 'merge application retry queued on new project lock');
+      await holderB.commit();
+
+      const settled = await settleAll([opPromise], 20_000);
+      expectFulfilled(settled[0], 'merge application after linked-set growth');
+
+      const links = await testDb
+        .select()
+        .from(issuePullRequests)
+        .where(eq(issuePullRequests.pullRequestId, pr!.id));
+      expect(new Set(links.map((l) => l.issueId))).toEqual(new Set([issueA.id, issueB.id]));
+      const allActivities = await testDb.select().from(activities);
+      for (const issueId of [issueA.id, issueB.id]) {
+        const [row] = await testDb.select().from(issuesTable).where(eq(issuesTable.id, issueId));
+        expect(row!.status).toBe('done');
+        expect(
+          allActivities.filter((a) => a.issueId === issueId && a.kind === 'pr_merged'),
+        ).toHaveLength(1);
+        expect(
+          allActivities.filter((a) => a.issueId === issueId && a.kind === 'status_changed'),
+        ).toHaveLength(1);
+      }
+      const [prRow] = await testDb.select().from(pullRequests).where(eq(pullRequests.id, pr!.id));
+      expect(prRow!.state).toBe('merged');
+    } finally {
+      await holder.rollbackQuietly();
+      await holderB?.rollbackQuietly();
+      await other.pool.end().catch(() => undefined);
+    }
   });
 });
