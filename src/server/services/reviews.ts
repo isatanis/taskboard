@@ -25,8 +25,6 @@ import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import {
   assertSnapshotFitsBudget,
   endLiveWorkTx,
-  hasOtherAcceptedOrderTx,
-  hasOtherLiveOrderTx,
   lockWorkOrderContext,
   repositoryLinesBytes,
   resolveModelPolicyForApproval,
@@ -1035,6 +1033,14 @@ export function createReviewsService(
 
         const at = now();
         const reviewIssue = await lockIssueRow(tx, row.reviewIssueId);
+        // Fix I ownership: this cancellation may move the review
+        // issue only when it ends the review order itself below. An
+        // already-ended review order relinquished the issue when it
+        // ended (repurposed, replaced, or reopened since); the
+        // request still cancels, but the issue status is untouched.
+        // One-live-order uniqueness subsumes the former live- and
+        // accepted-replacement guards (Fixes F and H) here too.
+        let endsOrderNow = false;
         if (row.reviewOrderId !== null) {
           const [reviewOrder] = await tx
             .select()
@@ -1043,6 +1049,7 @@ export function createReviewsService(
             .for('update')
             .limit(1);
           if (reviewOrder && !['accepted', 'superseded', 'cancelled'].includes(reviewOrder.state)) {
+            endsOrderNow = true;
             // Shared termination semantics (Fix D I9): running AND
             // waiting_answer runs end, and only OPEN questions
             // withdraw — answered Q&A history is preserved.
@@ -1075,24 +1082,7 @@ export function createReviewsService(
           .set({ state: 'cancelled' })
           .where(eq(reviewRequests.id, reviewRequestId))
           .returning();
-        // Fix F: a replacement order approved on the review issue
-        // after the review order ended owns the issue now; the
-        // request still cancels above, but the issue must not be
-        // cancelled out from under the replacement.
-        const ownedByReplacement = await hasOtherLiveOrderTx(
-          tx,
-          reviewIssue.id,
-          row.reviewOrderId,
-        );
-        // Fix H: an already-accepted replacement is ended, so the
-        // live check above misses it — but it completed the issue
-        // (`done`), and cancelling this historical request must not
-        // flip the issue out of that terminal state. The request
-        // still cancels above; only the issue transition is skipped.
-        const completedByReplacement =
-          reviewIssue.status === 'done' &&
-          (await hasOtherAcceptedOrderTx(tx, reviewIssue.id, row.reviewOrderId));
-        if (!ownedByReplacement && !completedByReplacement) {
+        if (endsOrderNow) {
           await transitionIssue(tx, reviewIssue, {
             actor: { kind: 'user' },
             cause: 'work_order',

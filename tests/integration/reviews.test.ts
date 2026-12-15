@@ -1541,10 +1541,14 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     expect((await orderRow(row!.reviewOrderId!)).state).toBe('superseded');
   });
 
-  // Fix E 7a: a decided review whose order already ended via generic
-  // supersede leaves the review issue in backlog; source disposal
-  // must still complete it (`done`) instead of skipping it.
-  it('7a: decided review issue completes on source disposal even after generic supersede of the review order', async () => {
+  // Fix E 7a, revised by Fix I: a decided review whose order already
+  // ended via generic supersede relinquished ownership of the review
+  // issue at that moment (it fell back to backlog). Later source
+  // disposal retains the verdict fact but must NOT complete the issue
+  // — the owner triages a backlog issue left behind by a superseded
+  // review order; authority now sits with current issue state, not
+  // with the historical review.
+  it('7a: decided review issue stays backlog on source disposal after generic supersede of the review order', async () => {
     const s = await setup({ requiresIndependentReview: true });
     await s.submitWork();
     const [row] = await testDb.select().from(reviewRequestsTable);
@@ -1565,10 +1569,11 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     expect((await reviewRow(row!.id)).state).toBe('decided');
 
     // Source disposal (supersede the submitted source order) runs the
-    // shared review disposal: the non-terminal decided review issue
-    // must complete as history instead of staying in backlog.
+    // shared review disposal: the review order already ended, so the
+    // issue is left in backlog for owner triage (Fix I) — but the
+    // verdict fact is retained exactly as recorded.
     await createWorkOrdersService(testDb).supersede(s.order.id, ownerKey, randomUUID());
-    expect((await issueRow(row!.reviewIssueId)).status).toBe('done');
+    expect((await issueRow(row!.reviewIssueId)).status).toBe('backlog');
     const decided = await reviewRow(row!.id);
     expect(decided.state).toBe('decided');
     expect(decided.verdict).toBe('pass');
@@ -1900,5 +1905,118 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     expect(invalidated).toHaveLength(1);
     expect((await issueRow(row!.reviewIssueId)).status).toBe('done');
     expect((await orderRow(replacement.id)).state).toBe('accepted');
+  });
+
+  // Fix I helper: repurpose the former review issue for unrelated
+  // owner work — a real scope edit (title/description/criteria), so
+  // `scopeVersion` advances exactly once and the issue stays a
+  // backlog draft with no live order.
+  async function repurposeReviewIssue(reviewIssueId: number) {
+    const before = await issueRow(reviewIssueId);
+    await createIssuesService(testDb).updateIssue(reviewIssueId, {
+      title: 'Repurposed draft',
+      descriptionMd: 'Unrelated owner work',
+      acceptanceCriteriaMd: '- [x1] Unrelated criterion',
+    });
+    const repurposed = await issueRow(reviewIssueId);
+    expect(repurposed.status).toBe('backlog');
+    expect(repurposed.scopeVersion).toBe(before.scopeVersion + 1);
+    expect(repurposed.title).toBe('Repurposed draft');
+    return repurposed;
+  }
+
+  // Fix I (decided, round-3 scenario): passing verdict → review order
+  // superseded (issue → backlog) → owner edits the issue scope for
+  // unrelated work → source order superseded. Disposal used to mark
+  // the repurposed draft `done` with no evidence or acceptance;
+  // under the ownership rule the review order already ended, so
+  // disposal retains the verdict fact but must not move the issue.
+  it('I: decided disposal does not complete a repurposed review issue whose review order already ended', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+    await submitVerdict({
+      reviewerOwner: s.reviewer.owner,
+      reviewerAgentId: s.reviewer.agent.id,
+      reviewKey: reviewIssue.key,
+      verdict: 'pass',
+    });
+    expect((await reviewRow(row!.id)).state).toBe('decided');
+
+    await createWorkOrdersService(testDb).supersede(row!.reviewOrderId!, ownerKey, randomUUID());
+    expect((await orderRow(row!.reviewOrderId!)).state).toBe('superseded');
+    expect((await issueRow(row!.reviewIssueId)).status).toBe('backlog');
+
+    const repurposed = await repurposeReviewIssue(row!.reviewIssueId);
+
+    await createWorkOrdersService(testDb).supersede(s.order.id, ownerKey, randomUUID());
+
+    const after = await issueRow(row!.reviewIssueId);
+    expect(after.status).toBe('backlog');
+    expect(after.scopeVersion).toBe(repurposed.scopeVersion);
+    expect(after.title).toBe('Repurposed draft');
+    expect(after.descriptionMd).toBe('Unrelated owner work');
+    expect(after.acceptanceCriteriaMd).toBe('- [x1] Unrelated criterion');
+    const decided = await reviewRow(row!.id);
+    expect(decided.state).toBe('decided');
+    expect(decided.verdict).toBe('pass');
+  });
+
+  // Fix I (pending): pending review → review order superseded →
+  // owner edits the issue → source order superseded. The request
+  // still cancels with exactly one `review_invalidated` event, but
+  // the repurposed draft must not be cancelled underneath the owner.
+  it('I: pending disposal does not cancel a repurposed review issue whose review order already ended', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    expect((await reviewRow(row!.id)).state).toBe('pending');
+
+    await createWorkOrdersService(testDb).supersede(row!.reviewOrderId!, ownerKey, randomUUID());
+    expect((await issueRow(row!.reviewIssueId)).status).toBe('backlog');
+    expect((await reviewRow(row!.id)).state).toBe('pending');
+
+    const repurposed = await repurposeReviewIssue(row!.reviewIssueId);
+
+    await createWorkOrdersService(testDb).supersede(s.order.id, ownerKey, randomUUID());
+
+    const after = await issueRow(row!.reviewIssueId);
+    expect(after.status).toBe('backlog');
+    expect(after.scopeVersion).toBe(repurposed.scopeVersion);
+    expect(after.title).toBe('Repurposed draft');
+    expect((await reviewRow(row!.id)).state).toBe('cancelled');
+    const invalidated = await testDb
+      .select()
+      .from(workEvents)
+      .where(
+        and(eq(workEvents.orderId, row!.reviewOrderId!), eq(workEvents.kind, 'review_invalidated')),
+      );
+    expect(invalidated).toHaveLength(1);
+  });
+
+  // Fix I (cancelReview): the same ownership rule binds the explicit
+  // owner cancellation — a historical request whose review order
+  // already ended still cancels, but a repurposed draft is not
+  // cancelled underneath the owner.
+  it('I: cancelReview does not cancel a repurposed review issue whose review order already ended', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    expect((await reviewRow(row!.id)).state).toBe('pending');
+
+    await createWorkOrdersService(testDb).supersede(row!.reviewOrderId!, ownerKey, randomUUID());
+    expect((await issueRow(row!.reviewIssueId)).status).toBe('backlog');
+    expect((await reviewRow(row!.id)).state).toBe('pending');
+
+    const repurposed = await repurposeReviewIssue(row!.reviewIssueId);
+
+    await createReviewsService(testDb).cancelReview(row!.id, ownerKey, randomUUID());
+
+    const after = await issueRow(row!.reviewIssueId);
+    expect(after.status).toBe('backlog');
+    expect(after.scopeVersion).toBe(repurposed.scopeVersion);
+    expect(after.title).toBe('Repurposed draft');
+    expect((await reviewRow(row!.id)).state).toBe('cancelled');
   });
 });
