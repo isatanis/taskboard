@@ -6,6 +6,8 @@ import { createIssuesService } from '../services/issues.js';
 import { createProjectsService } from '../services/projects.js';
 import { createPullRequestsService } from '../services/pullRequests.js';
 import { createRepositoriesService } from '../services/repositories.js';
+import { createRunsService } from '../services/runs.js';
+import { createWorkQueueService } from '../services/workQueue.js';
 import { registerTools, registerWorkOnIssuePrompt, type McpServices } from './tools.js';
 
 /**
@@ -27,6 +29,8 @@ export function createMcpServer(deps: AppDeps, tokenRecord: McpToken): McpServer
       githubClient: deps.githubClient,
     }),
     automations: createAutomationsService(deps.db),
+    runs: createRunsService(deps.db),
+    workQueue: createWorkQueueService(deps.db),
   };
   const server = new McpServer({ name: 'taskboard', version: '0.1.0' });
   registerTools(server, services, tokenRecord);

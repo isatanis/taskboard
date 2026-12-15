@@ -23,7 +23,7 @@ import {
   type AutomationsService,
 } from './automations.js';
 import { ApiError } from '../lib/errors.js';
-import { buildInstructionBlock } from '../lib/instructions.js';
+import { buildInstructionBlock, buildManagedPreviewInstructions } from '../lib/instructions.js';
 import { insertIssueQuestionRow } from '../lib/questions.js';
 import { lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { countSubIssues, maybeCompleteParent, type SubIssueCounts } from '../lib/subIssues.js';
@@ -438,6 +438,7 @@ function managedDenied(key: string, detail: string): ApiError {
   return new ApiError(
     409,
     `Issue ${key} is in a managed project: ${detail}. Use the managed work-order operations (approve/stop/cancel/supersede) instead of legacy tools`,
+    'NOT_ELIGIBLE',
   );
 }
 
@@ -705,7 +706,13 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       pendingQuestion: questions.find((q) => q.status === 'open') ?? null,
       lastAnsweredQuestion: questions.find((q) => q.status === 'answered') ?? null,
       recentComments: allComments.slice(-10),
-      instruction: buildInstructionBlock(detail.key),
+      // Plain context loading is read-only and never claims work (3A):
+      // on managed-family projects the instruction must not send the
+      // reader down the legacy claim flow the legacy block describes.
+      instruction:
+        (await loadExecutionMode(db, detail.projectId)) === 'legacy'
+          ? buildInstructionBlock(detail.key)
+          : buildManagedPreviewInstructions(detail.key),
       parent,
       siblings,
       subIssues: detail.subIssues.map(toContextSummary),

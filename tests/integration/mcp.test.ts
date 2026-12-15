@@ -88,6 +88,7 @@ const EXPECTED_TOOLS = [
   'add_comment',
   'ask_question',
   'claim_issue',
+  'claim_next_issue',
   'complete_issue',
   'create_automation',
   'create_issue',
@@ -96,13 +97,18 @@ const EXPECTED_TOOLS = [
   'get_capabilities',
   'get_issue',
   'get_issue_context',
+  'get_work_context',
   'heartbeat_issue',
+  'heartbeat_run',
   'link_pull_request',
   'list_automations',
   'list_issues',
   'list_projects',
   'list_repositories',
   'register_repository',
+  'release_work',
+  'report_progress',
+  'start_work',
   'update_automation',
   'update_issue',
   'update_repository',
@@ -117,7 +123,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
     await seedToken();
   });
 
-  it('tools/list returns exactly the 21 tool names', async () => {
+  it('tools/list returns exactly the 27 tool names', async () => {
     const { res, body } = await rpc('tools/list');
     expect(res.status).toBe(200);
     expect(body.error).toBeUndefined();

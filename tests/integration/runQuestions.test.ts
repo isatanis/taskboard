@@ -660,6 +660,9 @@ describe.skipIf(!url)('run-bound structured questions and handoff (2D)', () => {
     expect(acq3.work!.orderId).toBe(freshOrder.id);
     expect(acq3.work!.prompt).not.toContain('ANSWER-OLD-SCOPE');
     expect(acq3.work!.prompt).not.toContain('Superseded decision?');
+    // The carried handoff is scoped to the CURRENT order (3A fix): the
+    // superseded attempt's handoff must not leak into the fresh revision.
+    expect(acq3.work!.prompt).not.toContain('HANDOFF-OLD-SCOPE');
   });
 
   it('an answer against a stale scope version is refused and changes nothing', async () => {
