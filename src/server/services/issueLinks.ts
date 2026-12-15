@@ -328,6 +328,33 @@ export async function assertNotContainer(
   }
 }
 
+/**
+ * Transaction-taking link insert (7B): the caller holds the project
+ * lock, has validated both endpoints (same project, never
+ * containers) and any graph rules, and commits once — used by
+ * proposal application to wire freshly created child drafts. The
+ * public `createLink` keeps its own receipted, fully validated path;
+ * this helper only persists the canonical row and maps the unique
+ * guard to a conflict.
+ */
+export async function insertIssueLinkTx(
+  executor: Executor,
+  link: { sourceId: number; targetId: number; kind: IssueLinkKind },
+): Promise<IssueLinkRow> {
+  try {
+    const [row] = await executor.insert(issueLinks).values(link).returning();
+    return row!;
+  } catch (err) {
+    if (isUniqueViolation(err)) {
+      throw new ApiError(
+        409,
+        `Link ${link.sourceId} -> ${link.targetId} (${link.kind}) already exists`,
+      );
+    }
+    throw err;
+  }
+}
+
 function supersedeFirstError(issue: IssueRow, order: typeof workOrders.$inferSelect): ApiError {
   return new ApiError(
     409,

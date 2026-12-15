@@ -314,7 +314,7 @@ function toContextSummary(row: IssueRow): IssueContextSummary {
  * (400) a sub under a sub, self-parenting, parenting an issue that already
  * has sub-issues, and cross-project parents. Returns the parent row.
  */
-async function assertValidParent(
+export async function assertValidParent(
   executor: Executor,
   parentId: number,
   projectId: number,

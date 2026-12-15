@@ -28,6 +28,8 @@ import {
 } from '../lib/contextBudget.js';
 import {
   buildInteractiveWorkInstructions,
+  buildRefineInteractiveWorkInstructions,
+  buildRefineRunnerWorkInstructions,
   buildRunnerWorkInstructions,
 } from '../lib/instructions.js';
 import { countSubIssues } from '../lib/subIssues.js';
@@ -54,6 +56,7 @@ import {
   type WorkContextIssueDecision,
   type WorkContextKnownGoodCommit,
   type WorkContextOrder,
+  type WorkOrderKind,
   type WorkOrderSnapshot,
   type WorkRepositoryRef,
 } from '../../shared/contracts.js';
@@ -175,6 +178,7 @@ interface MandatorySectionInputs {
   shownRunIds: ReadonlySet<number>;
   knownGoodCommits: WorkContextKnownGoodCommit[];
   instructions: string;
+  kind: WorkOrderKind;
 }
 
 /**
@@ -204,6 +208,7 @@ function buildMandatorySections(inputs: MandatorySectionInputs): {
     shownRunIds,
     knownGoodCommits,
     instructions,
+    kind,
   } = inputs;
   const exclusions = snapshot.exclusions ?? [];
   const decisionCoreTexts: string[] = [];
@@ -367,7 +372,12 @@ function buildMandatorySections(inputs: MandatorySectionInputs): {
     mandatory: true,
     items: [
       {
-        text: `Work only in the repositories listed above; create a branch named ${issue.key}-<slug> in each repository you change and mention ${issue.key} in the PR description.`,
+        // Refine orders are read-only (7B): no branches, no code
+        // changes, no PRs — the single proposal artifact is the output.
+        text:
+          kind === 'refine'
+            ? `This refinement order is read-only for ${issue.key}: inspect only; do not change code, create branches or pull requests.`
+            : `Work only in the repositories listed above; create a branch named ${issue.key}-<slug> in each repository you change and mention ${issue.key} in the PR description.`,
         mandatory: true,
       },
       { text: instructions, mandatory: true },
@@ -485,8 +495,14 @@ export async function probeMandatoryContextBudget(
       ? { revision: snapshot.projectGuidanceRevision, bodyMd: guidanceBody }
       : null;
 
-  const runnerInstructions = buildRunnerWorkInstructions(issue.key);
-  const interactiveInstructions = buildInteractiveWorkInstructions(issue.key);
+  const runnerInstructions =
+    order.kind === 'refine'
+      ? buildRefineRunnerWorkInstructions(issue.key)
+      : buildRunnerWorkInstructions(issue.key);
+  const interactiveInstructions =
+    order.kind === 'refine'
+      ? buildRefineInteractiveWorkInstructions(issue.key)
+      : buildInteractiveWorkInstructions(issue.key);
   const instructions =
     utf8ByteLength(runnerInstructions) >= utf8ByteLength(interactiveInstructions)
       ? runnerInstructions
@@ -505,6 +521,7 @@ export async function probeMandatoryContextBudget(
     shownRunIds,
     knownGoodCommits,
     instructions,
+    kind: order.kind,
   });
   const mandatoryOnly = mandatory.sections
     .map((section) => ({
@@ -595,9 +612,13 @@ export async function buildWorkContext(
     .where(eq(agents.id, run.agentId))
     .limit(1);
   const instructions =
-    agentRow?.kind === 'runner'
-      ? buildRunnerWorkInstructions(issue.key)
-      : buildInteractiveWorkInstructions(issue.key);
+    order.kind === 'refine'
+      ? agentRow?.kind === 'runner'
+        ? buildRefineRunnerWorkInstructions(issue.key)
+        : buildRefineInteractiveWorkInstructions(issue.key)
+      : agentRow?.kind === 'runner'
+        ? buildRunnerWorkInstructions(issue.key)
+        : buildInteractiveWorkInstructions(issue.key);
 
   const [openQuestion] = await executor
     .select()
@@ -797,6 +818,7 @@ export async function buildWorkContext(
     shownRunIds,
     knownGoodCommits,
     instructions,
+    kind: order.kind,
   });
   const decisionCoreTexts = mandatory.decisionCoreTexts;
   const sections: PromptSection[] = [...mandatory.sections];

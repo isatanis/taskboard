@@ -22,6 +22,8 @@ import {
 } from '../lib/contextBudget.js';
 import {
   buildInteractiveWorkInstructions,
+  buildRefineInteractiveWorkInstructions,
+  buildRefineRunnerWorkInstructions,
   buildRunnerWorkInstructions,
 } from '../lib/instructions.js';
 import { loadLatestGuidance } from './projects.js';
@@ -183,6 +185,7 @@ function assertSnapshotFitsBudget(args: {
   issueKey: string;
   issueTitle: string;
   repositoryLinesBytes: number;
+  kind: WorkOrderKind;
 }): void {
   const fields = snapshotRequiredFieldBytes({
     objective: args.snapshot.objective,
@@ -193,10 +196,19 @@ function assertSnapshotFitsBudget(args: {
     projectGuidanceBodyMd: args.snapshot.projectGuidanceBodyMd ?? '',
   });
   const fieldTotal = fields.reduce((sum, field) => sum + field.bytes, 0);
-  const instructionsBytes = Math.max(
-    utf8ByteLength(buildRunnerWorkInstructions(args.issueKey)),
-    utf8ByteLength(buildInteractiveWorkInstructions(args.issueKey)),
-  );
+  // Refine orders carry the longer read-only proposal instructions
+  // (7B); the acquiring agent kind is unknown at approval, so the
+  // kind-appropriate pair is measured, mirroring the context probe.
+  const instructionsBytes =
+    args.kind === 'refine'
+      ? Math.max(
+          utf8ByteLength(buildRefineRunnerWorkInstructions(args.issueKey)),
+          utf8ByteLength(buildRefineInteractiveWorkInstructions(args.issueKey)),
+        )
+      : Math.max(
+          utf8ByteLength(buildRunnerWorkInstructions(args.issueKey)),
+          utf8ByteLength(buildInteractiveWorkInstructions(args.issueKey)),
+        );
   const skeletonBytes =
     utf8ByteLength(
       `Approved scope for ${args.issueKey}\nObjective: \n${args.snapshot.description ? 'Description: \n' : ''}Criteria:\nRequired artifacts:\nIssue ${args.issueKey}: ${args.issueTitle}\nStatus: in_progress | Priority: none\nRepositories:\nInstructions:\nWork only in the repositories listed above; create a branch named ${args.issueKey}-<slug> in each repository you change and mention ${args.issueKey} in the PR description.\n`,
@@ -658,6 +670,45 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
         if (resolvedKind === 'implement' && parsedSnapshot.allowedRepositoryIds.length === 0) {
           throw new ApiError(409, 'An implementation work order requires at least one allowed repository');
         }
+        // Refinement orders (7B) are read-only proposal runs on an
+        // unscheduled top-level draft. They require an explicit model
+        // policy — acquisition then matches the registered profile
+        // (including its allowed task kinds) exactly, with no
+        // downgrade path — and exactly one required artifact: the
+        // `proposal` report that carries the bounded JSON proposal.
+        // Applying or rejecting that proposal is the finishing owner
+        // act, never delivery acceptance or revision.
+        if (resolvedKind === 'refine') {
+          if (issue.parentId !== null) {
+            throw new ApiError(
+              409,
+              `Issue ${issue.key} is a sub-issue and cannot be refined: proposal children would nest below a sub-issue (single-level only)`,
+            );
+          }
+          if (issue.status !== 'backlog') {
+            throw new ApiError(
+              409,
+              `Issue ${issue.key} cannot be refined from status ${issue.status}; refinement requires an unscheduled backlog draft`,
+            );
+          }
+          if (parsedSnapshot.modelPolicy === undefined) {
+            throw new ApiError(
+              409,
+              `Issue ${issue.key} is a refinement order and requires an explicit model policy before approval: refine work is restricted to a local profile that supports the refine task kind, and a different model profile is never substituted for it`,
+            );
+          }
+          const roles = parsedSnapshot.requiredArtifactRoles;
+          if (
+            roles.length !== 1 ||
+            roles[0]!.role !== 'proposal' ||
+            roles[0]!.kind !== 'report'
+          ) {
+            throw new ApiError(
+              409,
+              `Issue ${issue.key} is a refinement order and must require exactly one artifact: the "proposal" report role that carries the bounded JSON proposal`,
+            );
+          }
+        }
         const resolvedModelPolicy = await resolveModelPolicyForApproval(tx, {
           issueKey: issue.key,
           parentId: issue.parentId,
@@ -709,6 +760,7 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           issueKey: issue.key,
           issueTitle: issue.title,
           repositoryLinesBytes: repositoryLinesBytes(repoRows, effectiveSnapshot),
+          kind: resolvedKind,
         });
         const order = await insertApprovedOrder(
           tx,
@@ -988,6 +1040,22 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
             `Work order ${orderId} is ${order.state}; only a submitted delivery can be revised`,
           );
         }
+        // A refinement proposal is answered by preview/edit/apply/
+        // reject, never by revision feedback: revising would approve
+        // new executable scope from a proposal the owner has not
+        // applied. Replacement orders are never refine orders either.
+        if (order.kind === 'refine') {
+          throw new ApiError(
+            409,
+            `Work order ${orderId} is a refinement order; preview, edit, apply or reject its proposal instead of revising it`,
+          );
+        }
+        if (resolvedKind === 'refine') {
+          throw new ApiError(
+            409,
+            'A revision cannot approve a refine order; approve refinement separately on an unscheduled backlog draft',
+          );
+        }
         if (input.expectedScopeVersion !== issue.scopeVersion) {
           throw new ApiError(
             409,
@@ -1052,6 +1120,7 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           issueKey: issue.key,
           issueTitle: issue.title,
           repositoryLinesBytes: repositoryLinesBytes(repoRows, effectiveSnapshot),
+          kind: resolvedKind,
         });
 
         const at = now();

@@ -319,8 +319,11 @@ export const workOrderStateSchema = z.enum([
   'cancelled',
 ]);
 
-// 2A persists only the kinds that exist now; later phases add kinds.
-export const workOrderKindSchema = z.enum(['implement', 'research']);
+// 2A persisted implement/research; 7B adds `refine` (a read-only
+// proposal-producing order — its delivery carries a proposal, never
+// implementation evidence, and applying that proposal is an owner act,
+// not acceptance). Later phases add kinds (`review` in 7C).
+export const workOrderKindSchema = z.enum(['implement', 'research', 'refine']);
 
 export const agentKindSchema = z.enum(['runner', 'interactive']);
 
@@ -2439,3 +2442,181 @@ export type WorkOverviewCriterion = z.infer<typeof workOverviewCriterionSchema>;
 export type WorkOverviewDependency = z.infer<typeof workOverviewDependencySchema>;
 export type WorkOverviewItem = z.infer<typeof workOverviewItemSchema>;
 export type WorkOverviewResponse = z.infer<typeof workOverviewResponseSchema>;
+
+// Refinement proposals (Phase 7, 7B). A `refine` order's only output is
+// one bounded proposal, carried as the JSON value of its required
+// `proposal` report artifact and stored keyed by the delivery that
+// submitted it. The proposal suggests objective/criteria changes and up
+// to eight child drafts with local ids and dependency edges; it creates
+// nothing and approves nothing by itself. Applying is an explicit owner
+// act (preview → edit → apply/reject under /api/v1/work/proposals/:id)
+// that returns the source to backlog as an updated draft or planning
+// container — never acceptance of an implementation. Bounds are
+// structural here; referential checks (repositories inside the project,
+// candidate keys resolving in-project, graph soundness against current
+// state) are enforced by the proposals service at apply time.
+export const workProposalStateSchema = z.enum(['pending', 'applied', 'rejected']);
+
+export const workProposalLocalIdSchema = z
+  .string()
+  .trim()
+  .min(1, 'Local child id is required')
+  .max(64, 'Local child id is too long')
+  .regex(
+    /^[A-Za-z0-9][A-Za-z0-9_-]*$/,
+    'Local child id may contain only letters, digits, _ and -, starting with a letter or digit',
+  );
+
+const proposalLineSchema = z.string().trim().min(1).max(2000);
+
+export const workProposalChildSchema = z
+  .object({
+    localId: workProposalLocalIdSchema,
+    title: z.string().trim().min(1, 'Child title is required').max(200),
+    descriptionMd: z.string().max(4000).default(''),
+    acceptanceCriteriaMd: z.string().max(4000).nullable().optional(),
+    repositoryIds: z.array(positiveIntSchema('Repository id')).max(16).default([]),
+    criteria: z.array(proposalLineSchema).max(16).default([]),
+    dependsOnLocalIds: z.array(workProposalLocalIdSchema).max(8).default([]),
+  })
+  .superRefine((child, ctx) => {
+    if (new Set(child.repositoryIds).size !== child.repositoryIds.length) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['repositoryIds'],
+        message: `Child "${child.localId}" lists a repository more than once`,
+      });
+    }
+    if (new Set(child.dependsOnLocalIds).size !== child.dependsOnLocalIds.length) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['dependsOnLocalIds'],
+        message: `Child "${child.localId}" lists a dependency more than once`,
+      });
+    }
+    if (child.dependsOnLocalIds.includes(child.localId)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['dependsOnLocalIds'],
+        message: `Child "${child.localId}" cannot depend on itself`,
+      });
+    }
+  });
+
+export const workProposalContentSchema = z.object({
+  objective: z.string().trim().min(1, 'Proposal objective is required').max(2000),
+  nonGoals: z.array(proposalLineSchema).max(16).default([]),
+  repositorySuggestions: z.array(positiveIntSchema('Repository id')).max(16).default([]),
+  candidateDuplicateKeys: z
+    .array(z.string().trim().min(1).max(32))
+    .max(16)
+    .default([]),
+  criteria: z.array(proposalLineSchema).max(16).default([]),
+  unresolvedDecisions: z.array(proposalLineSchema).max(16).default([]),
+  testPlan: z.string().max(4000).default(''),
+  children: z.array(workProposalChildSchema).max(8).default([]),
+});
+
+export const workProposalResponseSchema = z.object({
+  id: z.number(),
+  deliveryId: z.number(),
+  orderId: z.number(),
+  issueId: z.number(),
+  sourceKey: z.string(),
+  state: workProposalStateSchema,
+  revision: z.number().int().min(1),
+  sourceScopeVersion: z.number().int().min(1),
+  content: workProposalContentSchema,
+  childIds: z.array(z.number()),
+  childKeys: z.array(z.string()),
+  appliedAt: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+const workProposalDiffFieldSchema = z.object({
+  from: z.string().nullable(),
+  to: z.string().nullable(),
+  changed: z.boolean(),
+});
+
+export const workProposalDiffChildSchema = z.object({
+  localId: workProposalLocalIdSchema,
+  title: z.string(),
+  descriptionMd: z.string(),
+  acceptanceCriteriaMd: z.string().nullable(),
+  repositoryIds: z.array(z.number()),
+  criteria: z.array(z.string()),
+  dependsOnLocalIds: z.array(workProposalLocalIdSchema),
+});
+
+export const workProposalDiffSchema = z.object({
+  descriptionMd: workProposalDiffFieldSchema,
+  acceptanceCriteriaMd: workProposalDiffFieldSchema,
+  children: z.array(workProposalDiffChildSchema),
+});
+
+export const workProposalPreviewResponseSchema = z.object({
+  proposal: workProposalResponseSchema,
+  sourceIssue: z.object({
+    id: z.number(),
+    key: z.string(),
+    title: z.string(),
+    descriptionMd: z.string(),
+    acceptanceCriteriaMd: z.string().nullable(),
+    status: issueStatusSchema,
+    scopeVersion: z.number().int().min(1),
+    contextVersion: z.number().int().min(1),
+    parentId: z.number().nullable(),
+  }),
+  diff: workProposalDiffSchema,
+  applyBlockers: z.array(z.string()),
+});
+
+export const editWorkProposalRequestSchema = z.object({
+  requestId: z.uuid(),
+  expectedRevision: positiveIntSchema('Expected proposal revision'),
+  content: workProposalContentSchema,
+});
+
+export const applyWorkProposalRequestSchema = z.object({
+  requestId: z.uuid(),
+  expectedScopeVersion: positiveIntSchema('Expected scope version'),
+  expectedRevision: positiveIntSchema('Expected proposal revision'),
+});
+
+export const rejectWorkProposalRequestSchema = z.object({
+  requestId: z.uuid(),
+  expectedRevision: positiveIntSchema('Expected proposal revision'),
+});
+
+export const applyWorkProposalResponseSchema = z.object({
+  proposalId: z.number().int().positive(),
+  state: z.literal('applied'),
+  sourceIssueId: z.number().int().positive(),
+  sourceKey: z.string(),
+  sourceScopeVersion: z.number().int().min(1),
+  childIds: z.array(z.number()),
+  childKeys: z.array(z.string()),
+});
+
+export const rejectWorkProposalResponseSchema = z.object({
+  proposalId: z.number().int().positive(),
+  state: z.literal('rejected'),
+  sourceIssueId: z.number().int().positive(),
+  sourceKey: z.string(),
+  sourceStatus: issueStatusSchema,
+  orderId: z.number().int().positive(),
+});
+
+export type WorkProposalState = z.infer<typeof workProposalStateSchema>;
+export type WorkProposalChild = z.infer<typeof workProposalChildSchema>;
+export type WorkProposalContent = z.infer<typeof workProposalContentSchema>;
+export type WorkProposalResponse = z.infer<typeof workProposalResponseSchema>;
+export type WorkProposalDiff = z.infer<typeof workProposalDiffSchema>;
+export type WorkProposalPreviewResponse = z.infer<typeof workProposalPreviewResponseSchema>;
+export type EditWorkProposalRequest = z.infer<typeof editWorkProposalRequestSchema>;
+export type ApplyWorkProposalRequest = z.infer<typeof applyWorkProposalRequestSchema>;
+export type RejectWorkProposalRequest = z.infer<typeof rejectWorkProposalRequestSchema>;
+export type ApplyWorkProposalResponse = z.infer<typeof applyWorkProposalResponseSchema>;
+export type RejectWorkProposalResponse = z.infer<typeof rejectWorkProposalResponseSchema>;

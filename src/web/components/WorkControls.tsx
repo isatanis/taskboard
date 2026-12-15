@@ -575,10 +575,21 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
             <select
               id={`${idPrefix}-kind`}
               value={form.kind}
-              onChange={(e) => setForm({ ...form, kind: e.target.value as WorkOrderKind })}
+              onChange={(e) => {
+                const kind = e.target.value as WorkOrderKind;
+                // Refine orders (7B) require exactly the proposal
+                // report role; preselect it so approval cannot
+                // accidentally snapshot a different evidence shape.
+                setForm(
+                  kind === 'refine'
+                    ? { ...form, kind, rolesText: 'proposal: report' }
+                    : { ...form, kind },
+                );
+              }}
             >
               <option value="implement">implement</option>
               <option value="research">research</option>
+              <option value="refine">refine (read-only proposal)</option>
             </select>
           </div>
           <label className="repo-check work-review-check" htmlFor={`${idPrefix}-review`}>

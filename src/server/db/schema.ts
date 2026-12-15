@@ -23,6 +23,7 @@ import type {
   AutomationTrigger,
   DeliveryCheck,
   WorkOrderSnapshot,
+  WorkProposalContent,
 } from '../../shared/contracts.js';
 
 export const issueStatusEnum = pgEnum('issue_status', [
@@ -87,7 +88,8 @@ export const inboxSourceKindEnum = pgEnum('inbox_source_kind', ['comment', 'acti
 
 // Managed execution (Phase 2, 2A). Exact literals come from CONTRACT.md;
 // `paused` is managed mode with admission disabled, never a legacy
-// fallback. Only `implement`/`research` order kinds exist yet.
+// fallback. `refine` joins in 7B (read-only proposal orders); `review`
+// arrives in 7C.
 export const executionModeEnum = pgEnum('execution_mode', ['legacy', 'managed', 'paused']);
 
 export const workOrderStateEnum = pgEnum('work_order_state', [
@@ -102,7 +104,7 @@ export const workOrderStateEnum = pgEnum('work_order_state', [
   'cancelled',
 ]);
 
-export const workOrderKindEnum = pgEnum('work_order_kind', ['implement', 'research']);
+export const workOrderKindEnum = pgEnum('work_order_kind', ['implement', 'research', 'refine']);
 
 export const agentKindEnum = pgEnum('agent_kind', ['runner', 'interactive']);
 
@@ -618,6 +620,59 @@ export const deliveryArtifacts = pgTable(
   (table) => [
     unique('delivery_artifacts_delivery_role_unique').on(table.deliveryId, table.role),
     index('delivery_artifacts_pull_request_idx').on(table.pullRequestId),
+  ],
+);
+
+// Refinement proposals (7B): the single bounded output of a `refine`
+// order, stored keyed by the delivery that submitted it (unique FK —
+// one proposal per delivery, submitted exactly once by the run fence).
+// The proposal is a suggestion, not scope: it lives here in
+// `pending` until the owner previews/edits it and applies or rejects
+// it. Applying creates child drafts transactionally and stamps
+// `applied_child_ids`; neither applying nor rejecting is implementation
+// acceptance, so no accepted fact is ever written for the refine order
+// from here. `revision` increments on owner edits; edits never touch
+// the submitted delivery/artifact evidence.
+export const workProposalStateEnum = pgEnum('work_proposal_state', [
+  'pending',
+  'applied',
+  'rejected',
+]);
+
+export const workProposals = pgTable(
+  'work_proposals',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    deliveryId: integer('delivery_id')
+      .notNull()
+      .unique()
+      .references(() => deliveries.id, { onDelete: 'cascade' }),
+    orderId: integer('order_id')
+      .notNull()
+      .references(() => workOrders.id, { onDelete: 'cascade' }),
+    issueId: integer('issue_id')
+      .notNull()
+      .references(() => issues.id, { onDelete: 'cascade' }),
+    state: workProposalStateEnum('state').notNull().default('pending'),
+    revision: integer('revision').notNull().default(1),
+    sourceScopeVersion: integer('source_scope_version').notNull(),
+    content: jsonb('content').$type<WorkProposalContent>().notNull(),
+    appliedChildIds: integer('applied_child_ids').array().notNull().default(sql`'{}'::integer[]`),
+    appliedAt: timestamp('applied_at', { withTimezone: true }),
+    ...timestamps,
+  },
+  (table) => [
+    index('work_proposals_issue_id_idx').on(table.issueId),
+    index('work_proposals_state_idx').on(table.state),
+    check('work_proposals_revision_positive', sql`${table.revision} >= 1`),
+    check(
+      'work_proposals_source_scope_version_positive',
+      sql`${table.sourceScopeVersion} >= 1`,
+    ),
+    check(
+      'work_proposals_applied_shape',
+      sql`${table.state}::text <> 'applied' OR ${table.appliedAt} IS NOT NULL`,
+    ),
   ],
 );
 

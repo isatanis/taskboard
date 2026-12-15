@@ -365,6 +365,12 @@ export function createReconcileDeliveryService(
     // already-verified evidence is exactly what a pause is for.
     if (project.executionMode === 'legacy') blockedReasons.push('project_not_managed');
     if (order.kind !== 'implement') blockedReasons.push('not_implement');
+    // Refinement deliveries are proposals, not implementation
+    // evidence (7B): acceptance — automatic or manual — is never the
+    // finishing act; applying or rejecting the proposal is. This
+    // reason is deliberately absent from AUTO_ACCEPT_ONLY_REASONS so
+    // manual acceptance refuses too.
+    if (order.kind === 'refine') blockedReasons.push('refinement_proposal');
     // Immutable scope: the order, the delivery, and the issue must all
     // still describe the same approved scope revision.
     if (
@@ -671,6 +677,12 @@ export function createReconcileDeliveryService(
       },
       async (tx) => {
         const ctx = await lockWorkOrderContext(tx, input.orderId);
+        if (ctx.order.kind === 'refine') {
+          throw new ApiError(
+            409,
+            `Work order ${input.orderId} is a refinement order; its proposal is finished by preview/edit/apply/reject, not by delivery acceptance`,
+          );
+        }
         const evaluation = await evaluate(tx, ctx);
         if (ctx.order.state === 'accepted') {
           throw new ApiError(
@@ -868,7 +880,9 @@ export function createReconcileDeliveryService(
           ) {
             actions.push('retry');
           }
-          if (liveOrder.state === 'submitted') {
+          // Refinement proposals are finished through the proposal
+          // surface (preview/apply/reject), never accept/revise (7B).
+          if (liveOrder.state === 'submitted' && liveOrder.kind !== 'refine') {
             actions.push('revise');
             if (acceptBlockedReasons.length === 0) actions.push('accept');
           }

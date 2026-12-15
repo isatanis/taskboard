@@ -229,6 +229,8 @@ function expandBlockedReason(reason: string, facts: WorkOverviewFacts): string {
       return 'No delivery recorded';
     case 'open_decision':
       return 'An open decision blocks acceptance';
+    case 'refinement_proposal':
+      return 'Refinement proposal awaiting owner preview';
     default:
       return reason;
   }
@@ -296,6 +298,19 @@ export function classifyWorkOverviewItem(
   }
 
   if (order?.state === 'submitted') {
+    // Refinement deliveries are proposals awaiting owner preview,
+    // not deliveries awaiting acceptance or a merge (7B).
+    if (order.kind === 'refine') {
+      return {
+        section: 'needsAttention',
+        attentionKind: 'owner_review',
+        summary:
+          facts.delivery !== null
+            ? `Refinement proposal from delivery #${String(facts.delivery.id)} awaiting owner preview`
+            : `Refinement order #${String(order.id)} awaiting owner preview`,
+        blocker: 'Owner proposal preview',
+      };
+    }
     const manual = facts.manualBlockedReasons ?? [];
     const hard = manual.filter((reason) => HARD_EVIDENCE_REASONS.has(reason));
     if (hard.length > 0) {

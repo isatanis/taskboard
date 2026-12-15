@@ -10,6 +10,7 @@ import {
   issues,
   repositories,
   workOrders,
+  workProposals,
 } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
 import {
@@ -39,6 +40,10 @@ import {
 } from './automations.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import { insertWorkEvent, runUsageColumns } from './workEvents.js';
+import {
+  parseProposalArtifactValue,
+  PROPOSAL_ARTIFACT_ROLE,
+} from './proposals.js';
 import {
   deliverySubmissionSchema,
   observedUsageSchema,
@@ -415,6 +420,23 @@ export function createDeliveriesService(
 
         const prNumbers = validateSubmission(ctx.order.snapshot, submission);
 
+        // Refinement deliveries (7B) carry their own result format:
+        // the required `proposal` report artifact holds one bounded
+        // JSON proposal document. It is parsed and graph-validated
+        // here, inside the submission transaction, so a malformed or
+        // cyclic proposal is `INVALID_RESULT` with no delivery
+        // recorded (the run stays live for a corrected resubmission).
+        // Approval guarantees the snapshot requires exactly this one
+        // role, so the artifact is present whenever the kind is
+        // refine; referential checks stay with proposal application.
+        const proposalContent =
+          ctx.order.kind === 'refine'
+            ? parseProposalArtifactValue(
+                submission.artifacts.find((a) => a.role === PROPOSAL_ARTIFACT_ROLE)?.value ??
+                  '',
+              )
+            : undefined;
+
         // PR artifacts bind by repository + number inside this
         // transaction (no network): the shared helper returns any
         // existing row untouched, preserving observed merged state.
@@ -485,6 +507,17 @@ export function createDeliveriesService(
             headSha: artifact.headSha?.trim() ?? null,
           })),
         );
+        if (proposalContent !== undefined) {
+          await tx.insert(workProposals).values({
+            deliveryId: delivery.id,
+            orderId: ctx.order.id,
+            issueId: ctx.issue.id,
+            state: 'pending',
+            revision: 1,
+            sourceScopeVersion: ctx.order.scopeVersion,
+            content: proposalContent,
+          });
+        }
 
         await tx
           .update(agentRuns)
