@@ -39,10 +39,12 @@ import {
   mcpGetCapabilitiesInputSchema,
   mcpListAutomationsInputSchema,
   mcpUpdateAutomationInputSchema,
+  followupResponseSchema,
   heartbeatRunResponseSchema,
   mcpClaimIssueInputSchema,
   mcpClaimNextIssueInputSchema,
   mcpCompleteIssueInputSchema,
+  mcpCreateFollowupInputSchema,
   mcpCreateIssueInputSchema,
   mcpCreateProjectInputSchema,
   mcpGetIssueContextInputSchema,
@@ -67,7 +69,7 @@ import {
   submitWorkResponseSchema,
   pullRequestResponseSchema,
   repositoryResponseSchema,
-  workContextResponseSchema,
+  workContextResultSchema,
   type AutomationAction,
   type AutomationConditions,
   type AutomationResponse,
@@ -430,7 +432,7 @@ function renderIssueContextPrompt(ctx: IssueContext): string {
 }
 
 /**
- * Registers all 28 MCP tools plus the `work_on_issue` prompt on a fresh
+ * Registers all 29 MCP tools plus the `work_on_issue` prompt on a fresh
  * server instance. Every handler parses through its snake_case zod schema
  * (the SDK validates tool inputs and surfaces failures as `isError`
  * results), translates to the camelCase service inputs, and returns the
@@ -862,9 +864,9 @@ export function registerTools(
     {
       title: 'Get context for a managed run',
       description:
-        'Fresh authorized context for your live run: the current Work (ids, prompt, repositories, versions) plus issue family, resolved decisions on the current order, and the order delivery requirements. Only the run owner token may read it; a stale or transferred run is refused with a machine-readable `errorCode`. Reads never claim work and never perform expiry.',
+        'Authorized context for your live run: the current bounded Work (ids, prompt — at most 24 KiB, repositories, versions) plus issue family, resolved decisions on the current order, the pinned project guidance, previous handoff, known-good commit references, dependency facts and linked PRs. Pass `since_version` equal to your last `contextVersion` to get `{ unchanged: true, contextVersion }` when nothing context-visible changed (the owner and fence checks still run first); an older, future, or omitted version returns the full context. Only the run owner token may read it; a stale or transferred run is refused with a machine-readable `errorCode`, and required content over the budget is refused as `CONTEXT_BUDGET_EXCEEDED` for human consolidation instead of a truncated prompt. Reads never claim work and never perform expiry.',
       inputSchema: mcpGetWorkContextInputSchema,
-      outputSchema: workContextResponseSchema,
+      outputSchema: workContextResultSchema,
     },
     async (args) => {
       try {
@@ -975,6 +977,33 @@ export function registerTools(
                 : {}),
               ...(artifact.head_sha !== undefined ? { headSha: artifact.head_sha } : {}),
             })),
+          },
+        );
+        return toolSuccess(result);
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  registerTool(
+    'create_followup',
+    {
+      title: 'Capture a follow-up from a managed run',
+      description:
+        'Capture an unrelated defect spotted while working on your live managed run as a new unassigned backlog issue in the same project, linked `related_to` the source issue. Repositories default to the approved scope; `repository_ids` may only narrow that scope. The follow-up is never a sub-issue, a blocking dependency, an approval, or a closing reference, and capturing it changes neither the source approval nor the queue. Only the owning token of a running attempt may call this; replaying the same `request_id` with the same body returns the recorded follow-up.',
+      inputSchema: mcpCreateFollowupInputSchema,
+      outputSchema: followupResponseSchema,
+    },
+    async (args) => {
+      try {
+        const result = await services.runs.createFollowup(
+          runOwner,
+          { runId: args.run_id, requestId: args.request_id },
+          {
+            title: args.title,
+            descriptionMd: args.description_md,
+            repositoryIds: args.repository_ids,
           },
         );
         return toolSuccess(result);

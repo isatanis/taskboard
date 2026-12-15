@@ -3,18 +3,30 @@ import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { requireSession, type AuthContext, type AuthEnv } from '../auth/middleware.js';
 import { ApiError } from '../lib/errors.js';
 import { createAgentsService, type Agent, type AgentWithToken } from '../services/agents.js';
-import { createProjectsService, type Project } from '../services/projects.js';
+import { createProjectsService, type Project, type ProjectGuidance } from '../services/projects.js';
+import {
+  createWorkContextService,
+  type IssueDecisionRow,
+} from '../services/workContext.js';
 import { createRunsService } from '../services/runs.js';
 import {
   createReconcileDeliveryService,
   type WorkIssueView,
 } from '../services/reconcileDelivery.js';
 import { createWorkOrdersService, type WorkOrder } from '../services/workOrders.js';
+import {
+  createIssueLinksService,
+  type IssueLinkView,
+} from '../services/issueLinks.js';
 import type { agentRuns } from '../db/schema.js';
 import {
   acknowledgeChildrenRequestSchema,
   acceptDeliveryRequestSchema,
+  appendIssueDecisionRequestSchema,
+  appendProjectGuidanceRequestSchema,
   approveWorkOrderRequestSchema,
+  createIssueLinkRequestSchema,
+  deleteIssueLinkRequestSchema,
   reconcileProjectWorkRequestSchema,
   registerAgentRequestSchema,
   reviseDeliveryRequestSchema,
@@ -190,6 +202,46 @@ function issueViewOut(view: WorkIssueView) {
   };
 }
 
+function linkOut(link: IssueLinkView) {
+  return {
+    id: link.id,
+    kind: link.kind,
+    sourceId: link.sourceId,
+    targetId: link.targetId,
+    sourceKey: link.sourceKey,
+    targetKey: link.targetKey,
+    sourceTitle: link.sourceTitle,
+    targetTitle: link.targetTitle,
+    sourceStatus: link.sourceStatus,
+    targetStatus: link.targetStatus,
+    createdAt: link.createdAt.toISOString(),
+  };
+}
+
+function guidanceOut(guidance: ProjectGuidance) {
+  return {
+    id: guidance.id,
+    projectId: guidance.projectId,
+    revision: guidance.revision,
+    bodyMd: guidance.bodyMd,
+    approvedAt: guidance.approvedAt.toISOString(),
+  };
+}
+
+function decisionOut(decision: IssueDecisionRow) {
+  return {
+    id: decision.id,
+    issueId: decision.issueId,
+    workOrderId: decision.workOrderId,
+    scopeVersion: decision.scopeVersion,
+    questionId: decision.questionId,
+    sourceKind: decision.sourceKind,
+    bodyMd: decision.bodyMd,
+    supersedesId: decision.supersedesId,
+    createdAt: decision.createdAt.toISOString(),
+  };
+}
+
 function projectOut(project: Project) {
   return {
     id: project.id,
@@ -297,6 +349,91 @@ export function createWorkRoutes(): Hono<AuthEnv> {
     }
   });
 
+  // Project guidance (5B): owner-only immutable revisions. Append is
+  // receipted by request UUID; listing is newest-pin order (revision
+  // ascending). Token owners are refused by the service — guidance is a
+  // human fact, never a machine-written one.
+  routes.get('/projects/:id/guidance', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const guidance = await createProjectsService(db).listGuidance(id, ownerKeyOf(c));
+      return c.json(guidance.map(guidanceOut));
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.post('/projects/:id/guidance', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = appendProjectGuidanceRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const guidance = await createProjectsService(db).appendGuidance(
+        id,
+        ownerKeyOf(c),
+        parsed.data.requestId,
+        parsed.data.bodyMd,
+      );
+      return c.json(guidanceOut(guidance), 201);
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  // Reviewed issue decisions (5B): owner-only concise facts, keyed to
+  // order/scope, corrections superseding by id. Same receipted shape.
+  routes.get('/issues/:id/decisions', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const decisions = await createWorkContextService(db).listDecisions(id, ownerKeyOf(c));
+      return c.json(decisions.map(decisionOut));
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.post('/issues/:id/decisions', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = appendIssueDecisionRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const decision = await createWorkContextService(db).appendDecision(
+        id,
+        ownerKeyOf(c),
+        parsed.data.requestId,
+        {
+          bodyMd: parsed.data.bodyMd,
+          questionId: parsed.data.questionId,
+          supersedesId: parsed.data.supersedesId,
+          workOrderId: parsed.data.workOrderId,
+        },
+      );
+      return c.json(decisionOut(decision), 201);
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
   routes.get('/issues/:id', requireSession, async (c) => {
     const id = parseId(c, c.req.param('id'));
     if (id === null) return error(c, 404, 'Not found');
@@ -305,6 +442,67 @@ export function createWorkRoutes(): Hono<AuthEnv> {
     try {
       const view = await createReconcileDeliveryService(db).getIssueWork(id);
       return c.json(issueViewOut(view));
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.get('/issues/:id/links', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const links = await createIssueLinksService(db).listLinks(id, ownerKeyOf(c));
+      return c.json(links.map(linkOut));
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.post('/issues/:id/links', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = createIssueLinkRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const link = await createIssueLinksService(db).createLink(
+        id,
+        ownerKeyOf(c),
+        parsed.data.requestId,
+        { otherIssueId: parsed.data.otherIssueId, relation: parsed.data.relation },
+      );
+      return c.json(linkOut(link), 201);
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.delete('/issues/:id/links/:linkId', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    const linkId = parseId(c, c.req.param('linkId'));
+    if (id === null || linkId === null) return error(c, 404, 'Not found');
+    const parsed = deleteIssueLinkRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const result = await createIssueLinksService(db).deleteLink(
+        id,
+        linkId,
+        ownerKeyOf(c),
+        parsed.data.requestId,
+        { confirmUnresolved: parsed.data.confirmUnresolved ?? false },
+      );
+      return c.json(result);
     } catch (err) {
       const response = apiErrorResponse(c, err);
       if (response) return response;

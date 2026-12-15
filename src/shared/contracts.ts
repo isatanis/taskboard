@@ -379,6 +379,15 @@ export const workOrderSnapshotSchema = z
       .min(1, 'Max attempts must be at least 1')
       .default(3),
     initialBaseCommits: z.array(workBaseCommitSchema).default([]),
+    // Explicit out-of-scope lines captured at approval (5B); rendered
+    // directly after the objective. Optional so pre-5B snapshots parse.
+    exclusions: z.array(z.string().trim().min(1)).optional(),
+    // The newest approved project-guidance revision pinned at approval
+    // (5B): the revision number plus its body, captured server-side —
+    // never silently replaced during the run; a newer revision lands
+    // only via a fresh approval. Absent/null on pre-5B snapshots.
+    projectGuidanceRevision: positiveIntSchema('Guidance revision').nullable().optional(),
+    projectGuidanceBodyMd: z.string().optional(),
   })
   .superRefine((snapshot, ctx) => {
     const allowed = new Set(snapshot.allowedRepositoryIds);
@@ -717,6 +726,10 @@ export const managedErrorCodeSchema = z.enum([
   'REQUEST_MISMATCH',
   'UNSUPPORTED_PROTOCOL',
   'INVALID_RESULT',
+  // 5B: required context content alone exceeds the 24 KiB prompt budget
+  // at approval, or later required decisions/handoff outgrow it. Typed
+  // hold for human consolidation — never a silently truncated prompt.
+  'CONTEXT_BUDGET_EXCEEDED',
 ]);
 
 export type ManagedErrorCode = z.infer<typeof managedErrorCodeSchema>;
@@ -1058,8 +1071,10 @@ export type IssueContextSummary = z.infer<typeof issueContextSummarySchema>;
 // retry. Acquisition outputs reuse `acquisitionResponseSchema` (a named
 // ineligible start is a conflict error; an empty `claim_next_issue`
 // poll returns `{ work: null, retryAfterMs }`). `get_work_context`
-// always returns the fresh full context before 5B — never an
-// `unchanged` shortcut — even when `since_version` is supplied.
+// honors `since_version` from 5B: equal to the issue's current
+// `contextVersion` (checked after the full owner/fence checks) answers
+// `{ unchanged: true, contextVersion }`; an older, future, or omitted
+// version returns the full bounded context.
 export const mcpStartWorkInputSchema = z.object({
   issue_key: z.string().trim().min(1, 'Issue key is required'),
   agent_id: positiveIntSchema('Agent id'),
@@ -1125,6 +1140,49 @@ export const mcpSubmitWorkInputSchema = z.object({
   }),
 });
 
+// Follow-ups (Phase 5, 5C). A live run owner may capture an unrelated
+// defect spotted while working as a new unassigned backlog issue in the
+// same project, linked `related_to` the source — never a sub-issue, a
+// `blocks` edge, an approval, or a closing reference, so capturing a
+// suggestion can never expand the approved scope or the queue.
+// `repositoryIds` omitted defaults to the approved scope's repositories;
+// explicit ids must stay inside that scope (enforced in the runs
+// service). The response is the compact follow-up receipt: the new
+// issue plus the source and link ids a replay returns unchanged.
+export const createFollowupRequestSchema = z.object({
+  title: z.string().trim().min(1, 'Title is required'),
+  descriptionMd: z.string(),
+  repositoryIds: z
+    .array(positiveIntSchema('Repository id'))
+    .optional(),
+});
+
+export const mcpCreateFollowupInputSchema = z.object({
+  run_id: positiveIntSchema('Run id'),
+  request_id: z.uuid(),
+  title: z.string().trim().min(1, 'Title is required'),
+  description_md: z.string(),
+  repository_ids: z
+    .array(positiveIntSchema('Repository id'))
+    .optional(),
+});
+
+export const followupResponseSchema = z.object({
+  issueId: z.number().int().positive(),
+  key: z.string(),
+  title: z.string(),
+  status: issueStatusSchema,
+  projectId: z.number().int().positive(),
+  sourceIssueId: z.number().int().positive(),
+  sourceKey: z.string(),
+  linkId: z.number().int().positive(),
+  repositoryIds: z.array(z.number().int().positive()),
+});
+
+export type CreateFollowupRequest = z.infer<typeof createFollowupRequestSchema>;
+export type McpCreateFollowupInput = z.infer<typeof mcpCreateFollowupInputSchema>;
+export type FollowupResponse = z.infer<typeof followupResponseSchema>;
+
 export type McpSubmitWorkInput = z.infer<typeof mcpSubmitWorkInputSchema>;
 export type McpStartWorkInput = z.infer<typeof mcpStartWorkInputSchema>;
 export type McpClaimNextIssueInput = z.infer<typeof mcpClaimNextIssueInputSchema>;
@@ -1132,6 +1190,103 @@ export type McpGetWorkContextInput = z.infer<typeof mcpGetWorkContextInputSchema
 export type McpHeartbeatRunInput = z.infer<typeof mcpHeartbeatRunInputSchema>;
 export type McpReportProgressInput = z.infer<typeof mcpReportProgressInputSchema>;
 export type McpReleaseWorkInput = z.infer<typeof mcpReleaseWorkInputSchema>;
+
+// Versioned bounded context (Phase 5, 5B): owner-approved project
+// guidance revisions and reviewed issue decisions. Guidance rows are
+// immutable per revision (append-only, owner-only through the work
+// routes); the newest revision is pinned into each new order snapshot
+// and never swapped during a run. Decisions are concise reviewed facts
+// — never transcript copies — recorded either from an answered question
+// (`question`, carrying its question id) or directly by the owner
+// (`owner`), keyed to the work order/scope they belong to, with
+// `supersedesId` marking the decision a correction replaces.
+export const issueDecisionSourceSchema = z.enum(['question', 'owner']);
+
+export const projectGuidanceResponseSchema = z.object({
+  id: z.number(),
+  projectId: z.number(),
+  revision: z.number().int().min(1),
+  bodyMd: z.string(),
+  approvedAt: z.string(),
+});
+
+export const appendProjectGuidanceRequestSchema = z.object({
+  requestId: z.uuid(),
+  bodyMd: z
+    .string()
+    .trim()
+    .min(1, 'Guidance is required')
+    .max(20000, 'Guidance is too long'),
+});
+
+export const issueDecisionResponseSchema = z.object({
+  id: z.number(),
+  issueId: z.number(),
+  workOrderId: z.number().nullable(),
+  scopeVersion: z.number().int().min(1),
+  questionId: z.number().nullable(),
+  sourceKind: issueDecisionSourceSchema,
+  bodyMd: z.string(),
+  supersedesId: z.number().nullable(),
+  createdAt: z.string(),
+});
+
+export const appendIssueDecisionRequestSchema = z.object({
+  requestId: z.uuid(),
+  bodyMd: z
+    .string()
+    .trim()
+    .min(1, 'Decision is required')
+    .max(4000, 'Decision is too long'),
+  questionId: positiveIntSchema('Question id').optional(),
+  supersedesId: positiveIntSchema('Superseded decision id').optional(),
+  workOrderId: positiveIntSchema('Work order id').optional(),
+});
+
+export type IssueDecisionSource = z.infer<typeof issueDecisionSourceSchema>;
+export type ProjectGuidanceResponse = z.infer<typeof projectGuidanceResponseSchema>;
+export type AppendProjectGuidanceRequest = z.infer<typeof appendProjectGuidanceRequestSchema>;
+export type IssueDecisionResponse = z.infer<typeof issueDecisionResponseSchema>;
+export type AppendIssueDecisionRequest = z.infer<typeof appendIssueDecisionRequestSchema>;
+
+// Work-context projections (5B): the pinned guidance, the previous
+// attempt's handoff, known-good commit references carried from earlier
+// deliveries (commit artifacts and verified PR head SHAs — data for the
+// next session, never shell snippets to execute), dependency facts,
+// linked PRs, explicit issue decisions, and how much optional history
+// the byte budget omitted from the prompt (retrievable by issue key).
+export const workContextIssueDecisionSchema = issueDecisionResponseSchema.extend({
+  historical: z.boolean(),
+  supersededById: z.number().nullable(),
+});
+
+export const workContextKnownGoodCommitSchema = z.object({
+  repositoryId: z.number().nullable(),
+  commitSha: z.string(),
+  source: z.enum(['commit_artifact', 'pr_head_sha']),
+});
+
+export const workContextDependencySchema = z.object({
+  linkId: z.number(),
+  // Same literals as the stored `issue_links.kind` / request relations
+  // (defined with the 5A schemas below); `relation` is from this issue.
+  kind: z.enum(['blocks', 'related_to', 'duplicate_of']),
+  relation: z.enum(['blocks', 'blocked_by', 'related_to', 'duplicate_of', 'has_duplicate']),
+  otherKey: z.string(),
+  otherTitle: z.string(),
+  otherStatus: issueStatusSchema,
+});
+
+export const workContextHandoffSchema = z.object({
+  runId: z.number(),
+  attempt: z.number().int().min(1),
+  handoffMd: z.string(),
+});
+
+export type WorkContextIssueDecision = z.infer<typeof workContextIssueDecisionSchema>;
+export type WorkContextKnownGoodCommit = z.infer<typeof workContextKnownGoodCommitSchema>;
+export type WorkContextDependency = z.infer<typeof workContextDependencySchema>;
+export type WorkContextHandoff = z.infer<typeof workContextHandoffSchema>;
 
 // One answered run-bound question on the current order: the specific
 // human decision plus the originating attempt's handoff (2D). Scoped to
@@ -1165,11 +1320,44 @@ export const workContextResponseSchema = workSchema.extend({
   }),
   decisions: z.array(workContextDecisionSchema),
   order: workContextOrderSchema,
+  // 5B additions: the guidance revision pinned in this order's snapshot
+  // (null when the project had none at approval), the previous attempt's
+  // handoff on this order, known-good commits from earlier deliveries,
+  // dependency facts, linked PRs, explicit reviewed decisions (current
+  // and historical labelled), and per-section omitted-history counts.
+  guidance: z
+    .object({
+      revision: z.number().int().min(1),
+      bodyMd: z.string(),
+    })
+    .nullable(),
+  handoff: workContextHandoffSchema.nullable(),
+  knownGoodCommits: z.array(workContextKnownGoodCommitSchema),
+  dependencies: z.array(workContextDependencySchema),
+  pullRequests: z.array(pullRequestResponseSchema),
+  issueDecisions: z.array(workContextIssueDecisionSchema),
+  omittedHistory: z.record(z.string(), z.number().int().nonnegative()),
 });
+
+// `since_version` equal to the current `contextVersion` (5B): the caller
+// already holds this exact context. Older, future, or omitted versions
+// always return the full response above. The owner/fence checks run
+// before this shortcut on both paths.
+export const workContextUnchangedSchema = z.object({
+  unchanged: z.literal(true),
+  contextVersion: z.number().int().min(1),
+});
+
+export const workContextResultSchema = z.union([
+  workContextResponseSchema,
+  workContextUnchangedSchema,
+]);
 
 export type WorkContextDecision = z.infer<typeof workContextDecisionSchema>;
 export type WorkContextOrder = z.infer<typeof workContextOrderSchema>;
 export type WorkContextResponse = z.infer<typeof workContextResponseSchema>;
+export type WorkContextUnchanged = z.infer<typeof workContextUnchangedSchema>;
+export type WorkContextResult = z.infer<typeof workContextResultSchema>;
 
 // Server capabilities (wire contract v1). `get_capabilities` lets clients
 // detect feature support from the server itself (after `tools/list`
@@ -1692,3 +1880,59 @@ export type WorkReconcileResponse = z.infer<typeof workReconcileResponseSchema>;
 export type WorkAgentResponse = z.infer<typeof workAgentResponseSchema>;
 export type WorkDeliveryView = z.infer<typeof workDeliveryViewSchema>;
 export type WorkIssueViewResponse = z.infer<typeof workIssueViewResponseSchema>;
+
+// Issue dependency links (Phase 5, 5A). Stored rows are canonical:
+// `blocks(source, target)` means the source must be `done` before the
+// target may be acquired; `related_to` is stored with sorted ids;
+// `duplicate_of(source, target)` marks the source as a duplicate of the
+// canonical target. `blocked_by` / `has_duplicate` exist only as
+// request/presentation synonyms normalized to the canonical row — never
+// as a second stored row. Link mutations are owner-only (session, via
+// the work routes) and receipted by `requestId`; deleting an
+// unresolved scheduling link requires explicit `confirmUnresolved`.
+export const issueLinkKindSchema = z.enum(['blocks', 'related_to', 'duplicate_of']);
+
+export const issueLinkRelationSchema = z.enum([
+  'blocks',
+  'blocked_by',
+  'related_to',
+  'duplicate_of',
+  'has_duplicate',
+]);
+
+export const createIssueLinkRequestSchema = z.object({
+  requestId: z.uuid(),
+  otherIssueId: positiveIntSchema('Other issue id'),
+  relation: issueLinkRelationSchema,
+});
+
+export const deleteIssueLinkRequestSchema = z.object({
+  requestId: z.uuid(),
+  confirmUnresolved: z.boolean().optional(),
+});
+
+export const issueLinkResponseSchema = z.object({
+  id: z.number(),
+  kind: issueLinkKindSchema,
+  sourceId: z.number(),
+  targetId: z.number(),
+  sourceKey: z.string(),
+  targetKey: z.string(),
+  sourceTitle: z.string(),
+  targetTitle: z.string(),
+  sourceStatus: issueStatusSchema,
+  targetStatus: issueStatusSchema,
+  createdAt: z.string(),
+});
+
+export const deleteIssueLinkResponseSchema = z.object({
+  linkId: z.number().int().positive(),
+  deleted: z.literal(true),
+});
+
+export type IssueLinkKind = z.infer<typeof issueLinkKindSchema>;
+export type IssueLinkRelation = z.infer<typeof issueLinkRelationSchema>;
+export type CreateIssueLinkRequest = z.infer<typeof createIssueLinkRequestSchema>;
+export type DeleteIssueLinkRequest = z.infer<typeof deleteIssueLinkRequestSchema>;
+export type IssueLinkResponse = z.infer<typeof issueLinkResponseSchema>;
+export type DeleteIssueLinkResponse = z.infer<typeof deleteIssueLinkResponseSchema>;

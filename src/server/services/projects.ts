@@ -1,21 +1,25 @@
-import { and, asc, eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import {
   agentRuns,
   issueQuestions,
   issues,
+  projectGuidance,
   projectRepositories,
   projects,
   repositories,
   workOrders,
 } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
+import { utf8ByteLength, WORK_PROMPT_BUDGET_BYTES } from '../lib/contextBudget.js';
 import { lockIssueRow, lockProjectRow } from './issueTransitions.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import {
+  appendProjectGuidanceRequestSchema,
   createProjectRequestSchema,
   ownerKeySchema,
   updateProjectRequestSchema,
+  type AppendProjectGuidanceRequest,
   type ExecutionMode,
   type OnPrMerged,
   type SetProjectExecutionModeRequest,
@@ -44,6 +48,38 @@ export type Project = typeof projects.$inferSelect & {
   defaultRepositoryIds: number[];
 };
 
+export type ProjectGuidance = typeof projectGuidance.$inferSelect;
+
+/** Minimal executor surface for the guidance read helpers. */
+type GuidanceExecutor = Pick<Db, 'select'>;
+
+/**
+ * Newest approved guidance revision for a project (5B), or null when
+ * the project has none. Called under the project lock at approval and
+ * revision time so the pinned snapshot revision is the one in force at
+ * that instant; the builder later reads only the pinned snapshot copy.
+ */
+export async function loadLatestGuidance(
+  executor: GuidanceExecutor,
+  projectId: number,
+): Promise<ProjectGuidance | null> {
+  const [row] = await executor
+    .select()
+    .from(projectGuidance)
+    .where(eq(projectGuidance.projectId, projectId))
+    .orderBy(desc(projectGuidance.revision))
+    .limit(1);
+  return row ?? null;
+}
+
+function assertHumanOwner(ownerKey: string): void {
+  const parsed = ownerKeySchema.safeParse(ownerKey);
+  if (!parsed.success) throw new ApiError(400, 'Owner key must be user:<id> or token:<id>');
+  if (!parsed.data.startsWith('user:')) {
+    throw new ApiError(403, 'Project guidance changes require a human user');
+  }
+}
+
 export interface ProjectsService {
   createProject(input: CreateProjectInput): Promise<Project>;
   listProjects(): Promise<Project[]>;
@@ -57,6 +93,21 @@ export interface ProjectsService {
     input: SetProjectExecutionModeRequest,
     ownerKey: string,
   ): Promise<Project>;
+  /**
+   * Append the next immutable guidance revision (5B). Owner-only
+   * (session `user:<id>`), receipted by `requestId`; the revision is
+   * assigned under the project lock as max+1, so concurrent appends
+   * serialize into distinct revisions. Existing revisions are never
+   * updated or deleted.
+   */
+  appendGuidance(
+    projectId: number,
+    ownerKey: string,
+    requestId: string,
+    bodyMd: string,
+  ): Promise<ProjectGuidance>;
+  /** All guidance revisions for a project, oldest first (owner-only). */
+  listGuidance(projectId: number, ownerKey: string): Promise<ProjectGuidance[]>;
 }
 
 type ProjectRow = typeof projects.$inferSelect;
@@ -445,5 +496,84 @@ export function createProjectsService(db: Db): ProjectsService {
     return outcome.value;
   }
 
-  return { createProject, listProjects, updateProject, setExecutionMode };
+  async function appendGuidance(
+    projectId: number,
+    ownerKey: string,
+    requestId: string,
+    bodyMd: string,
+  ): Promise<ProjectGuidance> {
+    assertHumanOwner(ownerKey);
+    const parsed = appendProjectGuidanceRequestSchema.safeParse({ requestId, bodyMd });
+    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
+    const data: AppendProjectGuidanceRequest = parsed.data;
+    const bodyBytes = utf8ByteLength(data.bodyMd);
+    if (bodyBytes > WORK_PROMPT_BUDGET_BYTES) {
+      throw new ApiError(
+        400,
+        `Project guidance bodyMd is ${bodyBytes} bytes, exceeding the 24 KiB (${WORK_PROMPT_BUDGET_BYTES} bytes) context budget on its own; shorten the guidance so an approved scope can carry it`,
+      );
+    }
+
+    async function loadGuidanceByRef(
+      executor: ReceiptExecutor,
+      resultRef: string,
+    ): Promise<ProjectGuidance> {
+      const match = /^project_guidance:([1-9][0-9]*)$/.exec(resultRef);
+      if (!match) throw new ApiError(409, `Recorded result "${resultRef}" is not a guidance reference`);
+      const [row] = await executor
+        .select()
+        .from(projectGuidance)
+        .where(eq(projectGuidance.id, Number(match[1])))
+        .limit(1);
+      if (!row) throw new ApiError(409, 'Recorded guidance revision no longer exists');
+      return row;
+    }
+
+    const outcome = await withReceipt<ProjectGuidance>(
+      db,
+      {
+        ownerKey,
+        operation: 'append_project_guidance',
+        requestId: data.requestId,
+        input: { projectId, bodyMd: data.bodyMd },
+      },
+      async (tx) => {
+        await lockProjectRow(tx, projectId);
+        const [latest] = await tx
+          .select({ revision: projectGuidance.revision })
+          .from(projectGuidance)
+          .where(eq(projectGuidance.projectId, projectId))
+          .orderBy(desc(projectGuidance.revision))
+          .limit(1);
+        const [inserted] = await tx
+          .insert(projectGuidance)
+          .values({
+            projectId,
+            revision: (latest?.revision ?? 0) + 1,
+            bodyMd: data.bodyMd,
+          })
+          .returning();
+        return { resultRef: `project_guidance:${inserted.id}`, value: inserted };
+      },
+      loadGuidanceByRef,
+    );
+    return outcome.value;
+  }
+
+  async function listGuidance(projectId: number, ownerKey: string): Promise<ProjectGuidance[]> {
+    assertHumanOwner(ownerKey);
+    const [project] = await db
+      .select({ id: projects.id })
+      .from(projects)
+      .where(eq(projects.id, projectId))
+      .limit(1);
+    if (!project) throw new ApiError(404, `Project ${projectId} not found`);
+    return db
+      .select()
+      .from(projectGuidance)
+      .where(eq(projectGuidance.projectId, projectId))
+      .orderBy(asc(projectGuidance.revision));
+  }
+
+  return { createProject, listProjects, updateProject, setExecutionMode, appendGuidance, listGuidance };
 }

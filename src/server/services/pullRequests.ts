@@ -15,7 +15,8 @@ import { agentTokenAttribution, type AgentTokenActor } from '../lib/attribution.
 import { createAutomationsService } from './automations.js';
 import { ApiError } from '../lib/errors.js';
 import { maybeCompleteParent } from '../lib/subIssues.js';
-import { lockIssueRow, lockProjectRows, transitionIssue } from './issueTransitions.js';
+import { lockIssueRow, lockProjectRow, lockProjectRows, transitionIssue } from './issueTransitions.js';
+import { bumpContext } from './workContext.js';
 import {
   linkPullRequestByUrlRequestSchema,
   prStateSchema,
@@ -323,6 +324,8 @@ export async function linkPullRequestByRepoNumberTx(
     branch: null,
     authorLogin: null,
   });
+  // No context bump here: the transaction-owning caller bumps once for
+  // its whole operation (submission bumps for delivery + links alike).
   await linkIssueToPr(executor, input.issueId, pr, input.actor, input.actorKind ?? 'agent');
   return pr;
 }
@@ -333,7 +336,7 @@ async function linkIssueToPr(
   pr: PullRequestRow,
   actor: AgentTokenActor | undefined,
   actorKind: AuthorKind,
-): Promise<void> {
+): Promise<boolean> {
   const [link] = await executor
     .insert(issuePullRequests)
     .values({ issueId, pullRequestId: pr.id })
@@ -346,7 +349,9 @@ async function linkIssueToPr(
       actorKind,
       payload: { pullRequestId: pr.id, url: pr.url, ...agentTokenAttribution(actor) },
     });
+    return true;
   }
+  return false;
 }
 
 export function createPullRequestsService(
@@ -403,6 +408,9 @@ export function createPullRequestsService(
 
     const { pr, githubFullName } = await db.transaction(async (tx) => {
       const issue = await findIssueByKey(tx, issueKey);
+      // Project lock first (5B): the link and its context bump commit
+      // atomically against `get_work_context` snapshots.
+      await lockProjectRow(tx, issue.projectId);
       const resolved = await resolveRepository(tx, url, repositoryId);
       const pr = await insertPrForLink(tx, {
         repositoryId: resolved.id,
@@ -413,7 +421,8 @@ export function createPullRequestsService(
         branch: null,
         authorLogin: null,
       });
-      await linkIssueToPr(tx, issue.id, pr, actor, actorKind);
+      const linked = await linkIssueToPr(tx, issue.id, pr, actor, actorKind);
+      if (linked) await bumpContext(tx, issue.id);
       return { pr, githubFullName: resolved.githubFullName };
     });
 
@@ -431,6 +440,7 @@ export function createPullRequestsService(
 
     return db.transaction(async (tx) => {
       const issue = await findIssueByKey(tx, issueKey);
+      await lockProjectRow(tx, issue.projectId);
       await assertRepositoryExists(tx, data.repositoryId);
       const pr = await insertPrForLink(tx, {
         repositoryId: data.repositoryId,
@@ -441,7 +451,8 @@ export function createPullRequestsService(
         branch: data.branch ?? null,
         authorLogin: data.authorLogin ?? null,
       });
-      await linkIssueToPr(tx, issue.id, pr, undefined, actorKind);
+      const linked = await linkIssueToPr(tx, issue.id, pr, undefined, actorKind);
+      if (linked) await bumpContext(tx, issue.id);
       return pr;
     });
   }
@@ -498,6 +509,15 @@ export function createPullRequestsService(
       // what keeps sequential replay recovery between upsert and apply
       // working.
       if (existing.state === 'merged' && data.state !== 'merged') return existing;
+      const stateChanged = existing.state !== data.state;
+      // Prompt-rendered PR fields (gate I-1): the managed prompt line
+      // is `PR [<state>] <url> branch: <branch>`, so any change to
+      // state, url, or branch is context-visible. Title and author
+      // are not rendered and never bump (5B boundary preserved).
+      const renderedChanged =
+        stateChanged ||
+        existing.url !== data.url ||
+        existing.branch !== (data.branch ?? null);
       const [updated] = await tx
         .update(pullRequests)
         .set({
@@ -509,6 +529,27 @@ export function createPullRequestsService(
         })
         .where(eq(pullRequests.id, existing.id))
         .returning();
+      // PR rendered fields are context-visible (5B, gate I-1): any
+      // rendered change advances every linked managed issue's
+      // contextVersion in this transaction (project locks ascending —
+      // the PR row lock already held here is the same first lock
+      // `applyPullRequestMerged` takes). A move to `merged` is NOT
+      // bumped here: the merge application below owns that single
+      // bump for eligible AND mention-only issues alike, so the pair
+      // stays exactly +1 per issue per webhook application.
+      if (renderedChanged && data.state !== 'merged') {
+        const linked = await tx
+          .select({ issueId: issuePullRequests.issueId, projectId: issues.projectId })
+          .from(issuePullRequests)
+          .innerJoin(issues, eq(issues.id, issuePullRequests.issueId))
+          .where(eq(issuePullRequests.pullRequestId, existing.id));
+        await lockProjectRows(tx, linked.map((row) => row.projectId));
+        for (const linkedIssueId of [...new Set(linked.map((row) => row.issueId))].sort(
+          (a, b) => a - b,
+        )) {
+          await bumpContext(tx, linkedIssueId);
+        }
+      }
       return updated;
     });
   }
@@ -571,6 +612,17 @@ export function createPullRequestsService(
         // work to review.
         const managed = projectRow !== undefined && projectRow.executionMode !== 'legacy';
         if (transitionKeySet !== null && !transitionKeySet.has(issue.key.toUpperCase())) {
+          // Mention-only link (gate I-1): the merged state is a
+          // rendered fact in this issue's managed context, so its
+          // version advances exactly once for this application —
+          // WITHOUT a `pr_merged` activity or any status change
+          // (1E activity semantics unchanged; the helper no-ops for
+          // legacy issues). Eligible issues bump through their own
+          // path below, never both: one linked row per issue here.
+          // Mention-only rows carry no `pr_merged` marker by design,
+          // so a redelivered application re-advances the version —
+          // a version-only effect with no activity/status consequence.
+          await bumpContext(tx, issue.id);
           continue;
         }
         // Idempotent per (issue, pullRequestId): a prior application (e.g.
@@ -615,6 +667,11 @@ export function createPullRequestsService(
           actorKind: 'github',
           payload: { pullRequestId: pr.id, url: pr.url },
         });
+        // Merge sync is a context-visible writer (5B): the recorded
+        // merge advances the version in this transaction (no-op for
+        // legacy issues). Redeliveries skip above as already applied,
+        // so the bump fires exactly once per (issue, PR).
+        await bumpContext(tx, issue.id);
         appliedIssueIds.push(issue.id);
         // TB-3: a merged PR can move a sub-issue to a terminal state, which
         // may complete its parent exactly like a REST/MCP status change.

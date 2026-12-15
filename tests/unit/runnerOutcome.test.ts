@@ -202,6 +202,69 @@ describe('parseOutcomeText', () => {
     ).toBe('malformed');
     expect(errorCode(() => parseOutcomeText(sub({ ...good, bogus: 1 }), 42))).toBe('malformed');
   });
+
+  it('(5C) maps bounded followups on submission and question outcomes to camelCase', () => {
+    const followups = [
+      { title: 'Fix unrelated defect', description_md: 'Found while working', repository_ids: [7, 9] },
+      { title: 'Typo in docs' },
+    ];
+    const submission = parseOutcomeText(
+      JSON.stringify({
+        run_id: 42,
+        type: 'submission',
+        followups,
+        submission: {
+          summary: 'S',
+          checks: [{ criterion_id: 'C1', result: 'pass', evidence: 'E' }],
+          artifacts: [{ role: 'r', kind: 'report', value: 'V' }],
+        },
+      }),
+      42,
+    );
+    expect(submission).toMatchObject({
+      type: 'submission',
+      followups: [
+        { title: 'Fix unrelated defect', descriptionMd: 'Found while working', repositoryIds: [7, 9] },
+        { title: 'Typo in docs' },
+      ],
+    });
+
+    const question = parseOutcomeText(
+      JSON.stringify({
+        run_id: 42,
+        type: 'question',
+        question_md: 'Q?',
+        handoff_md: 'H',
+        followups: [{ title: 'Spotted bug' }],
+      }),
+      42,
+    );
+    expect(question).toMatchObject({ type: 'question', followups: [{ title: 'Spotted bug' }] });
+  });
+
+  it('(5C) a malformed followups array fails the whole outcome instead of being discarded', () => {
+    const doc = (followups: unknown) =>
+      JSON.stringify({
+        run_id: 42,
+        type: 'submission',
+        followups,
+        submission: {
+          summary: 'S',
+          checks: [{ criterion_id: 'C1', result: 'pass', evidence: 'E' }],
+          artifacts: [{ role: 'r', kind: 'report', value: 'V' }],
+        },
+      });
+    // More than five suggestions.
+    const six = Array.from({ length: 6 }, (_, i) => ({ title: `F${i}` }));
+    expect(errorCode(() => parseOutcomeText(doc(six), 42))).toBe('malformed');
+    // Unknown item keys, empty title, non-string description, bad ids.
+    expect(errorCode(() => parseOutcomeText(doc([{ title: 'F', bogus: 1 }]), 42))).toBe('malformed');
+    expect(errorCode(() => parseOutcomeText(doc([{ title: '  ' }]), 42))).toBe('malformed');
+    expect(errorCode(() => parseOutcomeText(doc([{ title: 'F', description_md: 3 }]), 42))).toBe('malformed');
+    expect(errorCode(() => parseOutcomeText(doc([{ title: 'F', repository_ids: [0] }]), 42))).toBe('malformed');
+    expect(errorCode(() => parseOutcomeText(doc([{ title: 'F', repository_ids: 'x' }]), 42))).toBe('malformed');
+    expect(errorCode(() => parseOutcomeText(doc('nope'), 42))).toBe('malformed');
+  });
 });
 
 describe('readOutcomeFile', () => {
@@ -282,6 +345,7 @@ describe('buildOutcomeInstructions', () => {
     expect(text).toContain('TASKBOARD_RESULT_PATH');
     expect(text).toContain('/private/outcomes/run-42/result.json');
     expect(text).toContain('"run_id":42');
+    expect(text).toContain('followups');
     expect(text).toContain('exactly one');
     expect(text).not.toContain('RUNNER_API_TOKEN');
     expect(text).not.toContain('tb_');

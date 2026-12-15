@@ -19,6 +19,7 @@ import { createIssuesService } from '../../src/server/services/issues.js';
 import { createRunsService } from '../../src/server/services/runs.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
 import { createWorkQueueService } from '../../src/server/services/workQueue.js';
+import { createIssueLinksService } from '../../src/server/services/issueLinks.js';
 import { ApiError } from '../../src/server/lib/errors.js';
 import type { WorkOrderSnapshot } from '../../src/shared/contracts.js';
 
@@ -546,6 +547,82 @@ describe.skipIf(!url)('work queue acquisition (2C)', () => {
     const second = await queue.acquire(owner, { agentId: agent.id, requestId: randomUUID() });
     expect(second.work).toBeNull();
     expect(await testDb.select().from(agentRuns)).toHaveLength(1);
+  });
+
+  it('dependency readiness: next and named claims skip a blocked dependent, and a cancelled predecessor never unblocks it (5A)', async () => {
+    const project = await seedProject('managed', 'DP');
+    const issuesSvc = createIssuesService(testDb, { now });
+    const approver = await seedUser(`approver-dp-${randomUUID()}@example.com`);
+    const pred = await issuesSvc.createIssue({ projectId: project.id, title: 'Predecessor' });
+    const dep = await issuesSvc.createIssue({ projectId: project.id, title: 'Dependent' });
+    const free = await issuesSvc.createIssue({ projectId: project.id, title: 'Free' });
+    // Link before approval: applying the edge bumps the dependent scope.
+    await createIssueLinksService(testDb, { now }).createLink(
+      pred.id,
+      `user:${approver.id}`,
+      randomUUID(),
+      { otherIssueId: dep.id, relation: 'blocks' },
+    );
+    const approveAtCurrentScope = async (issueId: number) => {
+      const [row] = await testDb
+        .select()
+        .from(issuesTable)
+        .where(eq(issuesTable.id, issueId));
+      return createWorkOrdersService(testDb, { now }).approve(
+        issueId,
+        row!.scopeVersion,
+        researchSnapshot(),
+        `user:${approver.id}`,
+        randomUUID(),
+      );
+    };
+    const predOrder = await approveAtCurrentScope(pred.id);
+    advance(1_000);
+    await approveAtCurrentScope(dep.id);
+    advance(1_000);
+    await approveAtCurrentScope(free.id);
+    const { agent, owner } = await seedAgent({ projectIds: [project.id], capacity: 2 });
+    const queue = createWorkQueueService(testDb, { now });
+
+    // Named start on the dependent names the unmet predecessor.
+    const named = await expectApiError(
+      queue.acquire(owner, { agentId: agent.id, issueKey: dep.key, requestId: randomUUID() }),
+      409,
+    );
+    expect(named.message).toContain(pred.key);
+    // Next-claim selects the predecessor first, then the free issue —
+    // never the dependent while its predecessor is not done.
+    const first = await queue.acquire(owner, { agentId: agent.id, requestId: randomUUID() });
+    expect(first.work!.issueKey).toBe(pred.key);
+    const second = await queue.acquire(owner, { agentId: agent.id, requestId: randomUUID() });
+    expect(second.work!.issueKey).toBe(free.key);
+    const third = await queue.acquire(owner, { agentId: agent.id, requestId: randomUUID() });
+    expect(third.work).toBeNull();
+
+    // Cancelling the predecessor replaces its live attempt with a
+    // non-done terminal state: the dependent stays blocked.
+    const runsSvc = createRunsService(testDb, { now });
+    await runsSvc.release(
+      owner,
+      { runId: first.work!.runId, requestId: randomUUID() },
+      'crash',
+      false,
+    );
+    await createWorkOrdersService(testDb, { now }).cancel(
+      predOrder.id,
+      `user:${approver.id}`,
+      randomUUID(),
+    );
+    const [predRow] = await testDb
+      .select()
+      .from(issuesTable)
+      .where(eq(issuesTable.id, pred.id));
+    expect(predRow!.status).toBe('cancelled');
+    const stillBlocked = await expectApiError(
+      queue.acquire(owner, { agentId: agent.id, issueKey: dep.key, requestId: randomUUID() }),
+      409,
+    );
+    expect(stillBlocked.message).toContain(pred.key);
   });
 
   it('reaps expired runs on acquisition, frees capacity, and honors retry cooldown across fresh service instances', async () => {

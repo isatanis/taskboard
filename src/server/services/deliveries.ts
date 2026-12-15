@@ -13,6 +13,7 @@ import {
 import { ApiError } from '../lib/errors.js';
 import { agentTokenAttribution, type AgentTokenActor } from '../lib/attribution.js';
 import { transitionIssue } from './issueTransitions.js';
+import { bumpContext } from './workContext.js';
 import {
   linkPullRequestByRepoNumberTx,
   parsePullRequestNumber,
@@ -442,10 +443,8 @@ export function createDeliveriesService(
           .where(eq(workOrders.id, ctx.order.id));
 
         // Submission is context-visible (summary comment + review move).
-        await tx
-          .update(issues)
-          .set({ contextVersion: ctx.issue.contextVersion + 1 })
-          .where(eq(issues.id, ctx.issue.id));
+        // One bump for the whole submission, PR links included.
+        await bumpContext(tx, ctx.issue.id);
 
         const [comment] = await tx
           .insert(comments)

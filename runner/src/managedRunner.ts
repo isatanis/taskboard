@@ -6,6 +6,7 @@ import type { RunnerConfig } from './config.js';
 import {
   buildOutcomeInstructions,
   readOutcomeFile,
+  type CamelFollowup,
   type CamelSubmission,
 } from './outcome.js';
 import { withWorkspaceAppendix } from './prompt.js';
@@ -22,6 +23,7 @@ import {
   prepareWorkspace as defaultPrepareWorkspace,
   WorkspaceSetupError,
   type PreparedWorkspace,
+  type ResumeRef,
 } from './workspace.js';
 
 export type { ManagedTaskboardClient } from './taskboardClient.js';
@@ -101,6 +103,15 @@ export interface ManagedPollSummary {
   uncertain: number;
   errors: number;
   retainedWorkspacePaths: string[];
+  /** Follow-ups captured for this cycle's runs (5C). */
+  followupsCreated: number;
+  /**
+   * Titles of follow-up suggestions that were NOT captured (lease
+   * lost, capability missing, or refused/uncertain creation) — shown
+   * in the summary and log for human recovery instead of silently
+   * discarded with the terminal outcome.
+   */
+  unsubmittedFollowups: string[];
 }
 
 export interface ManagedRunner {
@@ -153,6 +164,8 @@ interface EntryResult {
   uncertain: number;
   errors: number;
   retainedWorkspacePaths: string[];
+  followupsCreated: number;
+  unsubmittedFollowups: string[];
 }
 
 function emptyEntry(): EntryResult {
@@ -168,12 +181,43 @@ function emptyEntry(): EntryResult {
     uncertain: 0,
     errors: 0,
     retainedWorkspacePaths: [],
+    followupsCreated: 0,
+    unsubmittedFollowups: [],
   };
 }
 
 function emptySummary(): ManagedPollSummary {
   return { claimed: 0, duplicateRejected: 0, ...emptyEntry() };
 }
+
+/**
+ * Maps server known-good commit references (5B `get_work_context`)
+ * into 3B resume refs (5C): the newest reference per in-scope
+ * repository wins (the server orders newest delivery first), refs
+ * without a repository or outside the claimed scope are dropped,
+ * and no refs at all yields `undefined` (provision from base SHA).
+ */
+function resumeRefsFromWork(
+  ctxWork: ManagedWorkPayload,
+  claimed: ManagedWorkPayload,
+): ResumeRef[] | undefined {
+  const commits = ctxWork.knownGoodCommits;
+  if (!commits || commits.length === 0) return undefined;
+  const inScope = new Set(claimed.repositories.map((r) => r.id));
+  const seen = new Set<number>();
+  const refs: ResumeRef[] = [];
+  for (const commit of commits) {
+    const repositoryId = commit?.repositoryId;
+    const sha = typeof commit?.commitSha === 'string' ? commit.commitSha.trim() : '';
+    if (sha === '' || repositoryId === null || repositoryId === undefined) continue;
+    if (!inScope.has(repositoryId) || seen.has(repositoryId)) continue;
+    seen.add(repositoryId);
+    refs.push({ repositoryId, sha });
+  }
+  return refs.length > 0 ? refs : undefined;
+}
+
+const LEASE_LOST_CODES = new Set(['STALE_RUN', 'NOT_OWNER', 'SCOPE_CHANGED', 'NOT_ELIGIBLE']);
 
 /** `retryAfterMs` plus bounded jitter (< 1s), never below the server ask. */
 export function boundedRetryDelay(retryAfterMs: number, random: () => number): number {
@@ -579,6 +623,104 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       return { status: 'uncertain', error: lastError, requestId };
     };
 
+
+    /**
+     * Capture a valid outcome's follow-up suggestions BEFORE the
+     * terminal operation (5C), one stable UUID per item assigned up
+     * front and retained across that item's transport retries, so a
+     * lost acknowledgement replays the same server receipt instead
+     * of duplicating the issue. Returns 'abort' when no terminal
+     * operation may follow (lease lost, capability missing, or an
+     * uncertain creation): every unsubmitted title is then recorded
+     * in the entry and logged for human recovery — never silently
+     * discarded. A definite non-lease refusal (e.g. a repository
+     * outside the approved scope) records that one title and moves
+     * on: the valid outcome itself is not held hostage to one bad
+     * suggestion, and partial successes keep their receipts.
+     */
+    const processFollowups = async (
+      followups: CamelFollowup[] | undefined,
+    ): Promise<'ok' | 'abort'> => {
+      if (!followups || followups.length === 0) return 'ok';
+      const titles = followups.map((f) => f.title);
+      if (typeof client.createFollowup !== 'function') {
+        entry.errors++;
+        entry.unsubmittedFollowups.push(...titles);
+        logger.error(
+          `run ${control.runId}: client has no create_followup capability; unsubmitted follow-up suggestion(s) for human recovery: ${titles.join('; ')}`,
+        );
+        return 'abort';
+      }
+      const items = followups.map((followup) => ({ followup, requestId: uuid() }));
+      const recordUnsubmitted = (fromIndex: number, why: string): void => {
+        const remaining = items.slice(fromIndex).map((item) => item.followup.title);
+        entry.unsubmittedFollowups.push(...remaining);
+        logger.error(
+          `run ${control.runId}: ${why}; unsubmitted follow-up suggestion(s) for human recovery: ${remaining.join('; ')}`,
+        );
+      };
+      for (let i = 0; i < items.length; i++) {
+        const { followup, requestId } = items[i]!;
+        if (control.leaseLost) {
+          entry.lostLease = 1;
+          recordUnsubmitted(i, `lease lost (${control.lostReason ?? 'lost'})`);
+          return 'abort';
+        }
+        let done = false;
+        for (let attempt = 1; attempt <= MAX_TRANSPORT_ATTEMPTS; attempt++) {
+          if (control.leaseLost) {
+            entry.lostLease = 1;
+            recordUnsubmitted(i, `lease lost (${control.lostReason ?? 'lost'})`);
+            return 'abort';
+          }
+          try {
+            await withRequestTimeout('create_followup', () =>
+              client.createFollowup({
+                runId: control.runId,
+                requestId,
+                title: followup.title,
+                ...(followup.descriptionMd !== undefined
+                  ? { descriptionMd: followup.descriptionMd }
+                  : {}),
+                ...(followup.repositoryIds !== undefined
+                  ? { repositoryIds: followup.repositoryIds }
+                  : {}),
+              }),
+            );
+            done = true;
+            break;
+          } catch (err) {
+            if (isDefiniteError(err)) {
+              const code = errorTag(err);
+              if (LEASE_LOST_CODES.has(code)) {
+                control.leaseLost = true;
+                control.lostReason = code;
+                entry.lostLease = 1;
+                recordUnsubmitted(i, `follow-up creation refused (${code}) and the lease is lost`);
+                return 'abort';
+              }
+              entry.errors++;
+              entry.unsubmittedFollowups.push(followup.title);
+              logger.error(
+                `run ${control.runId}: follow-up "${followup.title}" refused (${code}); recorded for human recovery, continuing with the outcome`,
+              );
+              break;
+            }
+            if (attempt >= MAX_TRANSPORT_ATTEMPTS || now() >= control.expiresAtMs - safetyMarginMs) {
+              entry.uncertain++;
+              recordUnsubmitted(
+                i,
+                `follow-up creation acknowledgement lost (${errorTag(err)}); the server receipt under request ${requestId} may already exist — do not re-propose under a new id`,
+              );
+              return 'abort';
+            }
+          }
+        }
+        if (done) entry.followupsCreated++;
+      }
+      return 'ok';
+    };
+
     const dispatchRelease = async (
       reason: ManagedReleaseReason,
       retryable: boolean,
@@ -598,11 +740,25 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       scheduleRenewal(control);
 
       // --- Workspace (3B) before any spawn ---------------------------------
+      // Resume refs (5C): the full work context carries known-good
+      // commits from earlier deliveries; fetch it once here and pass
+      // the in-scope refs into 3B provisioning so a retry resumes
+      // from the last verified commits instead of the approved base.
+      // A failed fetch degrades to base-SHA provisioning — the
+      // post-provision revalidation below still gates the spawn.
+      let resumeRefs: ResumeRef[] | undefined;
+      try {
+        const ctxWork = await getWorkContextWithRetries(claimedWork.runId);
+        resumeRefs = resumeRefsFromWork(ctxWork, claimedWork);
+      } catch {
+        resumeRefs = undefined;
+      }
       try {
         workspace = await prepareFn(claimedWork, config.repositories, {
           root: config.managedWorkspaceRoot,
           homeDir: deps.homeDir,
           cwd: deps.cwd,
+          ...(resumeRefs !== undefined ? { resume: resumeRefs } : {}),
         });
       } catch (err) {
         if (control.leaseLost) {
@@ -809,6 +965,9 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       }
 
       if (childOutcome.type === 'question') {
+        if ((await processFollowups(childOutcome.followups)) === 'abort') {
+          return entry;
+        }
         const result = await dispatchOnce('ask:question', (requestId) =>
           client.askRunQuestion(childOutcome.runId, requestId, {
             questionMd: childOutcome.questionMd,
@@ -823,6 +982,9 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         return entry;
       }
 
+      if ((await processFollowups(childOutcome.followups)) === 'abort') {
+        return entry;
+      }
       // Real submit adapter (4A): the client's `submitWork` HTTP call is
       // the default; an injected adapter (tests) overrides it. A client
       // with no submit capability at all holds the run as an invalid
@@ -1026,6 +1188,8 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         summary.uncertain += r.uncertain;
         summary.errors += r.errors;
         summary.retainedWorkspacePaths.push(...r.retainedWorkspacePaths);
+        summary.followupsCreated += r.followupsCreated;
+        summary.unsubmittedFollowups.push(...r.unsubmittedFollowups);
       }
       return summary;
     } finally {

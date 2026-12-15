@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import type {
+  IssueDecisionResponse,
   IssueDetailResponse,
+  IssueLinkRelation,
+  IssueLinkResponse,
   IssueQuestionResponse,
   IssueListItemResponse,
   IssueStatus,
@@ -69,6 +72,36 @@ export default function IssueDetailPage() {
   const loadQuestions = useCallback(async (issueId: number) => {
     const rows = await api<IssueQuestionResponse[]>(`/api/v1/issues/${String(issueId)}/questions`);
     setQuestions(rows);
+  }, []);
+  // Dependency links (5A): scheduling relations kept separate from the
+  // sub-issue hierarchy below and from agent questions above.
+  const [links, setLinks] = useState<IssueLinkResponse[]>([]);
+  const [linksError, setLinksError] = useState<string | null>(null);
+  const [linkCandidates, setLinkCandidates] = useState<IssueListItemResponse[]>([]);
+  const [linkOtherId, setLinkOtherId] = useState('');
+  const [linkRelation, setLinkRelation] = useState<IssueLinkRelation>('blocked_by');
+  const [linkBusy, setLinkBusy] = useState(false);
+  const [linkError, setLinkError] = useState<string | null>(null);
+  const [linkDeleteBusyId, setLinkDeleteBusyId] = useState<number | null>(null);
+
+  const loadLinks = useCallback(async (issueId: number) => {
+    const rows = await api<IssueLinkResponse[]>(`/api/v1/work/issues/${String(issueId)}/links`);
+    setLinks(rows);
+  }, []);
+
+  // Reviewed decisions (5B): concise facts keyed to order/scope, carried
+  // into managed run context without re-reading the timeline. A
+  // correction supersedes a current decision instead of editing it.
+  const [decisions, setDecisions] = useState<IssueDecisionResponse[]>([]);
+  const [decisionsError, setDecisionsError] = useState<string | null>(null);
+  const [decisionBody, setDecisionBody] = useState('');
+  const [decisionSupersedesId, setDecisionSupersedesId] = useState('');
+  const [decisionBusy, setDecisionBusy] = useState(false);
+  const [decisionError, setDecisionError] = useState<string | null>(null);
+
+  const loadDecisions = useCallback(async (issueId: number) => {
+    const rows = await api<IssueDecisionResponse[]>(`/api/v1/work/issues/${String(issueId)}/decisions`);
+    setDecisions(rows);
   }, []);
   // Sub-issues (TB-3): create form defaults from the parent, attach picker,
   // detach/delete actions.
@@ -155,6 +188,46 @@ export default function IssueDetailPage() {
       cancelled = true;
     };
   }, [issueId, loadQuestions]);
+
+  useEffect(() => {
+    if (issueId === undefined) return;
+    let cancelled = false;
+    loadLinks(issueId).catch((err: unknown) => {
+      if (!cancelled) setLinksError(errorMessage(err));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [issueId, loadLinks]);
+
+  useEffect(() => {
+    if (issueId === undefined) return;
+    let cancelled = false;
+    loadDecisions(issueId).catch((err: unknown) => {
+      if (!cancelled) setDecisionsError(errorMessage(err));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [issueId, loadDecisions]);
+
+  // Link picker candidates: every other issue in this project (sub-issues
+  // can be dependency endpoints; only planning containers are refused,
+  // by the server, with the reason shown).
+  useEffect(() => {
+    if (issue === null) return;
+    let cancelled = false;
+    api<IssueListItemResponse[]>(`/api/v1/issues?projectId=${String(issue.projectId)}`)
+      .then((rows) => {
+        if (!cancelled) setLinkCandidates(rows.filter((row) => row.id !== issue.id));
+      })
+      .catch(() => {
+        if (!cancelled) setLinkCandidates([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [issue?.id, issue?.projectId]);
   // Seed the "add sub-issue" defaults (parent priority/labels/repositories)
   // once when a new issue loads; later refetches keep the user's edits.
   useEffect(() => {
@@ -371,6 +444,85 @@ export default function IssueDetailPage() {
     }
   }
 
+  async function onCreateLink(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (issue === null || linkOtherId === '') return;
+    setLinkBusy(true);
+    setLinkError(null);
+    try {
+      await api<IssueLinkResponse>(`/api/v1/work/issues/${String(issue.id)}/links`, {
+        ...jsonInit('POST', {
+          requestId: crypto.randomUUID(),
+          otherIssueId: Number(linkOtherId),
+          relation: linkRelation,
+        }),
+      });
+      setLinkOtherId('');
+      await loadLinks(issue.id);
+      await refetch();
+    } catch (err) {
+      setLinkError(errorMessage(err));
+    } finally {
+      setLinkBusy(false);
+    }
+  }
+
+  async function onDeleteLink(link: IssueLinkResponse) {
+    if (issue === null || linkDeleteBusyId !== null) return;
+    // An unresolved scheduling requirement cannot be erased silently:
+    // the confirm dialog is the explicit act the server requires.
+    const unresolved =
+      (link.kind === 'blocks' && link.targetId === issue.id && link.sourceStatus !== 'done') ||
+      link.kind === 'duplicate_of';
+    const message = unresolved
+      ? 'Delete this link? It is an unresolved dependency requirement; deleting it erases that requirement explicitly.'
+      : 'Delete this link?';
+    if (!window.confirm(message)) return;
+    setLinkDeleteBusyId(link.id);
+    setLinkError(null);
+    try {
+      await api(`/api/v1/work/issues/${String(issue.id)}/links/${String(link.id)}`, {
+        ...jsonInit('DELETE', {
+          requestId: crypto.randomUUID(),
+          confirmUnresolved: unresolved,
+        }),
+      });
+      await loadLinks(issue.id);
+      await refetch();
+    } catch (err) {
+      setLinkError(errorMessage(err));
+    } finally {
+      setLinkDeleteBusyId(null);
+    }
+  }
+
+  async function onCreateDecision(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (issue === null || decisionBody.trim() === '' || decisionBusy) return;
+    setDecisionBusy(true);
+    setDecisionError(null);
+    try {
+      await api<IssueDecisionResponse>(
+        `/api/v1/work/issues/${String(issue.id)}/decisions`,
+        jsonInit('POST', {
+          requestId: crypto.randomUUID(),
+          bodyMd: decisionBody.trim(),
+          ...(decisionSupersedesId !== ''
+            ? { supersedesId: Number(decisionSupersedesId) }
+            : {}),
+        }),
+      );
+      setDecisionBody('');
+      setDecisionSupersedesId('');
+      await loadDecisions(issue.id);
+      await refetch();
+    } catch (err) {
+      setDecisionError(errorMessage(err));
+    } finally {
+      setDecisionBusy(false);
+    }
+  }
+
   async function onDeleteIssue() {
     if (issue === null) return;
     const subCount = issue.subIssues.length;
@@ -470,6 +622,191 @@ export default function IssueDetailPage() {
         issueId={issue.id}
         onChanged={() => void refetch().catch(() => undefined)}
       />
+
+      <section className="detail-section" aria-labelledby="issue-links-title">
+        <h2 id="issue-links-title">Dependencies</h2>
+        <p className="state-message">
+          Dependencies schedule managed work — separately from sub-issues (which group work under a
+          planning parent) and from agent questions (which wait for your decision). An issue
+          queued behind an unmet predecessor stays <code>todo</code> and names it here; a cancelled
+          predecessor does not unblock it.
+          {issue.executionMode === 'legacy' &&
+            ' This project is legacy: legacy claims ignore dependency links.'}
+        </p>
+        {linksError !== null && (
+          <p className="inline-error" role="alert">
+            {linksError}
+          </p>
+        )}
+        {links.length === 0 ? (
+          <p className="state-message">No dependency links yet.</p>
+        ) : (
+          <ul className="sub-issue-list">
+            {links.map((link) => {
+              const isSource = link.sourceId === issue.id;
+              const otherKey = isSource ? link.targetKey : link.sourceKey;
+              const otherStatus = isSource ? link.targetStatus : link.sourceStatus;
+              const unmet =
+                link.kind === 'blocks' && !isSource && link.sourceStatus !== 'done';
+              return (
+                <li key={link.id} className="sub-issue-row">
+                  <span>
+                    <Link
+                      className="sub-issue-link"
+                      to={`/issues/${encodeURIComponent(otherKey)}`}
+                    >
+                      <span className="issue-key">{otherKey}</span>
+                    </Link>{' '}
+                    {link.kind === 'blocks' &&
+                      (isSource
+                        ? `is blocked by this issue (${otherStatus}).`
+                        : `blocks this issue (${otherStatus}).`)}
+                    {link.kind === 'related_to' && `is a related issue (${otherStatus}).`}
+                    {link.kind === 'duplicate_of' &&
+                      (isSource
+                        ? `is the canonical issue — this issue is marked a duplicate of it, so automatic selection of this issue is disabled until this link is resolved (${otherStatus}).`
+                        : `is a duplicate of this issue (${otherStatus}) — automatic selection of that duplicate is disabled until this link is resolved.`)}
+                    {unmet &&
+                      ' Unmet predecessor: this issue stays todo until the predecessor is done.'}
+                  </span>
+                  <button
+                    type="button"
+                    className="secondary-button sub-issue-detach"
+                    disabled={linkDeleteBusyId !== null}
+                    onClick={() => void onDeleteLink(link)}
+                  >
+                    {linkDeleteBusyId === link.id ? 'Deleting…' : 'Delete'}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        {linkError !== null && (
+          <p className="inline-error" role="alert">
+            {linkError}
+          </p>
+        )}
+        {linkCandidates.length > 0 && (
+          <form className="auth-form" onSubmit={onCreateLink}>
+            <div className="field-row">
+              <div className="field">
+                <label htmlFor="link-other-issue">Issue</label>
+                <select
+                  id="link-other-issue"
+                  value={linkOtherId}
+                  onChange={(event) => setLinkOtherId(event.target.value)}
+                  required
+                >
+                  <option value="">Select an issue…</option>
+                  {linkCandidates.map((candidate) => (
+                    <option key={candidate.id} value={candidate.id}>
+                      {candidate.key}: {candidate.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="link-relation">Relation</label>
+                <select
+                  id="link-relation"
+                  value={linkRelation}
+                  onChange={(event) => setLinkRelation(event.target.value as IssueLinkRelation)}
+                >
+                  <option value="blocked_by">Is blocked by</option>
+                  <option value="blocks">Blocks</option>
+                  <option value="related_to">Related to</option>
+                  <option value="duplicate_of">Is a duplicate of</option>
+                  <option value="has_duplicate">Has duplicate</option>
+                </select>
+              </div>
+            </div>
+            <button type="submit" className="primary-button" disabled={linkBusy}>
+              {linkBusy ? 'Adding…' : 'Add link'}
+            </button>
+          </form>
+        )}
+      </section>
+
+      <section className="detail-section" aria-labelledby="issue-decisions-title">
+        <h2 id="issue-decisions-title">Decisions</h2>
+        <p className="state-message">
+          Reviewed decisions are concise facts carried into managed run context, so the next session
+          starts from your ruling instead of re-reading the whole timeline. Correct a decision by
+          superseding it — the earlier text stays visible as labelled history.
+          {issue.executionMode === 'legacy' &&
+            ' This project is legacy: decisions are recorded but legacy claims ignore them.'}
+        </p>
+        {decisionsError !== null && (
+          <p className="inline-error" role="alert">
+            {decisionsError}
+          </p>
+        )}
+        {decisions.length === 0 ? (
+          <p className="state-message">No reviewed decisions yet.</p>
+        ) : (
+          <ul className="sub-issue-list">
+            {decisions.map((decision) => {
+              const supersededBy = decisions.find((d) => d.supersedesId === decision.id);
+              return (
+                <li key={decision.id} className="sub-issue-row">
+                  <span>
+                    <span className="issue-key">#{decision.id}</span>{' '}
+                    {decision.sourceKind === 'question'
+                      ? `from question #${decision.questionId ?? '?'}`
+                      : 'owner decision'}{' '}
+                    · scope v{decision.scopeVersion}
+                    {supersededBy !== undefined &&
+                      ` · historical (superseded by #${supersededBy.id})`}
+                    <Markdown>{decision.bodyMd}</Markdown>
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        {decisionError !== null && (
+          <p className="inline-error" role="alert">
+            {decisionError}
+          </p>
+        )}
+        <form className="auth-form" onSubmit={onCreateDecision}>
+          <div className="field">
+            <label htmlFor="decision-body">Decision</label>
+            <textarea
+              id="decision-body"
+              rows={2}
+              value={decisionBody}
+              onChange={(event) => setDecisionBody(event.target.value)}
+              placeholder="The reviewed fact the next run should act on…"
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="decision-supersedes">Supersedes (optional)</label>
+            <select
+              id="decision-supersedes"
+              value={decisionSupersedesId}
+              onChange={(event) => setDecisionSupersedesId(event.target.value)}
+            >
+              <option value="">Nothing — a new decision</option>
+              {decisions
+                .filter((d) => !decisions.some((other) => other.supersedesId === d.id))
+                .map((decision) => (
+                  <option key={decision.id} value={decision.id}>
+                    #{decision.id}: {decision.bodyMd.slice(0, 60)}
+                  </option>
+                ))}
+            </select>
+          </div>
+          <button
+            type="submit"
+            className="primary-button"
+            disabled={decisionBusy || decisionBody.trim() === ''}
+          >
+            {decisionBusy ? 'Recording…' : 'Record decision'}
+          </button>
+        </form>
+      </section>
 
       <section className="detail-section" aria-labelledby="issue-status-title">
         <h2 id="issue-status-title">Status</h2>

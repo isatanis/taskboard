@@ -4,6 +4,7 @@ import {
   activities,
   agentRuns,
   comments,
+  issueLinks,
   issuePullRequests,
   issueQuestions,
   issueRepositories,
@@ -25,7 +26,13 @@ import {
 import { ApiError } from '../lib/errors.js';
 import { buildInstructionBlock, buildManagedPreviewInstructions } from '../lib/instructions.js';
 import { insertIssueQuestionRow } from '../lib/questions.js';
-import { lockProjectRow, transitionIssue } from './issueTransitions.js';
+import { loadDirectLinkNeighborIds, lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
+import { bumpContext } from './workContext.js';
+import {
+  findLiveWorkOrderForIssue,
+  hasDependencyLink,
+  holdDependentsAfterPredecessorReopen,
+} from './issueLinks.js';
 import { countSubIssues, maybeCompleteParent, type SubIssueCounts } from '../lib/subIssues.js';
 import {
   addCommentRequestSchema,
@@ -343,6 +350,23 @@ async function assertValidParent(
       );
     }
   }
+  // Attaching anything under `parent` converts it into a planning
+  // container (5A): a dependency endpoint and an active approved leaf
+  // must never silently become one — containers are unschedulable, so
+  // the conversion is refused while either fact holds.
+  const parentLiveOrder = await findLiveWorkOrderForIssue(executor, parent.id);
+  if (parentLiveOrder) {
+    throw new ApiError(
+      409,
+      `Issue ${parent.key} has a current approved work order (${parentLiveOrder.state}) and cannot become a planning container; stop, cancel or supersede it before attaching sub-issues`,
+    );
+  }
+  if (await hasDependencyLink(executor, parent.id)) {
+    throw new ApiError(
+      409,
+      `Issue ${parent.key} is a dependency endpoint and cannot become a planning container; remove its scheduling dependency links before attaching sub-issues`,
+    );
+  }
   return parent;
 }
 
@@ -537,6 +561,95 @@ function escapeLike(term: string): string {
   return term.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
 }
 
+/**
+ * Transaction-taking issue creation core (5C): counter allocation,
+ * repository validation, the row + `created` activity, family bumps
+ * for a sub-issue parent, and repository links — everything the
+ * public `createIssue` does inside its transaction, factored so the
+ * run-fenced follow-up capture (`runs.ts`) can mint an issue inside
+ * ITS transaction (run lock -> issue -> link) instead of duplicating
+ * the counter/activity logic. The caller resolves repository
+ * precedence (explicit / parent / project defaults / approved scope)
+ * and validates any parent beforehand; post-commit automations stay
+ * the caller's job, fired once after commit.
+ */
+export interface InsertIssueTxInput {
+  projectId: number;
+  title: string;
+  descriptionMd?: string;
+  acceptanceCriteriaMd?: string | null;
+  priority?: Priority;
+  labels?: string[];
+  assigneeKind?: AssigneeKind;
+  /** Explicit, already-resolved repository ids (deduped here). */
+  repositoryIds: number[];
+  /** Pre-validated parent row, or null for a top-level issue. */
+  parent: IssueRow | null;
+}
+
+export async function insertIssueTx(
+  tx: Executor,
+  input: InsertIssueTxInput,
+  actor: AgentTokenActor | undefined,
+  actorKind: AuthorKind,
+): Promise<IssueRow> {
+  const repositoryIds = dedupe(input.repositoryIds);
+  await assertRepositoriesExist(tx, repositoryIds);
+
+  const [project] = await tx
+    .update(projects)
+    .set({ issueCounter: sql`${projects.issueCounter} + 1` })
+    .where(eq(projects.id, input.projectId))
+    .returning();
+  if (!project) throw new ApiError(404, `Project ${input.projectId} not found`);
+  const key = `${project.keyPrefix}-${project.issueCounter}`;
+
+  const parent = input.parent;
+  const [inserted] = await tx
+    .insert(issues)
+    .values({
+      projectId: input.projectId,
+      key,
+      title: input.title,
+      descriptionMd: input.descriptionMd ?? '',
+      acceptanceCriteriaMd: input.acceptanceCriteriaMd ?? null,
+      // A sub inherits priority/labels from its parent when the caller
+      // omits them; an explicit value (including []) always wins.
+      priority: input.priority ?? parent?.priority ?? 'none',
+      labels: input.labels ?? (parent !== null ? [...parent.labels] : []),
+      assigneeKind: input.assigneeKind ?? 'unassigned',
+      parentId: parent?.id ?? null,
+    })
+    .returning();
+
+  await insertActivity(tx, inserted.id, 'created', agentTokenAttribution(actor), actorKind);
+  // A new sub-issue changes its parent's sub-issue list and every
+  // existing sibling's sibling list (5B family adjacency, review
+  // fix): parent and siblings advance in this transaction
+  // (no-op for legacy projects, whose counters never move).
+  if (parent !== null) {
+    const siblingRows = await tx
+      .select({ id: issues.id })
+      .from(issues)
+      .where(
+        and(eq(issues.parentId, parent.id), sql`${issues.id} <> ${inserted.id}`),
+      );
+    const familyIds = [parent.id, ...siblingRows.map((row) => row.id)].sort(
+      (a, b) => a - b,
+    );
+    for (const familyId of familyIds) {
+      await bumpContext(tx, familyId);
+    }
+  }
+  if (repositoryIds.length > 0) {
+    await tx
+      .insert(issueRepositories)
+      .values(repositoryIds.map((repositoryId) => ({ issueId: inserted.id, repositoryId })));
+    await insertActivity(tx, inserted.id, 'repo_linked', { repositoryIds }, actorKind);
+  }
+  return inserted;
+}
+
 export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesService {
   const now = deps?.now ?? (() => new Date());
   const automations = deps?.automations ?? createAutomationsService(db);
@@ -573,6 +686,10 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     const row = await db.transaction(async (tx) => {
       // Parent validation runs before the counter moves so a rejected
       // sub-issue create never burns an issue number (same for repos).
+      // The project lock comes first when a parent is named so the
+      // container guards in assertValidParent serialize against link
+      // creation under the same lock (5A).
+      if (parentId !== null) await lockProjectRow(tx, data.projectId);
       const parent =
         parentId !== null
           ? await assertValidParent(tx, parentId, data.projectId)
@@ -600,41 +717,26 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           .orderBy(asc(projectRepositories.repositoryId));
         repositoryIds = projectRepos.map((r) => r.repositoryId);
       }
-      await assertRepositoriesExist(tx, repositoryIds);
-
-      const [project] = await tx
-        .update(projects)
-        .set({ issueCounter: sql`${projects.issueCounter} + 1` })
-        .where(eq(projects.id, data.projectId))
-        .returning();
-      if (!project) throw new ApiError(404, `Project ${data.projectId} not found`);
-      const key = `${project.keyPrefix}-${project.issueCounter}`;
-
-      const [inserted] = await tx
-        .insert(issues)
-        .values({
+      // Counter, row, activities and links live in the shared core
+      // (5C) so follow-up capture mints issues identically inside its
+      // own run-locked transaction; repository existence is asserted
+      // there, still before the counter moves.
+      return insertIssueTx(
+        tx,
+        {
           projectId: data.projectId,
-          key,
           title: data.title,
-          descriptionMd: data.descriptionMd ?? '',
-          acceptanceCriteriaMd: data.acceptanceCriteriaMd ?? null,
-          // A sub inherits priority/labels from its parent when the caller
-          // omits them; an explicit value (including []) always wins.
-          priority: data.priority ?? parent?.priority ?? 'none',
-          labels: data.labels ?? (parent !== null ? [...parent.labels] : []),
-          assigneeKind: data.assigneeKind ?? 'unassigned',
-          parentId,
-        })
-        .returning();
-
-      await insertActivity(tx, inserted.id, 'created', agentTokenAttribution(actor), actorKind);
-      if (repositoryIds.length > 0) {
-        await tx
-          .insert(issueRepositories)
-          .values(repositoryIds.map((repositoryId) => ({ issueId: inserted.id, repositoryId })));
-        await insertActivity(tx, inserted.id, 'repo_linked', { repositoryIds }, actorKind);
-      }
-      return inserted;
+          descriptionMd: data.descriptionMd,
+          acceptanceCriteriaMd: data.acceptanceCriteriaMd,
+          priority: data.priority,
+          labels: data.labels,
+          assigneeKind: data.assigneeKind,
+          repositoryIds,
+          parent,
+        },
+        actor,
+        actorKind,
+      );
     });
 
     await runAutomations([{ type: 'issue_created', issueId: row.id }]);
@@ -925,26 +1027,124 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       // A real scope change (title/description/criteria) advances the
       // scope revision so a stale approval conflicts instead of silently
       // approving different work; family moves advance only the context
-      // revision. No-ops and legacy projects never bump.
+      // revision — for the issue and both adjacent families (5B family
+      // adjacency, review fix): a move changes the old/new parents'
+      // sub-issue lists and every sibling's sibling list, and a child
+      // title edit renders in those same lists. Status/assignment
+      // changes are context-visible as well. When a patch changes the
+      // status for real, `transitionIssue` below bumps the (new) family
+      // itself, so the bump sets here cover the old family always and
+      // the new family only on the no-status-change paths — exactly
+      // once each. All bumps go through the one helper in this
+      // transaction. No-ops and legacy projects never bump.
+      // Priority ownership (5C-a) and title-driven child bumps
+      // (5C-b) are layered on below; status-driven child bumps are
+      // owned by `transitionIssue`, mirroring its parent/sibling set.
+      let bumpIds: number[] = [];
+      const familyQueryParents = new Set<number>();
+      let childBumpIds: number[] = [];
+      let neighborBumpIds: number[] = [];
+      if (managed) {
+        // Priority is rendered in every managed prompt header and
+        // stays editable under a live order (5C-a), so a real priority
+        // change advances the issue's own version exactly once —
+        // merged into the deduped bump set below, never the family
+        // (parent/sibling lines do not render priority).
+        if (data.priority !== undefined && data.priority !== existing.priority) {
+          bumpIds.push(id);
+        }
+      }
       if (managed && !liveOrder) {
+        const titleChanged = data.title !== undefined && data.title !== existing.title;
         const scopeChanged =
-          (data.title !== undefined && data.title !== existing.title) ||
+          titleChanged ||
           (data.descriptionMd !== undefined && data.descriptionMd !== existing.descriptionMd) ||
           (data.acceptanceCriteriaMd !== undefined &&
             data.acceptanceCriteriaMd !== existing.acceptanceCriteriaMd);
         const familyChanged =
           data.parentId !== undefined && data.parentId !== existing.parentId;
+        const statusChanged = data.status !== undefined && data.status !== existing.status;
+        const assigneeChanged =
+          data.assigneeKind !== undefined && data.assigneeKind !== existing.assigneeKind;
+        const statusOrAssigneeChanged = statusChanged || assigneeChanged;
         if (scopeChanged) {
           updates.scopeVersion = existing.scopeVersion + 1;
-          updates.contextVersion = existing.contextVersion + 1;
-        } else if (familyChanged) {
-          updates.contextVersion = existing.contextVersion + 1;
+          bumpIds = [id];
+        }
+        if (familyChanged) {
+          bumpIds.push(id);
+          if (existing.parentId !== null) familyQueryParents.add(existing.parentId);
+          if (!statusChanged && data.parentId !== undefined && data.parentId !== null) {
+            familyQueryParents.add(data.parentId);
+          }
+        } else if (!scopeChanged && statusOrAssigneeChanged) {
+          bumpIds = [id];
+        }
+        if (titleChanged && !statusChanged && existing.parentId !== null) {
+          familyQueryParents.add(existing.parentId);
+        }
+        // Downward adjacency for titles (5C-b): direct children render
+        // this issue's `Parent issue:` line, so a parent title edit
+        // advances every child in this transaction. On a combined
+        // title+status patch the status-driven downward bump inside
+        // `transitionIssue` below already covers the children, so
+        // this set stays empty there — exactly once either way.
+        if (titleChanged && !statusChanged) {
+          const childRows = await tx
+            .select({ id: issues.id })
+            .from(issues)
+            .where(eq(issues.parentId, id));
+          childBumpIds = childRows.map((row) => row.id);
+          // Link-neighbor adjacency for titles (gate I-2): direct
+          // link endpoints render this issue's title in their
+          // dependency facts. Status-driven neighbor bumps are
+          // owned by `transitionIssue`, so this set stays empty on
+          // combined title+status patches — exactly once either way,
+          // deduped below against the self/family/child sets.
+          neighborBumpIds = await loadDirectLinkNeighborIds(tx, id);
         }
       }
 
       let current = existing;
       if (Object.keys(updates).length > 0) {
         [current] = await tx.update(issues).set(updates).where(eq(issues.id, id)).returning();
+      }
+      const bumpedOnce = new Set<number>();
+      for (const bumpId of [...new Set(bumpIds)].sort((a, b) => a - b)) {
+        await bumpContext(tx, bumpId);
+        bumpedOnce.add(bumpId);
+      }
+      if (familyQueryParents.size > 0) {
+        // Sibling sets are read after the update above settled the new
+        // parentage, so old-family and new-family lists are exact.
+        const familyIds = [...familyQueryParents];
+        for (const familyParentId of [...familyQueryParents]) {
+          const siblingRows = await tx
+            .select({ id: issues.id })
+            .from(issues)
+            .where(
+              and(
+                eq(issues.parentId, familyParentId),
+                sql`${issues.id} <> ${id}`,
+              ),
+            );
+          familyIds.push(...siblingRows.map((row) => row.id));
+        }
+        for (const familyId of [...new Set(familyIds)].sort((a, b) => a - b)) {
+          if (bumpedOnce.has(familyId)) continue;
+          await bumpContext(tx, familyId);
+          bumpedOnce.add(familyId);
+        }
+      }
+      for (const childId of [...new Set(childBumpIds)].sort((a, b) => a - b)) {
+        if (bumpedOnce.has(childId)) continue;
+        await bumpContext(tx, childId);
+        bumpedOnce.add(childId);
+      }
+      for (const neighborId of [...new Set(neighborBumpIds)].sort((a, b) => a - b)) {
+        if (bumpedOnce.has(neighborId)) continue;
+        await bumpContext(tx, neighborId);
+        bumpedOnce.add(neighborId);
       }
 
       // Status/assignment (and the lease stamps that ride with them) go
@@ -961,6 +1161,18 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           at: now(),
         });
         current = result.after;
+      }
+      // Reopen (5A): leaving `done` invalidates every dependent that
+      // was acquired or submitted against this prerequisite, inside
+      // the same project-locked transaction, so acceptance can never
+      // race ahead of the hold.
+      if (beforeStatus === 'done' && current.status !== 'done') {
+        await holdDependentsAfterPredecessorReopen(
+          tx,
+          { id: existing.id, key: existing.key },
+          actorKind,
+          now(),
+        );
       }
       // Rollup (TB-3): check both the old and new parent so a terminal
       // transition, an attach, and a detach that leaves only terminal subs
@@ -1024,12 +1236,10 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         if (JSON.stringify(currentIds) !== JSON.stringify(nextIds)) {
           const [bumped] = await tx
             .update(issues)
-            .set({
-              scopeVersion: existing.scopeVersion + 1,
-              contextVersion: existing.contextVersion + 1,
-            })
+            .set({ scopeVersion: existing.scopeVersion + 1 })
             .where(eq(issues.id, issueId))
             .returning();
+          await bumpContext(tx, issueId);
           resultRow = bumped;
         }
       }
@@ -1061,7 +1271,15 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
 
     const inserted = await db.transaction(async (tx) => {
-      await findIssueById(tx, issueId);
+      // Project lock first, then the issue row (5B): comments are
+      // context-visible on managed issues, so the insert and the
+      // `bumpContext` advance commit atomically under the same lock a
+      // `get_work_context` snapshot takes — an equal-version refresh
+      // can never miss a committed comment. Legacy issues keep the
+      // plain insert (the bump helper no-ops their inert counters).
+      const peek = await findIssueById(tx, issueId);
+      await lockProjectRow(tx, peek.projectId);
+      await lockIssueRow(tx, issueId);
       const [row] = await tx
         .insert(comments)
         .values({
@@ -1070,6 +1288,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           bodyMd: parsed.data.bodyMd,
         })
         .returning();
+      await bumpContext(tx, issueId);
       if (input.completion) {
         // Same transaction as the comment, so a completion report can never
         // land half-marked: the inbox derives agent-completion items from
@@ -1476,10 +1695,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       .update(workOrders)
       .set({ state: 'queued', consecutiveFailures: 0, retryAt: null, holdReason: null })
       .where(eq(workOrders.id, order.id));
-    await tx
-      .update(issues)
-      .set({ contextVersion: existing.contextVersion + 1 })
-      .where(eq(issues.id, existing.id));
+    await bumpContext(tx, existing.id);
     await transitionIssue(tx, existing, {
       actor: { kind: null },
       cause: 'question_answer',
@@ -1618,9 +1834,57 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       const peek = await findIssueById(tx, id);
       await lockProjectRow(tx, peek.projectId);
       const existing = await findIssueByIdLocked(tx, id);
+      // Deleting a predecessor (or canonical duplicate target) would
+      // cascade its scheduling links away and silently erase
+      // requirements that dependents still carry (5A). Refuse while
+      // any affected dependent/duplicate is not terminal. The guard
+      // set is this issue PLUS its sub-issues: deleting a container
+      // cascades to subs, so a sub that is a predecessor/canonical
+      // elsewhere must block the parent deletion exactly like a direct
+      // endpoint would — checking only `id` would let the cascade
+      // erase the requirement silently.
+      const subRows = await tx
+        .select({ id: issues.id })
+        .from(issues)
+        .where(eq(issues.parentId, id));
+      const affectedIds = [id, ...subRows.map((s) => s.id)];
+      const dependentRows = await tx
+        .select({ key: issues.key, status: issues.status })
+        .from(issueLinks)
+        .innerJoin(issues, eq(issues.id, issueLinks.targetId))
+        .where(
+          and(inArray(issueLinks.sourceId, affectedIds), eq(issueLinks.kind, 'blocks')),
+        );
+      const unresolvedDependents = dependentRows.filter(
+        (r) => r.status !== 'done' && r.status !== 'cancelled',
+      );
+      if (unresolvedDependents.length > 0) {
+        throw new ApiError(
+          409,
+          `Issue ${existing.key} is a predecessor with unresolved incoming requirements for dependent issue(s) ${unresolvedDependents
+            .map((r) => r.key)
+            .join(', ')}; deleting it would silently erase those requirements`,
+        );
+      }
+      const duplicateRows = await tx
+        .select({ key: issues.key, status: issues.status })
+        .from(issueLinks)
+        .innerJoin(issues, eq(issues.id, issueLinks.sourceId))
+        .where(
+          and(inArray(issueLinks.targetId, affectedIds), eq(issueLinks.kind, 'duplicate_of')),
+        );
+      const unresolvedDuplicates = duplicateRows.filter(
+        (r) => r.status !== 'done' && r.status !== 'cancelled',
+      );
+      if (unresolvedDuplicates.length > 0) {
+        throw new ApiError(
+          409,
+          `Issue ${existing.key} is the canonical issue for unresolved duplicate(s) ${unresolvedDuplicates
+            .map((r) => r.key)
+            .join(', ')}; deleting it would silently erase those duplicate requirements`,
+        );
+      }
       if ((await loadExecutionMode(tx, existing.projectId)) !== 'legacy') {
-        const subs = await tx.select({ id: issues.id }).from(issues).where(eq(issues.parentId, id));
-        const affectedIds = [id, ...subs.map((s) => s.id)];
         const [live] = await tx
           .select({ id: workOrders.id, issueId: workOrders.issueId })
           .from(workOrders)
@@ -1637,6 +1901,52 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
             `work order ${live.id} is current on an affected issue, so deletion is refused; cancel or supersede all current work first`,
           );
         }
+      }
+      // Deleting a sub-issue changes its surviving parent's sub-issue
+      // list and every remaining sibling's sibling list (5B family
+      // adjacency, review fix); bump before the cascade removes the row.
+      // Link-neighbor survivors (gate I-2): every link row naming an
+      // affected issue (including a deleted parent's sub-issues)
+      // cascades away, removing a rendered dependency fact from the
+      // surviving endpoint — bump each survivor exactly once in this
+      // transaction, deduped against the family set above.
+      const bumpedOnce = new Set<number>();
+      const bumpOnce = async (survivorId: number): Promise<void> => {
+        if (bumpedOnce.has(survivorId)) return;
+        bumpedOnce.add(survivorId);
+        await bumpContext(tx, survivorId);
+      };
+      if (existing.parentId !== null) {
+        const siblingRows = await tx
+          .select({ id: issues.id })
+          .from(issues)
+          .where(
+            and(
+              eq(issues.parentId, existing.parentId),
+              sql`${issues.id} <> ${id}`,
+            ),
+          );
+        const familyIds = [existing.parentId, ...siblingRows.map((row) => row.id)].sort(
+          (a, b) => a - b,
+        );
+        for (const familyId of familyIds) {
+          await bumpOnce(familyId);
+        }
+      }
+      const affectedSet = new Set(affectedIds);
+      const neighborRows = await tx
+        .select({ sourceId: issueLinks.sourceId, targetId: issueLinks.targetId })
+        .from(issueLinks)
+        .where(
+          or(inArray(issueLinks.sourceId, affectedIds), inArray(issueLinks.targetId, affectedIds)),
+        );
+      const survivorIds = new Set<number>();
+      for (const row of neighborRows) {
+        if (!affectedSet.has(row.sourceId)) survivorIds.add(row.sourceId);
+        if (!affectedSet.has(row.targetId)) survivorIds.add(row.targetId);
+      }
+      for (const survivorId of [...survivorIds].sort((a, b) => a - b)) {
+        await bumpOnce(survivorId);
       }
       await tx.delete(issues).where(eq(issues.id, id));
     });

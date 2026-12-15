@@ -194,6 +194,7 @@ const EXPECTED_MANAGED_TOOLS = [
   'claim_next_issue',
   'complete_issue',
   'create_automation',
+  'create_followup',
   'create_issue',
   'create_project',
   'delete_automation',
@@ -469,12 +470,22 @@ describe.skipIf(!url)('managed MCP operations (3A)', () => {
     });
     const work = started.structured.work;
 
-    const ctx = await callTool(a.raw, 'get_work_context', {
+    // 5B: an equal `since_version` answers the unchanged shortcut…
+    const unchanged = await callTool(a.raw, 'get_work_context', {
       run_id: work.runId,
       since_version: work.contextVersion,
     });
+    expect(unchanged.isError).toBe(false);
+    expect(unchanged.structured).toEqual({
+      unchanged: true,
+      contextVersion: work.contextVersion,
+    });
+
+    // …and an omitted version returns the fresh full context.
+    const ctx = await callTool(a.raw, 'get_work_context', {
+      run_id: work.runId,
+    });
     expect(ctx.isError).toBe(false);
-    // Fresh full context before 5B: never an `unchanged` shortcut.
     expect(ctx.structured.runId).toBe(work.runId);
     expect(ctx.structured.orderId).toBe(order.id);
     expect(ctx.structured.issueKey).toBe(issue.key);
