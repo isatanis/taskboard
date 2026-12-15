@@ -2216,6 +2216,11 @@ export const reconcileProjectWorkRequestSchema = z.object({
     .min(1, 'Limit must be at least 1')
     .max(25, 'Limit must be at most 25')
     .optional(),
+  // Resumable scan cursor (I7): resume strictly after this work
+  // order id in the stable ascending-id submitted scan. Omit/null
+  // starts from the lowest submitted order; the response's
+  // `nextCursor` continues the scan until it is null.
+  afterOrderId: positiveIntSchema('After order id').nullable().optional(),
 });
 
 export const acceptDeliveryResponseSchema = z.object({
@@ -2237,6 +2242,9 @@ export const workReconcileResponseSchema = z.object({
   expiredRuns: z.number().int().nonnegative(),
   scanned: z.number().int().nonnegative(),
   accepted: z.number().int().nonnegative(),
+  // Last scanned order id when more submitted orders remain after
+  // this page (pass it back as `afterOrderId`); null at scan end.
+  nextCursor: z.number().int().positive().nullable(),
 });
 
 // Agent registration view (4C): the stored profile plus the paired

@@ -6,11 +6,14 @@ import { createApp } from '../../src/server/app.js';
 import {
   activities,
   agentRuns,
+  agents,
   apiTokens,
+  issueDecisions,
   issues as issuesTable,
   projects,
   repositories,
   users,
+  workEvents,
   workOrders,
 } from '../../src/server/db/schema.js';
 import { createAgentsService } from '../../src/server/services/agents.js';
@@ -25,6 +28,7 @@ import { createRunsService } from '../../src/server/services/runs.js';
 import { createWorkContextService } from '../../src/server/services/workContext.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
 import { createWorkQueueService } from '../../src/server/services/workQueue.js';
+import { createWorkOverviewService } from '../../src/server/services/workOverview.js';
 import { ApiError } from '../../src/server/lib/errors.js';
 import type { AgentModelProfile, WorkOrderSnapshot } from '../../src/shared/contracts.js';
 
@@ -665,6 +669,181 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
     const runs = await testDb.select().from(agentRuns).where(eq(agentRuns.issueId, issue.id));
     expect(runs.some((r) => r.state === 'running')).toBe(false);
     void queue;
+  });
+
+  it('Fix C (I4): unnamed poll quarantines an over-budget head and claims the next order; named start stays typed without holding, and retry after consolidation acquirable', async () => {
+    const project = await seedProject('managed');
+    const user = await seedUser(`approver-${randomUUID()}@example.com`);
+    const issuesSvc = createIssuesService(testDb, { now });
+    const ordersSvc = createWorkOrdersService(testDb, { now });
+    const urgent = await issuesSvc.createIssue({
+      projectId: project.id,
+      title: 'Overflowing urgent',
+      priority: 'urgent',
+    });
+    const healthy = await issuesSvc.createIssue({
+      projectId: project.id,
+      title: 'Healthy second',
+      priority: 'none',
+    });
+    const urgentOrder = await ordersSvc.approve(
+      urgent.id,
+      (await issueRow(urgent.id)).scopeVersion,
+      researchSnapshot(),
+      `user:${user.id}`,
+      randomUUID(),
+    );
+    const healthyOrder = await ordersSvc.approve(
+      healthy.id,
+      (await issueRow(healthy.id)).scopeVersion,
+      researchSnapshot(),
+      `user:${user.id}`,
+      randomUUID(),
+    );
+    // Grow the urgent head past the mandatory budget after approval
+    // (seven owner decisions at the 4 KiB cap, as in the 6A probe test).
+    const decisionsSvc = createWorkContextService(testDb, { now });
+    for (let i = 0; i < 7; i += 1) {
+      await decisionsSvc.appendDecision(urgent.id, `user:${user.id}`, randomUUID(), {
+        bodyMd: 'x'.repeat(4000),
+        workOrderId: urgentOrder.id,
+      });
+    }
+    const { agent, owner } = await seedAgent([project.id]);
+    await testDb.update(agents).set({ capacity: 4 }).where(eq(agents.id, agent.id));
+    const queue = createWorkQueueService(testDb, { now });
+
+    // A NAMED start on the still-queued head refuses typed and does
+    // NOT hold it (owner-initiated): state and run rows unchanged.
+    const namedQueued = await queue
+      .acquire(owner, { agentId: agent.id, issueKey: urgent.key, requestId: randomUUID() })
+      .catch((e) => e);
+    expect(namedQueued).toBeInstanceOf(ApiError);
+    expect((namedQueued as ApiError).status).toBe(409);
+    expect((namedQueued as ApiError).code).toBe('CONTEXT_BUDGET_EXCEEDED');
+    expect((await orderRow(urgentOrder.id)).state).toBe('queued');
+
+    // The UNNAMED poll quarantines the head durably and claims the
+    // healthy second order in the same poll.
+    const acq = await queue.acquire(owner, { agentId: agent.id, requestId: randomUUID() });
+    expect(acq.work?.orderId).toBe(healthyOrder.id);
+    expect(acq.work?.issueKey).toBe(healthy.key);
+
+    const held = await orderRow(urgentOrder.id);
+    expect(held.state).toBe('held');
+    expect(held.holdReason).toBe('context_budget_exceeded');
+    expect(held.retryAt).toBeNull();
+    expect((await issueRow(urgent.id)).status).toBe('blocked');
+    expect(
+      await testDb.select().from(agentRuns).where(eq(agentRuns.orderId, urgentOrder.id)),
+    ).toHaveLength(0);
+    const heldEvents = (
+      await testDb.select().from(workEvents).where(eq(workEvents.orderId, urgentOrder.id))
+    ).filter((e) => e.kind === 'order_held');
+    expect(heldEvents).toHaveLength(1);
+    expect(heldEvents[0]).toMatchObject({
+      reason: 'context_budget_exceeded',
+      fromState: 'queued',
+      toState: 'held',
+    });
+
+    // The held head surfaces in the 6A overview as held attention
+    // naming the budget consolidation, never as ready.
+    const overview = await createWorkOverviewService(testDb, { now }).getOverview();
+    const item = overview.sections.needsAttention.items.find((i) => i.issueKey === urgent.key);
+    expect(item?.attentionKind).toBe('held');
+    expect(item?.summary).toContain('24 KiB');
+    expect(item?.summary).toContain('consolidate');
+    expect(item?.blocker).toBe('context_budget_exceeded');
+    expect(overview.sections.ready.items.some((i) => i.issueKey === urgent.key)).toBe(false);
+
+    // A named start on the HELD head still refuses typed (409) and
+    // leaves the hold untouched.
+    const namedHeld = await queue
+      .acquire(owner, { agentId: agent.id, issueKey: urgent.key, requestId: randomUUID() })
+      .catch((e) => e);
+    expect(namedHeld).toBeInstanceOf(ApiError);
+    expect((namedHeld as ApiError).status).toBe(409);
+    expect((namedHeld as ApiError).code).toBe('CONTEXT_BUDGET_EXCEEDED');
+    expect((await orderRow(urgentOrder.id)).state).toBe('held');
+
+    // Consolidation (decisions deleted) + the existing retry path
+    // re-queues the order, and re-acquisition re-probes the budget.
+    await testDb.delete(issueDecisions).where(eq(issueDecisions.issueId, urgent.id));
+    const retried = await ordersSvc.retry(urgentOrder.id, `user:${user.id}`, randomUUID());
+    expect(retried.state).toBe('queued');
+    expect(retried.holdReason).toBeNull();
+    expect((await issueRow(urgent.id)).status).toBe('todo');
+    const reacquired = await queue.acquire(owner, {
+      agentId: agent.id,
+      issueKey: urgent.key,
+      requestId: randomUUID(),
+    });
+    expect(reacquired.work?.orderId).toBe(urgentOrder.id);
+  });
+
+  it('Fix C (I4): quarantine work per unnamed poll is bounded — remaining overflow waits for the next poll', async () => {
+    // Mirrors CONTEXT_BUDGET_QUARANTINE_LIMIT_PER_POLL in workQueue.ts.
+    const QUARANTINE_CAP = 5;
+    const project = await seedProject('managed');
+    const user = await seedUser(`approver-${randomUUID()}@example.com`);
+    const issuesSvc = createIssuesService(testDb, { now });
+    const ordersSvc = createWorkOrdersService(testDb, { now });
+    const decisionsSvc = createWorkContextService(testDb, { now });
+    const overflowing: Array<{ id: number }> = [];
+    for (let i = 0; i < QUARANTINE_CAP + 2; i += 1) {
+      const issue = await issuesSvc.createIssue({
+        projectId: project.id,
+        title: `Overflowing ${i}`,
+        priority: 'urgent',
+      });
+      const order = await ordersSvc.approve(
+        issue.id,
+        (await issueRow(issue.id)).scopeVersion,
+        researchSnapshot(),
+        `user:${user.id}`,
+        randomUUID(),
+      );
+      for (let d = 0; d < 7; d += 1) {
+        await decisionsSvc.appendDecision(issue.id, `user:${user.id}`, randomUUID(), {
+          bodyMd: 'x'.repeat(4000),
+          workOrderId: order.id,
+        });
+      }
+      overflowing.push(order);
+    }
+    const healthy = await issuesSvc.createIssue({
+      projectId: project.id,
+      title: 'Healthy last',
+      priority: 'none',
+    });
+    const healthyOrder = await ordersSvc.approve(
+      healthy.id,
+      (await issueRow(healthy.id)).scopeVersion,
+      researchSnapshot(),
+      `user:${user.id}`,
+      randomUUID(),
+    );
+    const { agent, owner } = await seedAgent([project.id]);
+    await testDb.update(agents).set({ capacity: 4 }).where(eq(agents.id, agent.id));
+    const queue = createWorkQueueService(testDb, { now });
+
+    // Poll 1 quarantines at most the cap and returns no work rather
+    // than looping over every overflowing head.
+    const first = await queue.acquire(owner, { agentId: agent.id, requestId: randomUUID() });
+    expect(first.work).toBeNull();
+    const statesAfterFirst = await Promise.all(overflowing.map((o) => orderRow(o.id)));
+    expect(statesAfterFirst.filter((o) => o.state === 'held')).toHaveLength(QUARANTINE_CAP);
+    expect(statesAfterFirst.filter((o) => o.holdReason === 'context_budget_exceeded')).toHaveLength(
+      QUARANTINE_CAP,
+    );
+    expect((await orderRow(healthyOrder.id)).state).toBe('queued');
+
+    // Poll 2 quarantines the rest and reaches the healthy order.
+    const second = await queue.acquire(owner, { agentId: agent.id, requestId: randomUUID() });
+    expect(second.work?.orderId).toBe(healthyOrder.id);
+    const statesAfterSecond = await Promise.all(overflowing.map((o) => orderRow(o.id)));
+    expect(statesAfterSecond.every((o) => o.state === 'held')).toBe(true);
   });
 
   it('PR state-only updates advance contextVersion; unchanged redeliveries do not', async () => {

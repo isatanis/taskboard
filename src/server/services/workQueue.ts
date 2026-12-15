@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import {
@@ -13,7 +14,8 @@ import {
 } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
 import { lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
-import { buildWorkContext } from './workContext.js';
+import { buildWorkContext, probeMandatoryContextBudget } from './workContext.js';
+import { lockWorkOrderContext } from './workOrders.js';
 import {
   assertTokenLive,
   expireDueRuns,
@@ -55,6 +57,16 @@ type RepositoryRow = typeof repositories.$inferSelect;
 /** Poll hint returned with an empty acquisition (no receipt is recorded). */
 export const EMPTY_ACQUISITION_RETRY_AFTER_MS = 30_000;
 const MAX_ACQUIRE_ATTEMPTS = 5;
+/**
+ * Bound on context-budget quarantines per unnamed poll (I4): an
+ * overflowing head is held once, then selection moves to the next
+ * candidate in the SAME poll — but never looping over thousands of
+ * overflowing orders in one poll. Excess heads stay queued and are
+ * quarantined by later polls (each poll also stops at
+ * {@link MAX_ACQUIRE_ATTEMPTS} total attempts), so progress is
+ * deterministic and every poll is bounded work.
+ */
+export const CONTEXT_BUDGET_QUARANTINE_LIMIT_PER_POLL = 5;
 
 export interface WorkQueueServiceDeps {
   now?: () => Date;
@@ -122,6 +134,41 @@ function isUniqueViolation(err: unknown): boolean {
   const carrier = (err as { code?: unknown; cause?: { code?: unknown } }) ?? {};
   return carrier.code === '23505' || carrier.cause?.code === '23505';
 }
+
+/**
+ * Deterministic receipt request id for one poll's quarantine of one
+ * order (I4): derived from the poll's own request UUID + order id, so
+ * replaying the same poll replays the recorded hold without a second
+ * event, while a later retry cycle (fresh poll UUID, after the owner
+ * consolidates and retries the order) re-probes the budget afresh
+ * instead of replaying the stale hold receipt. Formatted as a v5
+ * UUID to satisfy the shared receipt-id pattern.
+ */
+function derivedContextBudgetHoldRequestId(pollRequestId: string, orderId: number): string {
+  const hex = createHash('sha256')
+    .update(`acquire_work:${pollRequestId}:context_budget_hold:${orderId}`)
+    .digest('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+/** Receipt replay loader for a recorded context-budget hold. */
+async function loadHeldOrderByRef(
+  executor: ReceiptExecutor,
+  resultRef: string,
+): Promise<WorkOrderRow> {
+  const match = /^work_order:([1-9][0-9]*)$/.exec(resultRef);
+  if (!match) {
+    throw new ApiError(409, `Recorded result "${resultRef}" is not a work order reference`);
+  }
+  const [order] = await executor
+    .select()
+    .from(workOrders)
+    .where(eq(workOrders.id, Number(match[1])))
+    .limit(1);
+  if (!order) throw new ApiError(409, 'Recorded work order no longer exists');
+  return order;
+}
+
 /**
  * Revalidate the agent/token pair against current rows: the agent must
  * be registered to exactly this server-side token, must be enabled, and
@@ -290,6 +337,84 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
   const waitPollIntervalMs = Math.max(10, deps?.waitPollIntervalMs ?? 250);
   const automationsHook = deps?.automations;
 
+  /**
+   * Durably quarantine one order whose mandatory context blew the
+   * prompt budget during an UNNAMED acquisition attempt (I4): the
+   * acquisition transaction rolled back on the builder's typed
+   * error, so the hold commits in its OWN transaction under the
+   * canonical project → issue → order locks (no agent lock is held
+   * here — the failed attempt already rolled back), following the
+   * existing held pattern (`stop`): order `held` with
+   * `holdReason: 'context_budget_exceeded'`, issue projected to
+   * `blocked`, one `order_held` work event, receipted under a
+   * deterministic child request id (see
+   * `derivedContextBudgetHoldRequestId`). The budget is re-probed
+   * under the locks with the builder's own mandatory sections, so a
+   * head consolidated in the meantime — or one that already left
+   * `queued`/`retry_wait` — is left untouched and the next attempt
+   * simply re-selects. The order returns to `queued` only through
+   * the existing human `retry` path, which resets the failure count
+   * and lets re-acquisition re-probe the budget.
+   */
+  async function quarantineContextBudgetOrder(args: {
+    orderId: number;
+    ownerKey: string;
+    pollRequestId: string;
+    actor: {
+      kind: 'agent';
+      token?: { tokenId: number; tokenName: string };
+    };
+  }): Promise<void> {
+    await withReceipt(
+      db,
+      {
+        ownerKey: args.ownerKey,
+        operation: 'hold_context_budget_exceeded',
+        requestId: derivedContextBudgetHoldRequestId(args.pollRequestId, args.orderId),
+        input: { orderId: args.orderId },
+      },
+      async (tx) => {
+        const ctx = await lockWorkOrderContext(tx, args.orderId);
+        const resultRef = `work_order:${args.orderId}`;
+        if (
+          (ctx.order.state !== 'queued' && ctx.order.state !== 'retry_wait') ||
+          ctx.order.scopeVersion !== ctx.issue.scopeVersion
+        ) {
+          return { resultRef, value: ctx.order };
+        }
+        const probe = await probeMandatoryContextBudget(tx, args.orderId);
+        if (!probe.exceeds) {
+          return { resultRef, value: ctx.order };
+        }
+        const at = now();
+        const [updated] = await tx
+          .update(workOrders)
+          .set({ state: 'held', holdReason: 'context_budget_exceeded', retryAt: null })
+          .where(eq(workOrders.id, args.orderId))
+          .returning();
+        await transitionIssue(tx, ctx.issue, {
+          actor: args.actor,
+          cause: 'work_order',
+          toStatus: 'blocked',
+          at,
+          statusPayloadExtra: { workOrderId: args.orderId, managedContextBudgetHold: true },
+        });
+        await insertWorkEvent(tx, {
+          issueId: ctx.issue.id,
+          orderId: args.orderId,
+          kind: 'order_held',
+          at,
+          actorKind: 'agent',
+          reason: 'context_budget_exceeded',
+          fromState: ctx.order.state,
+          toState: 'held',
+        });
+        return { resultRef, value: updated ?? ctx.order };
+      },
+      loadHeldOrderByRef,
+    );
+  }
+
   async function acquire(owner: RunOwner, rawInput: AcquireWorkRequest): Promise<Acquisition> {
     const normalized = normalizeTokenOwner(owner);
     const parsed = acquireWorkRequestSchema.safeParse(rawInput);
@@ -326,8 +451,14 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
     // executor, so the hook fires exactly once per acquired run.
     let startedRunId: number | undefined;
     let startedIssueId: number | undefined;
+    // I4: the candidate the current attempt is building for, set only
+    // inside the execute path — a budget failure on the REPLAY loader
+    // (an already-running lease) must never quarantine anything.
+    let attemptedOrderId: number | undefined;
+    let quarantinesThisPoll = 0;
 
     for (let attemptIndex = 0; attemptIndex < MAX_ACQUIRE_ATTEMPTS; attemptIndex += 1) {
+      attemptedOrderId = undefined;
       // Reap expired leases (small batches) so capacity and candidate
       // scans see effective state; each reap takes its own project lock.
       const reapProjectIds =
@@ -397,7 +528,13 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                 // agent's registered profile is why the named work
                 // waits — a different profile is never substituted.
                 const [namedOrder] = await tx
-                  .select({ id: workOrders.id, snapshot: workOrders.snapshot, kind: workOrders.kind })
+                  .select({
+                    id: workOrders.id,
+                    snapshot: workOrders.snapshot,
+                    kind: workOrders.kind,
+                    state: workOrders.state,
+                    holdReason: workOrders.holdReason,
+                  })
                   .from(workOrders)
                   .where(
                     and(
@@ -456,6 +593,26 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                     'NOT_ELIGIBLE',
                   );
                 }
+                // Held for an over-budget mandatory context (I4): a
+                // named start still refuses with the typed budget
+                // error (the automated poll quarantined the head; the
+                // owner-initiated named start never holds anything
+                // itself) and names the way back — consolidate, then
+                // retry the held order so acquisition re-probes.
+                if (
+                  namedOrder &&
+                  namedOrder.state === 'held' &&
+                  namedOrder.holdReason === 'context_budget_exceeded'
+                ) {
+                  const probe = await probeMandatoryContextBudget(tx, namedOrder.id);
+                  throw new ApiError(
+                    409,
+                    probe.exceeds
+                      ? `CONTEXT_BUDGET_EXCEEDED: required context for ${input.issueKey} is ${probe.mandatoryBytes} bytes, over the 24 KiB (${probe.budgetBytes} bytes) prompt budget; the order is held for human consolidation — consolidate or supersede decisions with the owner, then retry the held order; the prompt was not truncated`
+                      : `CONTEXT_BUDGET_EXCEEDED: required context for ${input.issueKey} now fits the 24 KiB prompt budget, but its order is still held from an earlier over-budget attempt; retry the held order to re-queue it before starting work`,
+                    'CONTEXT_BUDGET_EXCEEDED',
+                  );
+                }
                 throw new ApiError(
                   409,
                   `Issue ${input.issueKey} is not currently acquirable by this agent; check project mode (managed admits work, paused/legacy do not), approval, due time, allowlists, capabilities and repositories`,
@@ -465,6 +622,7 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
               throw new EmptyPoll();
             }
             const hint = hints[0];
+            attemptedOrderId = hint.orderId;
 
             // Lock-hierarchy exception (controller decision): the
             // CONTRACT order is project row first, then agent — but
@@ -945,6 +1103,33 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
         }
         return acquisition;
       } catch (err) {
+        // Context-budget quarantine (I4): an UNNAMED poll whose top
+        // candidate's mandatory context exceeds the prompt budget
+        // holds that head durably (its acquisition transaction just
+        // rolled back) and reselects in the SAME poll instead of
+        // failing every cycle forever. Bounded per poll: past the
+        // quarantine cap the poll returns empty and later polls
+        // continue. A NAMED start never quarantines — the typed
+        // CONTEXT_BUDGET_EXCEEDED error propagates untouched and the
+        // order stays queued for the owner to consolidate.
+        if (
+          err instanceof ApiError &&
+          err.code === 'CONTEXT_BUDGET_EXCEEDED' &&
+          input.issueKey === undefined &&
+          attemptedOrderId !== undefined
+        ) {
+          if (quarantinesThisPoll >= CONTEXT_BUDGET_QUARANTINE_LIMIT_PER_POLL) {
+            return { work: null, retryAfterMs: EMPTY_ACQUISITION_RETRY_AFTER_MS };
+          }
+          quarantinesThisPoll += 1;
+          await quarantineContextBudgetOrder({
+            orderId: attemptedOrderId,
+            ownerKey: normalized.ownerKey,
+            pollRequestId: input.requestId,
+            actor,
+          });
+          continue;
+        }
         if (err instanceof CapacityFull || err instanceof EmptyPoll) {
           return { work: null, retryAfterMs: EMPTY_ACQUISITION_RETRY_AFTER_MS };
         }

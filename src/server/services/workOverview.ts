@@ -261,10 +261,14 @@ export function classifyWorkOverviewItem(
   }
 
   if (order?.state === 'held') {
+    // A context-budget hold (I4) is named for what the owner must do,
+    // not left as the raw reason code its summary would otherwise show.
     const detail =
-      order.holdReason !== null && order.holdReason !== ''
-        ? `Held (${order.holdReason})`
-        : 'Held';
+      order.holdReason === 'context_budget_exceeded'
+        ? 'Held — required context exceeds the 24 KiB budget; consolidate with the owner'
+        : order.holdReason !== null && order.holdReason !== ''
+          ? `Held (${order.holdReason})`
+          : 'Held';
     const unmet =
       facts.unmetPredecessors.length > 0
         ? `; prerequisite not done: ${facts.unmetPredecessors.map((p) => p.key).join(', ')}`

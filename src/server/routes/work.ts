@@ -440,10 +440,21 @@ export function createWorkRoutes(): Hono<AuthEnv> {
       const limit = parsed.data.limit ?? 25;
       // Bounded expiry first (the service's own batch cap applies),
       // then submitted-delivery reconciliation with the same guards
-      // as the webhook/submission paths. Neither launches work.
+      // as the webhook/submission paths. Neither launches work. The
+      // scan is resumable (I7): `afterOrderId` continues after the
+      // previous page's last scanned order; `nextCursor` resumes it.
       const expiredRuns = await createRunsService(db).expireDue(id, limit);
-      const result = await createReconcileDeliveryService(db).reconcileProject(id, limit);
-      return c.json({ expiredRuns, scanned: result.scanned, accepted: result.accepted });
+      const result = await createReconcileDeliveryService(db).reconcileProject(
+        id,
+        limit,
+        parsed.data.afterOrderId ?? null,
+      );
+      return c.json({
+        expiredRuns,
+        scanned: result.scanned,
+        accepted: result.accepted,
+        nextCursor: result.nextCursor,
+      });
     } catch (err) {
       const response = apiErrorResponse(c, err);
       if (response) return response;
