@@ -238,9 +238,13 @@ export async function endLiveWorkTx(
  *   the review order ends as historical (`superseded` when submitted,
  *   otherwise `cancelled`) and the review issue completes (`done`).
  *
- * Idempotent: already-cancelled requests and already-ended decided
- * orders are skipped, so a second call under the same transition is
- * a no-op. Lock order after the caller's project→source issue→order
+ * Idempotent: already-cancelled requests are skipped, and a decided
+ * review whose issue is already terminal is left alone, so a second
+ * call under the same transition is a no-op. A decided review whose
+ * order already ended (e.g. by a generic supersede of the review
+ * order, which returns its issue to backlog) still completes here:
+ * skipping it would strand the review issue in backlog forever.
+ * Lock order after the caller's project→source issue→order
  * chain: review issue → review order → request row — the same order
  * the verdict-recording path takes via the run context.
  */
@@ -281,7 +285,9 @@ export async function disposeReviewsForSourceOrderTx(
     if (!row || (row.state !== 'pending' && row.state !== 'decided')) continue;
     const orderEnded =
       reviewOrder !== null && (ENDED_STATES as readonly string[]).includes(reviewOrder.state);
-    if (row.state === 'decided' && orderEnded) continue;
+    // No early skip for an already-ended decided order: the issue
+    // completion below (guarded by terminal status) is what keeps a
+    // generically superseded review issue from stranding in backlog.
 
     if (reviewOrder !== null && !orderEnded) {
       await endLiveWorkTx(

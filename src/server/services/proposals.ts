@@ -663,10 +663,17 @@ export function createProposalsService(
           );
         }
         const at = now();
+        // Terminal writer (pending → rejected): reject and apply are
+        // the only pending→terminal transitions, and both re-check
+        // `pending` under the proposal lock above, so a second call
+        // can never rewrite a decided proposal.
         await tx
           .update(workProposals)
           .set({ state: 'rejected' })
           .where(eq(workProposals.id, proposalId));
+        // Guarded supersede, reachable rather than dead: a generic
+        // supersede/cancel can end the refinement order while its
+        // proposal is pending, so only supersede a live order here.
         if (!ENDED_ORDER_STATES.includes(order.state)) {
           await tx
             .update(workOrders)
@@ -885,6 +892,8 @@ export function createProposalsService(
           }
         }
 
+        // Terminal writer (pending → applied); see rejectProposal for
+        // the shared pending-only guard invariant.
         await tx
           .update(workProposals)
           .set({ state: 'applied', appliedChildIds: childIds, appliedAt: at })

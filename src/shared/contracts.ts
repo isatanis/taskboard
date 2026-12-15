@@ -529,6 +529,14 @@ export type ModelProfileTuple = z.infer<typeof modelProfileTupleSchema>;
 export type ModelPolicy = z.infer<typeof modelPolicySchema>;
 export type CycleLimits = z.infer<typeof cycleLimitsSchema>;
 
+// Submission caps shared by the snapshot schema and the deliveries
+// service (single source): a submission carries one check per approved
+// criterion and one artifact per required role, so an approved scope
+// beyond these bounds could never be submitted against. Approval
+// therefore rejects the same counts the submission path would.
+export const MAX_WORK_ORDER_CRITERIA = 32;
+export const MAX_WORK_ORDER_ARTIFACT_ROLES = 16;
+
 // The immutable snapshot captured at approval. Duplicate criterion ids,
 // duplicate artifact roles, and repository references outside
 // `allowedRepositoryIds` are rejected here so no stored snapshot can be
@@ -537,12 +545,19 @@ export const workOrderSnapshotSchema = z
   .object({
     objective: z.string().trim().min(1, 'Objective is required'),
     description: z.string(),
-    criteria: z.array(workOrderCriterionSchema).min(1, 'At least one criterion is required'),
+    criteria: z
+      .array(workOrderCriterionSchema)
+      .min(1, 'At least one criterion is required')
+      .max(MAX_WORK_ORDER_CRITERIA, `At most ${MAX_WORK_ORDER_CRITERIA} criteria are allowed`),
     allowedRepositoryIds: z.array(positiveIntSchema('Repository id')).default([]),
     requiredCapabilities: z.array(z.string().trim().min(1)).default([]),
     requiredArtifactRoles: z
       .array(workArtifactRoleSchema)
-      .min(1, 'At least one required artifact role is required'),
+      .min(1, 'At least one required artifact role is required')
+      .max(
+        MAX_WORK_ORDER_ARTIFACT_ROLES,
+        `At most ${MAX_WORK_ORDER_ARTIFACT_ROLES} required artifact roles are allowed`,
+      ),
     requiresHumanReview: z.boolean().default(true),
     // Independent-review gate (7C), preapproved at approval: when true,
     // neither auto-acceptance nor manual owner acceptance may complete
@@ -920,7 +935,8 @@ export type ReleaseRunResponse = z.infer<typeof releaseRunResponseSchema>;
 // the deliveries service — duplicate/missing/unknown criteria or roles
 // and out-of-scope repositories are `INVALID_RESULT` there, so the MCP
 // adapter can surface the stable error code). Bounds enforced by the
-// service: at most 32 checks, 16 artifacts, 32 KiB per report value and
+// service: at most 32 checks, 16 artifacts (the shared snapshot caps
+// above, so every approved scope stays submittable), 32 KiB per report value and
 // 64 KiB total. A `pr` artifact requires `repositoryId` and the immutable
 // `headSha` it claims (a full 40-hex commit SHA, trimmed and
 // shape-checked by the deliveries service); non-pr artifacts may carry

@@ -53,6 +53,8 @@ import {
 } from './reviews.js';
 import {
   deliverySubmissionSchema,
+  MAX_WORK_ORDER_ARTIFACT_ROLES,
+  MAX_WORK_ORDER_CRITERIA,
   observedUsageSchema,
   runRefSchema,
   type DeliverySubmission,
@@ -67,9 +69,14 @@ export { parsePullRequestNumber } from './pullRequests.js';
 export type DeliveryRow = typeof deliveries.$inferSelect;
 export type DeliveryArtifactRow = typeof deliveryArtifacts.$inferSelect;
 
-/** Evidence bounds from CONTRACT/4A, enforced server-side on every submit. */
-export const MAX_DELIVERY_CHECKS = 32;
-export const MAX_DELIVERY_ARTIFACTS = 16;
+/**
+ * Evidence bounds from CONTRACT/4A, enforced server-side on every submit.
+ * The check/artifact caps are the shared snapshot caps (single source in
+ * contracts): approval already refuses a scope beyond them, and this
+ * service-level check stays as the fail-closed backstop.
+ */
+export const MAX_DELIVERY_CHECKS = MAX_WORK_ORDER_CRITERIA;
+export const MAX_DELIVERY_ARTIFACTS = MAX_WORK_ORDER_ARTIFACT_ROLES;
 export const MAX_REPORT_BYTES = 32 * 1024;
 export const MAX_DELIVERY_TOTAL_BYTES = 64 * 1024;
 

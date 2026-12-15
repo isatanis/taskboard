@@ -67,10 +67,11 @@ export interface PrepareWorkspaceOptions {
   cwd?: string;
   resume?: ResumeRef[];
   /**
-   * Read-only provisioning (7C review runs): each repository is
-   * checked out detached at its exact revision with no new branch,
-   * so a review child physically cannot land work on a branch — the
-   * verdict outcome is its only output.
+   * Detached, branch-less provisioning (7C review runs): each
+   * repository is checked out detached at its exact revision and the
+   * runner creates/deletes no branch. The checkout is a normal
+   * working tree (not an immutable filesystem) — this is provisioning
+   * discipline, not a write barrier against a same-user child.
    */
   readOnly?: boolean;
 }

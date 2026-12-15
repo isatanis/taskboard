@@ -1540,4 +1540,37 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     expect(decided.verdict).toBe('changes_requested');
     expect((await orderRow(row!.reviewOrderId!)).state).toBe('superseded');
   });
+
+  // Fix E 7a: a decided review whose order already ended via generic
+  // supersede leaves the review issue in backlog; source disposal
+  // must still complete it (`done`) instead of skipping it.
+  it('7a: decided review issue completes on source disposal even after generic supersede of the review order', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+    await submitVerdict({
+      reviewerOwner: s.reviewer.owner,
+      reviewerAgentId: s.reviewer.agent.id,
+      reviewKey: reviewIssue.key,
+      verdict: 'pass',
+    });
+    expect((await reviewRow(row!.id)).state).toBe('decided');
+
+    // Generic supersede of the review order itself: order ends, the
+    // review issue falls back to backlog (decided fact untouched).
+    await createWorkOrdersService(testDb).supersede(row!.reviewOrderId!, ownerKey, randomUUID());
+    expect((await orderRow(row!.reviewOrderId!)).state).toBe('superseded');
+    expect((await issueRow(row!.reviewIssueId)).status).toBe('backlog');
+    expect((await reviewRow(row!.id)).state).toBe('decided');
+
+    // Source disposal (supersede the submitted source order) runs the
+    // shared review disposal: the non-terminal decided review issue
+    // must complete as history instead of staying in backlog.
+    await createWorkOrdersService(testDb).supersede(s.order.id, ownerKey, randomUUID());
+    expect((await issueRow(row!.reviewIssueId)).status).toBe('done');
+    const decided = await reviewRow(row!.id);
+    expect(decided.state).toBe('decided');
+    expect(decided.verdict).toBe('pass');
+  });
 });
