@@ -336,6 +336,77 @@ describe('readBoundedStreamText', () => {
   });
 });
 
+describe('parseOutcomeText usage (6B)', () => {
+  const submissionDoc = (usage: unknown) =>
+    JSON.stringify({
+      run_id: 42,
+      type: 'submission',
+      submission: {
+        summary: 'Report ready',
+        checks: [{ criterion_id: 'C1', result: 'pass', evidence: 'ok' }],
+        artifacts: [{ role: 'analysis', kind: 'report', value: 'Findings' }],
+      },
+      ...(usage !== undefined ? { usage } : {}),
+    });
+
+  it('maps a fully priced observed usage to camelCase', () => {
+    const parsed = parseOutcomeText(
+      submissionDoc({
+        provider: 'acme',
+        model: 'm1',
+        input_tokens: 100,
+        output_tokens: 50,
+        prompt_bytes: 1234,
+        duration_ms: 600_000,
+        cost_micros: 1500,
+        currency: 'USD',
+        measurement_source: 'provider_reported',
+      }),
+      42,
+    );
+    expect(parsed.type).toBe('submission');
+    if (parsed.type === 'submission') {
+      expect(parsed.usage).toEqual({
+        provider: 'acme',
+        model: 'm1',
+        inputTokens: 100,
+        outputTokens: 50,
+        promptBytes: 1234,
+        durationMs: 600_000,
+        costMicros: 1500,
+        currency: 'USD',
+        measurementSource: 'provider_reported',
+      });
+    }
+  });
+
+  it('absent usage stays absent (unknown is null upstream, never estimated)', () => {
+    const parsed = parseOutcomeText(submissionDoc(undefined), 42);
+    if (parsed.type === 'submission') {
+      expect(parsed.usage).toBeUndefined();
+    }
+  });
+
+  it('rejects priced usage without currency/source and unknown fields', () => {
+    expect(errorCode(() => parseOutcomeText(submissionDoc({ cost_micros: 100 }), 42))).toBe(
+      'malformed',
+    );
+    expect(
+      errorCode(() =>
+        parseOutcomeText(submissionDoc({ transcript: 'raw output' }), 42),
+      ),
+    ).toBe('malformed');
+    expect(
+      errorCode(() => parseOutcomeText(submissionDoc({ input_tokens: -1 }), 42)),
+    ).toBe('malformed');
+    expect(
+      errorCode(() =>
+        parseOutcomeText(submissionDoc({ currency: 'usd' }), 42),
+      ),
+    ).toBe('malformed');
+  });
+});
+
 describe('buildOutcomeInstructions', () => {
   it('describes the file protocol with the run id and no credentials', () => {
     const text = buildOutcomeInstructions({

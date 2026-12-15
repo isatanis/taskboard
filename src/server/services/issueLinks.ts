@@ -13,6 +13,7 @@ import {
 } from '../../shared/contracts.js';
 import { lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { bumpContext } from './workContext.js';
+import { insertWorkEvent } from './workEvents.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 
 export type IssueLinkRow = typeof issueLinks.$inferSelect;
@@ -258,15 +259,42 @@ export async function holdDependentsAfterPredecessorReopen(
       .limit(1);
     if (!order) continue;
     if (order.state === 'running') {
+      const cancelledRuns = await executor
+        .select({ id: agentRuns.id })
+        .from(agentRuns)
+        .where(and(eq(agentRuns.orderId, order.id), eq(agentRuns.state, 'running')));
       await executor
         .update(agentRuns)
         .set({ state: 'cancelled', finishedAt: at, failureCode: 'prerequisite_reopened' })
         .where(and(eq(agentRuns.orderId, order.id), eq(agentRuns.state, 'running')));
+      for (const run of cancelledRuns) {
+        await insertWorkEvent(executor, {
+          issueId: targetId,
+          orderId: order.id,
+          runId: run.id,
+          kind: 'run_cancelled',
+          at,
+          actorKind,
+          reason: 'prerequisite_reopened',
+          fromState: 'running',
+          toState: 'cancelled',
+        });
+      }
     }
     await executor
       .update(workOrders)
       .set({ state: 'held', holdReason: 'prerequisite_reopened', retryAt: null })
       .where(eq(workOrders.id, order.id));
+    await insertWorkEvent(executor, {
+      issueId: targetId,
+      orderId: order.id,
+      kind: 'order_held',
+      at,
+      actorKind,
+      reason: 'prerequisite_reopened',
+      fromState: order.state,
+      toState: 'held',
+    });
     await bumpContext(executor, dependent.id);
     await transitionIssue(executor, dependent, {
       actor: { kind: actorKind },

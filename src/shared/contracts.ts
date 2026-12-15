@@ -621,9 +621,58 @@ export const releaseReasonSchema = z.enum([
   'timeout',
 ]);
 
+// Optional observed usage for one run (6B). Reported only by the
+// typed provider wrapper at a terminal operation (submit / ask /
+// release); every field is optional and unknown stays null — the
+// server never estimates tokens or price, and usage never controls
+// acceptance. A priced measurement must name its currency and how it
+// was measured; cost is integer micros, currencies are never mixed.
+export const usageMeasurementSourceSchema = z.enum([
+  'provider_reported',
+  'runner_observed',
+]);
+
+export const observedUsageSchema = z
+  .object({
+    provider: z.string().trim().min(1).max(64).optional(),
+    model: z.string().trim().min(1).max(128).optional(),
+    inputTokens: z.number().int().nonnegative().optional(),
+    outputTokens: z.number().int().nonnegative().optional(),
+    promptBytes: z.number().int().nonnegative().optional(),
+    durationMs: z.number().int().nonnegative().optional(),
+    costMicros: z.number().int().nonnegative().optional(),
+    currency: z
+      .string()
+      .regex(/^[A-Z]{3}$/, 'Currency must be a three-letter uppercase code')
+      .optional(),
+    measurementSource: usageMeasurementSourceSchema.optional(),
+  })
+  .superRefine((usage, ctx) => {
+    if (usage.costMicros !== undefined) {
+      if (usage.currency === undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['currency'],
+          message: 'A priced usage measurement requires a currency',
+        });
+      }
+      if (usage.measurementSource === undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['measurementSource'],
+          message: 'A priced usage measurement requires a measurement source',
+        });
+      }
+    }
+  });
+
+export type ObservedUsage = z.infer<typeof observedUsageSchema>;
+export type UsageMeasurementSource = z.infer<typeof usageMeasurementSourceSchema>;
+
 export const releaseRunRequestSchema = z.object({
   reason: releaseReasonSchema,
   retryable: z.boolean(),
+  usage: observedUsageSchema.optional(),
 });
 
 export const releaseRunResponseSchema = z.object({
@@ -708,6 +757,7 @@ export const askRunQuestionRequestSchema = z.object({
     .trim()
     .min(1, 'Handoff is required for a run-bound question')
     .max(4000, 'Handoff is too long'),
+  usage: observedUsageSchema.optional(),
 });
 
 export type AskRunQuestionRequest = z.infer<typeof askRunQuestionRequestSchema>;
@@ -957,6 +1007,44 @@ export const mcpCompleteIssueInputSchema = z.object({
 // unscoped, and a legacy ask can never drive managed work. Owner fields
 // are never accepted here: Zod strips unknown keys and the fence owner
 // always comes from the authenticated bearer token server-side.
+// Wire shape of `observedUsageSchema` (6B) for the terminal managed
+// operations; snake_case per the MCP convention.
+export const mcpObservedUsageSchema = z
+  .object({
+    provider: z.string().trim().min(1).max(64).optional(),
+    model: z.string().trim().min(1).max(128).optional(),
+    input_tokens: z.number().int().nonnegative().optional(),
+    output_tokens: z.number().int().nonnegative().optional(),
+    prompt_bytes: z.number().int().nonnegative().optional(),
+    duration_ms: z.number().int().nonnegative().optional(),
+    cost_micros: z.number().int().nonnegative().optional(),
+    currency: z
+      .string()
+      .regex(/^[A-Z]{3}$/, 'Currency must be a three-letter uppercase code')
+      .optional(),
+    measurement_source: usageMeasurementSourceSchema.optional(),
+  })
+  .superRefine((usage, ctx) => {
+    if (usage.cost_micros !== undefined) {
+      if (usage.currency === undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['currency'],
+          message: 'A priced usage measurement requires a currency',
+        });
+      }
+      if (usage.measurement_source === undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['measurement_source'],
+          message: 'A priced usage measurement requires a measurement source',
+        });
+      }
+    }
+  });
+
+export type McpObservedUsage = z.infer<typeof mcpObservedUsageSchema>;
+
 export const mcpAskQuestionInputSchema = z
   .object({
     issue_key: z.string().trim().min(1, 'Issue key is required').optional(),
@@ -971,6 +1059,7 @@ export const mcpAskQuestionInputSchema = z
       .min(1, 'Handoff is required for a run-bound question')
       .max(4000, 'Handoff is too long')
       .optional(),
+    usage: mcpObservedUsageSchema.optional(),
   })
   .superRefine((input, ctx) => {
     const managedParts = [input.run_id, input.request_id, input.handoff_md].filter(
@@ -1108,6 +1197,7 @@ export const mcpReleaseWorkInputSchema = z.object({
   request_id: z.uuid(),
   reason: releaseReasonSchema,
   retryable: z.boolean(),
+  usage: mcpObservedUsageSchema.optional(),
 });
 
 // `submit_work` wire input (4A): snake_case per CONTRACT, including the
@@ -1138,6 +1228,7 @@ export const mcpSubmitWorkInputSchema = z.object({
     checks: z.array(mcpDeliveryCheckInputSchema),
     artifacts: z.array(mcpDeliveryArtifactInputSchema),
   }),
+  usage: mcpObservedUsageSchema.optional(),
 });
 
 // Follow-ups (Phase 5, 5C). A live run owner may capture an unrelated
@@ -1579,6 +1670,71 @@ export const insightsStuckIssueSchema = z.object({
   olderThan7d: z.boolean(),
 });
 
+// Managed outcome measures (6B), computed from immutable attempt and
+// delivery facts (`work_events`, `agent_runs` intervals/states,
+// `work_orders` timestamps) — never from the issue's current
+// assignee or first-done proxy. Every rate carries its numerator and
+// denominator; `rate` is null at a zero denominator (never presented
+// as 0 or 1). Outcomes are reported by acceptance time in the
+// half-open window [rangeStart, generatedAt). Durations are
+// milliseconds; costs are integer micros per currency.
+export const managedRateSchema = z.object({
+  numerator: z.number().int().nonnegative(),
+  denominator: z.number().int().nonnegative(),
+  rate: z.number().nullable(),
+});
+
+export const managedInsightsSchema = z.object({
+  // First immutable work-event instant; cycles approved before it are
+  // partial history and stay out of the rate denominators.
+  coverageStart: z.string().nullable(),
+  acceptedCycles: z.number().int().nonnegative(),
+  partialHistoryAcceptedCycles: z.number().int().nonnegative(),
+  firstPass: managedRateSchema,
+  rework: managedRateSchema,
+  intervention: managedRateSchema,
+  reopen: managedRateSchema,
+  activeTime: insightsDurationStatsSchema.extend({
+    estimatedExpiredRunCount: z.number().int().nonnegative(),
+  }),
+  queueWait: insightsDurationStatsSchema,
+  answerWait: insightsDurationStatsSchema,
+  reviewWait: insightsDurationStatsSchema,
+  costByCurrency: z.array(
+    z.object({
+      currency: z.string(),
+      acceptedCycles: z.number().int().positive(),
+      totalCostMicros: z.number().int().nonnegative(),
+      costPerAcceptedCycleMicros: z.number().nonnegative(),
+    }),
+  ),
+  costCoverage: z.object({
+    acceptedCycles: z.number().int().nonnegative(),
+    fullyPricedAcceptedCycles: z.number().int().nonnegative(),
+    mixedCurrencyAcceptedCycles: z.number().int().nonnegative(),
+  }),
+  cancelledCycles: z.number().int().nonnegative(),
+  runOutcomes: z.object({
+    succeeded: z.number().int().nonnegative(),
+    waitingAnswer: z.number().int().nonnegative(),
+    failed: z.number().int().nonnegative(),
+    expired: z.number().int().nonnegative(),
+    cancelled: z.number().int().nonnegative(),
+    released: z.number().int().nonnegative(),
+  }),
+  openCycles: z.number().int().nonnegative(),
+  byAgent: z.array(
+    z.object({
+      agentId: z.number(),
+      agentDisplayName: z.string(),
+      acceptedCycles: z.number().int().positive(),
+    }),
+  ),
+});
+
+export type ManagedRate = z.infer<typeof managedRateSchema>;
+export type ManagedInsights = z.infer<typeof managedInsightsSchema>;
+
 export const insightsResponseSchema = z.object({
   range: insightsRangeSchema,
   rangeStart: z.string().nullable(),
@@ -1597,11 +1753,16 @@ export const insightsResponseSchema = z.object({
     openLinkedOlderThan7dCount: z.number().int().nonnegative(),
   }),
   agentThroughput: z.object({
+    // Legacy proxy, labelled as such: completions are credited by the
+    // issue's *current* assignee and the first move to done, not by
+    // managed attempt facts. Prefer `managed` for accepted outcomes.
+    basis: z.literal('legacy_proxy'),
     completedInRange: z.number().int().nonnegative(),
     averageClaimToCompletionMs: z.number().nullable(),
     claimDurationSampleCount: z.number().int().nonnegative(),
     agentCommentsInRange: z.number().int().nonnegative(),
   }),
+  managed: managedInsightsSchema,
   byPriority: z.array(
     z.object({
       priority: prioritySchema,

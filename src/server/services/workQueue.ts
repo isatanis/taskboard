@@ -23,6 +23,7 @@ import {
   type RunOwner,
 } from './runs.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
+import { insertWorkEvent } from './workEvents.js';
 import { loadDuplicateCanonical, loadUnmetPredecessors } from './issueLinks.js';
 import {
   acquireWorkRequestSchema,
@@ -532,6 +533,16 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
               .update(workOrders)
               .set({ state: 'running', retryAt: null, holdReason: null })
               .where(eq(workOrders.id, order.id));
+            await insertWorkEvent(tx, {
+              issueId: issue.id,
+              orderId: order.id,
+              runId: runRow.id,
+              kind: 'run_started',
+              at,
+              actorKind: 'agent',
+              fromState: order.state,
+              toState: 'running',
+            });
             const transition = await transitionIssue(tx, issue, {
               actor,
               cause: 'work_order',
@@ -564,6 +575,13 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
               throw new LostRace('final readiness check failed after acquisition writes');
             }
             const work = await buildWork(tx, runRow, orderCheck, transition.after);
+            // Acquisition context size, measured server-side from the
+            // built prompt (6B) — independent of provider-reported
+            // token estimates, which arrive only with terminal usage.
+            await tx
+              .update(agentRuns)
+              .set({ contextBytes: Buffer.byteLength(work.prompt, 'utf8') })
+              .where(eq(agentRuns.id, runRow.id));
             return {
               resultRef: `agent_run:${runRow.id}`,
               value: { work, retryAfterMs: 0 } satisfies Acquisition,

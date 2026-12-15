@@ -1,6 +1,10 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import type { InsightsRange, InsightsResponse } from '../../shared/contracts.js';
+import type {
+  InsightsRange,
+  InsightsResponse,
+  ManagedRate,
+} from '../../shared/contracts.js';
 import { api, ApiError } from '../api/client.js';
 import PriorityPill from '../components/PriorityPill.js';
 import StatusPill, { statusLabel } from '../components/StatusPill.js';
@@ -31,6 +35,28 @@ function formatDuration(ms: number | null): string {
 
 function weekLabel(iso: string): string {
   return iso.slice(0, 10);
+}
+
+/**
+ * Rate display with its counts always attached. A zero denominator
+ * shows no number at all (never 0%/100%), and a denominator of one
+ * shows the bare count — a single cycle is not a percentage.
+ */
+function formatRate(rate: ManagedRate): string {
+  if (rate.denominator === 0 || rate.rate === null) return 'Not enough data yet';
+  const counts = `${rate.numerator} of ${rate.denominator}`;
+  if (rate.denominator < 2) return counts;
+  return `${counts} (${Math.round(rate.rate * 100)}%)`;
+}
+
+/** Exact micros formatting (per-cycle averages may be fractional). */
+function formatMicros(micros: number): string {
+  return Number.isInteger(micros)
+    ? micros.toLocaleString('en-US')
+    : micros.toLocaleString('en-US', {
+        minimumFractionDigits: 0,
+        maximumFractionDigits: 2,
+      });
 }
 
 const BOTTLENECK_STATUSES = new Set(['in_progress', 'review']);
@@ -210,6 +236,8 @@ export default function InsightsPage() {
                   <p className="insights-note">
                     Based on {data.leadTime.sampleCount}{' '}
                     {data.leadTime.sampleCount === 1 ? 'issue' : 'issues'}.
+                    Legacy first-done measure; managed outcomes below are
+                    measured from attempt facts instead.
                   </p>
                 </>
               )}
@@ -315,7 +343,7 @@ export default function InsightsPage() {
 
           <section aria-labelledby="insights-agent-title">
             <h2 id="insights-agent-title" className="section-heading">
-              Agent throughput
+              Agent throughput <span className="insights-tag">Legacy proxy</span>
             </h2>
             <div className="insights-body">
               <div className="insights-stat-row">
@@ -345,7 +373,188 @@ export default function InsightsPage() {
                 {data.agentThroughput.claimDurationSampleCount === 1
                   ? 'issue with a recorded claim'
                   : 'issues with a recorded claim'}
-                .
+                . Legacy proxy: completions here are credited by the
+                issue&apos;s current assignment, not by which attempt
+                delivered the accepted work — see Managed outcomes below.
+              </p>
+            </div>
+          </section>
+
+          <section aria-labelledby="insights-managed-title">
+            <h2 id="insights-managed-title" className="section-heading">
+              Managed outcomes
+            </h2>
+            <div className="insights-body">
+              {data.managed.acceptedCycles === 0 &&
+              data.managed.openCycles === 0 &&
+              data.managed.cancelledCycles === 0 &&
+              data.managed.runOutcomes.succeeded === 0 &&
+              data.managed.runOutcomes.waitingAnswer === 0 &&
+              data.managed.runOutcomes.failed === 0 &&
+              data.managed.runOutcomes.expired === 0 &&
+              data.managed.runOutcomes.cancelled === 0 &&
+              data.managed.runOutcomes.released === 0 ? (
+                <p className="state-message">
+                  Not enough data yet — no managed attempts or outcomes in
+                  this range.
+                </p>
+              ) : (
+                <>
+                  <div className="insights-stat-row">
+                    <span>Accepted cycles</span>
+                    <span className="insights-stat-value">
+                      {data.managed.acceptedCycles}
+                      {data.managed.partialHistoryAcceptedCycles > 0 &&
+                        ` (${data.managed.partialHistoryAcceptedCycles} partial history, excluded from rates)`}
+                    </span>
+                  </div>
+                  <div className="insights-stat-row">
+                    <span>First pass (one attempt, no revision)</span>
+                    <span className="insights-stat-value">
+                      {formatRate(data.managed.firstPass)}
+                    </span>
+                  </div>
+                  <div className="insights-stat-row">
+                    <span>Rework (revised scope)</span>
+                    <span className="insights-stat-value">
+                      {formatRate(data.managed.rework)}
+                    </span>
+                  </div>
+                  <div className="insights-stat-row">
+                    <span>Intervention (answer, retry or revision)</span>
+                    <span className="insights-stat-value">
+                      {formatRate(data.managed.intervention)}
+                    </span>
+                  </div>
+                  <div className="insights-stat-row">
+                    <span>Reopened within 7 days</span>
+                    <span className="insights-stat-value">
+                      {formatRate(data.managed.reopen)}
+                    </span>
+                  </div>
+                  <div className="insights-stat-row">
+                    <span>Average active time per accepted cycle</span>
+                    <span className="insights-stat-value">
+                      {data.managed.activeTime.sampleCount === 0
+                        ? 'Not enough data yet'
+                        : `${formatDuration(data.managed.activeTime.averageMs)} average · ${data.managed.activeTime.sampleCount} ${data.managed.activeTime.sampleCount === 1 ? 'cycle' : 'cycles'}`}
+                    </span>
+                  </div>
+                  {data.managed.activeTime.estimatedExpiredRunCount > 0 && (
+                    <p className="insights-note">
+                      Active time includes{' '}
+                      {data.managed.activeTime.estimatedExpiredRunCount}{' '}
+                      lease-bounded expired-run estimate
+                      {data.managed.activeTime.estimatedExpiredRunCount === 1 ? '' : 's'}
+                      .
+                    </p>
+                  )}
+                  <div className="insights-stat-row">
+                    <span>Average queue wait (approval → first attempt)</span>
+                    <span className="insights-stat-value">
+                      {data.managed.queueWait.sampleCount === 0
+                        ? 'Not enough data yet'
+                        : `${formatDuration(data.managed.queueWait.averageMs)} average · ${data.managed.queueWait.sampleCount} ${data.managed.queueWait.sampleCount === 1 ? 'cycle' : 'cycles'}`}
+                    </span>
+                  </div>
+                  <div className="insights-stat-row">
+                    <span>Average answer wait (question → answer)</span>
+                    <span className="insights-stat-value">
+                      {data.managed.answerWait.sampleCount === 0
+                        ? 'Not enough data yet'
+                        : `${formatDuration(data.managed.answerWait.averageMs)} average · ${data.managed.answerWait.sampleCount} ${data.managed.answerWait.sampleCount === 1 ? 'cycle' : 'cycles'}`}
+                    </span>
+                  </div>
+                  <div className="insights-stat-row">
+                    <span>Average review wait (submitted → accepted)</span>
+                    <span className="insights-stat-value">
+                      {data.managed.reviewWait.sampleCount === 0
+                        ? 'Not enough data yet'
+                        : `${formatDuration(data.managed.reviewWait.averageMs)} average · ${data.managed.reviewWait.sampleCount} ${data.managed.reviewWait.sampleCount === 1 ? 'cycle' : 'cycles'}`}
+                    </span>
+                  </div>
+                  <h3 className="insights-subheading">Cost per accepted cycle</h3>
+                  {data.managed.costByCurrency.length === 0 ? (
+                    <p className="state-message">
+                      Not enough data yet — no fully priced accepted cycles
+                      in this range.
+                    </p>
+                  ) : (
+                    data.managed.costByCurrency.map((row) => (
+                      <div className="insights-stat-row" key={row.currency}>
+                        <span>
+                          {row.currency} · {row.acceptedCycles}{' '}
+                          {row.acceptedCycles === 1 ? 'cycle' : 'cycles'}
+                        </span>
+                        <span className="insights-stat-value">
+                          {formatMicros(row.costPerAcceptedCycleMicros)} micros
+                          per cycle · {formatMicros(row.totalCostMicros)} total
+                        </span>
+                      </div>
+                    ))
+                  )}
+                  <p className="insights-note">
+                    Fully priced:{' '}
+                    {data.managed.costCoverage.fullyPricedAcceptedCycles} of{' '}
+                    {data.managed.costCoverage.acceptedCycles} accepted
+                    cycles (all attempts priced, one currency).
+                    {data.managed.costCoverage.mixedCurrencyAcceptedCycles > 0 &&
+                      ` ${data.managed.costCoverage.mixedCurrencyAcceptedCycles} accepted cycle(s) priced in multiple currencies are excluded from per-currency cost.`}
+                  </p>
+                  <div className="insights-stat-row">
+                    <span>Cancelled cycles</span>
+                    <span className="insights-stat-value">
+                      {data.managed.cancelledCycles}
+                    </span>
+                  </div>
+                  <div className="insights-stat-row">
+                    <span>Open cycles (current)</span>
+                    <span className="insights-stat-value">
+                      {data.managed.openCycles}
+                    </span>
+                  </div>
+                  <p className="insights-note">
+                    Attempt outcomes in range: {data.managed.runOutcomes.succeeded}{' '}
+                    succeeded · {data.managed.runOutcomes.waitingAnswer} waiting
+                    on an answer · {data.managed.runOutcomes.failed} failed ·{' '}
+                    {data.managed.runOutcomes.expired} expired ·{' '}
+                    {data.managed.runOutcomes.cancelled} cancelled ·{' '}
+                    {data.managed.runOutcomes.released} released.
+                  </p>
+                  <h3 className="insights-subheading">
+                    Accepted cycles by delivering agent
+                  </h3>
+                  {data.managed.byAgent.length === 0 ? (
+                    <p className="state-message">
+                      Not enough data yet — no accepted cycles in this range.
+                    </p>
+                  ) : (
+                    data.managed.byAgent.map((row) => (
+                      <div className="insights-stat-row" key={row.agentId}>
+                        <span>{row.agentDisplayName}</span>
+                        <span className="insights-stat-value">
+                          {row.acceptedCycles}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                  {data.managed.acceptedCycles > 0 &&
+                    data.managed.acceptedCycles < 5 && (
+                      <p className="insights-note">
+                        Small sample (n={data.managed.acceptedCycles}) — read
+                        the counts above, not a trend.
+                      </p>
+                    )}
+                </>
+              )}
+              <p className="insights-note">
+                Measured from immutable attempt and delivery facts over
+                accepted cycles in the selected range — never from current
+                assignment. Active time sums attempt durations, not issue
+                age; waits pair approval, question and submission events.
+                {data.managed.coverageStart !== null
+                  ? ` Work-event coverage starts ${weekLabel(data.managed.coverageStart)}; earlier cycles are partial history.`
+                  : ' No work-event coverage recorded yet.'}
               </p>
             </div>
           </section>

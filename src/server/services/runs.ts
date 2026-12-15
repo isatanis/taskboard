@@ -15,15 +15,18 @@ import {
 import { insertIssueTx } from './issues.js';
 import { assertNotContainer } from './issueLinks.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
+import { insertWorkEvent, runUsageColumns } from './workEvents.js';
 import {
   askRunQuestionRequestSchema,
   createFollowupRequestSchema,
+  observedUsageSchema,
   releaseRunRequestSchema,
   reportProgressRequestSchema,
   runRefSchema,
   type AskRunQuestionRequest,
   type FollowupResponse,
   type HeartbeatRunResponse,
+  type ObservedUsage,
   type Owner,
   type ProgressRunResponse,
   type ReleaseReason,
@@ -97,6 +100,7 @@ export interface RunsService {
     ref: RunRef,
     reason: ReleaseReason,
     retryable: boolean,
+    usage?: ObservedUsage,
   ): Promise<ReleaseRunResponse>;
   /**
    * Run-bound structured question (2D): only the fenced live run owner
@@ -138,6 +142,19 @@ function firstIssueMessage(errorObj: { issues: { message: string }[] }): string 
 
 function parseRef(ref: RunRef): RunRef {
   const parsed = runRefSchema.safeParse(ref);
+  if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error), 'INVALID_RESULT');
+  return parsed.data;
+}
+
+/**
+ * Validate optional terminal usage (6B) at the boundary. Usage is
+ * measurement only: a malformed payload is refused as invalid input,
+ * but valid usage (or its absence) never influences the terminal
+ * outcome the caller otherwise gets.
+ */
+function parseUsage(usage: ObservedUsage | undefined): ObservedUsage | undefined {
+  if (usage === undefined) return undefined;
+  const parsed = observedUsageSchema.safeParse(usage);
   if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error), 'INVALID_RESULT');
   return parsed.data;
 }
@@ -312,6 +329,17 @@ export async function applyExpiry(
     holdReason: 'expired',
     actor: { kind: null },
     payloadExtra: { managedExpire: true, runId: ctx.run.id },
+  });
+  await insertWorkEvent(executor, {
+    issueId: ctx.issue.id,
+    orderId: ctx.order.id,
+    runId: ctx.run.id,
+    kind: 'run_expired',
+    at,
+    actorKind: 'system',
+    reason: 'expired',
+    fromState: 'running',
+    toState: updated.state,
   });
   return updated.state;
 }
@@ -523,9 +551,11 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
     ref: RunRef,
     reason: ReleaseReason,
     retryable: boolean,
+    usage?: ObservedUsage,
   ): Promise<ReleaseRunResponse> {
     const parsedRef = parseRef(ref);
-    const parsed = releaseRunRequestSchema.safeParse({ reason, retryable });
+    const parsedUsage = parseUsage(usage);
+    const parsed = releaseRunRequestSchema.safeParse({ reason, retryable, usage: parsedUsage });
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error), 'INVALID_RESULT');
     const normalized = normalizeTokenOwner(owner);
     const actor = normalized.tokenName
@@ -547,7 +577,14 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
         ownerKey: normalized.ownerKey,
         operation: 'release_run',
         requestId: parsedRef.requestId,
-        input: { runId: parsedRef.runId, reason: parsed.data.reason, retryable: parsed.data.retryable },
+        input: {
+          runId: parsedRef.runId,
+          reason: parsed.data.reason,
+          retryable: parsed.data.retryable,
+          // Omitted when absent so receipts recorded before 6B keep
+          // digest-matching on replay.
+          ...(parsedUsage ? { usage: parsedUsage } : {}),
+        },
       },
       async (tx) => {
         const ctx = await lockRunContext(tx, parsedRef.runId);
@@ -564,7 +601,7 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
         if (parsed.data.reason === 'voluntary') {
           await tx
             .update(agentRuns)
-            .set({ state: 'released', finishedAt: at, failureCode: null })
+            .set({ ...runUsageColumns(parsedUsage), state: 'released', finishedAt: at, failureCode: null })
             .where(eq(agentRuns.id, ctx.run.id));
           const updated = await applyTerminalOutcome(tx, ctx, at, {
             failureCount: ctx.order.consecutiveFailures,
@@ -578,11 +615,22 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
               retryable: parsed.data.retryable,
             },
           });
+          await insertWorkEvent(tx, {
+            issueId: ctx.issue.id,
+            orderId: ctx.order.id,
+            runId: ctx.run.id,
+            kind: 'run_released',
+            at,
+            actorKind: 'agent',
+            reason: parsed.data.reason,
+            fromState: 'running',
+            toState: updated.state,
+          });
           return { resultRef: `agent_run:${ctx.run.id}`, value: { orderState: updated.state } };
         }
         await tx
           .update(agentRuns)
-          .set({ state: 'failed', finishedAt: at, failureCode: parsed.data.reason })
+          .set({ ...runUsageColumns(parsedUsage), state: 'failed', finishedAt: at, failureCode: parsed.data.reason })
           .where(eq(agentRuns.id, ctx.run.id));
         const updated = await applyTerminalOutcome(tx, ctx, at, {
           failureCount: ctx.order.consecutiveFailures + 1,
@@ -595,6 +643,17 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
             reason: parsed.data.reason,
             retryable: effectiveRetryable,
           },
+        });
+        await insertWorkEvent(tx, {
+          issueId: ctx.issue.id,
+          orderId: ctx.order.id,
+          runId: ctx.run.id,
+          kind: 'run_failed',
+          at,
+          actorKind: 'agent',
+          reason: parsed.data.reason,
+          fromState: 'running',
+          toState: updated.state,
         });
         return { resultRef: `agent_run:${ctx.run.id}`, value: { orderState: updated.state } };
       },
@@ -652,6 +711,7 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
           options: data.options ?? [],
           recommendedDefaultMd: data.recommendedDefaultMd ?? null,
           handoffMd: data.handoffMd,
+          ...(data.usage ? { usage: data.usage } : {}),
         },
       },
       async (tx) => {
@@ -703,7 +763,12 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
         // here (the answer path resets it, per CONTRACT).
         await tx
           .update(agentRuns)
-          .set({ state: 'waiting_answer', finishedAt: at, handoffMd: data.handoffMd })
+          .set({
+            ...runUsageColumns(data.usage),
+            state: 'waiting_answer',
+            finishedAt: at,
+            handoffMd: data.handoffMd,
+          })
           .where(eq(agentRuns.id, ctx.run.id));
         await tx
           .update(workOrders)
@@ -721,6 +786,17 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
             runId: ctx.run.id,
             managedAsk: true,
           },
+        });
+        await insertWorkEvent(tx, {
+          issueId: ctx.issue.id,
+          orderId: ctx.order.id,
+          runId: ctx.run.id,
+          questionId: inserted.id,
+          kind: 'question_opened',
+          at,
+          actorKind: 'agent',
+          fromState: 'running',
+          toState: 'waiting_answer',
         });
         return { resultRef: `issue_question:${inserted.id}`, value: inserted };
       },

@@ -346,10 +346,19 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('insights (TB-5)', () => {
     // Agent completions IS-1 (claim->done 7d) and IS-2 (3d); the 2026-05-01
     // agent comment falls before the 30d window and is excluded.
     expect(insights.agentThroughput).toEqual({
+      basis: 'legacy_proxy',
       completedInRange: 2,
       averageClaimToCompletionMs: 5 * DAY_MS,
       claimDurationSampleCount: 2,
       agentCommentsInRange: 4,
+    });
+    // No managed orders in the legacy scenario: honest empty block.
+    expect(insights.managed.coverageStart).toBeNull();
+    expect(insights.managed.acceptedCycles).toBe(0);
+    expect(insights.managed.firstPass).toEqual({
+      numerator: 0,
+      denominator: 0,
+      rate: null,
     });
 
     expect(insights.byPriority).toEqual([
@@ -433,10 +442,46 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('insights (TB-5)', () => {
       averageMergedToDoneMs: null, sampleCount: 0, openLinkedOlderThan7dCount: 0,
     });
     expect(insights.agentThroughput).toEqual({
+      basis: 'legacy_proxy',
       completedInRange: 0,
       averageClaimToCompletionMs: null,
       claimDurationSampleCount: 0,
       agentCommentsInRange: 0,
+    });
+    expect(insights.managed).toEqual({
+      coverageStart: null,
+      acceptedCycles: 0,
+      partialHistoryAcceptedCycles: 0,
+      firstPass: { numerator: 0, denominator: 0, rate: null },
+      rework: { numerator: 0, denominator: 0, rate: null },
+      intervention: { numerator: 0, denominator: 0, rate: null },
+      reopen: { numerator: 0, denominator: 0, rate: null },
+      activeTime: {
+        averageMs: null,
+        medianMs: null,
+        sampleCount: 0,
+        estimatedExpiredRunCount: 0,
+      },
+      queueWait: { averageMs: null, medianMs: null, sampleCount: 0 },
+      answerWait: { averageMs: null, medianMs: null, sampleCount: 0 },
+      reviewWait: { averageMs: null, medianMs: null, sampleCount: 0 },
+      costByCurrency: [],
+      costCoverage: {
+        acceptedCycles: 0,
+        fullyPricedAcceptedCycles: 0,
+        mixedCurrencyAcceptedCycles: 0,
+      },
+      cancelledCycles: 0,
+      runOutcomes: {
+        succeeded: 0,
+        waitingAnswer: 0,
+        failed: 0,
+        expired: 0,
+        cancelled: 0,
+        released: 0,
+      },
+      openCycles: 0,
+      byAgent: [],
     });
     expect(insights.byPriority).toEqual([
       { priority: 'urgent', count: 0 },

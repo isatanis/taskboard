@@ -115,6 +115,31 @@ export const agentRunStateEnum = pgEnum('agent_run_state', [
   'released',
 ]);
 
+// Immutable lifecycle facts for honest managed metrics (6B). One row
+// per actual transition, written inside the lifecycle transaction that
+// performs it — never replayed from automations or fabricated after
+// the fact. `fromState`/`toState` carry work-order states for order
+// and run events and the issue status for `issue_reopened`;
+// `supersedesOrderId` links a revision approval to the order it
+// replaces. No updated_at: facts never change once written.
+export const workEventKindEnum = pgEnum('work_event_kind', [
+  'order_approved',
+  'order_superseded',
+  'order_cancelled',
+  'order_held',
+  'order_retried',
+  'order_accepted',
+  'run_started',
+  'run_failed',
+  'run_expired',
+  'run_released',
+  'run_cancelled',
+  'question_opened',
+  'question_answered',
+  'delivery_submitted',
+  'issue_reopened',
+]);
+
 // Typed delivery evidence kinds (4A). Same literals as the snapshot's
 // artifact roles, as their own column enum: a stored artifact's kind is
 // checked by the database, not only by the service validator.
@@ -398,6 +423,24 @@ export const agentRuns = pgTable(
     progressMd: text('progress_md'),
     agentDisplayName: text('agent_display_name').notNull(),
     runnerLabel: text('runner_label'),
+    // Optional observed usage (6B), reported by the typed provider
+    // wrapper for this attempt; every field is null when unreported —
+    // unknown usage is never estimated from timestamps or model names,
+    // and terminal usage never influences acceptance. Cost is integer
+    // micros plus an explicit currency; currencies are never mixed.
+    // `contextBytes` is different in kind: it is measured server-side
+    // at acquisition from the built prompt, independently of any
+    // provider-reported token estimate.
+    usageProvider: text('usage_provider'),
+    usageModel: text('usage_model'),
+    usageInputTokens: integer('usage_input_tokens'),
+    usageOutputTokens: integer('usage_output_tokens'),
+    usagePromptBytes: integer('usage_prompt_bytes'),
+    usageDurationMs: integer('usage_duration_ms'),
+    usageCostMicros: integer('usage_cost_micros'),
+    usageCurrency: text('usage_currency'),
+    usageMeasurementSource: text('usage_measurement_source'),
+    contextBytes: integer('context_bytes'),
     ...timestamps,
   },
   (table) => [
@@ -412,6 +455,61 @@ export const agentRuns = pgTable(
       .where(sql`${table.state} = 'running'`),
     index('agent_runs_state_expires_idx').on(table.state, table.expiresAt),
     check('agent_runs_attempt_positive', sql`${table.attempt} >= 1`),
+    check(
+      'agent_runs_usage_nonnegative',
+      sql`(${table.usageInputTokens} is null or ${table.usageInputTokens} >= 0)
+        and (${table.usageOutputTokens} is null or ${table.usageOutputTokens} >= 0)
+        and (${table.usagePromptBytes} is null or ${table.usagePromptBytes} >= 0)
+        and (${table.usageDurationMs} is null or ${table.usageDurationMs} >= 0)
+        and (${table.usageCostMicros} is null or ${table.usageCostMicros} >= 0)
+        and (${table.contextBytes} is null or ${table.contextBytes} >= 0)`,
+    ),
+    check(
+      'agent_runs_usage_currency_format',
+      sql`${table.usageCurrency} is null or ${table.usageCurrency} ~ '^[A-Z]{3}$'`,
+    ),
+    check(
+      'agent_runs_usage_source',
+      sql`${table.usageMeasurementSource} is null or ${table.usageMeasurementSource} in ('provider_reported', 'runner_observed')`,
+    ),
+  ],
+);
+
+// One immutable fact per actual managed lifecycle transition (6B).
+// Written by the same transaction that performs the transition (see
+// `services/workEvents.ts`); analytics read these rows grouped, never
+// per issue. `orderId` is null only for issue-level facts with no
+// order context (a reopen with no accepted order on record).
+export const workEvents = pgTable(
+  'work_events',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    issueId: integer('issue_id')
+      .notNull()
+      .references(() => issues.id, { onDelete: 'cascade' }),
+    orderId: integer('order_id').references(() => workOrders.id, {
+      onDelete: 'cascade',
+    }),
+    runId: integer('run_id').references(() => agentRuns.id, {
+      onDelete: 'set null',
+    }),
+    questionId: integer('question_id').references(() => issueQuestions.id, {
+      onDelete: 'set null',
+    }),
+    supersedesOrderId: integer('supersedes_order_id').references(() => workOrders.id, {
+      onDelete: 'set null',
+    }),
+    kind: workEventKindEnum('kind').notNull(),
+    at: timestamp('at', { withTimezone: true }).defaultNow().notNull(),
+    actorKind: authorKindEnum('actor_kind').notNull(),
+    reason: text('reason'),
+    fromState: text('from_state'),
+    toState: text('to_state'),
+  },
+  (table) => [
+    index('work_events_issue_at_idx').on(table.issueId, table.at, table.id),
+    index('work_events_order_at_idx').on(table.orderId, table.at),
+    index('work_events_kind_at_idx').on(table.kind, table.at),
   ],
 );
 

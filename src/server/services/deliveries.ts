@@ -33,10 +33,13 @@ import {
   type AutomationsService,
 } from './automations.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
+import { insertWorkEvent, runUsageColumns } from './workEvents.js';
 import {
   deliverySubmissionSchema,
+  observedUsageSchema,
   runRefSchema,
   type DeliverySubmission,
+  type ObservedUsage,
   type RunRef,
   type SubmitWorkResponse,
   type WorkOrderSnapshot,
@@ -71,6 +74,7 @@ export interface DeliveriesService {
     owner: RunOwner,
     ref: RunRef,
     submission: DeliverySubmission,
+    usage?: ObservedUsage,
   ): Promise<SubmitWorkResponse>;
 }
 
@@ -305,6 +309,7 @@ export function createDeliveriesService(
     owner: RunOwner,
     ref: RunRef,
     rawSubmission: DeliverySubmission,
+    usage?: ObservedUsage,
   ): Promise<SubmitWorkResponse> {
     const parsedRef = runRefSchema.safeParse(ref);
     if (!parsedRef.success) {
@@ -315,6 +320,14 @@ export function createDeliveriesService(
       throw new ApiError(400, firstIssueMessage(parsedSubmission.error), 'INVALID_RESULT');
     }
     const submission = parsedSubmission.data;
+    // Optional observed usage (6B): measurement only — validated at
+    // the boundary, stored on the run, never consulted by any gate.
+    const parsedUsage =
+      usage === undefined ? undefined : observedUsageSchema.safeParse(usage);
+    if (parsedUsage && !parsedUsage.success) {
+      throw new ApiError(400, firstIssueMessage(parsedUsage.error), 'INVALID_RESULT');
+    }
+    const observed = parsedUsage?.data;
     const normalized = normalizeTokenOwner(owner);
     const actor: AgentTokenActor | undefined = normalized.tokenName
       ? { tokenId: normalized.tokenId, tokenName: normalized.tokenName }
@@ -337,7 +350,11 @@ export function createDeliveriesService(
         ownerKey: normalized.ownerKey,
         operation: 'submit_work',
         requestId: parsedRef.data.requestId,
-        input: { runId: parsedRef.data.runId, submission },
+        input: {
+          runId: parsedRef.data.runId,
+          submission,
+          ...(observed ? { usage: observed } : {}),
+        },
       },
       async (tx) => {
         const ctx = await lockRunContext(tx, parsedRef.data.runId);
@@ -429,7 +446,7 @@ export function createDeliveriesService(
 
         await tx
           .update(agentRuns)
-          .set({ state: 'succeeded', finishedAt: at, failureCode: null })
+          .set({ ...runUsageColumns(observed), state: 'succeeded', finishedAt: at, failureCode: null })
           .where(eq(agentRuns.id, ctx.run.id));
         await tx
           .update(workOrders)
@@ -481,6 +498,16 @@ export function createDeliveriesService(
             deliveryId: delivery.id,
             managedSubmit: true,
           },
+        });
+        await insertWorkEvent(tx, {
+          issueId: ctx.issue.id,
+          orderId: ctx.order.id,
+          runId: ctx.run.id,
+          kind: 'delivery_submitted',
+          at,
+          actorKind: 'agent',
+          fromState: 'running',
+          toState: 'submitted',
         });
 
         return {

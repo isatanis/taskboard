@@ -79,6 +79,8 @@ import {
   type IssueDetailResponse,
   type IssueListItemResponse,
   type IssueQuestionResponse,
+  type McpObservedUsage,
+  type ObservedUsage,
   type ProjectResponse,
   type PullRequestResponse,
   type RepositoryResponse,
@@ -93,6 +95,24 @@ export interface McpServices {
   runs: RunsService;
   workQueue: WorkQueueService;
   deliveries: DeliveriesService;
+}
+
+/** Map optional wire usage (snake_case) to the service shape (6B). */
+function mapObservedUsage(usage: McpObservedUsage | undefined): ObservedUsage | undefined {
+  if (usage === undefined) return undefined;
+  return {
+    ...(usage.provider !== undefined ? { provider: usage.provider } : {}),
+    ...(usage.model !== undefined ? { model: usage.model } : {}),
+    ...(usage.input_tokens !== undefined ? { inputTokens: usage.input_tokens } : {}),
+    ...(usage.output_tokens !== undefined ? { outputTokens: usage.output_tokens } : {}),
+    ...(usage.prompt_bytes !== undefined ? { promptBytes: usage.prompt_bytes } : {}),
+    ...(usage.duration_ms !== undefined ? { durationMs: usage.duration_ms } : {}),
+    ...(usage.cost_micros !== undefined ? { costMicros: usage.cost_micros } : {}),
+    ...(usage.currency !== undefined ? { currency: usage.currency } : {}),
+    ...(usage.measurement_source !== undefined
+      ? { measurementSource: usage.measurement_source }
+      : {}),
+  };
 }
 
 /**
@@ -939,6 +959,7 @@ export function registerTools(
           { runId: args.run_id, requestId: args.request_id },
           args.reason,
           args.retryable,
+          mapObservedUsage(args.usage),
         );
         return toolSuccess(release);
       } catch (err) {
@@ -978,6 +999,7 @@ export function registerTools(
               ...(artifact.head_sha !== undefined ? { headSha: artifact.head_sha } : {}),
             })),
           },
+          mapObservedUsage(args.usage),
         );
         return toolSuccess(result);
       } catch (err) {
@@ -1035,6 +1057,7 @@ export function registerTools(
               options: args.options,
               recommendedDefaultMd: args.recommended_default_md,
               handoffMd: args.handoff_md!,
+              usage: mapObservedUsage(args.usage),
             },
           );
           return toolSuccess(toQuestionOutput(question));
