@@ -7,6 +7,7 @@ import {
   issueQuestions,
   issueRepositories,
   issues,
+  projectRepositories,
   projects,
   pullRequests,
   repositories,
@@ -21,6 +22,7 @@ import {
 } from './automations.js';
 import { ApiError } from '../lib/errors.js';
 import { buildInstructionBlock } from '../lib/instructions.js';
+import { lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { countSubIssues, maybeCompleteParent, type SubIssueCounts } from '../lib/subIssues.js';
 import {
   addCommentRequestSchema,
@@ -70,6 +72,11 @@ export interface UpdateIssuePatch {
   priority?: Priority;
   labels?: string[];
   assigneeKind?: AssigneeKind;
+  // Service-only conditional release (MCP `if_claimed_at`): ISO stamp of
+  // the claim being released. Stripped by `updateIssueRequestSchema`, so
+  // it is read off the raw patch like `actorKind` below. Only valid with
+  // `status: 'todo'`; see the conditional-release guard in `updateIssue`.
+  ifClaimedAt?: string | null;
   // TB-3: number attaches as a sub-issue of that parent; null detaches.
   parentId?: number | null;
   // Service-only (stripped by `updateIssueRequestSchema`): who is applying
@@ -154,6 +161,8 @@ export interface IssueContext {
     priority: Priority;
   };
   repositories: Array<{
+    id: number;
+    slug: string;
     name: string;
     githubFullName: string | null;
     folderHint: string | null;
@@ -398,6 +407,41 @@ async function findIssueById(executor: Executor, id: number): Promise<IssueRow> 
   return row;
 }
 
+/** `findIssueById` under a row lock (conditional-release matching). */
+async function findIssueByIdLocked(tx: Executor, id: number): Promise<IssueRow> {
+  const [row] = await tx.select().from(issues).where(eq(issues.id, id)).for('update').limit(1);
+  if (!row) throw new ApiError(404, `Issue ${id} not found`);
+  return row;
+}
+
+/**
+ * True when this question's ask is what moved the issue to `blocked`.
+ * New asks stamp the `status_changed` activity with the question id;
+ * legacy rows share the ask transaction timestamp with the question.
+ * A question asked while the issue was already blocked (free-form) has
+ * no such activity, so answering it must not return the issue to todo.
+ */
+async function askBlockedTheIssue(
+  executor: Executor,
+  issueId: number,
+  question: { id: number; createdAt: Date },
+): Promise<boolean> {
+  const rows = await executor
+    .select()
+    .from(activities)
+    .where(and(eq(activities.issueId, issueId), eq(activities.kind, 'status_changed')))
+    .orderBy(desc(activities.createdAt), desc(activities.id));
+  return rows.some((row) => {
+    const payload = (row.payload ?? {}) as { to?: unknown; questionId?: unknown };
+    if (payload.to !== 'blocked') return false;
+    if (payload.questionId === question.id) return true;
+    return (
+      payload.questionId === undefined &&
+      row.createdAt.getTime() === question.createdAt.getTime()
+    );
+  });
+}
+
 async function findIssueByKey(executor: Executor, rawKey: string): Promise<IssueRow> {
   const key = normalizeKey(rawKey);
   const [row] = key
@@ -469,14 +513,28 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         parentId !== null
           ? await assertValidParent(tx, parentId, data.projectId)
           : null;
-      let repositoryIds = dedupe(data.repositoryIds ?? []);
-      if (parent !== null && data.repositoryIds === undefined) {
+      // Repository precedence: an explicit list (including []) always wins;
+      // omitted IDs inherit from the parent for a sub-issue, else from the
+      // project's default repositories for a root issue. Both joins are read
+      // in repository-id order inside this transaction, before the counter
+      // moves, so an unknown explicit id still fails without burning a key.
+      let repositoryIds: number[];
+      if (data.repositoryIds !== undefined) {
+        repositoryIds = dedupe(data.repositoryIds);
+      } else if (parent !== null) {
         const parentRepos = await tx
           .select({ repositoryId: issueRepositories.repositoryId })
           .from(issueRepositories)
           .where(eq(issueRepositories.issueId, parent.id))
           .orderBy(asc(issueRepositories.repositoryId));
         repositoryIds = parentRepos.map((r) => r.repositoryId);
+      } else {
+        const projectRepos = await tx
+          .select({ repositoryId: projectRepositories.repositoryId })
+          .from(projectRepositories)
+          .where(eq(projectRepositories.projectId, data.projectId))
+          .orderBy(asc(projectRepositories.repositoryId));
+        repositoryIds = projectRepos.map((r) => r.repositoryId);
       }
       await assertRepositoriesExist(tx, repositoryIds);
 
@@ -598,6 +656,8 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         priority: detail.priority,
       },
       repositories: detail.repositories.map((r) => ({
+        id: r.id,
+        slug: r.slug,
         name: r.name,
         githubFullName: r.githubFullName,
         folderHint: r.folderHint,
@@ -619,6 +679,87 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     };
   }
 
+  /**
+   * Conditional release guard (legacy runner retry only): the patch may
+   * only set `status: 'todo'`, and only when the locked row is still the
+   * exact claim being released — `in_progress`, agent-assigned, matching
+   * claim stamp, no open question, no completion since the claim, and no
+   * open PR. Any mismatch leaves state untouched (409) for owner review;
+   * this is a cancellation guard, not proof of ownership.
+   */
+  async function assertConditionalRelease(
+    tx: Executor,
+    existing: IssueRow,
+    data: ReturnType<typeof updateIssueRequestSchema.parse>,
+    rawStamp: string | null,
+  ): Promise<void> {
+    const refused = (detail: string): ApiError =>
+      new ApiError(
+        409,
+        `Issue ${existing.key} conditional release refused: ${detail}; leave the issue for owner review`,
+      );
+    const otherFields = [
+      data.title !== undefined,
+      data.descriptionMd !== undefined,
+      data.acceptanceCriteriaMd !== undefined,
+      data.priority !== undefined,
+      data.labels !== undefined,
+      data.assigneeKind !== undefined,
+      data.parentId !== undefined,
+    ].some(Boolean);
+    if (data.status !== 'todo' || otherFields) {
+      throw new ApiError(
+        400,
+        'Conditional release (if_claimed_at) may only set status to todo',
+      );
+    }
+    if (rawStamp === null || rawStamp.trim() === '') throw refused('claim stamp is missing');
+    const stamp = new Date(rawStamp);
+    if (Number.isNaN(stamp.getTime())) {
+      throw new ApiError(400, 'if_claimed_at must be an ISO timestamp');
+    }
+    if (existing.status !== 'in_progress') {
+      throw refused(`status is ${existing.status}, not in_progress`);
+    }
+    if (existing.assigneeKind !== 'agent') {
+      throw refused(`assignee is ${existing.assigneeKind}, not agent`);
+    }
+    if (existing.claimedAt === null) throw refused('claim stamp is missing on the issue');
+    if (existing.claimedAt.getTime() !== stamp.getTime()) {
+      throw refused('claim stamp does not match the current claim');
+    }
+    const [openQuestion] = await tx
+      .select({ id: issueQuestions.id })
+      .from(issueQuestions)
+      .where(
+        and(eq(issueQuestions.issueId, existing.id), eq(issueQuestions.status, 'open')),
+      )
+      .for('update')
+      .limit(1);
+    if (openQuestion) throw refused('a question is open');
+    const [completion] = await tx
+      .select({ id: activities.id })
+      .from(activities)
+      .where(
+        and(
+          eq(activities.issueId, existing.id),
+          eq(activities.kind, 'agent_completed'),
+          sql`${activities.createdAt} >= ${existing.claimedAt}`,
+        ),
+      )
+      .limit(1);
+    if (completion) throw refused('the issue completed since the claim');
+    const [openPr] = await tx
+      .select({ id: pullRequests.id })
+      .from(issuePullRequests)
+      .innerJoin(pullRequests, eq(issuePullRequests.pullRequestId, pullRequests.id))
+      .where(
+        and(eq(issuePullRequests.issueId, existing.id), eq(pullRequests.state, 'open')),
+      )
+      .limit(1);
+    if (openPr) throw refused('an open PR is linked');
+  }
+
   async function updateIssue(
     id: number,
     patch: UpdateIssuePatch,
@@ -628,13 +769,23 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
     const data = parsed.data;
     const actorKind: AuthorKind = patch.actorKind ?? (actor !== undefined ? 'agent' : 'user');
+    // Read off the raw patch: the request schema strips `ifClaimedAt`.
+    const ifClaimedAtRaw = patch.ifClaimedAt;
 
     let beforeStatus: IssueStatus | undefined;
     let beforeAssigneeKind: AssigneeKind | undefined;
     const row = await db.transaction(async (tx) => {
-      const existing = await findIssueById(tx, id);
+      // Project lock before the issue row (the shared hierarchy order):
+      // competing child completions serialize here, then everything is
+      // re-read under lock. The peek only reads the immutable projectId.
+      const peek = await findIssueById(tx, id);
+      await lockProjectRow(tx, peek.projectId);
+      const existing = await findIssueByIdLocked(tx, id);
       beforeStatus = existing.status;
       beforeAssigneeKind = existing.assigneeKind;
+      if (ifClaimedAtRaw !== undefined) {
+        await assertConditionalRelease(tx, existing, data, ifClaimedAtRaw);
+      }
 
       const updates: Partial<IssueRow> = {};
       if (data.title !== undefined) updates.title = data.title;
@@ -642,22 +793,8 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       if (data.acceptanceCriteriaMd !== undefined) {
         updates.acceptanceCriteriaMd = data.acceptanceCriteriaMd;
       }
-      if (data.status !== undefined) {
-        updates.status = data.status;
-        // Keep the claim lease in step with manual status moves: entering
-        // in_progress stamps it (like claimIssue), leaving clears it.
-        if (data.status === 'in_progress' && existing.status !== 'in_progress') {
-          const stamp = now();
-          updates.claimedAt = stamp;
-          updates.heartbeatAt = stamp;
-        } else if (data.status !== 'in_progress' && existing.status === 'in_progress') {
-          updates.claimedAt = null;
-          updates.heartbeatAt = null;
-        }
-      }
       if (data.priority !== undefined) updates.priority = data.priority;
       if (data.labels !== undefined) updates.labels = data.labels;
-      if (data.assigneeKind !== undefined) updates.assigneeKind = data.assigneeKind;
       if (data.parentId !== undefined) {
         if (data.parentId !== null) {
           await assertValidParent(tx, data.parentId, existing.projectId, id);
@@ -665,32 +802,34 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         updates.parentId = data.parentId;
       }
 
-      let updated = existing;
+      let current = existing;
       if (Object.keys(updates).length > 0) {
-        [updated] = await tx.update(issues).set(updates).where(eq(issues.id, id)).returning();
+        [current] = await tx.update(issues).set(updates).where(eq(issues.id, id)).returning();
       }
 
-      if (data.status !== undefined && data.status !== existing.status) {
-        await insertActivity(
-          tx,
-          id,
-          'status_changed',
-          {
-            from: existing.status,
-            to: data.status,
-            ...agentTokenAttribution(actor),
-          },
-          actorKind,
-        );
+      // Status/assignment (and the lease stamps that ride with them) go
+      // through the shared transition helper: a manual move into
+      // in_progress stamps nothing, leaving in_progress or agent
+      // assignment clears the lease, and a manual terminal move
+      // withdraws any open question.
+      if (data.status !== undefined || data.assigneeKind !== undefined) {
+        const result = await transitionIssue(tx, current, {
+          actor: { kind: actorKind, token: actor },
+          cause: 'manual',
+          toStatus: data.status,
+          toAssigneeKind: data.assigneeKind,
+          at: now(),
+        });
+        current = result.after;
       }
       // Rollup (TB-3): check both the old and new parent so a terminal
       // transition, an attach, and a detach that leaves only terminal subs
       // all complete their parent. Manual completion of a parent never
       // touches its subs — this only ever moves the parent to done.
-      for (const affectedParentId of new Set([existing.parentId, updated.parentId])) {
+      for (const affectedParentId of new Set([existing.parentId, current.parentId])) {
         await maybeCompleteParent(tx, affectedParentId);
       }
-      return updated;
+      return current;
     });
 
     // Deterministic event order for one patch: the status change first,
@@ -800,55 +939,58 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         throw new ApiError(404, `Issue ${normalized || key} not found`);
       }
       beforeStatus = existing.status;
-      // The claim itself is the guard: only a backlog/todo row transitions,
-      // or an in_progress row whose heartbeat went stale (lease reclaim),
-      // so a second/concurrent claim updates zero rows and fails with 409
-      // instead of silently re-claiming (possibly terminal) work. A
-      // read-then-update check would race between concurrent claims.
-      // Legacy in_progress rows have no heartbeat yet; their updated_at is
-      // the last sign of life.
-      const stamp = now();
-      const staleBefore = new Date(stamp.getTime() - STALE_CLAIM_MS);
-      const [updated] = await tx
-        .update(issues)
-        .set({
-          status: 'in_progress',
-          assigneeKind: 'agent',
-          claimedAt: stamp,
-          heartbeatAt: stamp,
-        })
+      // An open question refuses the claim even when the status was moved
+      // to todo/backlog manually: only answering the structured question
+      // (which returns a question-blocked issue to todo) reopens claiming.
+      const [openQuestion] = await tx
+        .select({ id: issueQuestions.id })
+        .from(issueQuestions)
         .where(
-          and(
-            eq(issues.id, existing.id),
-            or(
-              inArray(issues.status, ['backlog', 'todo']),
-              and(
-                eq(issues.status, 'in_progress'),
-                sql`coalesce(${issues.heartbeatAt}, ${issues.updatedAt}) < ${staleBefore}`,
-              ),
-            ),
-          ),
+          and(eq(issueQuestions.issueId, existing.id), eq(issueQuestions.status, 'open')),
         )
-        .returning();
-      if (!updated) {
+        .for('update')
+        .limit(1);
+      if (openQuestion) {
         throw new ApiError(
           409,
-          `Issue ${normalized} cannot be claimed from status ${existing.status}`,
+          `Issue ${normalized} cannot be claimed from status ${existing.status} while a question is open`,
         );
       }
-      await insertActivity(
-        tx,
-        existing.id,
-        'status_changed',
-        {
-          from: existing.status,
-          to: 'in_progress',
-          ...(existing.status === 'in_progress' ? { reclaimed: true } : {}),
-          ...agentTokenAttribution(actor),
-        },
-        'agent',
-      );
-      return updated;
+      // The row lock above is the guard: only a backlog/todo row is
+      // claimable, or an in_progress row reclaimable as a stale agent
+      // claim. Reclaim requires explicit claim evidence — agent
+      // assignment plus both lease stamps with an old heartbeat. Legacy
+      // rows with unknown provenance (no stamps, however old their
+      // updated_at) are never guessed at; they need a human reset first.
+      const stamp = now();
+      const staleBefore = new Date(stamp.getTime() - STALE_CLAIM_MS);
+      const reclaimable =
+        existing.status === 'in_progress' &&
+        existing.assigneeKind === 'agent' &&
+        existing.claimedAt !== null &&
+        existing.heartbeatAt !== null &&
+        existing.heartbeatAt.getTime() < staleBefore.getTime();
+      const claimable =
+        existing.status === 'backlog' || existing.status === 'todo' || reclaimable;
+      if (!claimable) {
+        throw new ApiError(
+          409,
+          existing.status === 'in_progress'
+            ? `Issue ${normalized} cannot be claimed from status ${existing.status}: no stale agent claim to reclaim (reset to todo for owner review)`
+            : `Issue ${normalized} cannot be claimed from status ${existing.status}`,
+        );
+      }
+      const result = await transitionIssue(tx, existing, {
+        actor: { kind: 'agent', token: actor },
+        cause: 'claim',
+        toStatus: 'in_progress',
+        toAssigneeKind: 'agent',
+        at: stamp,
+        stampClaim: true,
+        statusPayloadExtra:
+          existing.status === 'in_progress' ? { reclaimed: true } : {},
+      });
+      return result.after;
     });
 
     // A successful claim is an `agent_claimed` event (and, like
@@ -871,20 +1013,27 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
   async function heartbeatIssue(key: string): Promise<IssueDetail> {
     const normalized = normalizeKey(key);
     const row = await db.transaction(async (tx) => {
+      // Unknown keys still 404 (findIssueByKeyLocked); a known issue only
+      // heartbeats when an accepted agent claim is actually live —
+      // in_progress, agent-assigned, and stamped. Manual in_progress work
+      // has no claim to extend and conflicts instead of growing a lease.
+      const existing = await findIssueByKeyLocked(tx, normalized);
+      if (
+        existing.status !== 'in_progress' ||
+        existing.assigneeKind !== 'agent' ||
+        existing.claimedAt === null
+      ) {
+        throw new ApiError(
+          409,
+          `Issue ${normalized} cannot be heartbeated from status ${existing.status}`,
+        );
+      }
       const [updated] = await tx
         .update(issues)
         .set({ heartbeatAt: now() })
-        .where(
-          and(eq(issues.key, normalized), eq(issues.status, 'in_progress')),
-        )
+        .where(eq(issues.id, existing.id))
         .returning();
-      if (updated) return updated;
-      // Distinguish unknown key (404) from a claim that is not live (409).
-      const existing = await findIssueByKey(tx, normalized);
-      throw new ApiError(
-        409,
-        `Issue ${normalized} cannot be heartbeated from status ${existing.status}`,
-      );
+      return updated;
     });
 
     return toDetail(db, row);
@@ -975,14 +1124,17 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         })
         .returning();
       if (existing.status !== 'blocked') {
-        await tx
-          .update(issues)
-          .set({ status: 'blocked', claimedAt: null, heartbeatAt: null })
-          .where(eq(issues.id, existing.id))
-          .returning();
-        await insertActivity(tx, existing.id, 'status_changed', {
-          from: existing.status,
-          to: 'blocked',
+        // Stamped with the question id so the answer gate can tell a
+        // question that blocked the issue from one asked while it was
+        // already blocked. The helper clears the lease on exit from
+        // in_progress; its question_block cause never withdraws this
+        // freshly inserted question.
+        await transitionIssue(tx, existing, {
+          actor: { kind: null },
+          cause: 'question_block',
+          toStatus: 'blocked',
+          at: now(),
+          statusPayloadExtra: { questionId: inserted.id },
         });
       }
       return inserted;
@@ -991,8 +1143,11 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
 
   /**
    * Shared answer core: conditional `open → answered` update (double
-   * answers lose with 404), then a blocked issue returns to `todo` so a
-   * runner can claim/resume it.
+   * answers lose with 404) stamping `answeredAt`, then — only when this
+   * question's ask moved the issue to `blocked` — the issue returns to
+   * `todo` so a runner can claim it. A question asked while the issue
+   * was already blocked does not flip it to todo; that recovery stays
+   * an explicit human move. Ordinary comments never have this effect.
    */
   async function answerOpenQuestion(
     issueId: number,
@@ -1001,35 +1156,43 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     answeredByKind: AuthorKind,
   ): Promise<IssueQuestion> {
     return db.transaction(async (tx) => {
-      const existing = await findIssueById(tx, issueId);
+      // Lock order matches every other writer: issue row, then question.
+      const existing = await findIssueByIdLocked(tx, issueId);
       const conditions = [
         eq(issueQuestions.issueId, issueId),
         eq(issueQuestions.status, 'open'),
       ];
       if (questionId !== null) conditions.push(eq(issueQuestions.id, questionId));
+      const [candidate] = await tx
+        .select()
+        .from(issueQuestions)
+        .where(and(...conditions))
+        .for('update')
+        .limit(1);
       const [answered] = await tx
         .update(issueQuestions)
-        .set({ answerMd, answeredByKind, status: 'answered' })
+        .set({ answerMd, answeredByKind, status: 'answered', answeredAt: now() })
         .where(and(...conditions))
         .returning();
       if (!answered) {
         throw new ApiError(404, `Issue ${existing.key} has no open question`);
       }
-      if (existing.status === 'blocked') {
-        // Status predicate guards the transition: if a concurrent update
-        // already moved the issue out of blocked, don't revert it to todo
-        // or record a blocked -> todo change that never happened.
-        const [reopened] = await tx
-          .update(issues)
-          .set({ status: 'todo', claimedAt: null, heartbeatAt: null })
-          .where(and(eq(issues.id, existing.id), eq(issues.status, 'blocked')))
-          .returning();
-        if (reopened) {
-          await insertActivity(tx, existing.id, 'status_changed', {
-            from: 'blocked',
-            to: 'todo',
-          });
-        }
+      if (
+        existing.status === 'blocked' &&
+        candidate !== undefined &&
+        (await askBlockedTheIssue(tx, issueId, candidate))
+      ) {
+        // The expected-status guard inside the helper keeps the legacy
+        // predicate: only an issue still blocked actually reopens to
+        // todo — a concurrent move is never reverted and no fictitious
+        // blocked -> todo change is recorded.
+        await transitionIssue(tx, existing, {
+          actor: { kind: null },
+          cause: 'question_answer',
+          toStatus: 'todo',
+          at: now(),
+          expectedStatus: 'blocked',
+        });
       }
       return answered;
     });

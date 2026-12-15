@@ -26,10 +26,31 @@ export interface CommentPayload {
 }
 
 export interface ContextRepositoryPayload {
+  id: number;
+  slug: string;
   name: string;
   githubFullName: string | null;
   folderHint: string | null;
   defaultBranch: string;
+}
+
+export interface CapabilitiesPayload {
+  protocolVersion: number;
+  features: string[];
+  tools: string[];
+}
+
+export interface QuestionPayload {
+  id: number;
+  issueId?: number;
+  questionMd: string;
+  options?: string[];
+  recommendedDefaultMd?: string | null;
+  answerMd?: string | null;
+  answeredByKind?: string | null;
+  answeredAt?: string | null;
+  status?: string;
+  [key: string]: unknown;
 }
 
 export interface IssueContextPayload {
@@ -43,15 +64,28 @@ export interface IssueContextPayload {
   };
   repositories: ContextRepositoryPayload[];
   pullRequests: Array<{ state: string; url: string; branch: string | null }>;
+  /** Open structured question, if any — the runner must not spawn while set. */
+  pendingQuestion?: QuestionPayload | null;
+  lastAnsweredQuestion?: QuestionPayload | null;
   recentComments: CommentPayload[];
   instruction: string;
+  /**
+   * The server-rendered handoff prompt (wire contract v1, required). The
+   * runner spawns agents with this string verbatim — it never re-renders
+   * a local copy. A server that omits it is too old for this runner.
+   */
+  prompt: string;
 }
 
 export interface IssueSummaryPayload {
+  id?: number;
   key: string;
   title: string;
   status: string;
   assigneeKind?: string;
+  priority?: string;
+  claimedAt?: string | null;
+  heartbeatAt?: string | null;
   [key: string]: unknown;
 }
 
@@ -66,10 +100,21 @@ export interface IssueDetailPayload extends IssueSummaryPayload {
 export interface UpdateIssuePatch {
   status?: string;
   assigneeKind?: string;
+  /**
+   * Conditional release: send the exact `claimedAt` stamp from the claim
+   * being released. The server applies the release to `todo` only when
+   * the claim is unchanged; the runner never falls back to an
+   * unconditional patch after a refusal.
+   */
+  ifClaimedAt?: string;
 }
 
 /** The surface the runner core depends on. Tests inject a fake with this shape. */
 export interface TaskboardClient {
+  /** `tools/list` discovery: the tool names the server actually advertises. */
+  listTools(): Promise<string[]>;
+  /** `get_capabilities` (wire contract v1): protocol version, features, tools. */
+  getCapabilities(): Promise<CapabilitiesPayload>;
   listIssues(filter: {
     status?: string;
     assigneeKind?: string;
@@ -78,6 +123,14 @@ export interface TaskboardClient {
   getIssueContext(issueKey: string): Promise<IssueContextPayload>;
   getIssue(issueKey: string): Promise<IssueDetailPayload>;
   addComment(issueKey: string, bodyMd: string): Promise<CommentPayload>;
+  askQuestion(
+    issueKey: string,
+    input: {
+      questionMd: string;
+      options?: string[];
+      recommendedDefaultMd?: string | null;
+    },
+  ): Promise<QuestionPayload>;
   updateIssue(issueKey: string, patch: UpdateIssuePatch): Promise<IssueDetailPayload>;
 }
 
@@ -131,10 +184,13 @@ interface JsonRpcMessage {
     content?: Array<{ type?: string; text?: string }>;
     structuredContent?: Record<string, unknown>;
     isError?: boolean;
+    tools?: unknown;
     [key: string]: unknown;
   };
   error?: { code?: number; message?: string };
 }
+
+type JsonRpcResult = NonNullable<JsonRpcMessage['result']>;
 
 /** Parses a JSON or SSE (`data:` lines) JSON-RPC response body. */
 export function parseJsonRpcBody(text: string, contentType: string, id: number): JsonRpcMessage {
@@ -193,8 +249,74 @@ export class HttpMcpClient implements TaskboardClient {
     return structured as unknown as IssueDetailPayload;
   }
 
+  async listTools(): Promise<string[]> {
+    const result = await this.sendRpc('tools/list', {});
+    const tools = result.tools;
+    if (!Array.isArray(tools)) {
+      throw new TaskboardToolError('Malformed tools/list response: missing tools array');
+    }
+    const names: string[] = [];
+    for (const tool of tools) {
+      const name = (tool as { name?: unknown } | null)?.name;
+      if (typeof name !== 'string' || name === '') {
+        throw new TaskboardToolError('Malformed tools/list response: tool without a name');
+      }
+      names.push(name);
+    }
+    return names;
+  }
+
+  async getCapabilities(): Promise<CapabilitiesPayload> {
+    const structured = await this.callTool('get_capabilities', {});
+    const { protocolVersion, features, tools } = structured;
+    const malformed = (detail: string): TaskboardToolError =>
+      new TaskboardToolError(`Malformed get_capabilities response: ${detail}`);
+    if (protocolVersion !== 1) {
+      throw malformed(
+        `unsupported capabilities protocolVersion ${protocolVersion === undefined ? 'missing' : String(protocolVersion)}`,
+      );
+    }
+    if (
+      !Array.isArray(features) ||
+      features.some((f) => typeof f !== 'string')
+    ) {
+      throw malformed('missing features array');
+    }
+    if (!Array.isArray(tools) || tools.some((t) => typeof t !== 'string')) {
+      throw malformed('missing tools array');
+    }
+    return structured as unknown as CapabilitiesPayload;
+  }
+
   async getIssueContext(issueKey: string): Promise<IssueContextPayload> {
     const structured = await this.callTool('get_issue_context', { issue_key: issueKey });
+    // Wire contract v1: the server-rendered `prompt` is required. Validate
+    // the actual received fields here so an old server (or a truncated
+    // payload) fails loudly instead of the runner silently re-rendering a
+    // divergent local prompt.
+    if (typeof structured.prompt !== 'string' || structured.prompt.trim() === '') {
+      throw new TaskboardToolError(
+        'Malformed get_issue_context response: missing or empty prompt — the server is too old for this runner; upgrade the Taskboard server before running the runner',
+      );
+    }
+    const repositories = structured.repositories;
+    if (!Array.isArray(repositories)) {
+      throw new TaskboardToolError(
+        'Malformed get_issue_context response: missing repositories array',
+      );
+    }
+    for (const repo of repositories) {
+      const candidate = repo as { id?: unknown; slug?: unknown } | null;
+      if (
+        typeof candidate?.id !== 'number' ||
+        typeof candidate?.slug !== 'string' ||
+        candidate.slug.trim() === ''
+      ) {
+        throw new TaskboardToolError(
+          'Malformed get_issue_context response: repositories entries must carry a numeric id and a non-empty slug',
+        );
+      }
+    }
     return structured as unknown as IssueContextPayload;
   }
 
@@ -211,6 +333,26 @@ export class HttpMcpClient implements TaskboardClient {
     return structured as unknown as CommentPayload;
   }
 
+  async askQuestion(
+    issueKey: string,
+    input: {
+      questionMd: string;
+      options?: string[];
+      recommendedDefaultMd?: string | null;
+    },
+  ): Promise<QuestionPayload> {
+    const args: Record<string, unknown> = {
+      issue_key: issueKey,
+      question_md: input.questionMd,
+    };
+    if (input.options !== undefined) args.options = input.options;
+    if (input.recommendedDefaultMd !== undefined) {
+      args.recommended_default_md = input.recommendedDefaultMd;
+    }
+    const structured = await this.callTool('ask_question', args);
+    return structured as unknown as QuestionPayload;
+  }
+
   async updateIssue(
     issueKey: string,
     patch: UpdateIssuePatch,
@@ -218,15 +360,17 @@ export class HttpMcpClient implements TaskboardClient {
     const args: Record<string, unknown> = { issue_key: issueKey };
     if (patch.status !== undefined) args.status = patch.status;
     if (patch.assigneeKind !== undefined) args.assignee_kind = patch.assigneeKind;
+    if (patch.ifClaimedAt !== undefined) args.if_claimed_at = patch.ifClaimedAt;
     const structured = await this.callTool('update_issue', args);
     return structured as unknown as IssueDetailPayload;
   }
 
-  private async callTool(
-    name: string,
-    args: Record<string, unknown>,
+  /** One JSON-RPC round trip; returns the `result` object. */
+  private async sendRpc(
+    method: string,
+    params: Record<string, unknown>,
     claimKey?: string,
-  ): Promise<Record<string, unknown>> {
+  ): Promise<JsonRpcResult> {
     const id = this.#nextId++;
     // The token is only ever placed in this header — never logged, never
     // included in error messages.
@@ -241,7 +385,7 @@ export class HttpMcpClient implements TaskboardClient {
       res = await this.#fetchFn(this.#endpoint, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
       });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
@@ -263,7 +407,7 @@ export class HttpMcpClient implements TaskboardClient {
       const body = await res.text().catch(() => '');
       throw new TaskboardHttpError(
         res.status,
-        `Taskboard MCP ${name} failed with HTTP ${res.status}: ${body.slice(0, 300)}`,
+        `Taskboard MCP ${method} failed with HTTP ${res.status}: ${body.slice(0, 300)}`,
       );
     }
 
@@ -271,10 +415,18 @@ export class HttpMcpClient implements TaskboardClient {
     const message = parseJsonRpcBody(text, res.headers.get('content-type') ?? '', id);
     if (message.error) {
       throw new TaskboardToolError(
-        `Taskboard MCP ${name} error ${message.error.code ?? ''}: ${message.error.message ?? 'unknown error'}`.trim(),
+        `Taskboard MCP ${method} error ${message.error.code ?? ''}: ${message.error.message ?? 'unknown error'}`.trim(),
       );
     }
-    const result = message.result ?? {};
+    return message.result ?? {};
+  }
+
+  private async callTool(
+    name: string,
+    args: Record<string, unknown>,
+    claimKey?: string,
+  ): Promise<Record<string, unknown>> {
+    const result = await this.sendRpc('tools/call', { name, arguments: args }, claimKey);
     const textContent = result.content?.[0]?.text ?? '';
     if (result.isError === true) {
       // Service `ApiError`s surface this way over MCP. A claim refusal is

@@ -183,12 +183,14 @@ export function sortIssueResults<T extends { key: string }>(
     .map((entry) => entry.issue);
 }
 
-/** Prompt snippet copied for an agent handoff from the palette. */
+/**
+ * Prompt snippet copied for an agent handoff from the palette. Deliberately
+ * only a short pointer: the server's `work_on_issue` prompt is the one
+ * authoritative rendering, so the palette must not carry a divergent
+ * implementation recipe of its own.
+ */
 export function agentPromptForIssue(issue: { key: string; title: string }): string {
-  return [
-    `Work on Taskboard issue ${issue.key}: "${issue.title}"`,
-    `Use get_issue_context(${issue.key}), claim the issue, implement it in a dedicated worktree, run the tests, open a PR mentioning ${issue.key}, then complete_issue with the PR link.`,
-  ].join('\n');
+  return `Work on Taskboard issue ${issue.key} ("${issue.title}") using the work_on_issue MCP prompt with issue_key ${issue.key}.`;
 }
 
 /**

@@ -7,7 +7,7 @@ import {
 } from '../../runner/src/runner.js';
 import {
   expandHome,
-  renderContextPrompt,
+  fallbackFolderName,
   resolveRepoFolder,
 } from '../../runner/src/prompt.js';
 import type { AgentSpawner, SpawnOutcome, SpawnRequest } from '../../runner/src/spawner.js';
@@ -16,6 +16,7 @@ import {
   HttpMcpClient,
   TaskboardHttpError,
   isClaimConflict,
+  type CapabilitiesPayload,
   type CommentPayload,
   type ContextRepositoryPayload,
   type IssueContextPayload,
@@ -23,28 +24,141 @@ import {
   type TaskboardClient,
 } from '../../runner/src/taskboardClient.js';
 
+/** Tools a capable server must advertise (mirrors the runner's requirement). */
+const CAPABLE_TOOLS = [
+  'add_comment',
+  'ask_question',
+  'claim_issue',
+  'get_capabilities',
+  'get_issue',
+  'get_issue_context',
+  'list_issues',
+  'update_issue',
+];
+
+function capablePayload(overrides: Partial<CapabilitiesPayload> = {}): CapabilitiesPayload {
+  return {
+    protocolVersion: 1,
+    features: ['server_prompt', 'structured_questions', 'conditional_release'],
+    tools: [...CAPABLE_TOOLS],
+    ...overrides,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Fakes: an in-memory Taskboard (mirroring claim semantics) and a scripted
 // spawner, so the runner core is testable with no server, DB, or agent CLI.
 // ---------------------------------------------------------------------------
 
+interface FakeQuestion {
+  id: number;
+  questionMd: string;
+  options: string[];
+  recommendedDefaultMd: string | null;
+  answerMd: string | null;
+  answeredByKind: string | null;
+  status: 'open' | 'answered';
+  answeredAt: string | null;
+  /** Mirrors the server gate: true only when ask moved the issue to blocked. */
+  blockedIssue: boolean;
+}
+
 interface FakeIssue {
+  id: number;
   key: string;
   title: string;
   status: string;
   assigneeKind: string;
+  priority: string;
+  claimedAt: string | null;
+  heartbeatAt: string | null;
   repositories: ContextRepositoryPayload[];
   comments: CommentPayload[];
+  questions: FakeQuestion[];
 }
 
 class FakeTaskboard implements TaskboardClient {
   readonly issues = new Map<string, FakeIssue>();
   /** Keys whose claim loses a simulated race after listing. */
   readonly claimConflicts = new Set<string>();
+  /** Simulated server tool list; omit 'get_capabilities' to act like an old server. */
+  advertisedTools: string[] = [...CAPABLE_TOOLS];
+  capabilities: CapabilitiesPayload = capablePayload();
+  /** Every updateIssue call, for conditional-release assertions. */
+  readonly updateCalls: Array<{ issueKey: string; patch: Record<string, unknown> }> = [];
+  /** Counts getIssue detail reads (idle blocked issues must cause none). */
+  getIssueCalls = 0;
+  /** When set, claims succeed but report no stamp (uncertain outcome). */
+  claimStampMissing = false;
+  /** When set, an automation-like open question appears right after claim. */
+  openQuestionAfterClaim = false;
+  /** When set, askQuestion throws like a failed structured-question write. */
+  askQuestionFails = false;
   #nextCommentId = 1;
+  #nextQuestionId = 1;
 
   addIssue(issue: FakeIssue): void {
     this.issues.set(issue.key, issue);
+  }
+
+  /** Server-shaped ask: blocks + clears the lease only from a non-blocked status. */
+  async askQuestion(
+    issueKey: string,
+    input: { questionMd: string; options?: string[]; recommendedDefaultMd?: string | null },
+  ) {
+    const issue = this.#require(issueKey);
+    if (this.askQuestionFails) {
+      throw new Error('structured question write failed');
+    }
+    if (issue.questions.some((q) => q.status === 'open')) {
+      throw new Error(`Issue ${issueKey} already has an open question`);
+    }
+    const wasBlocked = issue.status === 'blocked';
+    const question: FakeQuestion = {
+      id: this.#nextQuestionId++,
+      questionMd: input.questionMd,
+      options: input.options ?? [],
+      recommendedDefaultMd: input.recommendedDefaultMd ?? null,
+      answerMd: null,
+      answeredByKind: null,
+      status: 'open',
+      answeredAt: null,
+      blockedIssue: !wasBlocked,
+    };
+    issue.questions.push(question);
+    if (!wasBlocked) {
+      issue.status = 'blocked';
+      issue.claimedAt = null;
+      issue.heartbeatAt = null;
+    }
+    return {
+      id: question.id,
+      issueId: issue.id,
+      questionMd: question.questionMd,
+      options: [...question.options],
+      recommendedDefaultMd: question.recommendedDefaultMd,
+      answerMd: null,
+      answeredByKind: null,
+      status: question.status,
+      answeredAt: null,
+    };
+  }
+
+  /** Server-shaped answer: only a question that blocked the issue returns it to todo. */
+  answerQuestion(issueKey: string, answerMd: string): FakeQuestion {
+    const issue = this.#require(issueKey);
+    const question = [...issue.questions].reverse().find((q) => q.status === 'open');
+    if (!question) throw new Error(`Issue ${issueKey} has no open question`);
+    question.status = 'answered';
+    question.answerMd = answerMd;
+    question.answeredByKind = 'user';
+    question.answeredAt = new Date().toISOString();
+    if (question.blockedIssue && issue.status === 'blocked') {
+      issue.status = 'todo';
+      issue.claimedAt = null;
+      issue.heartbeatAt = null;
+    }
+    return question;
   }
 
   addUserComment(key: string, bodyMd: string): CommentPayload {
@@ -76,10 +190,14 @@ class FakeTaskboard implements TaskboardClient {
 
   #detail(issue: FakeIssue): IssueDetailPayload {
     return {
+      id: issue.id,
       key: issue.key,
       title: issue.title,
       status: issue.status,
       assigneeKind: issue.assigneeKind,
+      priority: issue.priority,
+      claimedAt: issue.claimedAt,
+      heartbeatAt: issue.heartbeatAt,
       timeline: issue.comments.map((comment) => ({ kind: 'comment' as const, comment })),
     };
   }
@@ -88,12 +206,24 @@ class FakeTaskboard implements TaskboardClient {
     return [...this.issues.values()]
       .filter((i) => filter.status === undefined || i.status === filter.status)
       .filter((i) => filter.assigneeKind === undefined || i.assigneeKind === filter.assigneeKind)
-      .map((i) => ({ key: i.key, title: i.title, status: i.status, assigneeKind: i.assigneeKind }));
+      .map((i) => ({
+        id: i.id,
+        key: i.key,
+        title: i.title,
+        status: i.status,
+        assigneeKind: i.assigneeKind,
+        priority: i.priority,
+      }));
   }
 
   async claimIssue(issueKey: string): Promise<IssueDetailPayload> {
     const issue = this.#require(issueKey);
-    if (this.claimConflicts.has(issueKey) || (issue.status !== 'todo' && issue.status !== 'backlog')) {
+    const hasOpenQuestion = issue.questions.some((q) => q.status === 'open');
+    if (
+      hasOpenQuestion ||
+      this.claimConflicts.has(issueKey) ||
+      (issue.status !== 'todo' && issue.status !== 'backlog')
+    ) {
       throw new ClaimConflictError(
         issueKey,
         `Issue ${issueKey} cannot be claimed from status ${issue.status}`,
@@ -101,11 +231,66 @@ class FakeTaskboard implements TaskboardClient {
     }
     issue.status = 'in_progress';
     issue.assigneeKind = 'agent';
+    const stamp = new Date().toISOString();
+    issue.claimedAt = this.claimStampMissing ? null : stamp;
+    issue.heartbeatAt = stamp;
+    if (this.openQuestionAfterClaim) {
+      issue.questions.push({
+        id: this.#nextQuestionId++,
+        questionMd: 'Automation asked?',
+        options: [],
+        recommendedDefaultMd: null,
+        answerMd: null,
+        answeredByKind: null,
+        status: 'open',
+        answeredAt: null,
+        blockedIssue: false,
+      });
+    }
     return this.#detail(issue);
+  }
+
+  async listTools(): Promise<string[]> {
+    return [...this.advertisedTools];
+  }
+
+  async getCapabilities(): Promise<CapabilitiesPayload> {
+    return { ...this.capabilities, features: [...this.capabilities.features], tools: [...this.capabilities.tools] };
   }
 
   async getIssueContext(issueKey: string): Promise<IssueContextPayload> {
     const issue = this.#require(issueKey);
+    const instruction = `INSTRUCTION for ${issue.key}: work in bounded scope`;
+    const recentComments = issue.comments.slice(-10);
+    const pending = issue.questions.find((q) => q.status === 'open') ?? null;
+    const lastAnswered =
+      [...issue.questions].reverse().find((q) => q.status === 'answered') ?? null;
+    const toPayload = (q: FakeQuestion) => ({
+      id: q.id,
+      issueId: issue.id,
+      questionMd: q.questionMd,
+      options: [...q.options],
+      recommendedDefaultMd: q.recommendedDefaultMd,
+      answerMd: q.answerMd,
+      answeredByKind: q.answeredByKind,
+      status: q.status,
+      answeredAt: q.answeredAt,
+    });
+    // The fake plays the server: `prompt` is the one authoritative rendering
+    // the runner must spawn verbatim — its distinctive first line is not
+    // something the old local renderer could have produced.
+    const prompt = [
+      `SERVER-RENDERED PROMPT ${issue.key}`,
+      ...(lastAnswered
+        ? [
+            'Last answered question:',
+            `Q: ${lastAnswered.questionMd}`,
+            `A (user): ${lastAnswered.answerMd ?? ''}`,
+          ]
+        : []),
+      ...recentComments.map((c) => `Recent comment: ${c.bodyMd}`),
+      instruction,
+    ].join('\n');
     return {
       issue: {
         key: issue.key,
@@ -113,16 +298,20 @@ class FakeTaskboard implements TaskboardClient {
         descriptionMd: `Description of ${issue.key}`,
         acceptanceCriteriaMd: 'It works',
         status: issue.status,
-        priority: 'high',
+        priority: issue.priority,
       },
       repositories: issue.repositories,
       pullRequests: [],
-      recentComments: issue.comments.slice(-10),
-      instruction: `INSTRUCTION for ${issue.key}: work in bounded scope`,
+      pendingQuestion: pending ? toPayload(pending) : null,
+      lastAnsweredQuestion: lastAnswered ? toPayload(lastAnswered) : null,
+      recentComments,
+      instruction,
+      prompt,
     };
   }
 
   async getIssue(issueKey: string): Promise<IssueDetailPayload> {
+    this.getIssueCalls++;
     return this.#detail(this.#require(issueKey));
   }
 
@@ -132,9 +321,31 @@ class FakeTaskboard implements TaskboardClient {
 
   async updateIssue(
     issueKey: string,
-    patch: { status?: string; assigneeKind?: string },
+    patch: { status?: string; assigneeKind?: string; ifClaimedAt?: string },
   ): Promise<IssueDetailPayload> {
     const issue = this.#require(issueKey);
+    this.updateCalls.push({ issueKey, patch: { ...patch } });
+    if (patch.ifClaimedAt !== undefined) {
+      // Mirror the server conditional release: todo only, exact stamp,
+      // still in_progress/agent, no open question — otherwise refuse.
+      const hasOpenQuestion = issue.questions.some((q) => q.status === 'open');
+      if (
+        patch.status !== 'todo' ||
+        issue.status !== 'in_progress' ||
+        issue.assigneeKind !== 'agent' ||
+        issue.claimedAt === null ||
+        issue.claimedAt !== patch.ifClaimedAt ||
+        hasOpenQuestion
+      ) {
+        throw new Error(
+          `Issue ${issueKey} conditional release refused: claim changed, cancelled, or completed; owner review required`,
+        );
+      }
+      issue.status = 'todo';
+      issue.claimedAt = null;
+      issue.heartbeatAt = null;
+      return this.#detail(issue);
+    }
     if (patch.status !== undefined) issue.status = patch.status;
     if (patch.assigneeKind !== undefined) issue.assigneeKind = patch.assigneeKind;
     return this.#detail(issue);
@@ -192,20 +403,34 @@ function collectingLogger(): RunnerLogger & { lines: string[] } {
 }
 
 function repoWithHint(folderHint: string | null): ContextRepositoryPayload {
-  return { name: 'App', githubFullName: 'octo/app', folderHint, defaultBranch: 'main' };
+  return {
+    id: 41,
+    slug: 'app',
+    name: 'App',
+    githubFullName: 'octo/app',
+    folderHint,
+    defaultBranch: 'main',
+  };
 }
 
 function seedIssue(
   fake: FakeTaskboard,
   overrides: Partial<FakeIssue> = {},
 ): FakeIssue {
+  const key = overrides.key ?? 'IS-1';
+  const numericId = Number(key.split('-').pop() ?? '1');
   const issue: FakeIssue = {
-    key: 'IS-1',
+    id: Number.isFinite(numericId) ? numericId : 1,
+    key,
     title: 'Fix login',
     status: 'todo',
     assigneeKind: 'agent',
+    priority: 'high',
+    claimedAt: null,
+    heartbeatAt: null,
     repositories: [repoWithHint('/work/app')],
     comments: [],
+    questions: [],
     ...overrides,
   };
   fake.addIssue(issue);
@@ -324,7 +549,7 @@ describe('HttpMcpClient', () => {
     return { fetchFn, requests };
   }
 
-  function toolResultResponse(structured: Record<string, unknown>, id: unknown): Response {
+  function toolResultResponse(structured: object, id: unknown): Response {
     return new Response(
       JSON.stringify({
         jsonrpc: '2.0',
@@ -397,6 +622,139 @@ describe('HttpMcpClient', () => {
     await expect(client.claimIssue('IS-1')).rejects.toSatisfy(isClaimConflict);
   });
 
+  it('listTools sends tools/list and returns the advertised tool names', async () => {
+    // A real `tools/list` result carries `tools` directly under `result`
+    // (no structuredContent wrapper like tools/call).
+    const { fetchFn, requests } = fakeFetch((body) =>
+      new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { tools: CAPABLE_TOOLS.map((name) => ({ name })) },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    const client = new HttpMcpClient({ baseUrl: 'http://board.test', token, fetchFn });
+    await expect(client.listTools()).resolves.toEqual(CAPABLE_TOOLS);
+    expect(requests[0]!.body.method).toBe('tools/list');
+  });
+
+  it('getCapabilities calls get_capabilities and returns the validated payload', async () => {
+    const payload = capablePayload();
+    const { fetchFn, requests } = fakeFetch((body) => toolResultResponse(payload, body.id));
+    const client = new HttpMcpClient({ baseUrl: 'http://board.test', token, fetchFn });
+    await expect(client.getCapabilities()).resolves.toEqual(payload);
+    expect(requests[0]!.body.method).toBe('tools/call');
+    expect(requests[0]!.body.params).toEqual({ name: 'get_capabilities', arguments: {} });
+  });
+
+  it('getCapabilities rejects a malformed payload missing features/tools', async () => {
+    const { fetchFn } = fakeFetch((body) =>
+      toolResultResponse({ protocolVersion: 1 }, body.id),
+    );
+    const client = new HttpMcpClient({ baseUrl: 'http://board.test', token, fetchFn });
+    await expect(client.getCapabilities()).rejects.toThrow(/capabilit/i);
+  });
+
+  it('getCapabilities rejects a mismatched protocolVersion', async () => {
+    const { fetchFn } = fakeFetch((body) =>
+      toolResultResponse(capablePayload({ protocolVersion: 2 }), body.id),
+    );
+    const client = new HttpMcpClient({ baseUrl: 'http://board.test', token, fetchFn });
+    await expect(client.getCapabilities()).rejects.toThrow(/capabilit/i);
+  });
+
+  it('getIssueContext rejects a response with a missing prompt (old server shape)', async () => {
+    const { fetchFn } = fakeFetch((body) =>
+      toolResultResponse(
+        {
+          issue: { key: 'IS-1', title: 'T', descriptionMd: '', acceptanceCriteriaMd: null, status: 'todo', priority: 'none' },
+          repositories: [],
+          pullRequests: [],
+          recentComments: [],
+          instruction: 'instr',
+        },
+        body.id,
+      ),
+    );
+    const client = new HttpMcpClient({ baseUrl: 'http://board.test', token, fetchFn });
+    await expect(client.getIssueContext('IS-1')).rejects.toThrow(/prompt/);
+  });
+
+  it('getIssueContext rejects an empty prompt and repositories without id/slug', async () => {
+    const emptyPrompt = fakeFetch((body) =>
+      toolResultResponse({ prompt: '  ', repositories: [] }, body.id),
+    );
+    const clientA = new HttpMcpClient({ baseUrl: 'http://board.test', token, fetchFn: emptyPrompt.fetchFn });
+    await expect(clientA.getIssueContext('IS-1')).rejects.toThrow(/prompt/);
+
+    const noSlug = fakeFetch((body) =>
+      toolResultResponse(
+        {
+          prompt: 'SERVER PROMPT',
+          repositories: [{ name: 'App', githubFullName: null, folderHint: null, defaultBranch: 'main' }],
+        },
+        body.id,
+      ),
+    );
+    const clientB = new HttpMcpClient({ baseUrl: 'http://board.test', token, fetchFn: noSlug.fetchFn });
+    await expect(clientB.getIssueContext('IS-1')).rejects.toThrow(/slug|repositories/);
+  });
+
+  it('getIssueContext returns a well-formed server payload (prompt preserved verbatim)', async () => {
+    const payload = {
+      issue: { key: 'IS-1', title: 'T', descriptionMd: '', acceptanceCriteriaMd: null, status: 'todo', priority: 'none' },
+      repositories: [{ id: 3, slug: 'app', name: 'App', githubFullName: 'octo/app', folderHint: '/work/app', defaultBranch: 'main' }],
+      pullRequests: [],
+      recentComments: [],
+      instruction: 'instr',
+      prompt: 'SERVER-RENDERED PROMPT IS-1\nanswered: OUTPUT_CSV_ONLY',
+    };
+    const { fetchFn } = fakeFetch((body) => toolResultResponse(payload, body.id));
+    const client = new HttpMcpClient({ baseUrl: 'http://board.test', token, fetchFn });
+    const ctx = await client.getIssueContext('IS-1');
+    expect(ctx.prompt).toBe('SERVER-RENDERED PROMPT IS-1\nanswered: OUTPUT_CSV_ONLY');
+    expect(ctx.repositories[0]).toMatchObject({ id: 3, slug: 'app' });
+  });
+
+  it('askQuestion calls the ask_question tool with snake_case arguments', async () => {
+    const { fetchFn, requests } = fakeFetch((body) =>
+      toolResultResponse({ id: 7, status: 'open', questionMd: 'Which?' }, body.id),
+    );
+    const client = new HttpMcpClient({ baseUrl: 'http://board.test', token, fetchFn });
+    const question = await client.askQuestion('IS-1', {
+      questionMd: 'Runner cannot start: folder missing.',
+      recommendedDefaultMd: 'Recheck after fixing folder_hint.',
+    });
+    expect(question).toMatchObject({ id: 7, status: 'open' });
+    expect(requests[0]!.body.params).toEqual({
+      name: 'ask_question',
+      arguments: {
+        issue_key: 'IS-1',
+        question_md: 'Runner cannot start: folder missing.',
+        recommended_default_md: 'Recheck after fixing folder_hint.',
+      },
+    });
+  });
+
+  it('updateIssue sends if_claimed_at only when a conditional stamp is supplied', async () => {
+    const { fetchFn, requests } = fakeFetch((body) => toolResultResponse({ key: 'IS-1' }, body.id));
+    const client = new HttpMcpClient({ baseUrl: 'http://board.test', token, fetchFn });
+    await client.updateIssue('IS-1', {
+      status: 'todo',
+      ifClaimedAt: '2026-01-01T00:00:00.000Z',
+    });
+    expect(requests[0]!.body.params).toEqual({
+      name: 'update_issue',
+      arguments: {
+        issue_key: 'IS-1',
+        status: 'todo',
+        if_claimed_at: '2026-01-01T00:00:00.000Z',
+      },
+    });
+  });
+
   it('maps 401 without leaking the token into the error', async () => {
     const { fetchFn } = fakeFetch(() => new Response('{}', { status: 401 }));
     const client = new HttpMcpClient({ baseUrl: 'http://board.test', token, fetchFn });
@@ -418,6 +776,7 @@ describe('resolveRepoFolder', () => {
     pullRequests: [],
     recentComments: [],
     instruction: 'instr',
+    prompt: 'SERVER-RENDERED PROMPT IS-1',
   });
   const opts = (exists: (p: string) => boolean) => ({
     workspaceRoot: '/work',
@@ -439,12 +798,39 @@ describe('resolveRepoFolder', () => {
     expect(result).toEqual(expect.objectContaining({ ok: true, path: '/work/app', source: 'folderHint' }));
   });
 
-  it('falls back to workspace/<github repo> when no hint is set', () => {
+  it('falls back to workspace/<slug> when no hint is set (server slug wins)', () => {
     const result = resolveRepoFolder(
-      ctx([{ name: 'Taskboard', githubFullName: 'isatanis/taskboard', folderHint: null, defaultBranch: 'main' }]),
+      ctx([{ id: 9, slug: 'taskboard', name: 'Taskboard', githubFullName: 'isatanis/taskboard', folderHint: null, defaultBranch: 'main' }]),
       opts((p) => p === '/work/taskboard'),
     );
     expect(result).toEqual(expect.objectContaining({ ok: true, path: '/work/taskboard', source: 'workspace' }));
+  });
+
+  it('prefers the server slug over the GitHub name and the display name', () => {
+    const repo: ContextRepositoryPayload = {
+      id: 7,
+      slug: 'repo-slug',
+      name: 'Display Name',
+      githubFullName: 'octo/other-name',
+      folderHint: null,
+      defaultBranch: 'main',
+    };
+    expect(fallbackFolderName(repo)).toBe('repo-slug');
+    const result = resolveRepoFolder(ctx([repo]), opts((p) => p === '/work/repo-slug'));
+    expect(result).toEqual(expect.objectContaining({ ok: true, path: '/work/repo-slug', source: 'workspace' }));
+  });
+
+  it('falls back to the GitHub repo segment, then the slugified display name, when slug is empty', () => {
+    const base: ContextRepositoryPayload = {
+      id: 7,
+      slug: '',
+      name: 'Display Name',
+      githubFullName: 'octo/other-name',
+      folderHint: null,
+      defaultBranch: 'main',
+    };
+    expect(fallbackFolderName(base)).toBe('other-name');
+    expect(fallbackFolderName({ ...base, githubFullName: null })).toBe('display-name');
   });
 
   it('fails (no silent fallback) when a set hint does not exist', () => {
@@ -467,21 +853,9 @@ describe('resolveRepoFolder', () => {
   });
 });
 
-describe('renderContextPrompt', () => {
-  it('includes issue, repositories, comments, and the instruction block', () => {
-    const prompt = renderContextPrompt({
-      issue: { key: 'IS-9', title: 'Bug', descriptionMd: 'desc', acceptanceCriteriaMd: 'acc', status: 'in_progress', priority: 'high' },
-      repositories: [repoWithHint('/work/app')],
-      pullRequests: [{ state: 'open', url: 'https://example/pr/1', branch: 'IS-9-fix' }],
-      recentComments: [{ id: 1, authorKind: 'user', bodyMd: 'please hurry', createdAt: '2026-01-01T00:00:00Z' }],
-      instruction: 'INSTRUCTION-BLOCK',
-    });
-    expect(prompt).toContain('Issue IS-9: Bug');
-    expect(prompt).toContain('folder_hint: /work/app');
-    expect(prompt).toContain('[user] please hurry');
-    expect(prompt).toContain('INSTRUCTION-BLOCK');
-  });
-});
+// There is no runner-side prompt renderer anymore: the server's
+// `get_issue_context.prompt` is authoritative and spawned verbatim
+// (asserted in the runner-core tests below).
 
 // ---------------------------------------------------------------------------
 // Runner core with fake client + fake spawner
@@ -497,6 +871,9 @@ describe('runner core', () => {
       return okOutcome();
     };
     const runner = makeRunner(fake, spawner);
+    // Captured pre-poll: the fake handler comments during the run, which
+    // would change a post-poll rendering.
+    const serverPrompt = (await fake.getIssueContext('IS-1')).prompt;
 
     const summary = await runner.pollOnce();
 
@@ -507,15 +884,51 @@ describe('runner core', () => {
     const call = spawner.calls[0]!;
     expect(call.cwd).toBe('/work/app');
     expect(call.folder).toBe('/work/app');
-    expect(call.prompt).toContain('Issue IS-1: Fix login');
+    // The spawn prompt is the server-rendered `prompt` field verbatim —
+    // the runner must not re-render or augment it locally.
+    expect(call.prompt).toBe(serverPrompt);
+    expect(call.prompt).toContain('SERVER-RENDERED PROMPT IS-1');
     expect(call.prompt).toContain('INSTRUCTION for IS-1');
-    expect(call.prompt).toContain('folder_hint: /work/app');
     expect(call.env.TASKBOARD_ISSUE_KEY).toBe('IS-1');
     expect(call.env.KEEP_ME).toBe('yes');
     // The runner token must never reach the agent child environment.
     expect(call.env.RUNNER_API_TOKEN).toBeUndefined();
     expect(JSON.stringify(call.env)).not.toContain('tb_runner-test-token');
     expect(fake.issues.get('IS-1')).toMatchObject({ status: 'in_progress', assigneeKind: 'agent' });
+  });
+
+  it('fails before claiming when tools/list does not advertise get_capabilities (old server)', async () => {
+    const fake = new FakeTaskboard();
+    const issue = seedIssue(fake);
+    fake.advertisedTools = fake.advertisedTools.filter((t) => t !== 'get_capabilities');
+    const spawner = new FakeSpawner();
+    const logger = collectingLogger();
+    const runner = makeRunner(fake, spawner, { logger });
+
+    const summary = await runner.pollOnce();
+
+    expect(summary.claimed).toBe(0);
+    expect(summary.spawned).toBe(0);
+    expect(summary.errors).toBeGreaterThanOrEqual(1);
+    expect(spawner.calls).toHaveLength(0);
+    expect(issue.status).toBe('todo');
+    expect(logger.lines.join('\n')).toContain('get_capabilities');
+  });
+
+  it('fails before claiming when get_capabilities lacks a required feature or tool', async () => {
+    const fake = new FakeTaskboard();
+    const issue = seedIssue(fake);
+    fake.capabilities = capablePayload({ features: ['structured_questions'] });
+    const spawner = new FakeSpawner();
+    const logger = collectingLogger();
+    const runner = makeRunner(fake, spawner, { logger });
+
+    const summary = await runner.pollOnce();
+
+    expect(summary.claimed).toBe(0);
+    expect(spawner.calls).toHaveLength(0);
+    expect(issue.status).toBe('todo');
+    expect(logger.lines.join('\n')).toContain('server_prompt');
   });
 
   it('skips a lost claim race (409/conflict) without spawning', async () => {
@@ -548,56 +961,102 @@ describe('runner core', () => {
     expect(spawner.calls).toHaveLength(1);
   });
 
-  it('resumes a blocked issue only after a new user comment', async () => {
+  it('never spawns for an open structured question or ordinary comments; the answer (via todo + claim) spawns once', async () => {
     const fake = new FakeTaskboard();
-    const issue = seedIssue(fake, { status: 'blocked' });
-    fake.addAgentComment('IS-1', 'Question: which login path is broken?');
+    const issue = seedIssue(fake);
+    await fake.askQuestion('IS-1', {
+      questionMd: 'Which output format?',
+      options: ['OUTPUT_CSV_ONLY'],
+      recommendedDefaultMd: 'OUTPUT_CSV_ONLY',
+    });
+    expect(issue.status).toBe('blocked');
     const spawner = new FakeSpawner();
-    spawner.handler = async (req) => {
-      // The resumed agent asks a follow-up and blocks again.
-      await fake.addComment(req.issueKey, 'Question: is it SSO or password login?');
-      await fake.updateIssue(req.issueKey, { status: 'blocked' });
-      return okOutcome();
-    };
     const runner = makeRunner(fake, spawner);
 
-    // No answer yet: adopted as waiting, never spawned.
+    // Open question: the runner does not even look at blocked issues.
     let summary = await runner.pollOnce();
     expect(summary.spawned).toBe(0);
-    expect(summary.blockedWaiting).toBeGreaterThanOrEqual(1);
-    summary = await runner.pollOnce();
+    expect(fake.getIssueCalls).toBe(0);
+
+    // Ordinary comment ("please wait") is never a resume signal, even
+    // for a fresh runner instance (restart-safe because there is no
+    // in-memory watcher pretending to adopt it).
+    fake.addUserComment('IS-1', 'please wait');
+    const restarted = makeRunner(fake, spawner);
+    summary = await restarted.pollOnce();
+    expect(summary.spawned).toBe(0);
     expect(spawner.calls).toHaveLength(0);
+    expect(fake.getIssueCalls).toBe(0);
 
-    // Human answers: resume with a fresh session seeded by the context.
-    fake.addUserComment('IS-1', 'Password login, please.');
-    summary = await runner.pollOnce();
-    expect(summary.resumed).toBe(1);
+    // The structured answer returns the issue to todo server-side; the
+    // runner then claims it atomically and the answer is in the prompt.
+    fake.answerQuestion('IS-1', 'OUTPUT_CSV_ONLY');
+    expect(issue.status).toBe('todo');
+    summary = await restarted.pollOnce();
+    expect(summary.claimed).toBe(1);
+    expect(summary.spawned).toBe(1);
     expect(spawner.calls).toHaveLength(1);
-    expect(spawner.calls[0]!.prompt).toContain('Password login, please.');
-    expect(issue.status).toBe('blocked');
+    expect(spawner.calls[0]!.prompt).toContain('OUTPUT_CSV_ONLY');
+    expect(issue.status).toBe('in_progress');
 
-    // Blocked again with no new answer: not re-spawned.
-    summary = await runner.pollOnce();
+    // No respawn on unchanged work.
+    summary = await restarted.pollOnce();
     expect(spawner.calls).toHaveLength(1);
-
-    fake.addUserComment('IS-1', 'SSO is fine, focus on password.');
-    summary = await runner.pollOnce();
-    expect(summary.resumed).toBe(1);
-    expect(spawner.calls).toHaveLength(2);
+    // The runner never patch-resumes: no update_issue call happened at all.
+    expect(fake.updateCalls).toHaveLength(0);
   });
 
-  it('resumes a blocked issue whose answer predates this runner process', async () => {
+  it('old free-form blocked issues need an explicit move to todo (comments and post-block questions do not resume)', async () => {
     const fake = new FakeTaskboard();
-    seedIssue(fake, { status: 'blocked' });
+    const issue = seedIssue(fake, { status: 'blocked' });
     fake.addAgentComment('IS-1', 'Question: go ahead?');
     fake.addUserComment('IS-1', 'Yes, proceed.');
+    // A structured question asked *after* the free-form block did not
+    // move the issue to blocked, so answering it must not return the
+    // issue to todo either.
+    await fake.askQuestion('IS-1', { questionMd: 'Which format?' });
+    fake.answerQuestion('IS-1', 'CSV');
+    expect(issue.status).toBe('blocked');
+
+    const spawner = new FakeSpawner();
+    const runner = makeRunner(fake, spawner);
+    let summary = await runner.pollOnce();
+    expect(summary.spawned).toBe(0);
+    expect(fake.getIssueCalls).toBe(0);
+
+    // Explicit operator move to todo is the recovery path.
+    await fake.updateIssue('IS-1', { status: 'todo' });
+    summary = await runner.pollOnce();
+    expect(summary.spawned).toBe(1);
+    expect(spawner.calls).toHaveLength(1);
+  });
+
+  it('makes no detail call for 20 idle blocked issues', async () => {
+    const fake = new FakeTaskboard();
+    for (let n = 1; n <= 20; n++) {
+      seedIssue(fake, { key: `IS-${n}`, status: 'blocked' });
+    }
+    const spawner = new FakeSpawner();
+    const runner = makeRunner(fake, spawner);
+    const summary = await runner.pollOnce();
+    expect(summary.spawned).toBe(0);
+    expect(fake.getIssueCalls).toBe(0);
+  });
+
+  it('sorts the todo queue by priority (urgent first) then ascending id', async () => {
+    const fake = new FakeTaskboard();
+    seedIssue(fake, { key: 'IS-1', priority: 'none' });
+    seedIssue(fake, { key: 'IS-2', priority: 'urgent' });
+    seedIssue(fake, { key: 'IS-3', priority: 'high' });
     const spawner = new FakeSpawner();
     const runner = makeRunner(fake, spawner);
 
-    const summary = await runner.pollOnce();
-    expect(summary.resumed).toBe(1);
-    expect(spawner.calls).toHaveLength(1);
-    expect(spawner.calls[0]!.prompt).toContain('Yes, proceed.');
+    await runner.pollOnce();
+    expect(spawner.calls[0]!.issueKey).toBe('IS-2');
+    await runner.pollOnce();
+    expect(spawner.calls[1]!.issueKey).toBe('IS-3');
+    await runner.pollOnce();
+    expect(spawner.calls[2]!.issueKey).toBe('IS-1');
   });
 
   it('releases a crashed run to todo with a failure comment and stops at the retry cap', async () => {
@@ -625,6 +1084,90 @@ describe('runner core', () => {
     summary = await runner.pollOnce();
     expect(summary.spawned).toBe(0);
     expect(spawner.calls).toHaveLength(2);
+
+    // Explicit operator reset to todo clears the local capped entry.
+    spawner.handler = () => okOutcome();
+    await fake.updateIssue('IS-1', { status: 'todo' });
+    summary = await runner.pollOnce();
+    expect(summary.spawned).toBe(1);
+    expect(spawner.calls).toHaveLength(3);
+    expect(runner.retryCount('IS-1')).toBe(0);
+  });
+
+  it('releases a failed run with exactly one conditional update carrying the claim stamp', async () => {
+    const fake = new FakeTaskboard();
+    const issue = seedIssue(fake);
+    const spawner = new FakeSpawner();
+    spawner.handler = () => crashOutcome();
+    const runner = makeRunner(fake, spawner);
+
+    await runner.pollOnce();
+    expect(issue.status).toBe('todo');
+    expect(fake.updateCalls).toHaveLength(1);
+    expect(fake.updateCalls[0]!.patch.status).toBe('todo');
+    expect(typeof fake.updateCalls[0]!.patch.ifClaimedAt).toBe('string');
+  });
+
+  it('leaves a cancelled claim alone (no unconditional requeue) and asks for owner review', async () => {
+    const fake = new FakeTaskboard();
+    const issue = seedIssue(fake);
+    const spawner = new FakeSpawner();
+    spawner.handler = () => {
+      // Owner cancels while the agent runs; the crash must not requeue it.
+      issue.status = 'cancelled';
+      return crashOutcome();
+    };
+    const logger = collectingLogger();
+    const runner = makeRunner(fake, spawner, { logger });
+
+    const summary = await runner.pollOnce();
+    expect(summary.failed).toBe(1);
+    expect(issue.status).toBe('cancelled');
+    // One conditional attempt only — never a fallback unconditional PATCH.
+    expect(fake.updateCalls).toHaveLength(1);
+    expect(typeof fake.updateCalls[0]!.patch.ifClaimedAt).toBe('string');
+    expect(logger.lines.join('\n').toLowerCase()).toContain('owner review');
+  });
+
+  it('leaves the issue alone when the claim stamp is missing or conditional_release is unsupported', async () => {
+    // Missing stamp: outcome uncertain, so no release call at all.
+    const fakeA = new FakeTaskboard();
+    fakeA.claimStampMissing = true;
+    const issueA = seedIssue(fakeA);
+    const spawnerA = new FakeSpawner();
+    spawnerA.handler = () => crashOutcome();
+    const loggerA = collectingLogger();
+    await makeRunner(fakeA, spawnerA, { logger: loggerA }).pollOnce();
+    expect(issueA.status).toBe('in_progress');
+    expect(fakeA.updateCalls).toHaveLength(0);
+    expect(loggerA.lines.join('\n').toLowerCase()).toContain('owner review');
+
+    // Server without conditional_release: spawn may happen, auto-retry may not.
+    const fakeB = new FakeTaskboard();
+    fakeB.capabilities = capablePayload({ features: ['server_prompt', 'structured_questions'] });
+    const issueB = seedIssue(fakeB);
+    const spawnerB = new FakeSpawner();
+    spawnerB.handler = () => crashOutcome();
+    const loggerB = collectingLogger();
+    const summaryB = await makeRunner(fakeB, spawnerB, { logger: loggerB }).pollOnce();
+    expect(summaryB.spawned).toBe(1);
+    expect(issueB.status).toBe('in_progress');
+    expect(fakeB.updateCalls).toHaveLength(0);
+    expect(loggerB.lines.join('\n').toLowerCase()).toContain('conditional');
+  });
+
+  it('does not spawn when an open question appears after the claim (post-automation re-read)', async () => {
+    const fake = new FakeTaskboard();
+    fake.openQuestionAfterClaim = true;
+    seedIssue(fake);
+    const spawner = new FakeSpawner();
+    const runner = makeRunner(fake, spawner);
+
+    const summary = await runner.pollOnce();
+    expect(summary.claimed).toBe(1);
+    expect(summary.spawned).toBe(0);
+    expect(spawner.calls).toHaveLength(0);
+    expect(runner.retryCount('IS-1')).toBe(0);
   });
 
   it('treats a timed-out run like a crash (failure comment + release)', async () => {
@@ -663,7 +1206,7 @@ describe('runner core', () => {
     expect(spawner.calls).toHaveLength(2);
   });
 
-  it('blocks (without consuming retries) when the repository folder is missing, then resumes after a reply', async () => {
+  it('asks a structured folder question (without consuming retries) when the repository folder is missing, then spawns after the answer', async () => {
     const fake = new FakeTaskboard();
     const issue = seedIssue(fake, { repositories: [repoWithHint('/missing/app')] });
     const spawner = new FakeSpawner();
@@ -675,21 +1218,45 @@ describe('runner core', () => {
     expect(summary.spawned).toBe(0);
     expect(spawner.calls).toHaveLength(0);
     expect(issue.status).toBe('blocked');
-    expect(issue.comments.at(-1)?.bodyMd).toContain('Question: runner cannot start');
+    // No magic `Question:` comment: a structured question is recorded instead.
+    expect(issue.comments).toHaveLength(0);
+    const question = issue.questions.find((q) => q.status === 'open');
+    expect(question?.questionMd).toContain('/missing/app');
+    expect(question?.recommendedDefaultMd).toContain('Recheck');
     expect(runner.retryCount('IS-1')).toBe(0);
 
-    // Not re-spawned (or re-commented) while merely blocked without a reply.
+    // Not re-spawned (or re-asked) while merely blocked.
     summary = await runner.pollOnce();
     expect(spawner.calls).toHaveLength(0);
-    expect(issue.comments).toHaveLength(1);
+    expect(issue.questions).toHaveLength(1);
 
-    // Human fixes the folder and replies.
+    // Human fixes the folder and answers the structured question.
+    // The answer itself returns the issue to todo (it blocked the issue).
     existing.add('/missing/app');
-    fake.addUserComment('IS-1', 'Folder created, please retry.');
+    fake.answerQuestion('IS-1', 'Folder created, please retry.');
     summary = await runner.pollOnce();
-    expect(summary.resumed).toBe(1);
+    expect(summary.spawned).toBe(1);
     expect(spawner.calls).toHaveLength(1);
     expect(spawner.calls[0]!.cwd).toBe('/missing/app');
+  });
+
+  it('reports an unresolved folder block (no requeue) when the structured question write fails', async () => {
+    const fake = new FakeTaskboard();
+    fake.askQuestionFails = true;
+    const issue = seedIssue(fake, { repositories: [repoWithHint('/missing/app')] });
+    const spawner = new FakeSpawner();
+    const existing = new Set<string>();
+    const logger = collectingLogger();
+    const runner = makeRunner(fake, spawner, { existingPaths: existing, logger });
+
+    const summary = await runner.pollOnce();
+    expect(summary.folderBlocked).toBe(1);
+    expect(summary.spawned).toBe(0);
+    // Never unconditionally requeued: still claimed, no update call.
+    expect(issue.status).toBe('in_progress');
+    expect(fake.updateCalls).toHaveLength(0);
+    expect(runner.retryCount('IS-1')).toBe(0);
+    expect(logger.lines.join('\n').toLowerCase()).toContain('unresolved');
   });
 
   it('run() loops poll cycles until stop()', async () => {

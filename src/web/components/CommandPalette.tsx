@@ -449,6 +449,9 @@ export default function CommandPalette() {
       setCreateError('Title is required');
       return;
     }
+    // Omit repositoryIds on purpose: the server inherits the project's
+    // default repositories when the field is absent (an explicit [] would
+    // mean "link none").
     const payload: CreateIssueRequest = {
       projectId,
       title: title.trim(),
@@ -476,6 +479,9 @@ export default function CommandPalette() {
   if (view === 'closed' && !helpOpen) return null;
 
   const noProjects = !projectsLoading && projectsError === null && projects.length === 0;
+  const selectedProject =
+    projectId === '' ? undefined : projects.find((project) => project.id === projectId);
+  const defaultRepositoryCount = selectedProject?.defaultRepositoryIds.length ?? 0;
   const issueStart = commands.length;
   const copyStart = issueStart + visibleIssues.length;
 
@@ -689,6 +695,13 @@ export default function CommandPalette() {
                         </option>
                       ))}
                   </select>
+                  {defaultRepositoryCount > 0 && (
+                    <span className="field-hint">
+                      Will link {defaultRepositoryCount} default{' '}
+                      {defaultRepositoryCount === 1 ? 'repository' : 'repositories'} from this
+                      project.
+                    </span>
+                  )}
                   {noProjects && (
                     <span className="field-hint">
                       No projects yet. Create a project first, then add issues here.

@@ -34,7 +34,7 @@ The timeline is where the back-and-forth happens: a human comment, the recorded 
 
 ## Following an agent's work
 
-- **`claim_issue`** moves an issue to `in_progress` and sets the agent as assignee — that is what puts the `AGENT` badge on the board and the list.
+- **`claim_issue`** moves an issue to `in_progress` and sets the agent as assignee — that is what puts the `AGENT` badge on the board and the list. The claim stamps a lease (`claimedAt`/`heartbeatAt`) that only `claim_issue` creates: leaving `in_progress` or losing the agent assignment clears it, dragging a card to **In progress** yourself stamps nothing (and such a card can't be heartbeat-reclaimed until reset to `todo` and claimed), and the detail page's "Stale claim" badge appears only for a stamped, agent-assigned claim gone quiet for 15 minutes.
 - **Comments** the agent posts over MCP appear in the issue timeline, attributed to the agent. If the agent needs your input, it asks there; you answer in the same thread.
 - **`complete_issue`** posts the agent's summary as a comment and links its pull requests. It deliberately does not move the status: the merge webhook owns that step and applies the project's `onPrMerged` target (`review` or `done`).
 - You can move any issue yourself at any time — drag the card on the board, or use the status changer on the detail page.
@@ -45,10 +45,10 @@ One honest limitation: there is no realtime push (websocket/SSE) yet. Agent upda
 
 - **Projects and sequential keys.** Each project has an immutable `keyPrefix` (2–5 uppercase letters). Issue keys come from that project's counter.
 - **Issues.** A list and a detail page, plus a board on wide screens (at least 1024px) that links to the list on narrower ones. Descriptions and comments are Markdown. The detail page includes a comment and activity timeline. Statuses are `backlog`, `todo`, `in_progress`, `blocked`, `review`, `done`, and `cancelled`. Issues can have single-level sub-issues (create or attach from the detail page, or with MCP `parent_key`): sub-issues are normal issues with their own keys, the parent shows `n/m done` progress, and the parent moves to `done` automatically once every sub-issue is `done` or `cancelled`. Deleting a parent deletes its sub-issues too.
-- **Repositories.** Register repositories and link them to projects and to issues.
+- **Repositories.** Register repositories and link them to projects and to issues. A project can set default repositories: a new top-level issue created without explicit repositories inherits them (sending an empty list links none), while a sub-issue created without repositories inherits its parent's. Quick create and ⌘K preview how many defaults will be linked.
 - **Inbox.** A personal `/inbox` page (with a navigation unread badge) collecting what you did not cause yourself: agent comments, claims, and completion reports, agent-created issues, and GitHub pull-request activity. Items group into "Needs review" and "Other updates", opening an issue marks its items read (as does mark-all-read), and any item can be snoozed until tomorrow or next week.
 - **GitHub pull requests.** A webhook links pull requests whose branch, title, or body mentions an issue key. Each project's `onPrMerged` rule is `none`, `review`, or `done` (default `review`).
-- **MCP.** A remote MCP endpoint at `POST /mcp` so agents can list, create, claim, comment on, and complete issues. Sixteen tools and a `work_on_issue` prompt are registered.
+- **MCP.** A remote MCP endpoint at `POST /mcp` so agents can list, create, claim, comment on, and complete issues. Twenty-one tools (including the read-only `get_capabilities` discovery tool) and a `work_on_issue` prompt are registered. `get_issue_context` returns issue context plus a required `prompt` field — the one server-rendered handoff text, byte-identical to the `work_on_issue` prompt — so clients never re-render their own divergent copy.
 - **Agent runner.** An optional standalone program (`runner/`) on your own machine that polls for `todo` issues assigned to an agent, claims them, and spawns a headless agent CLI session per issue. Taskboard stays the control plane; the runner is the execution plane.
 - **Self-hosted.** One Node process serves the API, the MCP endpoint, and the built SPA. PostgreSQL is the database. Docker Compose runs the app and Postgres together.
 
@@ -92,9 +92,9 @@ npm run runner            # poll forever
 npm run runner -- --once  # one poll cycle (dry-run friendly with a fake agent command)
 ```
 
-`RUNNER_AGENT_COMMAND` is an argv template executed without a shell. `{prompt}` (the rendered `get_issue_context` prompt), `{issue_key}`, and `{folder}` are substituted per token; the prompt also arrives on stdin. For shell features, point the template at a wrapper script. Examples, the outcome state machine, and troubleshooting: [Agent runner](docs/runner.md).
+`RUNNER_AGENT_COMMAND` is an argv template executed without a shell. `{prompt}` (the server-rendered `get_issue_context` prompt, spawned verbatim — the runner does no local rendering), `{issue_key}`, and `{folder}` are substituted per token; the prompt also arrives on stdin. For shell features, point the template at a wrapper script. Examples, the outcome state machine, and troubleshooting: [Agent runner](docs/runner.md).
 
-On each cycle the runner first resumes `blocked` issues that have a new user comment (fresh agent session seeded by a fresh context fetch; no new comment, no respawn), then claims `todo`+agent issues while slots remain — a lost claim race is logged as a skip and never spawns. A clean exit ends the run (the agent reports completion itself via `complete_issue`); a crash or timeout posts a failure comment and releases the issue to `todo` with exponential backoff, stopping at the retry cap instead of looping a poison issue forever ([details](docs/runner.md#outcomes)).
+On each cycle the runner first verifies the server's capabilities (`tools/list` discovery, then `get_capabilities`: protocol version 1 with the `server_prompt` and `structured_questions` features) and refuses to claim anything from a server that fails the check — **deploy/upgrade the Taskboard server before upgraded runners**. It then polls only `todo`+agent issues (sorted by priority, then ascending id) and claims them atomically while slots remain — a lost claim race is logged as a skip and never spawns. Resuming a blocked issue works only through a structured question: the agent's `ask_question` blocks the issue, answering it returns the issue to `todo`, and the next claim spawns a fresh session with the answer in the server-rendered `prompt`. Ordinary comments never resume a blocked issue, and a free-form blocked issue needs an explicit move to `todo`. A clean exit ends the run (the agent reports completion itself via `complete_issue`); a crash or timeout posts a failure comment and conditionally releases the issue back to `todo` with exponential backoff (only while the claim is unchanged; otherwise it is left `in_progress` for owner review), stopping at the retry cap instead of looping a poison issue forever ([details](docs/runner.md#outcomes)).
 
 ### Environment variables
 
@@ -117,7 +117,7 @@ On each cycle the runner first resumes `blocked` issues that have a new user com
 - **No sandboxing (v1):** the runner and every agent it spawns run with your ordinary user permissions — same files, network, and credentials as your shell. Only queue `todo`+agent work you would hand to an agent session yourself.
 - Per-run timeout, bounded concurrency, and a retry cap with backoff bound each run and stop poison issues from looping ([outcomes](docs/runner.md#outcomes)).
 - The runner token is removed from agent child environments, prompts are passed as argv/stdin data (never through a shell), and logs never print the token.
-- Retry/blocked state is in memory only: restarting the runner resets failure counters, and blocked baselines are rebuilt from the issue timeline.
+- Retry state is local and in memory only: restarting the runner resets failure counters, and a crash-retry release needs the claim stamp captured by the runner process that claimed the issue — after a restart, move a stranded `in_progress` issue to `todo` manually to retry it.
 
 ## GitHub integration
 
@@ -139,7 +139,7 @@ Full table: [Configuration](docs/configuration.md).
 | [Configuration](docs/configuration.md) | Environment variables |
 | [Deployment](docs/deployment.md) | Docker Compose and Coolify |
 | [MCP](docs/mcp.md) | Tokens, client config, tools, `work_on_issue` |
-| [Agent runner](docs/runner.md) | Polling runner: command templates, outcomes, blocked/resume, safety limits |
+| [Agent runner](docs/runner.md) | Polling runner: command templates, outcomes, structured-question resume, safety limits |
 | [GitHub integration](docs/github-integration.md) | GitHub App, pull-request linking, `onPrMerged` |
 | [Architecture](docs/architecture.md) | Stack, layout, data model, security model |
 | [Development](docs/development.md) | Contributor commands, tests, migrations |

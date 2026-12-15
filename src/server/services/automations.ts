@@ -8,6 +8,7 @@ import {
   projects,
 } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
+import { lockIssueRow, transitionIssue } from './issueTransitions.js';
 import {
   createAutomationRequestSchema,
   updateAutomationRequestSchema,
@@ -69,6 +70,7 @@ export interface AutomationsServiceDeps {
   // Reserved for parity with the other service factories; the engine
   // needs no external clients today.
   logger?: Pick<Console, 'error'>;
+  now?: () => Date;
 }
 
 export interface AutomationsService {
@@ -137,6 +139,28 @@ export function createAutomationsService(
   deps?: AutomationsServiceDeps,
 ): AutomationsService {
   const logError = deps?.logger?.error.bind(deps.logger) ?? console.error;
+  const now = deps?.now ?? (() => new Date());
+
+  // Status/assignment actions go through the shared transition helper in
+  // their own transaction (the engine has no ambient transaction): the
+  // helper locks the issue, clears lease stamps on exit/reassignment,
+  // records the legacy `{from,to}` activity with no actor, and refuses
+  // to move past an open question. Post-commit rule firing stays here.
+  async function applyTransition(
+    issueId: number,
+    patch: { toStatus?: IssueStatus; toAssigneeKind?: 'unassigned' | 'user' | 'agent' },
+  ) {
+    return db.transaction(async (tx) => {
+      const locked = await lockIssueRow(tx, issueId);
+      return transitionIssue(tx, locked, {
+        actor: { kind: null },
+        cause: 'automation',
+        toStatus: patch.toStatus,
+        toAssigneeKind: patch.toAssigneeKind,
+        at: now(),
+      });
+    });
+  }
 
   async function assertProjectExists(projectId: number | null | undefined): Promise<void> {
     if (projectId == null) return;
@@ -262,22 +286,16 @@ export function createAutomationsService(
             case 'set_status': {
               if (current.status !== action.status) {
                 const from = current.status;
-                await db
-                  .update(issues)
-                  .set({ status: action.status })
-                  .where(eq(issues.id, current.id));
-                await db.insert(activities).values({
-                  issueId: current.id,
-                  kind: 'status_changed',
-                  payload: { from, to: action.status },
-                });
-                current = { ...current, status: action.status };
-                secondary.push({
-                  type: 'status_changed',
-                  issueId: current.id,
-                  from,
-                  to: action.status,
-                });
+                const result = await applyTransition(current.id, { toStatus: action.status });
+                current = result.after;
+                if (result.statusChanged) {
+                  secondary.push({
+                    type: 'status_changed',
+                    issueId: current.id,
+                    from,
+                    to: action.status,
+                  });
+                }
               }
               break;
             }
@@ -305,13 +323,11 @@ export function createAutomationsService(
             }
             case 'set_assignee_kind': {
               if (current.assigneeKind !== action.assigneeKind) {
-                const from = current.assigneeKind;
-                await db
-                  .update(issues)
-                  .set({ assigneeKind: action.assigneeKind })
-                  .where(eq(issues.id, current.id));
-                current = { ...current, assigneeKind: action.assigneeKind };
-                if (action.assigneeKind === 'agent' && from !== 'agent') {
+                const result = await applyTransition(current.id, {
+                  toAssigneeKind: action.assigneeKind,
+                });
+                current = result.after;
+                if (action.assigneeKind === 'agent' && result.assigneeChanged) {
                   secondary.push({ type: 'agent_claimed', issueId: current.id });
                 }
               }

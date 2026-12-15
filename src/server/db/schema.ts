@@ -61,6 +61,10 @@ export const authorKindEnum = pgEnum('author_kind', [
 export const questionStatusEnum = pgEnum('question_status', [
   'open',
   'answered',
+  // Closed without an answer when a system transition (PR merge, parent
+  // rollup) or a manual terminal move retires the block; never counts as
+  // answered and never fabricates a human answer.
+  'withdrawn',
 ]);
 
 export const activityKindEnum = pgEnum('activity_kind', [
@@ -249,6 +253,9 @@ export const issueQuestions = pgTable(
     recommendedDefaultMd: text('recommended_default_md'),
     answerMd: text('answer_md'),
     answeredByKind: authorKindEnum('answered_by_kind'),
+    // Set when the question is answered; null while open. Distinct from
+    // `updatedAt` so resume eligibility can name the answer instant.
+    answeredAt: timestamp('answered_at', { withTimezone: true }),
     status: questionStatusEnum('status').notNull().default('open'),
     ...timestamps,
   },

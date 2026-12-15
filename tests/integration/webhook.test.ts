@@ -8,6 +8,7 @@ import {
   activities,
   issues,
   issuePullRequests,
+  issueQuestions,
   pullRequests,
 } from '../../src/server/db/schema.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
@@ -282,6 +283,45 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('POST /webhooks/github (pull_req
     expect(await rowsOfKind(issue.id, 'pr_merged')).toHaveLength(0);
   });
 
+  it('lifecycle: merged → review clears claimedAt/heartbeatAt (regression from 35f0b89)', async () => {
+    const { project } = await seedProjectAndRepo();
+    const issue = await seedIssue15(project.id, 'in_progress');
+    const stamp = new Date('2026-01-01T00:00:00.000Z');
+    await testDb
+      .update(issues)
+      .set({ assigneeKind: 'agent', claimedAt: stamp, heartbeatAt: stamp })
+      .where(eq(issues.id, issue.id));
+
+    expect((await postWebhook(PR_OPENED_RAW)).status).toBe(200);
+    expect((await postWebhook(PR_MERGED_RAW)).status).toBe(200);
+
+    const [row] = await testDb.select().from(issues).where(eq(issues.id, issue.id));
+    expect(row).toMatchObject({ status: 'review', claimedAt: null, heartbeatAt: null });
+  });
+
+  it('lifecycle: merged while blocked withdraws the open question (no fabricated answer)', async () => {
+    const { project } = await seedProjectAndRepo();
+    const issue = await seedIssue15(project.id, 'blocked');
+    const [question] = await testDb
+      .insert(issueQuestions)
+      .values({ issueId: issue.id, authorKind: 'agent', questionMd: 'Which format?' })
+      .returning();
+
+    expect((await postWebhook(PR_OPENED_RAW)).status).toBe(200);
+    expect((await postWebhook(PR_MERGED_RAW)).status).toBe(200);
+
+    const [row] = await testDb.select().from(issues).where(eq(issues.id, issue.id));
+    expect(row.status).toBe('review');
+    const [after] = await testDb
+      .select()
+      .from(issueQuestions)
+      .where(eq(issueQuestions.id, question.id));
+    expect(after).toMatchObject({ status: 'withdrawn', answerMd: null, answeredAt: null });
+    const ctx = await createIssuesService(testDb).getIssueContext('IS-15');
+    expect(ctx.pendingQuestion).toBeNull();
+    expect(ctx.lastAnsweredQuestion).toBeNull();
+  });
+
   it('merged as the first delivery links first, then applies the merge rule', async () => {
     const { project } = await seedProjectAndRepo();
     const issue = await seedIssue15(project.id, 'in_progress');
@@ -498,5 +538,81 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('POST /webhooks/github (pull_req
     expect(pr.state).toBe('closed');
     expect(await issueStatus(issue.id)).toBe('in_progress');
     expect(await rowsOfKind(issue.id, 'pr_merged')).toHaveLength(0);
+  });
+
+  it('cross-source regression (1E): title Fixes IS-15 + plain body IS-16 mention transitions only IS-15 on merge', async () => {
+    const { project } = await seedProjectAndRepo();
+    const issue15 = await seedIssue15(project.id, 'in_progress');
+    const issue16 = await seedIssue16(project.id);
+    await createIssuesService(testDb).updateIssue(issue16.id, { status: 'in_progress' });
+
+    const applyPayload = (raw: string) =>
+      variant(raw, (p) => {
+        p.pull_request.title = 'Fixes IS-15';
+        p.pull_request.body = 'IS-16 is tracked separately.';
+        p.pull_request.head.ref = 'fix-session-check';
+      });
+
+    expect((await postWebhook(applyPayload(PR_OPENED_RAW))).status).toBe(200);
+    expect(await testDb.select().from(issuePullRequests)).toHaveLength(2);
+
+    expect((await postWebhook(applyPayload(PR_MERGED_RAW))).status).toBe(200);
+
+    expect(await issueStatus(issue15.id)).toBe('review');
+    expect(await rowsOfKind(issue15.id, 'pr_merged')).toHaveLength(1);
+    // IS-16 is linked for visibility but is not a closing reference.
+    expect(await issueStatus(issue16.id)).toBe('in_progress');
+    expect(await rowsOfKind(issue16.id, 'pr_linked')).toHaveLength(1);
+    expect(await rowsOfKind(issue16.id, 'pr_merged')).toHaveLength(0);
+  });
+
+  it('late open/synchronize after merged is ignored: stored PR stays merged, no downgrade, no new links (1E)', async () => {
+    const { project } = await seedProjectAndRepo();
+    const issue15 = await seedIssue15(project.id, 'in_progress');
+    const issue16 = await seedIssue16(project.id);
+
+    expect((await postWebhook(PR_OPENED_RAW)).status).toBe(200);
+    expect((await postWebhook(PR_MERGED_RAW)).status).toBe(200);
+    expect(await issueStatus(issue15.id)).toBe('review');
+
+    const staleSync = variant(PR_OPENED_RAW, (p) => {
+      p.action = 'synchronize';
+      p.pull_request.title = 'Fix auth (IS-15), stale take';
+      p.pull_request.body = 'Follow-up filed as IS-16.';
+      p.pull_request.state = 'open';
+      p.pull_request.merged = false;
+    });
+    expect((await postWebhook(staleSync)).status).toBe(200);
+
+    const rows = await testDb.select().from(pullRequests);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].state).toBe('merged');
+    expect(rows[0].title).toBe('Fix auth (IS-15)');
+    expect(await issueStatus(issue15.id)).toBe('review');
+    expect(await rowsOfKind(issue15.id, 'pr_merged')).toHaveLength(1);
+    expect(await rowsOfKind(issue15.id, 'pr_linked')).toHaveLength(1);
+    // The stale payload's new mention must not create a link either.
+    expect(await testDb.select().from(issuePullRequests)).toHaveLength(1);
+    expect(await rowsOfKind(issue16.id, 'pr_linked')).toHaveLength(0);
+    expect(await rowsOfKind(issue16.id, 'pr_merged')).toHaveLength(0);
+  });
+
+  it('concurrent identical merged deliveries create one pr_merged and one pr_linked (1E)', async () => {
+    const { project } = await seedProjectAndRepo();
+    const issue = await seedIssue15(project.id, 'in_progress');
+
+    expect((await postWebhook(PR_OPENED_RAW)).status).toBe(200);
+    const results = await Promise.all([
+      postWebhook(PR_MERGED_RAW),
+      postWebhook(PR_MERGED_RAW),
+      postWebhook(PR_MERGED_RAW),
+    ]);
+    for (const res of results) expect(res.status).toBe(200);
+
+    expect(await testDb.select().from(pullRequests)).toHaveLength(1);
+    expect(await testDb.select().from(issuePullRequests)).toHaveLength(1);
+    expect(await issueStatus(issue.id)).toBe('review');
+    expect(await rowsOfKind(issue.id, 'pr_merged')).toHaveLength(1);
+    expect(await rowsOfKind(issue.id, 'pr_linked')).toHaveLength(1);
   });
 });

@@ -1,6 +1,11 @@
-import { and, eq, inArray } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
-import { activities, issues } from '../db/schema.js';
+import { issues } from '../db/schema.js';
+import {
+  lockIssueRow,
+  lockProjectRow,
+  transitionIssue,
+} from '../services/issueTransitions.js';
 
 /** Minimal executor surface shared by the Db and a transaction handle. */
 export type SubIssueExecutor = Pick<Db, 'select' | 'insert' | 'update' | 'delete'>;
@@ -27,18 +32,29 @@ export function countSubIssues(
  * Idempotent: a parent already in a terminal state (including manually
  * completed) or with no sub-issues is left untouched, so repeated terminal
  * transitions on subs never duplicate the activity row.
+ *
+ * Concurrency: callers that can complete children hold the project lock
+ * before their issue rows; this re-checks under the project lock and a
+ * locked parent re-read, so two competing last-child completions produce
+ * exactly one rollup. The move itself goes through the shared transition
+ * helper, which clears any claim lease and withdraws an open question
+ * instead of leaving them stranded on a done parent.
  */
 export async function maybeCompleteParent(
   executor: SubIssueExecutor,
   parentId: number | null | undefined,
 ): Promise<void> {
   if (parentId === null || parentId === undefined) return;
-  const [parent] = await executor
-    .select({ id: issues.id, status: issues.status })
+  const [peek] = await executor
+    .select({ projectId: issues.projectId, status: issues.status })
     .from(issues)
     .where(eq(issues.id, parentId))
     .limit(1);
-  if (!parent || parent.status === 'done' || parent.status === 'cancelled') return;
+  if (!peek || peek.status === 'done' || peek.status === 'cancelled') return;
+
+  await lockProjectRow(executor, peek.projectId);
+  const parent = await lockIssueRow(executor, parentId);
+  if (parent.status === 'done' || parent.status === 'cancelled') return;
 
   const subs = await executor
     .select({ status: issues.status })
@@ -47,20 +63,11 @@ export async function maybeCompleteParent(
   if (subs.length === 0) return;
   if (!subs.every((s) => s.status === 'done' || s.status === 'cancelled')) return;
 
-  const [updated] = await executor
-    .update(issues)
-    .set({ status: 'done' })
-    .where(
-      and(
-        eq(issues.id, parentId),
-        inArray(issues.status, ['backlog', 'todo', 'in_progress', 'blocked', 'review']),
-      ),
-    )
-    .returning({ id: issues.id });
-  if (!updated) return;
-  await executor.insert(activities).values({
-    issueId: parentId,
-    kind: 'status_changed',
-    payload: { from: parent.status, to: 'done', reason: 'sub_issues_completed', system: true },
+  await transitionIssue(executor, parent, {
+    actor: { kind: null },
+    cause: 'sub_issue_rollup',
+    toStatus: 'done',
+    at: new Date(),
+    statusPayloadExtra: { reason: 'sub_issues_completed', system: true },
   });
 }

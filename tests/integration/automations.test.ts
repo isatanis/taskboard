@@ -641,4 +641,147 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
     expect(await appliedRows(issue.id)).toHaveLength(1);
     expect((await commentRows(issue.id)).filter((c) => c.authorKind === 'system')).toHaveLength(1);
   });
+
+  it('concurrent identical merged deliveries fire one pr_merged rule application (1E)', async () => {
+    const project = await createProjectsService(testDb).createProject({
+      name: 'Infra',
+      slug: 'infra',
+      keyPrefix: 'IS',
+    });
+    await createRepositoriesService(testDb).createRepository({
+      name: 'api',
+      slug: 'api',
+      githubRepoId: GITHUB_REPO_ID,
+      githubFullName: 'acme/api',
+    });
+    const issuesService = createIssuesService(testDb);
+    const issue = await issuesService.createIssue({ projectId: project.id, title: 'Merge me once' });
+    expect(issue.key).toBe('IS-1');
+    await issuesService.updateIssue(issue.id, { status: 'in_progress' });
+
+    const automations = createAutomationsService(testDb);
+    await automations.createAutomation({
+      name: 'Merged → done (concurrent)',
+      trigger: { type: 'pr_merged' },
+      actions: [
+        { type: 'set_status', status: 'done' },
+        { type: 'post_comment', bodyMd: 'Automation: PR merged, closing out.' },
+      ],
+    });
+
+    const webhookApp = createApp({ db: testDb, githubWebhookSecret: WEBHOOK_SECRET });
+    const raw = PR_MERGED_RAW.replaceAll('IS-15', 'IS-1');
+    const deliver = () =>
+      webhookApp.request('/webhooks/github', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-github-event': 'pull_request',
+          'x-hub-signature-256': sign(raw),
+        },
+        body: raw,
+      });
+
+    const results = await Promise.all([deliver(), deliver(), deliver()]);
+    for (const res of results) expect(res.status).toBe(200);
+
+    const detail = await issuesService.getIssueByKey('IS-1');
+    expect(detail.status).toBe('done');
+    expect(await appliedRows(issue.id)).toHaveLength(1);
+    expect(
+      (await commentRows(issue.id)).filter((c) => c.authorKind === 'system'),
+    ).toHaveLength(1);
+    expect(
+      (await activityRows(issue.id)).filter((a) => a.kind === 'pr_merged'),
+    ).toHaveLength(1);
+  });
+
+  it('lifecycle: claim → rule reassigns away from agent clears the lease stamps', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const automations = createAutomationsService(testDb);
+    await automations.createAutomation({
+      name: 'Unassign on claim',
+      trigger: { type: 'agent_claimed' },
+      actions: [{ type: 'set_assignee_kind', assigneeKind: 'user' }],
+    });
+    const issuesService = createIssuesService(testDb);
+    await issuesService.createIssue({ projectId: project.id, title: 'Claim then reassign' });
+
+    const detail = await issuesService.claimIssue('IS-1');
+    expect(detail).toMatchObject({
+      status: 'in_progress',
+      assigneeKind: 'user',
+      claimedAt: null,
+      heartbeatAt: null,
+    });
+  });
+
+  it('lifecycle: claim → rule moves to review clears the lease stamps', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const automations = createAutomationsService(testDb);
+    await automations.createAutomation({
+      name: 'Review on claim',
+      trigger: { type: 'agent_claimed' },
+      actions: [{ type: 'set_status', status: 'review' }],
+    });
+    const issuesService = createIssuesService(testDb);
+    await issuesService.createIssue({ projectId: project.id, title: 'Claim then review' });
+
+    const detail = await issuesService.claimIssue('IS-1');
+    expect(detail).toMatchObject({
+      status: 'review',
+      claimedAt: null,
+      heartbeatAt: null,
+    });
+  });
+
+  it('lifecycle: an automation never moves an issue past an open question', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const automations = createAutomationsService(testDb);
+    await automations.createAutomation({
+      name: 'Resume on agent comment',
+      trigger: { type: 'agent_comment' },
+      actions: [{ type: 'set_status', status: 'todo' }],
+    });
+    const issuesService = createIssuesService(testDb);
+    const created = await issuesService.createIssue({
+      projectId: project.id,
+      title: 'Blocked with a question',
+    });
+    const question = await issuesService.askQuestion('IS-1', { questionMd: 'Which one?' });
+    expect((await issuesService.getIssueByKey('IS-1')).status).toBe('blocked');
+
+    await issuesService.addComment(created.id, { authorKind: 'agent', bodyMd: 'still working' });
+
+    const detail = await issuesService.getIssueByKey('IS-1');
+    expect(detail.status).toBe('blocked');
+    const questions = await issuesService.listQuestions(created.id);
+    expect(questions.find((q) => q.id === question.id)?.status).toBe('open');
+  });
+
+  it('lifecycle: automation set_status into in_progress stamps no lease', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const automations = createAutomationsService(testDb);
+    await automations.createAutomation({
+      name: 'Start on create',
+      trigger: { type: 'issue_created' },
+      actions: [{ type: 'set_status', status: 'in_progress' }],
+    });
+    const issuesService = createIssuesService(testDb);
+
+    const created = await issuesService.createIssue({
+      projectId: project.id,
+      title: 'Auto-started',
+      assigneeKind: 'agent',
+    });
+    expect(created).toMatchObject({
+      status: 'in_progress',
+      claimedAt: null,
+      heartbeatAt: null,
+    });
+  });
 });

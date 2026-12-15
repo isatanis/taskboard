@@ -200,6 +200,55 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('sub-issues (TB-3)', () => {
     expect(detail.subIssues[0].parentKey).toBe('IS-1');
   });
 
+  it('child omitted inherits parent repos (not project defaults); repo-less parent child gets none; explicit [] clears', async () => {
+    const session = await setupSession();
+    const apiRepo = await createRepoOk(session);
+    const webRepo = await createRepoOk(session, { name: 'Web', slug: 'web' });
+    const project = await createProjectOk(session, {
+      defaultRepositoryIds: [apiRepo.id, webRepo.id],
+    });
+
+    // Parent linked only to web (explicit wins over project defaults).
+    const parent = await createIssueOk(session, {
+      projectId: project.id,
+      title: 'Parent',
+      repositoryIds: [webRepo.id],
+    });
+    expect(parent.repositories.map((r: { id: number }) => r.id)).toEqual([webRepo.id]);
+
+    const child = await createIssueOk(session, {
+      projectId: project.id,
+      parentId: parent.id,
+      title: 'Child',
+    });
+    expect(child.key).toBe('IS-2');
+    expect(child.status).toBe('backlog');
+    expect(child.repositories.map((r: { id: number }) => r.id)).toEqual([webRepo.id]);
+
+    // Deliberate clear from the child form sends [] and must win over the parent.
+    const clearedChild = await createIssueOk(session, {
+      projectId: project.id,
+      parentId: parent.id,
+      title: 'Cleared child',
+      repositoryIds: [],
+    });
+    expect(clearedChild.repositories).toEqual([]);
+
+    // Child of a repo-less parent gets none, even though the project has defaults.
+    const repoLessParent = await createIssueOk(session, {
+      projectId: project.id,
+      title: 'Repo-less parent',
+      repositoryIds: [],
+    });
+    expect(repoLessParent.repositories).toEqual([]);
+    const orphanChild = await createIssueOk(session, {
+      projectId: project.id,
+      parentId: repoLessParent.id,
+      title: 'Orphan child',
+    });
+    expect(orphanChild.repositories).toEqual([]);
+  });
+
   it('regression: nesting a sub under a sub is rejected with ApiError 400 (create + attach + service)', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);
@@ -495,6 +544,9 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('sub-issues (TB-3)', () => {
     const subCtx = await callTool('get_issue_context', { issue_key: 'IS-3' });
     expect(subCtx.isError).toBe(false);
     expect(subCtx.structured.parent).toMatchObject({ key: 'IS-1' });
+    // The server-rendered prompt carries the same family facts.
+    expect(subCtx.structured.prompt as string).toContain('Parent issue: IS-1');
+    expect(subCtx.structured.prompt as string).toContain('Sibling sub-issues:');
     expect(
       (subCtx.structured.siblings as Array<{ key: string }>).map((s) => s.key),
     ).toEqual(['IS-2']);
@@ -506,5 +558,60 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('sub-issues (TB-3)', () => {
     const parentCtx = await callTool('get_issue_context', { issue_key: 'IS-1' });
     expect(parentCtx.structured.subIssues).toMatchObject([{ key: 'IS-2' }]);
     expect(parentCtx.structured.subIssueCounts).toEqual({ total: 1, done: 0, cancelled: 0 });
+  });
+
+  it('lifecycle: final-child rollup to done clears the claimed parent lease', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const service = createIssuesService(testDb);
+    const parent = await createIssueOk(session, { projectId: project.id, title: 'Claimed parent' });
+    const claimed = await service.claimIssue(parent.key);
+    expect(claimed.claimedAt).not.toBeNull();
+    const subA = await createIssueOk(session, {
+      projectId: project.id,
+      parentId: parent.id,
+      title: 'A',
+    });
+    const subB = await createIssueOk(session, {
+      projectId: project.id,
+      parentId: parent.id,
+      title: 'B',
+    });
+
+    await service.updateIssue(subA.id, { status: 'done' });
+    await service.updateIssue(subB.id, { status: 'done' });
+
+    const parentAfter = await getDetail(session, parent.key);
+    expect(parentAfter).toMatchObject({
+      status: 'done',
+      claimedAt: null,
+      heartbeatAt: null,
+    });
+    expect(await rollupActivities(parent.id)).toHaveLength(1);
+  });
+
+  it('lifecycle: concurrent last-child completions roll up exactly once', async () => {
+    const session = await setupSession();
+    const project = await createProjectOk(session);
+    const service = createIssuesService(testDb);
+    const parent = await createIssueOk(session, { projectId: project.id, title: 'Race parent' });
+    const subA = await createIssueOk(session, {
+      projectId: project.id,
+      parentId: parent.id,
+      title: 'A',
+    });
+    const subB = await createIssueOk(session, {
+      projectId: project.id,
+      parentId: parent.id,
+      title: 'B',
+    });
+
+    const settled = await Promise.allSettled([
+      service.updateIssue(subA.id, { status: 'done' }),
+      service.updateIssue(subB.id, { status: 'done' }),
+    ]);
+    expect(settled.filter((r) => r.status === 'fulfilled')).toHaveLength(2);
+    expect((await getDetail(session, parent.key)).status).toBe('done');
+    expect(await rollupActivities(parent.id)).toHaveLength(1);
   });
 });

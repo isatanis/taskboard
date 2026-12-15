@@ -632,6 +632,164 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
     expect(await prMergedRows(branchIssue.id)).toHaveLength(1);
   });
 
+  it('applyPullRequestMerged verifies stored merged state: open/closed PRs are a no-op (1E)', async () => {
+    const session = await setupSession();
+    const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
+    const issuesService = createIssuesService(testDb);
+    const prs = createPullRequestsService(testDb);
+    const issue = await createIssueOk(session, {
+      projectId: (await createProjectOk(session)).id,
+      title: 'Not merged yet',
+    });
+    await issuesService.updateIssue(issue.id, { status: 'in_progress' });
+
+    const openPr = await prs.linkPullRequest(issue.key, {
+      repositoryId: repo.id,
+      number: 901,
+      title: 'Still open',
+      url: 'https://github.com/acme/api/pull/901',
+      state: 'open',
+      branch: 'IS-1-still-open',
+    });
+    await prs.applyPullRequestMerged(openPr.id, ['IS-1']);
+    let [row] = await testDb.select().from(issues).where(eq(issues.id, issue.id));
+    expect(row.status).toBe('in_progress');
+    expect(await prMergedRows(issue.id)).toHaveLength(0);
+
+    const closedPr = await prs.linkPullRequest(issue.key, {
+      repositoryId: repo.id,
+      number: 902,
+      title: 'Closed unmerged',
+      url: 'https://github.com/acme/api/pull/902',
+      state: 'closed',
+      branch: 'IS-1-still-open',
+    });
+    await prs.applyPullRequestMerged(closedPr.id, ['IS-1']);
+    [row] = await testDb.select().from(issues).where(eq(issues.id, issue.id));
+    expect(row.status).toBe('in_progress');
+    expect(await prMergedRows(issue.id)).toHaveLength(0);
+  });
+
+  it('upsertGithubPullRequest never downgrades a merged PR on late open data; merged redelivery still updates and recovers apply (1E)', async () => {
+    const session = await setupSession();
+    const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
+    const issuesService = createIssuesService(testDb);
+    const prs = createPullRequestsService(testDb);
+    const issue = await createIssueOk(session, {
+      projectId: (await createProjectOk(session)).id,
+      title: 'Sticky merged',
+    });
+    await issuesService.updateIssue(issue.id, { status: 'in_progress' });
+
+    const merged = await prs.upsertGithubPullRequest({
+      repositoryId: repo.id,
+      number: 910,
+      title: 'Merged title',
+      url: 'https://github.com/acme/api/pull/910',
+      state: 'merged',
+      branch: 'IS-1-sticky',
+      authorLogin: 'dev',
+    });
+    await prs.linkPullRequest(issue.key, {
+      repositoryId: repo.id,
+      number: 910,
+      title: 'Merged title',
+      url: 'https://github.com/acme/api/pull/910',
+      state: 'merged',
+      branch: 'IS-1-sticky',
+    });
+
+    // Late stale open data (e.g. an old synchronize, or late enrichment
+    // fetched before the merge landed) must not revert the stored PR.
+    const stale = await prs.upsertGithubPullRequest({
+      repositoryId: repo.id,
+      number: 910,
+      title: 'Stale open title',
+      url: 'https://github.com/acme/api/pull/910',
+      state: 'open',
+      branch: 'IS-1-sticky',
+      authorLogin: 'dev',
+    });
+    expect(stale.id).toBe(merged.id);
+    expect(stale.state).toBe('merged');
+    expect(stale.title).toBe('Merged title');
+
+    // Sequential replay recovery: a merged redelivery after the upsert
+    // above (as if a crash hit between upsert and apply) still applies
+    // the rule exactly once.
+    await prs.applyPullRequestMerged(merged.id, ['IS-1']);
+    await prs.applyPullRequestMerged(merged.id, ['IS-1']);
+    const [row] = await testDb.select().from(issues).where(eq(issues.id, issue.id));
+    expect(row.status).toBe('review');
+    expect(await prMergedRows(issue.id)).toHaveLength(1);
+  });
+
+  it('distinct merged PRs for one issue remain distinct pr_merged records (1E)', async () => {
+    const session = await setupSession();
+    const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
+    const issuesService = createIssuesService(testDb);
+    const prs = createPullRequestsService(testDb);
+    const issue = await createIssueOk(session, {
+      projectId: (await createProjectOk(session)).id,
+      title: 'Two PRs',
+    });
+    await issuesService.updateIssue(issue.id, { status: 'in_progress' });
+
+    const first = await prs.linkPullRequest(issue.key, {
+      repositoryId: repo.id,
+      number: 920,
+      title: 'First merged',
+      url: 'https://github.com/acme/api/pull/920',
+      state: 'merged',
+    });
+    const second = await prs.linkPullRequest(issue.key, {
+      repositoryId: repo.id,
+      number: 921,
+      title: 'Second merged',
+      url: 'https://github.com/acme/api/pull/921',
+      state: 'merged',
+    });
+    await prs.applyPullRequestMerged(first.id);
+    await prs.applyPullRequestMerged(second.id);
+    await prs.applyPullRequestMerged(first.id);
+    await prs.applyPullRequestMerged(second.id);
+
+    const merged = await prMergedRows(issue.id);
+    expect(merged).toHaveLength(2);
+    expect(merged.map((a) => (a.payload as { pullRequestId: number }).pullRequestId).sort()).toEqual(
+      [first.id, second.id].sort((a, b) => a - b),
+    );
+  });
+
+  it('concurrent applyPullRequestMerged for one PR records exactly one pr_merged (1E)', async () => {
+    const session = await setupSession();
+    const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
+    const issuesService = createIssuesService(testDb);
+    const prs = createPullRequestsService(testDb);
+    const issue = await createIssueOk(session, {
+      projectId: (await createProjectOk(session)).id,
+      title: 'Concurrent apply',
+    });
+    await issuesService.updateIssue(issue.id, { status: 'in_progress' });
+    const pr = await prs.linkPullRequest(issue.key, {
+      repositoryId: repo.id,
+      number: 930,
+      title: 'Concurrent merged',
+      url: 'https://github.com/acme/api/pull/930',
+      state: 'merged',
+    });
+
+    await Promise.all([
+      prs.applyPullRequestMerged(pr.id, ['IS-1']),
+      prs.applyPullRequestMerged(pr.id, ['IS-1']),
+      prs.applyPullRequestMerged(pr.id, ['IS-1']),
+    ]);
+
+    const [row] = await testDb.select().from(issues).where(eq(issues.id, issue.id));
+    expect(row.status).toBe('review');
+    expect(await prMergedRows(issue.id)).toHaveLength(1);
+  });
+
   it('completeIssue with a GitHub URL links first, then writes the summary comment exactly once', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);

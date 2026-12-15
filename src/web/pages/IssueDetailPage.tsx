@@ -309,6 +309,8 @@ export default function IssueDetailPage() {
     setSubBusy(true);
     setSubError(null);
     try {
+      // Always send the chosen ids (seeded from the parent above): an
+      // explicit [] is a deliberate clear, distinct from omitting the field.
       await api<IssueDetailResponse>(
         '/api/v1/issues',
         jsonInit('POST', {
@@ -411,11 +413,17 @@ export default function IssueDetailPage() {
   }
 
   const pendingQuestion = questions.find((q) => q.status === 'open') ?? null;
-  // Same fallback as the server reclaim predicate: legacy rows have no heartbeat.
-  const claimSeenAt = issue.heartbeatAt ?? issue.updatedAt;
+  // Mirrors the server reclaim predicate: only an accepted agent claim
+  // (agent assignment + both lease stamps) can be stale. Legacy rows
+  // without claim stamps are unknown provenance, not stale claims.
   const isStaleClaim =
-    issue.status === 'in_progress' && Date.now() - new Date(claimSeenAt).getTime() > 15 * 60 * 1000;
+    issue.status === 'in_progress' &&
+    issue.assigneeKind === 'agent' &&
+    issue.claimedAt !== null &&
+    issue.heartbeatAt !== null &&
+    Date.now() - new Date(issue.heartbeatAt).getTime() > 15 * 60 * 1000;
   const answeredQuestions = questions.filter((q) => q.status === 'answered');
+  const withdrawnQuestions = questions.filter((q) => q.status === 'withdrawn');
   const hasDescription = issue.descriptionMd.trim() !== '';
   const hasAcceptance =
     issue.acceptanceCriteriaMd !== null && issue.acceptanceCriteriaMd.trim() !== '';
@@ -536,13 +544,34 @@ export default function IssueDetailPage() {
                   {answerBusy ? 'Answering…' : 'Answer question'}
                 </button>
               </form>
+              <p className="state-message">
+                Answering records your answer. When this question blocked the issue, answering
+                returns it to <code>todo</code> so the runner can claim it again — ordinary
+                comments never resume a blocked issue.
+              </p>
             </div>
+          )}
+          {pendingQuestion === null && issue.status === 'blocked' && (
+            <p className="state-message">
+              This issue is blocked without an open structured question. Move it explicitly to{' '}
+              <code>todo</code> when it should be picked up again; comments alone do not resume
+              it.
+            </p>
           )}
           {answeredQuestions.map((question) => (
             <div key={question.id} className="question-card question-answered">
               <Markdown>{question.questionMd}</Markdown>
               <p className="question-recommended">Answer:</p>
               <Markdown>{question.answerMd ?? ''}</Markdown>
+            </div>
+          ))}
+          {withdrawnQuestions.map((question) => (
+            <div key={question.id} className="question-card">
+              <Markdown>{question.questionMd}</Markdown>
+              <p className="state-message">
+                Withdrawn — the issue moved past this question before it was answered, so no
+                answer was recorded.
+              </p>
             </div>
           ))}
         </section>

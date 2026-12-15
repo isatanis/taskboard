@@ -38,7 +38,7 @@ One runner process per machine in v1. Running two runners against the same Taskb
 
 | Placeholder | Value |
 |---|---|
-| `{prompt}` | The rendered issue-context prompt (issue, acceptance criteria, repositories, recent comments, instruction block) |
+| `{prompt}` | The server-rendered `get_issue_context` prompt (issue, acceptance criteria, repositories, structured questions, family, recent comments, instruction block), used verbatim |
 | `{issue_key}` | e.g. `IS-12` |
 | `{folder}` | The resolved repository folder the process runs in |
 
@@ -83,9 +83,9 @@ With a `todo` issue assigned to an agent in the queue, one cycle lists it, claim
 
 ## A poll cycle
 
-1. **Blocked resumes first.** For each `blocked` issue assigned to an agent, check whether a human has answered since the issue blocked (protocol below). Resumed issues consume a concurrency slot.
-2. **Todo claims.** While slots remain (`RUNNER_MAX_CONCURRENT`, default 1), list `todo` issues assigned to an agent and claim each with `claim_issue`. Over MCP a lost race is a tool result (`isError` with "cannot be claimed"), not an HTTP status — the runner maps it to a skip: it logs the conflict and does not spawn. (A defensive HTTP 409 mapping exists too.)
-3. **Context.** Fetch `get_issue_context` and render the spawn prompt from it (same content as the `work_on_issue` MCP prompt).
+1. **Capability gate.** Discover tools with `tools/list`, then call `get_capabilities`: the runner requires `protocolVersion` 1, the `server_prompt` and `structured_questions` features, and the tools it uses (`get_capabilities`, `get_issue_context`, `list_issues`, `claim_issue`, `get_issue`, `update_issue`, `add_comment`, `ask_question`) in both listings. Any failure aborts the cycle **before anything is claimed** and logs the reason — an old server simply has no `get_capabilities`. **Deploy order: upgrade the Taskboard server before upgraded runners.** The version is never guessed from the tool count. The `conditional_release` feature is checked separately: it gates only the automatic crash-retry release (below), never claiming or spawning.
+2. **Todo claims.** While slots remain (`RUNNER_MAX_CONCURRENT`, default 1), list `todo` issues assigned to an agent, sort this legacy queue by priority (`urgent`/`high`/`medium`/`low`/`none`) then ascending id, and claim each with `claim_issue`. Over MCP a lost race is a tool result (`isError` with "cannot be claimed"), not an HTTP status — the runner maps it to a skip: it logs the conflict and does not spawn. (A defensive HTTP 409 mapping exists too.) A claimed issue whose post-claim re-reads show a non-agent assignee, a non-`in_progress` status, or a pending structured question is not spawned and is left for owner review. Blocked issues are never polled: a structured answer returns its issue to `todo` server-side (protocol below), and free-form blocked issues need an explicit human move to `todo`. Only a stamped `claim_issue` lease can heartbeat or be reclaimed as stale; an issue a human dragged to `in_progress` carries no stamps and is picked up only after an explicit reset to `todo` and a fresh claim.
+3. **Context.** Fetch `get_issue_context` and spawn with its `prompt` field **verbatim** — the one server-rendered handoff, byte-identical to the `work_on_issue` MCP prompt. The runner does no local prompt rendering; a missing or empty `prompt` (or repositories without `id`/`slug`) is rejected by the client as a too-old server.
 4. **Folder.** Resolve the repository folder (below). A missing folder does not spawn anything.
 5. **Spawn** the agent command in that folder and wait, enforcing `RUNNER_RUN_TIMEOUT_MS` (SIGTERM, then SIGKILL after `RUNNER_KILL_GRACE_MS`).
 
@@ -94,7 +94,7 @@ With a `todo` issue assigned to an agent in the queue, one cycle lists it, claim
 The agent runs in the first linked repository's folder (v1: one session per issue; other repositories are named in the prompt):
 
 1. `folderHint` when set — `~` expands to your home directory; relative hints resolve under `RUNNER_WORKSPACE_ROOT` (or the runner's working directory when unset). A hint that does not exist on this machine is an error, never a silent fallback to some other checkout.
-2. Otherwise `<workspaceRoot>/<name>`, where the name derives from the GitHub repo name (`owner/repo` → `repo`) or, without one, the slugified repository name.
+2. Otherwise `<workspaceRoot>/<name>`, where the name is the repository's server-provided `slug` first, then the GitHub repo segment (`owner/repo` → `repo`), then the slugified display name.
 
 `RUNNER_WORKSPACE_ROOT` defaults to the runner's working directory. Set it to your projects parent folder (for example `~/Projects`) to use the fallback.
 
@@ -102,21 +102,25 @@ The agent runs in the first linked repository's folder (v1: one session per issu
 
 | Agent/run result | Runner reaction |
 |---|---|
-| Clean exit, issue not `blocked` | Done from the runner's side. The agent is responsible for calling `complete_issue` (the runner does not guess completion from comments — progress comments would false-positive). |
-| Clean exit, issue now `blocked` | Wait. Poll each cycle for a **new user comment**; when one appears, resume with a fresh agent session seeded by a fresh `get_issue_context`. |
-| Crash (non-zero exit, spawn failure) or timeout | Post a failure comment (with the output tail), then release the issue to `todo` for a later retry — unless the retry cap is reached (below). |
-| Repository folder cannot be resolved | Post a `Question:` comment naming the problem, set the issue `blocked`. Fixing the folder and replying resumes it like any blocked issue. Does not consume crash retries. |
+| Clean exit | Done from the runner's side (including when the agent blocked the issue with a structured question). The agent is responsible for calling `complete_issue` (the runner does not guess completion from comments — progress comments would false-positive). A structured answer later returns the issue to `todo` and the runner claims it afresh. |
+| Server fails the capability gate | Log the refusal and claim nothing that cycle. Upgrade the Taskboard server (server before runner), then the runner proceeds on its next cycle. |
+| Crash (non-zero exit, spawn failure) or timeout | Post a failure comment (with the output tail), then conditionally release the issue back to `todo` for a later retry — unless the retry cap is reached (below). The release uses `update_issue` with `if_claimed_at` set to the claim stamp captured at claim time and only applies while that exact claim is still current (still `in_progress`, agent-assigned, no open question, no completion since the claim, no open PR); the server must advertise `conditional_release`. If the capability or stamp is missing, or the conditional write is refused, the issue is left `in_progress` for owner review — there is no unconditional fallback patch. |
+| Repository folder cannot be resolved | Record a structured question (`ask_question`) naming the problem with a recommended recheck; the server blocks the issue. Fixing the folder and answering the question returns it to `todo` for a fresh claim. Does not consume crash retries. If the question write fails, the runner logs the unresolved state and leaves the issue alone for owner review. |
 | Claim conflict | A second runner (or a human action) won the issue between listing and claiming. Log and skip; no spawn, no comment. |
 
-### The blocked/resume protocol
+### The structured-question resume protocol
 
-An agent that needs a human posts a comment starting with `Question:` and sets `blocked` (the instruction block in `get_issue_context` tells it to). The runner records the newest user comment at that moment as its baseline. On later cycles it re-reads the issue and resumes **only** when a user comment newer than the baseline exists — no new comment, no respawn, however many cycles pass. Resuming moves the issue `blocked → in_progress` (`claim_issue` only accepts `backlog`/`todo`, so the new-comment check is the guard on this path) and spawns a fresh session whose prompt contains the human's answer in the recent-comments section.
+An agent that needs a human calls `ask_question`: the server records one open question and moves the issue to `blocked`. Answering that question (issue page or REST) closes it with `answeredAt` set and returns the issue to `todo` — but only when the question is what blocked the issue. The runner polls only `todo`+agent issues, so the next atomic `claim_issue` spawns a fresh session whose server-rendered prompt contains the answer (the last-answered-question section). There is no runner-side watcher state to restart-rebuild: an answered question already returned the issue to `todo`, and an open one keeps it out of the todo queue entirely.
 
-After a runner restart the baseline is rebuilt from the timeline: the answer, if any, is the newest user comment after the latest agent `Question:` comment. An answer posted before the restart therefore still resumes the issue on the first poll.
+If a pull-request merge or the parent rollup moves the issue out of `blocked` while its question is still open, the server closes that question as `withdrawn` rather than answered; a withdrawn question is neither pending nor last-answered and never resumes work by itself.
+
+Ordinary comments are never a resume signal — a "please wait" or any other reply, on any runner instance or after a restart, spawns nothing. Old free-form blocks (a `Question:` comment plus `blocked`, or a manual status change) likewise spawn nothing until a human explicitly moves the issue to `todo`; no answer is guessed from comment text. A question asked while the issue was already blocked does not flip it to `todo` when answered, and `claim_issue` refuses any issue with an open question even if its status was moved to `todo` manually — only answering the question (and, for post-block questions, the explicit move) reopens claiming. An open question (or its recommended default) must never be treated as answered; the server instruction block says so.
 
 ### Crash retries: cap and backoff
 
-Consecutive crashes/timeouts for one issue are counted in memory. After failure *n* the issue returns to `todo` but is not claimable again until `min(RUNNER_RETRY_MAX_BACKOFF_MS, RUNNER_RETRY_BACKOFF_MS × 2^(n−1))` has elapsed. When *n* reaches `RUNNER_MAX_RETRIES` (default 3) the runner stops: it posts a final failure comment and leaves the issue `in_progress` for a human instead of looping a poison issue forever. Move it back to `todo` after fixing the cause — note the counter lives only in runner memory, so restarting the runner also resets it (v1 keeps no on-disk runner state). A clean exit (including one that ends `blocked`) resets the counter.
+Consecutive crashes/timeouts for one issue are counted in memory. After failure *n* the issue is conditionally released back to `todo` (see Outcomes) but is not claimable again until `min(RUNNER_RETRY_MAX_BACKOFF_MS, RUNNER_RETRY_BACKOFF_MS × 2^(n−1))` has elapsed. When *n* reaches `RUNNER_MAX_RETRIES` (default 3) the runner stops: it posts a final failure comment and leaves the issue `in_progress` for a human instead of looping a poison issue forever. Move it back to `todo` after fixing the cause — that explicit reset also clears the runner's local capped entry. A clean exit resets the counter.
+
+Legacy retry is local-only and best-effort: the counters live in runner memory (restarting also resets them), and the conditional release needs the claim stamp captured by the process that claimed the issue plus the server's `conditional_release` feature. When either is missing, or the claim changed, was cancelled, completed, or gained an open PR or open question, the runner leaves the issue `in_progress` and logs owner review instead of requeueing unconditionally. Manual recovery is always the same: review the failure comment, fix the cause, move the issue to `todo`.
 
 ## Safety limits
 
@@ -141,9 +145,11 @@ The runner, and every agent it spawns, runs **with your ordinary user permission
 ## Troubleshooting
 
 - **`Taskboard rejected the runner API token`** — `RUNNER_API_TOKEN` is missing, revoked, or copied from the wrong token. Create a fresh dedicated token and update the runner environment only.
+- **Runner logs `Refusing to claim work: ... get_capabilities ...` (or a missing/empty-`prompt` error)** — the server is too old for this runner: its `tools/list` has no `get_capabilities`, or `get_issue_context` carries no server-rendered `prompt`. Upgrade/deploy the Taskboard server first, then let the runner continue (deploy order: server before upgraded runners).
 - **Repeated "claim lost race" logs** — another runner (or a human) is claiming the same issues first. Normal when more than one runner is pointed at the same board.
-- **Issue sits `blocked` with a runner `Question:` comment** — the repository folder could not be resolved on this machine. Fix `folder_hint`/`RUNNER_WORKSPACE_ROOT` (or create the folder), then reply on the issue; the runner resumes automatically.
-- **Issue stuck `in_progress` after failures** — the retry cap was reached. The last runner comment explains; fix the cause, move the issue to `todo`, and the runner picks it up again.
+- **Issue sits `blocked` with an open runner question** — the repository folder could not be resolved on this machine. Fix `folder_hint`/`RUNNER_WORKSPACE_ROOT` (or create the folder), then answer the structured question on the issue; answering returns it to `todo` and the runner claims it afresh. Replying with an ordinary comment does not resume it.
+- **Issue stuck `blocked` with no open question** — a free-form block (old `Question:` comment, manual status change, or a question asked while already blocked). Comments never resume it: move it explicitly to `todo` when it should be picked up again.
+- **Issue stuck `in_progress` after failures** — either the retry cap was reached, or the conditional release was refused/skipped (claim changed or cancelled, completion/open PR/open question since the claim, missing stamp/capability). The last runner comment and log lines explain; review, fix the cause, move the issue to `todo`, and the runner picks it up again (the explicit reset also clears its local capped entry).
 - **Agent exits cleanly but the issue never completes** — completion is the agent's job (`complete_issue` with its PR links). The runner deliberately does not infer it; check the agent's own MCP configuration if it did not report back.
 
 ## See also

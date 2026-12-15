@@ -257,7 +257,10 @@ export const completeIssueRequestSchema = z.object({
 // At most one question per issue is `open` at a time (enforced in the
 // service + a partial unique index).
 
-export const questionStatusSchema = z.enum(['open', 'answered']);
+// `withdrawn` closes a question without an answer when a transition
+// retires the block (PR merge, parent rollup, manual terminal move); it is
+// excluded from both pending and last-answered.
+export const questionStatusSchema = z.enum(['open', 'answered', 'withdrawn']);
 
 export const askQuestionRequestSchema = z.object({
   questionMd: z.string().trim().min(1, 'Question is required'),
@@ -278,6 +281,9 @@ export const issueQuestionResponseSchema = z.object({
   recommendedDefaultMd: z.string().nullable(),
   answerMd: z.string().nullable(),
   answeredByKind: authorKindSchema.nullable(),
+  // Answer instant (null while open); the resume-eligibility signal is a
+  // closed question whose answeredAt follows the ask that blocked the issue.
+  answeredAt: z.string().nullable(),
   status: questionStatusSchema,
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -470,6 +476,12 @@ export const mcpUpdateIssueInputSchema = z.object({
   assignee_kind: assigneeKindSchema.optional(),
   // TB-3: a parent key attaches this issue as a sub-issue; null detaches it.
   parent_key: z.string().trim().min(1, 'Parent key is required').nullable().optional(),
+  // Conditional release (legacy runner retry): only with `status: 'todo'`
+  // and the exact `claimedAt` stamp from the claim being released. The
+  // server refuses (409) unless the locked issue is still `in_progress`,
+  // agent-assigned, stamped with this value, and has no open question,
+  // completion since the claim, or open PR. Not accepted by REST PATCH.
+  if_claimed_at: z.string().trim().min(1, 'if_claimed_at must be an ISO timestamp').optional(),
 });
 
 export const mcpAddCommentInputSchema = z.object({
@@ -533,6 +545,8 @@ export const issueContextResponseSchema = z.object({
   subIssueCounts: subIssueCountsSchema,
   repositories: z.array(
     z.object({
+      id: z.number(),
+      slug: z.string(),
       name: z.string(),
       githubFullName: z.string().nullable(),
       folderHint: z.string().nullable(),
@@ -550,10 +564,30 @@ export const issueContextResponseSchema = z.object({
   lastAnsweredQuestion: issueQuestionResponseSchema.nullable(),
   recentComments: z.array(commentResponseSchema),
   instruction: z.string(),
+  // The one authoritative rendering (server `renderIssueContextPrompt`),
+  // identical to the `work_on_issue` prompt body. Required so clients
+  // (notably the runner) detect old servers instead of re-rendering a
+  // divergent copy locally. The prompt is rendered from the service
+  // context, never recursively from this output.
+  prompt: z.string().min(1),
 });
 
 export type IssueContextResponse = z.infer<typeof issueContextResponseSchema>;
 export type IssueContextSummary = z.infer<typeof issueContextSummarySchema>;
+
+// Server capabilities (wire contract v1). `get_capabilities` lets clients
+// detect feature support from the server itself (after `tools/list`
+// discovery) instead of guessing a deployment version from tool counts.
+// `tools` carries the actual registered tool names.
+export const mcpGetCapabilitiesInputSchema = z.object({});
+
+export const capabilitiesResponseSchema = z.object({
+  protocolVersion: z.literal(1),
+  features: z.array(z.string()),
+  tools: z.array(z.string()),
+});
+
+export type CapabilitiesResponse = z.infer<typeof capabilitiesResponseSchema>;
 
 // Automation schemas (TB-4). A rule is name + enabled + trigger +
 // AND-combined conditions + actions, evaluated server-side in creation

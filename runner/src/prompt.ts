@@ -2,54 +2,15 @@ import { isAbsolute, join } from 'node:path';
 import type { ContextRepositoryPayload, IssueContextPayload } from './taskboardClient.js';
 
 /**
- * Renders the spawn prompt from a `get_issue_context` payload and resolves
- * the repository folder the agent command runs in.
+ * Repository-folder resolution for the runner.
  *
- * The prompt shape intentionally mirrors the server's `work_on_issue`
- * prompt, but this module is standalone: the runner must not import
+ * There is deliberately no prompt renderer here: the spawn prompt is the
+ * server-rendered `get_issue_context.prompt`, used verbatim by the runner
+ * core. This module is standalone — the runner must not import
  * `src/server` (Taskboard-the-server never executes agent code, and the
- * runner is a separate program that may run on another machine).
+ * runner is a separate program that may run on another machine) — but the
+ * wire contract carries everything folder resolution needs (repo id/slug).
  */
-
-export function renderContextPrompt(ctx: IssueContextPayload): string {
-  const lines: string[] = [
-    `Issue ${ctx.issue.key}: ${ctx.issue.title}`,
-    `Status: ${ctx.issue.status} | Priority: ${ctx.issue.priority}`,
-    '',
-    'Description:',
-    ctx.issue.descriptionMd || '(none)',
-    '',
-    'Acceptance criteria:',
-    ctx.issue.acceptanceCriteriaMd ?? '(none)',
-    '',
-    'Repositories:',
-  ];
-  if (ctx.repositories.length === 0) {
-    lines.push('- (none linked)');
-  }
-  for (const r of ctx.repositories) {
-    const fullName = r.githubFullName ? ` (${r.githubFullName})` : '';
-    lines.push(
-      `- ${r.name}${fullName} folder_hint: ${r.folderHint ?? 'not set'} default_branch: ${r.defaultBranch}`,
-    );
-  }
-  lines.push('', 'Pull requests:');
-  if (ctx.pullRequests.length === 0) {
-    lines.push('- (none linked yet)');
-  }
-  for (const pr of ctx.pullRequests) {
-    lines.push(`- [${pr.state}] ${pr.url}${pr.branch ? ` branch: ${pr.branch}` : ''}`);
-  }
-  lines.push('', 'Recent comments:');
-  if (ctx.recentComments.length === 0) {
-    lines.push('- (none)');
-  }
-  for (const c of ctx.recentComments) {
-    lines.push(`- [${c.authorKind}] ${c.bodyMd}`);
-  }
-  lines.push('', ctx.instruction);
-  return lines.join('\n');
-}
 
 /** Expands a leading `~` (alone or `~/…`) against the given home directory. */
 export function expandHome(path: string, homeDir: string): string {
@@ -70,11 +31,13 @@ export function slugifyRepoName(name: string): string {
 }
 
 /**
- * Derives the fallback folder name for a repository. The context payload
- * carries no slug, so prefer the GitHub repo name (`owner/repo` -> `repo`)
- * and fall back to slugifying the display name.
+ * Derives the fallback folder name for a repository: the server-provided
+ * `slug` first, then the GitHub repo segment (`owner/repo` -> `repo`), then
+ * the slugified display name.
  */
 export function fallbackFolderName(repo: ContextRepositoryPayload): string {
+  const slug = repo.slug?.trim();
+  if (slug) return slug;
   if (repo.githubFullName) {
     const parts = repo.githubFullName.split('/').filter((p) => p.trim() !== '');
     const last = parts[parts.length - 1];

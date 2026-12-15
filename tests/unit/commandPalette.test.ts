@@ -166,10 +166,9 @@ describe('sortIssueResults', () => {
 });
 
 describe('agentPromptForIssue', () => {
-  it('produces the handoff snippet naming the issue and the MCP flow', () => {
+  it('is a short pointer to the server-owned work_on_issue prompt, not a recipe', () => {
     expect(agentPromptForIssue({ key: 'TB-12', title: 'Fix login' })).toBe(
-      'Work on Taskboard issue TB-12: "Fix login"\n' +
-        'Use get_issue_context(TB-12), claim the issue, implement it in a dedicated worktree, run the tests, open a PR mentioning TB-12, then complete_issue with the PR link.',
+      'Work on Taskboard issue TB-12 ("Fix login") using the work_on_issue MCP prompt with issue_key TB-12.',
     );
   });
 });
