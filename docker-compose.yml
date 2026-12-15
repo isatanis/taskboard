@@ -12,6 +12,7 @@ services:
       GITHUB_APP_ID: ${GITHUB_APP_ID:-}
       GITHUB_APP_PRIVATE_KEY: ${GITHUB_APP_PRIVATE_KEY:-}
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+      TASKBOARD_WAIT_FOR_WORK_ENABLED: ${TASKBOARD_WAIT_FOR_WORK_ENABLED:-}
     # Local `docker compose` publishes the app port on loopback only for
     # `curl localhost:8787` — never on all interfaces. Coolify's proxy is
     # the entry point; for Coolify container-port/domain routing remove

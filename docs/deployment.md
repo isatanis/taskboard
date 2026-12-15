@@ -47,6 +47,7 @@ A first-time browser visit and `/setup` are covered in [Getting started](getting
    | `PORT` | Optional; default `8787` (the container port Coolify routes to). |
    | `DATABASE_URL` | Do **not** set it. Compose builds `postgres://<POSTGRES_USER>:<POSTGRES_PASSWORD>@db:5432/<POSTGRES_DB>` pointing at the `db` service. Set `DATABASE_URL` directly only when running the server outside Compose. |
    | `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET` | Optional; set all three to enable the GitHub integration (step 4). The private key may be a PEM with newlines escaped as literal `\n`. Leave all three empty to run without GitHub. |
+   | `TASKBOARD_WAIT_FOR_WORK_ENABLED` | Optional hints-only long-poll wake-up (see [Runner](runner.md)). Exact value `true` enables it; anything else (including empty) keeps it off. Compose passes it through to the app container. |
 
 3. **Attach the domain (TLS via Coolify).** Assign your domain to the `app` service in Coolify and let Coolify terminate TLS (Let's Encrypt is automatic). Only the `app` service is exposed; `db` publishes no port. The default `ports:` publish is loopback-only (`127.0.0.1:${PORT:-8787}:...`); if Coolify routes by container port/domain, remove `ports:` from the `app` service and rely on `expose:`/domain routing to the container port (the note above) — the app itself still listens on `PORT` inside the container.
 
