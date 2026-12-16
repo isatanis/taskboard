@@ -126,6 +126,7 @@ export default function IssueDetailPage() {
   const [slip, setSlip] = useState<'sub' | 'attach' | 'pr' | 'repos' | 'link' | 'decision' | null>(null);
   const [propertyBusy, setPropertyBusy] = useState(false);
   const [propertyError, setPropertyError] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [priorityDraft, setPriorityDraft] = useState<Priority | null>(null);
   const [assigneeDraft, setAssigneeDraft] = useState<AssigneeKind | null>(null);
   const subFormIssueRef = useRef<number | null>(null);
@@ -138,6 +139,27 @@ export default function IssueDetailPage() {
     );
     setIssue(fresh);
   }, [keyParam]);
+
+  // The write already landed. A failed reload must stay visible after the
+  // slip closes, and the form must clear so the same submit is not sent twice.
+  async function closeSlipAfterSave(refresh: () => Promise<void>, clear: () => void) {
+    try {
+      await refresh();
+      setRefreshError(null);
+    } catch (err) {
+      setRefreshError(`${errorMessage(err)} The change was saved; reload to see it.`);
+    }
+    clear();
+    setSlip(null);
+  }
+
+  function discardRepositoryEdits() {
+    if (repoBusy || issue === null) return;
+    setRepoSelectionDirty(false);
+    setSelectedRepositoryIds(issue.repositories.map((repository) => repository.id));
+    setRepoError(null);
+    setSlip(null);
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -191,8 +213,10 @@ export default function IssueDetailPage() {
   useEffect(() => {
     setEditing(false);
     setSlip(null);
+    setRefreshError(null);
     setPriorityDraft(null);
     setAssigneeDraft(null);
+    setRepoSelectionDirty(false);
   }, [issueId]);
   useEffect(() => {
     if (issueId === undefined) return;
@@ -335,9 +359,10 @@ export default function IssueDetailPage() {
         `/api/v1/issues/${String(issue.id)}/repositories`,
         jsonInit('PUT', { repositoryIds: selectedRepositoryIds }),
       );
-      setRepoSelectionDirty(false);
-      setSlip(null);
-      await refetch();
+      await closeSlipAfterSave(
+        () => refetch(),
+        () => setRepoSelectionDirty(false),
+      );
     } catch (err) {
       setRepoError(errorMessage(err));
     } finally {
@@ -358,10 +383,13 @@ export default function IssueDetailPage() {
           ...(prRepositoryId !== '' ? { repositoryId: Number(prRepositoryId) } : {}),
         }),
       );
-      setPrUrl('');
-      setPrRepositoryId('');
-      setSlip(null);
-      await refetch();
+      await closeSlipAfterSave(
+        () => refetch(),
+        () => {
+          setPrUrl('');
+          setPrRepositoryId('');
+        },
+      );
     } catch (err) {
       setPrError(errorMessage(err));
     } finally {
@@ -434,9 +462,10 @@ export default function IssueDetailPage() {
           repositoryIds: subRepositoryIds,
         }),
       );
-      setSubTitle('');
-      setSlip(null);
-      await refetch();
+      await closeSlipAfterSave(
+        () => refetch(),
+        () => setSubTitle(''),
+      );
     } catch (err) {
       setSubError(errorMessage(err));
     } finally {
@@ -454,9 +483,10 @@ export default function IssueDetailPage() {
         `/api/v1/issues/${attachIssueId}`,
         jsonInit('PATCH', { parentId: issue.id }),
       );
-      setAttachIssueId('');
-      setSlip(null);
-      await refetch();
+      await closeSlipAfterSave(
+        () => refetch(),
+        () => setAttachIssueId(''),
+      );
     } catch (err) {
       setAttachError(errorMessage(err));
     } finally {
@@ -494,10 +524,13 @@ export default function IssueDetailPage() {
           relation: linkRelation,
         }),
       });
-      setLinkOtherId('');
-      setSlip(null);
-      await loadLinks(issue.id);
-      await refetch();
+      await closeSlipAfterSave(
+        async () => {
+          await loadLinks(issue.id);
+          await refetch();
+        },
+        () => setLinkOtherId(''),
+      );
     } catch (err) {
       setLinkError(errorMessage(err));
     } finally {
@@ -550,11 +583,16 @@ export default function IssueDetailPage() {
             : {}),
         }),
       );
-      setDecisionBody('');
-      setDecisionSupersedesId('');
-      setSlip(null);
-      await loadDecisions(issue.id);
-      await refetch();
+      await closeSlipAfterSave(
+        async () => {
+          await loadDecisions(issue.id);
+          await refetch();
+        },
+        () => {
+          setDecisionBody('');
+          setDecisionSupersedesId('');
+        },
+      );
     } catch (err) {
       setDecisionError(errorMessage(err));
     } finally {
@@ -769,6 +807,12 @@ export default function IssueDetailPage() {
           </button>
         </div>
       </header>
+
+      {refreshError !== null && (
+        <p className="inline-error" role="alert">
+          {refreshError}
+        </p>
+      )}
 
       <WorkControls
         issueId={issue.id}
@@ -1325,7 +1369,7 @@ export default function IssueDetailPage() {
       )}
 
       {slip === 'repos' && (
-        <Slip title="Repositories" busy={repoBusy} onClose={() => { if (!repoBusy) setSlip(null); }}>
+        <Slip title="Repositories" busy={repoBusy} onClose={discardRepositoryEdits}>
           {repoError !== null && (
             <p className="inline-error" role="alert">
               {repoError}
@@ -1360,7 +1404,7 @@ export default function IssueDetailPage() {
                 ))}
               </div>
               <div className="quick-create-actions">
-                <button type="button" className="secondary-button" disabled={repoBusy} onClick={() => setSlip(null)}>
+                <button type="button" className="secondary-button" disabled={repoBusy} onClick={discardRepositoryEdits}>
                   Cancel
                 </button>
                 <button type="submit" className="primary-button" disabled={repoBusy}>
