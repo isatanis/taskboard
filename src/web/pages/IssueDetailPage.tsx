@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import type {
   IssueDecisionResponse,
+  AssigneeKind,
   IssueDetailResponse,
   IssueLinkRelation,
   IssueLinkResponse,
@@ -19,7 +20,8 @@ import IssueForm from '../components/IssueForm.js';
 import Markdown from '../components/Markdown.js';
 import PrChips from '../components/PrChips.js';
 import RepoChips from '../components/RepoChips.js';
-import PriorityPill, { PRIORITIES, priorityLabel } from '../components/PriorityPill.js';
+import { PRIORITIES, priorityLabel } from '../components/PriorityPill.js';
+import Slip from '../components/Slip.js';
 import StatusPill, { ISSUE_STATUSES, statusLabel } from '../components/StatusPill.js';
 import Timeline from '../components/Timeline.js';
 import WorkControls from '../components/WorkControls.js';
@@ -120,7 +122,14 @@ export default function IssueDetailPage() {
   const [detachError, setDetachError] = useState<string | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [slip, setSlip] = useState<'sub' | 'attach' | 'pr' | 'repos' | 'link' | 'decision' | null>(null);
+  const [propertyBusy, setPropertyBusy] = useState(false);
+  const [propertyError, setPropertyError] = useState<string | null>(null);
+  const [priorityDraft, setPriorityDraft] = useState<Priority | null>(null);
+  const [assigneeDraft, setAssigneeDraft] = useState<AssigneeKind | null>(null);
   const subFormIssueRef = useRef<number | null>(null);
+  const statusMenuRef = useRef<HTMLDetailsElement>(null);
 
   const refetch = useCallback(async () => {
     if (keyParam === undefined) return;
@@ -179,6 +188,12 @@ export default function IssueDetailPage() {
   }, []);
 
   const issueId = issue?.id;
+  useEffect(() => {
+    setEditing(false);
+    setSlip(null);
+    setPriorityDraft(null);
+    setAssigneeDraft(null);
+  }, [issueId]);
   useEffect(() => {
     if (issueId === undefined) return;
     let cancelled = false;
@@ -280,10 +295,24 @@ export default function IssueDetailPage() {
     try {
       await api<IssueDetailResponse>(`/api/v1/issues/${String(issue.id)}`, jsonInit('PATCH', { status }));
       await refetch();
+      if (statusMenuRef.current) statusMenuRef.current.open = false;
     } catch (err) {
       setStatusError(errorMessage(err));
     } finally {
       setStatusBusy(null);
+    }
+  }
+
+  async function patchProperty(patch: UpdateIssueRequest) {
+    if (issue === null || propertyBusy) return;
+    setPropertyBusy(true);
+    setPropertyError(null);
+    try {
+      await saveIssue(patch);
+    } catch (err) {
+      setPropertyError(errorMessage(err));
+    } finally {
+      setPropertyBusy(false);
     }
   }
 
@@ -307,6 +336,7 @@ export default function IssueDetailPage() {
         jsonInit('PUT', { repositoryIds: selectedRepositoryIds }),
       );
       setRepoSelectionDirty(false);
+      setSlip(null);
       await refetch();
     } catch (err) {
       setRepoError(errorMessage(err));
@@ -330,6 +360,7 @@ export default function IssueDetailPage() {
       );
       setPrUrl('');
       setPrRepositoryId('');
+      setSlip(null);
       await refetch();
     } catch (err) {
       setPrError(errorMessage(err));
@@ -404,6 +435,7 @@ export default function IssueDetailPage() {
         }),
       );
       setSubTitle('');
+      setSlip(null);
       await refetch();
     } catch (err) {
       setSubError(errorMessage(err));
@@ -423,6 +455,7 @@ export default function IssueDetailPage() {
         jsonInit('PATCH', { parentId: issue.id }),
       );
       setAttachIssueId('');
+      setSlip(null);
       await refetch();
     } catch (err) {
       setAttachError(errorMessage(err));
@@ -462,6 +495,7 @@ export default function IssueDetailPage() {
         }),
       });
       setLinkOtherId('');
+      setSlip(null);
       await loadLinks(issue.id);
       await refetch();
     } catch (err) {
@@ -518,6 +552,7 @@ export default function IssueDetailPage() {
       );
       setDecisionBody('');
       setDecisionSupersedesId('');
+      setSlip(null);
       await loadDecisions(issue.id);
       await refetch();
     } catch (err) {
@@ -597,10 +632,85 @@ export default function IssueDetailPage() {
           {issue.assigneeKind === 'agent' && <span className="agent-badge">Agent</span>}
           {isStaleClaim && <span className="agent-badge">Stale claim</span>}
         </div>
-        <h1>{issue.title}</h1>
+        {!editing && <h1>{issue.title}</h1>}
+        <div className="property-row">
+          <div className="field">
+            <details ref={statusMenuRef} className="status-menu">
+              <summary>
+                <span className="property-label">Status</span>
+                <span className={`status-option status-option--${issue.status} current`}>
+                  <span aria-hidden="true" className="status-option-dot" />
+                  <span>{statusLabel(issue.status)}</span>
+                </span>
+              </summary>
+              {statusError !== null && (
+                <p className="inline-error" role="alert">
+                  {statusError}
+                </p>
+              )}
+              <div className="status-changer" role="group" aria-label="Set status">
+                {ISSUE_STATUSES.map((status) => {
+                  const isCurrent = status === issue.status;
+                  return (
+                    <button
+                      key={status}
+                      type="button"
+                      className={`status-option status-option--${status}${isCurrent ? ' current' : ''}`}
+                      aria-current={isCurrent ? 'true' : undefined}
+                      disabled={isCurrent || statusBusy !== null || propertyBusy}
+                      onClick={() => void changeStatus(status)}
+                    >
+                      <span aria-hidden="true" className="status-option-dot" />
+                      <span>{statusBusy === status ? 'Saving…' : statusLabel(status)}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </details>
+          </div>
+          <div className="field">
+            <label htmlFor="issue-property-priority">Priority</label>
+            <select
+              id="issue-property-priority"
+              value={priorityDraft ?? issue.priority}
+              disabled={propertyBusy || statusBusy !== null}
+              onChange={(event) => {
+                const priority = event.target.value as Priority;
+                setPriorityDraft(priority);
+                void patchProperty({ priority }).finally(() => setPriorityDraft(null));
+              }}
+            >
+              {PRIORITIES.map((option) => (
+                <option key={option} value={option}>
+                  {priorityLabel(option)}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="issue-property-assignee">Assignee</label>
+            <select
+              id="issue-property-assignee"
+              value={assigneeDraft ?? issue.assigneeKind}
+              disabled={propertyBusy || statusBusy !== null}
+              onChange={(event) => {
+                const assigneeKind = event.target.value as AssigneeKind;
+                setAssigneeDraft(assigneeKind);
+                void patchProperty({ assigneeKind }).finally(() => setAssigneeDraft(null));
+              }}
+            >
+              <option value="unassigned">Unassigned</option>
+              <option value="user">User</option>
+              <option value="agent">Agent</option>
+            </select>
+          </div>
+        </div>
+        {propertyError !== null && (
+          <p className="inline-error" role="alert">
+            {propertyError}
+          </p>
+        )}
         <div className="issue-card-meta">
-          <StatusPill status={issue.status} />
-          <PriorityPill priority={issue.priority} />
           {issue.subIssueCounts.total > 0 && (
             <span className="sub-progress">
               {issue.subIssueCounts.done} done · {issue.subIssueCounts.cancelled} cancelled /{' '}
@@ -608,7 +718,10 @@ export default function IssueDetailPage() {
             </span>
           )}
           {issue.parentKey !== null && (
-            <span className="sub-progress">Sub-issue of {issue.parentKey}</span>
+            <span className="sub-progress">
+              Sub-issue of{' '}
+              <Link to={`/issues/${encodeURIComponent(issue.parentKey)}`}>{issue.parentKey}</Link>
+            </span>
           )}
         </div>
         {issue.labels.length > 0 && (
@@ -620,6 +733,41 @@ export default function IssueDetailPage() {
             ))}
           </ul>
         )}
+        {issue.parentKey !== null && detachError !== null && (
+          <p className="inline-error" role="alert">
+            {detachError}
+          </p>
+        )}
+        {deleteError !== null && (
+          <p className="inline-error" role="alert">
+            {deleteError}
+          </p>
+        )}
+        <div className="record-actions">
+          {!editing && (
+            <button type="button" className="secondary-button" onClick={() => setEditing(true)}>
+              Edit details
+            </button>
+          )}
+          {issue.parentKey !== null && (
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={detachBusyId !== null}
+              onClick={() => void onDetach(issue.id)}
+            >
+              {detachBusyId === issue.id ? 'Detaching…' : 'Detach from parent'}
+            </button>
+          )}
+          <button
+            type="button"
+            className="secondary-button delete-issue-button"
+            disabled={deleteBusy}
+            onClick={() => void onDeleteIssue()}
+          >
+            {deleteBusy ? 'Deleting…' : 'Delete issue'}
+          </button>
+        </div>
       </header>
 
       <WorkControls
@@ -644,6 +792,13 @@ export default function IssueDetailPage() {
           {issue.executionMode === 'legacy' &&
             ' This project is legacy: legacy claims ignore dependency links.'}
         </p>
+        {linkCandidates.length > 0 && (
+          <div className="list-actions">
+            <button type="button" className="secondary-button" onClick={() => setSlip('link')}>
+              Add link
+            </button>
+          </div>
+        )}
         {linksError !== null && (
           <p className="inline-error" role="alert">
             {linksError}
@@ -693,49 +848,10 @@ export default function IssueDetailPage() {
             })}
           </ul>
         )}
-        {linkError !== null && (
+        {linkError !== null && slip !== 'link' && (
           <p className="inline-error" role="alert">
             {linkError}
           </p>
-        )}
-        {linkCandidates.length > 0 && (
-          <form className="auth-form" onSubmit={onCreateLink}>
-            <div className="field-row">
-              <div className="field">
-                <label htmlFor="link-other-issue">Issue</label>
-                <select
-                  id="link-other-issue"
-                  value={linkOtherId}
-                  onChange={(event) => setLinkOtherId(event.target.value)}
-                  required
-                >
-                  <option value="">Select an issue…</option>
-                  {linkCandidates.map((candidate) => (
-                    <option key={candidate.id} value={candidate.id}>
-                      {candidate.key}: {candidate.title}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="field">
-                <label htmlFor="link-relation">Relation</label>
-                <select
-                  id="link-relation"
-                  value={linkRelation}
-                  onChange={(event) => setLinkRelation(event.target.value as IssueLinkRelation)}
-                >
-                  <option value="blocked_by">Is blocked by</option>
-                  <option value="blocks">Blocks</option>
-                  <option value="related_to">Related to</option>
-                  <option value="duplicate_of">Is a duplicate of</option>
-                  <option value="has_duplicate">Has duplicate</option>
-                </select>
-              </div>
-            </div>
-            <button type="submit" className="primary-button" disabled={linkBusy}>
-              {linkBusy ? 'Adding…' : 'Add link'}
-            </button>
-          </form>
         )}
       </section>
 
@@ -748,6 +864,11 @@ export default function IssueDetailPage() {
           {issue.executionMode === 'legacy' &&
             ' This project is legacy: decisions are recorded but legacy claims ignore them.'}
         </p>
+        <div className="list-actions">
+          <button type="button" className="secondary-button" onClick={() => setSlip('decision')}>
+            Record decision
+          </button>
+        </div>
         {decisionsError !== null && (
           <p className="inline-error" role="alert">
             {decisionsError}
@@ -776,75 +897,6 @@ export default function IssueDetailPage() {
             })}
           </ul>
         )}
-        {decisionError !== null && (
-          <p className="inline-error" role="alert">
-            {decisionError}
-          </p>
-        )}
-        <form className="auth-form" onSubmit={onCreateDecision}>
-          <div className="field">
-            <label htmlFor="decision-body">Decision</label>
-            <textarea
-              id="decision-body"
-              rows={2}
-              value={decisionBody}
-              onChange={(event) => setDecisionBody(event.target.value)}
-              placeholder="The reviewed fact the next run should act on…"
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="decision-supersedes">Supersedes (optional)</label>
-            <select
-              id="decision-supersedes"
-              value={decisionSupersedesId}
-              onChange={(event) => setDecisionSupersedesId(event.target.value)}
-            >
-              <option value="">Nothing — a new decision</option>
-              {decisions
-                .filter((d) => !decisions.some((other) => other.supersedesId === d.id))
-                .map((decision) => (
-                  <option key={decision.id} value={decision.id}>
-                    #{decision.id}: {decision.bodyMd.slice(0, 60)}
-                  </option>
-                ))}
-            </select>
-          </div>
-          <button
-            type="submit"
-            className="primary-button"
-            disabled={decisionBusy || decisionBody.trim() === ''}
-          >
-            {decisionBusy ? 'Recording…' : 'Record decision'}
-          </button>
-        </form>
-      </section>
-
-      <section className="detail-section" aria-labelledby="issue-status-title">
-        <h2 id="issue-status-title">Status</h2>
-        {statusError !== null && (
-          <p className="inline-error" role="alert">
-            {statusError}
-          </p>
-        )}
-        <div className="status-changer">
-          {ISSUE_STATUSES.map((status) => {
-            const isCurrent = status === issue.status;
-            return (
-              <button
-                key={status}
-                type="button"
-                className={`status-option status-option--${status}${isCurrent ? ' current' : ''}`}
-                aria-current={isCurrent ? 'true' : undefined}
-                disabled={isCurrent || statusBusy !== null}
-                onClick={() => void changeStatus(status)}
-              >
-                <span aria-hidden="true" className="status-option-dot" />
-                <span>{statusBusy === status ? 'Saving…' : statusLabel(status)}</span>
-                {isCurrent && <span className="status-current-tag">Current</span>}
-              </button>
-            );
-          })}
-        </div>
       </section>
 
       {(questions.length > 0 || questionsError !== null) && (
@@ -943,32 +995,60 @@ export default function IssueDetailPage() {
         </section>
       )}
 
-      {issue.parentId !== null && issue.parentKey !== null && (
-        <section className="detail-section" aria-labelledby="issue-parent-title">
-          <h2 id="issue-parent-title">Parent issue</h2>
-          <p className="state-message">
-            This is a sub-issue of{' '}
-            <Link to={`/issues/${encodeURIComponent(issue.parentKey)}`}>{issue.parentKey}</Link>.
-          </p>
-          {detachError !== null && (
-            <p className="inline-error" role="alert">
-              {detachError}
-            </p>
+      {editing ? (
+        <div className="issue-document-form">
+          <IssueForm
+            key={issue.id}
+            issue={issue}
+            onSave={async (patch) => {
+              await saveIssue(patch);
+              setEditing(false);
+            }}
+            onCancel={() => setEditing(false)}
+          />
+        </div>
+      ) : (
+        <>
+          {hasDescription && (
+            <section className="detail-section" aria-labelledby="issue-description-title">
+              <h2 id="issue-description-title">Description</h2>
+              <Markdown>{issue.descriptionMd}</Markdown>
+            </section>
           )}
-          <button
-            type="button"
-            className="secondary-button"
-            disabled={detachBusyId !== null}
-            onClick={() => void onDetach(issue.id)}
-          >
-            {detachBusyId === issue.id ? 'Detaching…' : 'Detach from parent'}
-          </button>
-        </section>
+          {hasAcceptance && (
+            <section className="detail-section" aria-labelledby="issue-acceptance-title">
+              <h2 id="issue-acceptance-title">Acceptance criteria</h2>
+              <Markdown>{issue.acceptanceCriteriaMd ?? ''}</Markdown>
+            </section>
+          )}
+          {!hasDescription && !hasAcceptance && (
+            <p className="state-message">No description yet.</p>
+          )}
+        </>
       )}
 
       {issue.parentId === null && (
         <section className="detail-section" aria-labelledby="issue-subs-title">
           <h2 id="issue-subs-title">Sub-issues</h2>
+          <div className="list-actions">
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => {
+                if (subTitle.trim() === '') {
+                  setSubPriority(issue.priority);
+                  setSubLabelsText(issue.labels.join(', '));
+                  setSubRepositoryIds(issue.repositories.map((repository) => repository.id));
+                }
+                setSlip('sub');
+              }}
+            >
+              Add sub-issue
+            </button>
+            <button type="button" className="secondary-button" onClick={() => setSlip('attach')}>
+              Attach existing
+            </button>
+          </div>
           {issue.subIssueCounts.total > 0 ? (
             <p className="sub-progress-line" aria-label="Sub-issue progress">
               {issue.subIssueCounts.done} done · {issue.subIssueCounts.cancelled} cancelled /{' '}
@@ -1010,18 +1090,84 @@ export default function IssueDetailPage() {
             </ul>
           )}
 
-          {subError !== null && (
-            <p className="inline-error" role="alert">
-              {subError}
-            </p>
-          )}
+        </section>
+      )}
+
+      <section className="detail-section" aria-labelledby="issue-pr-title">
+        <h2 id="issue-pr-title">Pull requests</h2>
+        <div className="list-actions">
+          <button type="button" className="secondary-button" onClick={() => setSlip('pr')}>
+            Link pull request
+          </button>
+        </div>
+        {issue.pullRequests.length > 0 ? (
+          <PrChips pullRequests={issue.pullRequests} />
+        ) : (
+          <p className="state-message">No pull requests linked yet.</p>
+        )}
+      </section>
+
+      <section className="detail-section" aria-labelledby="issue-repos-title">
+        <h2 id="issue-repos-title">Repositories</h2>
+        <div className="list-actions">
+          <button type="button" className="secondary-button" onClick={() => setSlip('repos')}>
+            Edit repositories
+          </button>
+        </div>
+        {issue.repositories.length > 0 ? (
+          <RepoChips repositories={issue.repositories} />
+        ) : (
+          <p className="state-message">No repositories linked.</p>
+        )}
+        {repositoriesError !== null && (
+          <p className="inline-error" role="alert">
+            {repositoriesError}
+          </p>
+        )}
+      </section>
+
+      <section className="detail-section" aria-labelledby="issue-timeline-title">
+        <h2 id="issue-timeline-title">Timeline</h2>
+        <Timeline items={issue.timeline} />
+
+        {commentError !== null && (
+          <p className="inline-error" role="alert">
+            {commentError}
+          </p>
+        )}
+        <form className="auth-form comment-composer" onSubmit={onPostComment}>
+          <div className="field">
+            <label htmlFor="issue-comment-body">Add a comment</label>
+            <textarea
+              id="issue-comment-body"
+              rows={4}
+              placeholder="Write a comment (Markdown supported)…"
+              value={commentBody}
+              onChange={(event) => setCommentBody(event.target.value)}
+              required
+            />
+          </div>
+          <button type="submit" className="primary-button" disabled={commentBusy}>
+            {commentBusy ? 'Posting…' : 'Post comment'}
+          </button>
+        </form>
+      </section>
+
+      {slip === 'sub' && (
+        <Slip title="Add sub-issue" busy={subBusy} onClose={() => { if (!subBusy) setSlip(null); }}>
           <form className="auth-form" onSubmit={onCreateSubIssue}>
+            {subError !== null && (
+              <p className="inline-error" role="alert">
+                {subError}
+              </p>
+            )}
             <div className="field">
-              <label htmlFor="sub-issue-title">Add sub-issue</label>
+              <label htmlFor="sub-issue-title">Title</label>
               <input
                 id="sub-issue-title"
                 type="text"
                 value={subTitle}
+                autoFocus
                 onChange={(event) => setSubTitle(event.target.value)}
                 placeholder="Sub-issue title"
                 required
@@ -1078,22 +1224,32 @@ export default function IssueDetailPage() {
                 ))}
               </div>
             )}
-            <button type="submit" className="primary-button" disabled={subBusy}>
-              {subBusy ? 'Adding…' : 'Add sub-issue'}
-            </button>
+            <div className="quick-create-actions">
+              <button type="button" className="secondary-button" disabled={subBusy} onClick={() => setSlip(null)}>
+                Cancel
+              </button>
+              <button type="submit" className="primary-button" disabled={subBusy}>
+                {subBusy ? 'Adding…' : 'Add sub-issue'}
+              </button>
+            </div>
           </form>
+        </Slip>
+      )}
 
-          {attachError !== null && (
-            <p className="inline-error" role="alert">
-              {attachError}
-            </p>
-          )}
-          <form className="chip-row + auth-form" onSubmit={onAttachExisting}>
+      {slip === 'attach' && (
+        <Slip title="Attach existing issue" busy={attachBusy} onClose={() => { if (!attachBusy) setSlip(null); }}>
+          <form className="auth-form" onSubmit={onAttachExisting}>
+            {attachError !== null && (
+              <p className="inline-error" role="alert">
+                {attachError}
+              </p>
+            )}
             <div className="field">
-              <label htmlFor="attach-existing-sub">Attach existing issue</label>
+              <label htmlFor="attach-existing-sub">Issue</label>
               <select
                 id="attach-existing-sub"
                 value={attachIssueId}
+                autoFocus
                 onChange={(event) => setAttachIssueId(event.target.value)}
                 required
               >
@@ -1108,172 +1264,218 @@ export default function IssueDetailPage() {
                 Top-level issues in this project without sub-issues of their own.
               </span>
             </div>
-            <button type="submit" className="secondary-button" disabled={attachBusy}>
-              {attachBusy ? 'Attaching…' : 'Attach as sub-issue'}
-            </button>
-          </form>
-        </section>
-      )}
-
-      {(hasDescription || hasAcceptance) && (
-        <>
-          {hasDescription && (
-            <section className="detail-section" aria-labelledby="issue-description-title">
-              <h2 id="issue-description-title">Description</h2>
-              <Markdown>{issue.descriptionMd}</Markdown>
-            </section>
-          )}
-          {hasAcceptance && (
-            <section className="detail-section" aria-labelledby="issue-acceptance-title">
-              <h2 id="issue-acceptance-title">Acceptance criteria</h2>
-              <Markdown>{issue.acceptanceCriteriaMd ?? ''}</Markdown>
-            </section>
-          )}
-        </>
-      )}
-
-      <section className="detail-section" aria-labelledby="issue-pr-title">
-        <h2 id="issue-pr-title">Pull requests</h2>
-        {issue.pullRequests.length > 0 ? (
-          <PrChips pullRequests={issue.pullRequests} />
-        ) : (
-          <p className="state-message">No pull requests linked yet.</p>
-        )}
-        {prError !== null && (
-          <p className="inline-error" role="alert">
-            {prError}
-          </p>
-        )}
-        <form className="auth-form pr-link-form" onSubmit={onLinkPullRequest}>
-          <div className="field">
-            <label htmlFor="issue-pr-url">Pull request URL</label>
-            <input
-              id="issue-pr-url"
-              type="url"
-              inputMode="url"
-              placeholder="https://github.com/owner/repo/pull/1"
-              value={prUrl}
-              onChange={(event) => setPrUrl(event.target.value)}
-              required
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="issue-pr-repository">Repository (optional)</label>
-            <select
-              id="issue-pr-repository"
-              value={prRepositoryId}
-              onChange={(event) => setPrRepositoryId(event.target.value)}
-            >
-              <option value="">Auto-detect from URL</option>
-              {repositories.map((repository) => (
-                <option key={repository.id} value={repository.id}>
-                  {repository.name}
-                </option>
-              ))}
-            </select>
-          </div>
-          <button type="submit" className="primary-button" disabled={prBusy}>
-            {prBusy ? 'Linking…' : 'Link pull request'}
-          </button>
-        </form>
-      </section>
-
-      <section className="detail-section" aria-labelledby="issue-repos-title">
-        <h2 id="issue-repos-title">Repositories</h2>
-        <RepoChips repositories={issue.repositories} />
-        {repoError !== null && (
-          <p className="inline-error" role="alert">
-            {repoError}
-          </p>
-        )}
-        {repositoriesError !== null ? (
-          <p className="inline-error" role="alert">
-            {repositoriesError}
-          </p>
-        ) : repositories.length === 0 ? (
-          <p className="state-message">No repositories registered yet.</p>
-        ) : (
-          <form className="auth-form" onSubmit={onSaveRepositories}>
-            <div className="repo-check-list">
-              {repositories.map((repository) => (
-                <label key={repository.id} className="repo-check" htmlFor={`repo-${String(repository.id)}`}>
-                  <input
-                    id={`repo-${String(repository.id)}`}
-                    type="checkbox"
-                    checked={selectedRepositoryIds.includes(repository.id)}
-                    onChange={(event) => {
-                      setRepoSelectionDirty(true);
-                      setSelectedRepositoryIds((current) =>
-                        event.target.checked
-                          ? [...current, repository.id]
-                          : current.filter((id) => id !== repository.id),
-                      );
-                    }}
-                  />
-                  <span>{repository.name}</span>
-                </label>
-              ))}
+            <div className="quick-create-actions">
+              <button type="button" className="secondary-button" disabled={attachBusy} onClick={() => setSlip(null)}>
+                Cancel
+              </button>
+              <button type="submit" className="secondary-button" disabled={attachBusy}>
+                {attachBusy ? 'Attaching…' : 'Attach as sub-issue'}
+              </button>
             </div>
-            <button type="submit" className="primary-button" disabled={repoBusy}>
-              {repoBusy ? 'Saving…' : 'Save repositories'}
-            </button>
           </form>
-        )}
-      </section>
+        </Slip>
+      )}
 
-      <section className="detail-section" aria-labelledby="issue-edit-title">
-        <h2 id="issue-edit-title">Details</h2>
-        <IssueForm issue={issue} onSave={saveIssue} />
-      </section>
+      {slip === 'pr' && (
+        <Slip title="Link pull request" busy={prBusy} onClose={() => { if (!prBusy) setSlip(null); }}>
+          <form className="auth-form" onSubmit={onLinkPullRequest}>
+            {prError !== null && (
+              <p className="inline-error" role="alert">
+                {prError}
+              </p>
+            )}
+            <div className="field">
+              <label htmlFor="issue-pr-url">Pull request URL</label>
+              <input
+                id="issue-pr-url"
+                type="url"
+                inputMode="url"
+                placeholder="https://github.com/owner/repo/pull/1"
+                value={prUrl}
+                autoFocus
+                onChange={(event) => setPrUrl(event.target.value)}
+                required
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="issue-pr-repository">Repository (optional)</label>
+              <select
+                id="issue-pr-repository"
+                value={prRepositoryId}
+                onChange={(event) => setPrRepositoryId(event.target.value)}
+              >
+                <option value="">Auto-detect from URL</option>
+                {repositories.map((repository) => (
+                  <option key={repository.id} value={repository.id}>
+                    {repository.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="quick-create-actions">
+              <button type="button" className="secondary-button" disabled={prBusy} onClick={() => setSlip(null)}>
+                Cancel
+              </button>
+              <button type="submit" className="primary-button" disabled={prBusy}>
+                {prBusy ? 'Linking…' : 'Link pull request'}
+              </button>
+            </div>
+          </form>
+        </Slip>
+      )}
 
-      <section className="detail-section" aria-labelledby="issue-delete-title">
-        <h2 id="issue-delete-title">Delete</h2>
-        {deleteError !== null && (
-          <p className="inline-error" role="alert">
-            {deleteError}
-          </p>
-        )}
-        <p className="state-message">
-          {issue.subIssues.length > 0
-            ? `Deleting this issue also deletes its ${String(issue.subIssues.length)} sub-issue${issue.subIssues.length === 1 ? '' : 's'}. This cannot be undone.`
-            : 'Deleting this issue cannot be undone.'}
-        </p>
-        <button
-          type="button"
-          className="secondary-button delete-issue-button"
-          disabled={deleteBusy}
-          onClick={() => void onDeleteIssue()}
-        >
-          {deleteBusy ? 'Deleting…' : 'Delete issue'}
-        </button>
-      </section>
+      {slip === 'repos' && (
+        <Slip title="Repositories" busy={repoBusy} onClose={() => { if (!repoBusy) setSlip(null); }}>
+          {repoError !== null && (
+            <p className="inline-error" role="alert">
+              {repoError}
+            </p>
+          )}
+          {repositoriesError !== null ? (
+            <p className="inline-error" role="alert">
+              {repositoriesError}
+            </p>
+          ) : repositories.length === 0 ? (
+            <p className="state-message">No repositories registered yet.</p>
+          ) : (
+            <form className="auth-form" onSubmit={onSaveRepositories}>
+              <div className="repo-check-list">
+                {repositories.map((repository) => (
+                  <label key={repository.id} className="repo-check" htmlFor={`repo-${String(repository.id)}`}>
+                    <input
+                      id={`repo-${String(repository.id)}`}
+                      type="checkbox"
+                      checked={selectedRepositoryIds.includes(repository.id)}
+                      onChange={(event) => {
+                        setRepoSelectionDirty(true);
+                        setSelectedRepositoryIds((current) =>
+                          event.target.checked
+                            ? [...current, repository.id]
+                            : current.filter((id) => id !== repository.id),
+                        );
+                      }}
+                    />
+                    <span>{repository.name}</span>
+                  </label>
+                ))}
+              </div>
+              <div className="quick-create-actions">
+                <button type="button" className="secondary-button" disabled={repoBusy} onClick={() => setSlip(null)}>
+                  Cancel
+                </button>
+                <button type="submit" className="primary-button" disabled={repoBusy}>
+                  {repoBusy ? 'Saving…' : 'Save repositories'}
+                </button>
+              </div>
+            </form>
+          )}
+        </Slip>
+      )}
+      {slip === 'link' && (
+        <Slip title="Add dependency" busy={linkBusy} onClose={() => { if (!linkBusy) setSlip(null); }}>
+          <form className="auth-form" onSubmit={onCreateLink}>
+            {linkError !== null && (
+              <p className="inline-error" role="alert">
+                {linkError}
+              </p>
+            )}
+            <div className="field-row">
+              <div className="field">
+                <label htmlFor="link-other-issue">Issue</label>
+                <select
+                  id="link-other-issue"
+                  value={linkOtherId}
+                  autoFocus
+                  onChange={(event) => setLinkOtherId(event.target.value)}
+                  required
+                >
+                  <option value="">Select an issue…</option>
+                  {linkCandidates.map((candidate) => (
+                    <option key={candidate.id} value={candidate.id}>
+                      {candidate.key}: {candidate.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="link-relation">Relation</label>
+                <select
+                  id="link-relation"
+                  value={linkRelation}
+                  onChange={(event) => setLinkRelation(event.target.value as IssueLinkRelation)}
+                >
+                  <option value="blocked_by">Is blocked by</option>
+                  <option value="blocks">Blocks</option>
+                  <option value="related_to">Related to</option>
+                  <option value="duplicate_of">Is a duplicate of</option>
+                  <option value="has_duplicate">Has duplicate</option>
+                </select>
+              </div>
+            </div>
+            <div className="quick-create-actions">
+              <button type="button" className="secondary-button" disabled={linkBusy} onClick={() => setSlip(null)}>
+                Cancel
+              </button>
+              <button type="submit" className="primary-button" disabled={linkBusy}>
+                {linkBusy ? 'Adding…' : 'Add link'}
+              </button>
+            </div>
+          </form>
+        </Slip>
+      )}
 
-      <section className="detail-section" aria-labelledby="issue-timeline-title">
-        <h2 id="issue-timeline-title">Timeline</h2>
-        <Timeline items={issue.timeline} />
+      {slip === 'decision' && (
+        <Slip title="Record decision" busy={decisionBusy} onClose={() => { if (!decisionBusy) setSlip(null); }}>
+          <form className="auth-form" onSubmit={onCreateDecision}>
+            {decisionError !== null && (
+              <p className="inline-error" role="alert">
+                {decisionError}
+              </p>
+            )}
+            <div className="field">
+              <label htmlFor="decision-body">Decision</label>
+              <textarea
+                id="decision-body"
+                rows={3}
+                autoFocus
+                value={decisionBody}
+                onChange={(event) => setDecisionBody(event.target.value)}
+                placeholder="The reviewed fact the next run should act on…"
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="decision-supersedes">Supersedes (optional)</label>
+              <select
+                id="decision-supersedes"
+                value={decisionSupersedesId}
+                onChange={(event) => setDecisionSupersedesId(event.target.value)}
+              >
+                <option value="">Nothing — a new decision</option>
+                {decisions
+                  .filter((d) => !decisions.some((other) => other.supersedesId === d.id))
+                  .map((decision) => (
+                    <option key={decision.id} value={decision.id}>
+                      #{decision.id}: {decision.bodyMd.slice(0, 60)}
+                    </option>
+                  ))}
+              </select>
+            </div>
+            <div className="quick-create-actions">
+              <button type="button" className="secondary-button" disabled={decisionBusy} onClick={() => setSlip(null)}>
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="primary-button"
+                disabled={decisionBusy || decisionBody.trim() === ''}
+              >
+                {decisionBusy ? 'Recording…' : 'Record decision'}
+              </button>
+            </div>
+          </form>
+        </Slip>
+      )}
 
-        {commentError !== null && (
-          <p className="inline-error" role="alert">
-            {commentError}
-          </p>
-        )}
-        <form className="auth-form comment-composer" onSubmit={onPostComment}>
-          <div className="field">
-            <label htmlFor="issue-comment-body">Add a comment</label>
-            <textarea
-              id="issue-comment-body"
-              rows={4}
-              placeholder="Write a comment (Markdown supported)…"
-              value={commentBody}
-              onChange={(event) => setCommentBody(event.target.value)}
-              required
-            />
-          </div>
-          <button type="submit" className="primary-button" disabled={commentBusy}>
-            {commentBusy ? 'Posting…' : 'Post comment'}
-          </button>
-        </form>
-      </section>
     </main>
   );
 }

@@ -385,14 +385,14 @@ code, kbd, time {
   gap: 16px;
 }
 
-.field label, .check-fieldset legend, .ledger-columns {
+.field label, .check-fieldset legend, .ledger-columns, .property-label {
   display: block;
   font: 600 12px/1.4 var(--mono);
   text-transform: uppercase;
   letter-spacing: 0.055em;
 }
 
-.field label {
+.field label, .property-label {
   margin-bottom: 6px;
 }
 
@@ -947,6 +947,72 @@ a.chip, .pr-chip {
 
 .issue-detail-header {
   margin-bottom: 28px;
+}
+
+.property-row {
+  display: grid;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.record-actions, .list-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.list-actions {
+  margin-top: 0;
+  margin-bottom: 16px;
+}
+
+.record-actions .secondary-button,
+.record-actions .primary-button,
+.list-actions .secondary-button,
+.list-actions .primary-button {
+  width: auto;
+}
+
+.issue-document-form {
+  margin-bottom: 8px;
+}
+
+.status-menu {
+  position: relative;
+}
+
+.status-menu > summary {
+  display: grid;
+  width: 100%;
+  cursor: pointer;
+  list-style: none;
+}
+
+.status-menu > summary::-webkit-details-marker {
+  display: none;
+}
+
+.status-menu > summary .status-option {
+  width: 100%;
+}
+
+.status-menu .status-changer {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 6px);
+  left: 0;
+  width: max(100%, 240px);
+  grid-template-columns: 1fr;
+  padding: 8px;
+  background: var(--paper);
+  border: 1px solid var(--ink);
+}
+
+@media (min-width: 640px) {
+  .property-row {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
 .issue-detail-header h1 {

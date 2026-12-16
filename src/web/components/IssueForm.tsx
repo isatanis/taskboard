@@ -1,25 +1,15 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import type {
-  AssigneeKind,
-  IssueDetailResponse,
-  Priority,
-  UpdateIssueRequest,
-} from '../../shared/contracts.js';
+import type { IssueDetailResponse, UpdateIssueRequest } from '../../shared/contracts.js';
 import { ApiError } from '../api/client.js';
-import { PRIORITIES, priorityLabel } from './PriorityPill.js';
-
-const ASSIGNEE_OPTIONS: { value: AssigneeKind; label: string }[] = [
-  { value: 'unassigned', label: 'Unassigned' },
-  { value: 'user', label: 'User' },
-  { value: 'agent', label: 'Agent' },
-];
 
 export default function IssueForm({
   issue,
   onSave,
+  onCancel,
 }: {
   issue: IssueDetailResponse;
   onSave: (patch: UpdateIssueRequest) => Promise<void>;
+  onCancel: () => void;
 }) {
   const submitting = useRef(false);
   const [title, setTitle] = useState(issue.title);
@@ -27,9 +17,7 @@ export default function IssueForm({
   const [acceptanceCriteriaMd, setAcceptanceCriteriaMd] = useState(
     issue.acceptanceCriteriaMd ?? '',
   );
-  const [priority, setPriority] = useState<Priority>(issue.priority);
   const [labelsText, setLabelsText] = useState(issue.labels.join(', '));
-  const [assigneeKind, setAssigneeKind] = useState<AssigneeKind>(issue.assigneeKind);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
@@ -39,9 +27,7 @@ export default function IssueForm({
     setTitle(issue.title);
     setDescriptionMd(issue.descriptionMd);
     setAcceptanceCriteriaMd(issue.acceptanceCriteriaMd ?? '');
-    setPriority(issue.priority);
     setLabelsText(issue.labels.join(', '));
-    setAssigneeKind(issue.assigneeKind);
   }, [issue, dirty]);
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
@@ -59,12 +45,10 @@ export default function IssueForm({
         title: title.trim(),
         descriptionMd,
         acceptanceCriteriaMd: acceptanceCriteriaMd.trim() === '' ? null : acceptanceCriteriaMd,
-        priority,
         labels: labelsText
           .split(',')
           .map((label) => label.trim())
           .filter((label) => label !== ''),
-        assigneeKind,
       });
       setDirty(false);
     } catch (err) {
@@ -78,7 +62,7 @@ export default function IssueForm({
   }
 
   return (
-    <form className="auth-form" onSubmit={onSubmit} noValidate={false}>
+    <form className="auth-form" onSubmit={onSubmit}>
       {error !== null && (
         <p className="inline-error" role="alert">
           {error}
@@ -91,6 +75,7 @@ export default function IssueForm({
           id="issue-form-title"
           type="text"
           value={title}
+          autoFocus
           onChange={(event) => {
             setDirty(true);
             setTitle(event.target.value);
@@ -126,44 +111,6 @@ export default function IssueForm({
         <span className="field-hint">Leave empty to clear.</span>
       </div>
 
-      <div className="field-row">
-        <div className="field">
-          <label htmlFor="issue-form-priority">Priority</label>
-          <select
-            id="issue-form-priority"
-            value={priority}
-            onChange={(event) => {
-              setDirty(true);
-              setPriority(event.target.value as Priority);
-            }}
-          >
-            {PRIORITIES.map((option) => (
-              <option key={option} value={option}>
-                {priorityLabel(option)}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div className="field">
-          <label htmlFor="issue-form-assignee">Assignee</label>
-          <select
-            id="issue-form-assignee"
-            value={assigneeKind}
-            onChange={(event) => {
-              setDirty(true);
-              setAssigneeKind(event.target.value as AssigneeKind);
-            }}
-          >
-            {ASSIGNEE_OPTIONS.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
-
       <div className="field">
         <label htmlFor="issue-form-labels">Labels</label>
         <input
@@ -179,9 +126,14 @@ export default function IssueForm({
         <span className="field-hint">Comma-separated.</span>
       </div>
 
-      <button type="submit" className="primary-button" disabled={busy}>
-        {busy ? 'Saving…' : 'Save changes'}
-      </button>
+      <div className="quick-create-actions">
+        <button type="button" className="secondary-button" disabled={busy} onClick={onCancel}>
+          Cancel
+        </button>
+        <button type="submit" className="primary-button" disabled={busy}>
+          {busy ? 'Saving…' : 'Save changes'}
+        </button>
+      </div>
     </form>
   );
 }
