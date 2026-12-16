@@ -15,20 +15,20 @@ The boundary is enforced structurally: `runner/` imports nothing from `src/serve
 
 ## Setup recap
 
-1. Create a **dedicated API token for this runner/machine** under **Settings → MCP tokens** (for example `runner-my-laptop`). The plaintext `tb_…` is shown once. Use it only in the runner's environment (`RUNNER_API_TOKEN`) — never your interactive token, so revoking the runner never logs you out of your own clients, and vice versa. See [MCP](mcp.md#1-create-an-api-token).
+1. Create a **dedicated API token for this runner/machine** under **Settings → MCP tokens** (for example `runner-my-laptop`). The plaintext `tb_…` is shown once. Put it in `runner.env` as `RUNNER_API_TOKEN` — never your interactive token, so revoking the runner never logs you out of your own clients, and vice versa. See [MCP](mcp.md#1-create-an-api-token).
 2. Configure your agent CLI's own MCP client to reach the same Taskboard host (the spawned agent needs its own credentials to call `claim_issue`/`complete_issue`; the runner also claims before spawning, see below). The runner deliberately does **not** inject `RUNNER_API_TOKEN` into agent child environments.
 3. Make sure each repository on the issue has a `folder_hint` pointing at a checkout on this machine, or set `RUNNER_WORKSPACE_ROOT` so the fallback folder exists (see Folder resolution).
-4. Run it:
+4. From the repository root, copy the example and run it:
 
 ```bash
-export RUNNER_BASE_URL=http://localhost:8787
-export RUNNER_API_TOKEN=tb_…
-export RUNNER_AGENT_COMMAND='claude -p "{prompt}"'   # adjust to your CLI
+cp runner.env.example runner.env   # set RUNNER_API_TOKEN and RUNNER_AGENT_COMMAND
 npm run runner            # poll forever
 npm run runner -- --once  # a single poll cycle, then exit
 ```
 
-A compiled build is also available: `npm run build:runner` emits `dist-runner/`, runnable with `node dist-runner/index.js`.
+`npm run runner` and the compiled entry both read `runner.env`, then `runner.env.local`, from the working directory. Only `RUNNER_*` keys are loaded. A non-blank process variable overrides the file, which is how you change one value for a single run without editing the file. The server never reads `runner.env`, and the runner never reads `.env`. `runner.env` is gitignored; do not commit the token.
+
+A compiled build is also available: `npm run build:runner` emits `dist-runner/`, runnable with `node dist-runner/index.js` from the same directory (it reads `runner.env` the same way).
 
 One runner process per machine in v1. Running two runners against the same Taskboard is safe (the atomic claim decides who gets an issue; the loser logs the conflict and moves on), but pointless on one machine.
 
@@ -186,7 +186,7 @@ All limits are environment variables; the full table is in the [README](../READM
 
 And the structural ones:
 
-- **The runner token is stripped from agent child environments.** Spawned commands inherit your environment *minus* `RUNNER_API_TOKEN`; the agent authenticates through its own MCP configuration.
+- **The runner token is stripped from agent child environments.** A token that exists only in `runner.env` is never copied onto `process.env`. A token already in the process environment is removed before spawn. Legacy commands otherwise inherit your environment; the agent authenticates through its own MCP configuration. Managed children get an allowlisted environment only (see the managed section).
 - **No shell interpolation of issue text** (see the template section): prompts travel as argv/stdin data.
 - **Hosts and credentials:** `RUNNER_BASE_URL` must be http(s) without embedded credentials, and the runner's logs never print the token.
 - **Signals:** Ctrl-C/SIGTERM stops polling after the current cycle finishes; a second signal exits immediately. An interrupted in-flight run therefore finishes (or times out) normally rather than being killed mid-write by shutdown.
@@ -197,7 +197,7 @@ The runner, and every agent it spawns, runs **with your ordinary user permission
 
 ## Troubleshooting
 
-- **`Taskboard rejected the runner API token`** — `RUNNER_API_TOKEN` is missing, revoked, or copied from the wrong token. Create a fresh dedicated token and update the runner environment only.
+- **`Taskboard rejected the runner API token`** — `RUNNER_API_TOKEN` is missing, revoked, or copied from the wrong token. Create a fresh dedicated token and put it in `runner.env`. A non-blank process variable overrides the file.
 - **Runner logs `Refusing to claim work: ... get_capabilities ...` (or a missing/empty-`prompt` error)** — the server is too old for this runner: its `tools/list` has no `get_capabilities`, or `get_issue_context` carries no server-rendered `prompt`. Upgrade/deploy the Taskboard server first, then let the runner continue (deploy order: server before upgraded runners).
 - **Repeated "claim lost race" logs** — another runner (or a human) is claiming the same issues first. Normal when more than one runner is pointed at the same board.
 - **Issue sits `blocked` with an open runner question** — the repository folder could not be resolved on this machine. Fix `folder_hint`/`RUNNER_WORKSPACE_ROOT` (or create the folder), then answer the structured question on the issue; answering returns it to `todo` and the runner claims it afresh. Replying with an ordinary comment does not resume it.

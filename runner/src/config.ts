@@ -3,8 +3,10 @@
  *
  * The runner is a standalone program outside `src/server`: it has its own
  * `RUNNER_*` variables so a shell used for the server never accidentally
- * configures (or leaks credentials into) agent runs. Error messages name
- * the variable but never echo secret values.
+ * configures (or leaks credentials into) agent runs. The entrypoint loads
+ * `runner.env` before calling this parser (`envFile.ts`); this function
+ * stays a pure read of the record it is given. Error messages name the
+ * variable but never echo secret values.
  */
 
 export type RunnerMode = 'legacy' | 'managed';
@@ -262,7 +264,7 @@ export function parseRunnerConfig(
   const apiToken = clean(env.RUNNER_API_TOKEN);
   if (apiToken === undefined) {
     throw new RunnerConfigError(
-      'RUNNER_API_TOKEN is required: create a dedicated API token for this runner (Settings -> MCP tokens) and set it in the runner environment only',
+      'RUNNER_API_TOKEN is required: create a dedicated API token for this runner (Settings -> MCP tokens) and set it in runner.env or the process environment',
     );
   }
   if (!apiToken.startsWith('tb_')) {
@@ -275,7 +277,7 @@ export function parseRunnerConfig(
   const agentCommand = clean(env.RUNNER_AGENT_COMMAND);
   if (agentCommand === undefined) {
     throw new RunnerConfigError(
-      'RUNNER_AGENT_COMMAND is required: set the agent command template, e.g. \'claude -p "{prompt}"\' or a wrapper script path',
+      'RUNNER_AGENT_COMMAND is required: set the agent command template in runner.env or the process environment, e.g. \'claude -p "{prompt}"\' or a wrapper script path',
     );
   }
 
@@ -301,7 +303,7 @@ export function parseRunnerConfig(
   })();
   if (mode === 'managed' && managedAgentId === undefined) {
     throw new RunnerConfigError(
-      'RUNNER_AGENT_ID is required when RUNNER_MODE=managed: register an agent profile for the runner token (Settings → Agents) and set its id in the runner environment only',
+      'RUNNER_AGENT_ID is required when RUNNER_MODE=managed: register an agent profile for the runner token (Settings → Agents) and set its id in runner.env or the process environment',
     );
   }
 

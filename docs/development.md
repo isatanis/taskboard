@@ -4,7 +4,7 @@ Setup for a local API and Vite app is in [Getting started](getting-started.md). 
 
 ## Commands
 
-Prerequisite: Node.js 22 or newer. For a local server outside Compose, copy `.env.example` to `.env` and set `SESSION_SECRET` and `DATABASE_URL`.
+Prerequisite: Node.js 22 or newer. For a local server outside Compose, copy `.env.example` to `.env` and set `SESSION_SECRET` and `DATABASE_URL`. For the runner, copy `runner.env.example` to `runner.env`; `npm run runner` does not read `.env`.
 
 | Task | Command |
 |---|---|
@@ -13,7 +13,7 @@ Prerequisite: Node.js 22 or newer. For a local server outside Compose, copy `.en
 | Build (`dist/web` and `dist/server`) | `npm run build` |
 | Build runner (`dist-runner/`) | `npm run build:runner` |
 | Start built server | `npm start` |
-| Agent runner (poll; `-- --once` for one cycle) | `npm run runner` |
+| Agent runner (reads `runner.env`; `-- --once` for one cycle) | `npm run runner` |
 | Typecheck (server, web, and runner tsconfigs) | `npm run typecheck` |
 | Tests | `npm test` |
 | One test file | `npx vitest run tests/unit/prLink.test.ts` |

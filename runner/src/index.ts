@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { parseRunnerConfig } from './config.js';
+import { loadRunnerEnv } from './envFile.js';
 import { createManagedRunner } from './managedRunner.js';
 import { createRunner } from './runner.js';
 import { NodeAgentSpawner } from './spawner.js';
@@ -13,9 +14,14 @@ import { HttpMcpClient } from './taskboardClient.js';
  *   npm run runner            # poll forever (Ctrl-C stops after the current cycle)
  *   npm run runner -- --once  # one poll cycle, then exit
  *
- * Configuration is environment-only (`RUNNER_*`, see `config.ts`); the
- * token is read here and handed to the MCP client — never logged and
- * stripped from agent child environments by the runner core.
+ * Configuration is `RUNNER_*` from `runner.env` and `runner.env.local`
+ * in the working directory, overridden by non-blank process values
+ * (see `envFile.ts` and `config.ts`). File values are merged only into
+ * the object passed to `parseRunnerConfig` and are not written onto
+ * `process.env`, so a token that exists only in `runner.env` is never
+ * inherited by a child. A token already in the process environment is
+ * still stripped from agent children by the runner core. The token is
+ * never logged.
  *
  * `RUNNER_MODE` (4C) selects the supervisor: `legacy` (default) polls
  * legacy projects only; `managed` runs the managed supervisor, which
@@ -34,7 +40,7 @@ export async function main(
     throw new Error(`Unknown argument(s): ${unknown.join(' ')}. Usage: runner [--once]`);
   }
 
-  const config = parseRunnerConfig(env);
+  const config = parseRunnerConfig(loadRunnerEnv(env));
   const mode = config.mode ?? 'legacy';
   const client = new HttpMcpClient({ baseUrl: config.baseUrl, token: config.apiToken });
   const spawner = new NodeAgentSpawner();

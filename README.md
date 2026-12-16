@@ -92,7 +92,7 @@ Taskboard's MCP transport is stateless — the server cannot push-wake an agent 
 
 1. Create a **dedicated API token for this runner/machine** under Settings → MCP tokens (plaintext shown once; never reuse your interactive token — revocation stays scoped to the runner).
 2. Point each repository's `folder_hint` at a checkout on this machine (or set `RUNNER_WORKSPACE_ROOT` for the fallback described below), and configure your agent CLI's own MCP client as in [MCP](docs/mcp.md) — the spawned agent authenticates with its own config; the runner keeps its token out of child environments.
-3. Set the environment (table below) and run:
+3. Copy `runner.env.example` to `runner.env`, set `RUNNER_API_TOKEN` and `RUNNER_AGENT_COMMAND` (table below), and run. The runner reads that file from the working directory; it does not read `.env`. A non-blank shell variable overrides the file.
 
 ```bash
 npm run runner            # poll forever

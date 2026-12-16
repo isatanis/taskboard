@@ -48,7 +48,7 @@ When you set `DATABASE_URL` yourself (no Compose), percent-encode any reserved c
 
 ## Agent runner variables
 
-The standalone runner (`runner/`) reads its own `RUNNER_*` variables — none of them are read by the server, and server variables are not read by the runner. Set them only on the machine that runs the runner.
+The standalone runner (`runner/`) reads `RUNNER_*` keys from `runner.env`, then `runner.env.local`, in its working directory. A non-blank process value overrides the file. Any other key in those files is ignored, so a server secret pasted there never reaches the runner or an agent. The server does not read `runner.env`, and the runner does not read `.env`. Copy [`runner.env.example`](../runner.env.example) to `runner.env` (gitignored) on the machine that runs the runner.
 
 | Variable | Required? | Default | Notes |
 |---|---|---|---|
@@ -75,14 +75,14 @@ The standalone runner (`runner/`) reads its own `RUNNER_*` variables — none of
 | `RUNNER_MAX_RETRIES` | No | `3` | Consecutive crash/timeout attempts before retrying stops. |
 | `RUNNER_RETRY_BACKOFF_MS` / `RUNNER_RETRY_MAX_BACKOFF_MS` | No | `60000` / `900000` | Exponential retry backoff and its cap. |
 
-Setup, safety limits, and examples: [Agent runner](runner.md) and the README [Agent runner](../README.md#agent-runner) section. Never put `RUNNER_API_TOKEN` in the server's `.env` or in git.
+Setup, safety limits, and examples: [Agent runner](runner.md) and the README [Agent runner](../README.md#agent-runner) section. Never put `RUNNER_API_TOKEN` in the server's `.env`, in Compose, in Coolify, or in git.
 
 ## What not to set where
 
 - **Compose and Coolify:** set `SESSION_SECRET`, `POSTGRES_PASSWORD`, and optionally `POSTGRES_USER`, `POSTGRES_DB`, `PORT`, and the `GITHUB_*` variables. Do not set `DATABASE_URL`. Do not commit a `.env` file. Coolify steps: [Deployment](deployment.md).
 - **Local server outside Compose:** set `DATABASE_URL` and `SESSION_SECRET`. `POSTGRES_*` are unused.
 - **Tests:** `TEST_DATABASE_URL` is read by the test setup, not by `parseEnv`. It is not an app setting. See [Development](development.md).
-- **Agent runner:** `RUNNER_*` variables belong in the runner process's environment on your own machine — not in the server's `DATABASE_URL`/`SESSION_SECRET` environment, and never committed. See [Agent runner](runner.md).
+- **Agent runner:** copy `runner.env.example` to `runner.env` on the machine that runs the runner. Do not put `RUNNER_*` in the server `.env` or in Coolify. A non-blank shell variable overrides the file. See [Agent runner](runner.md).
 
 ## See also
 
