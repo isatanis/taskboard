@@ -29,6 +29,15 @@ export function isMissingFactoryProfile(err: unknown): boolean {
   return err instanceof ApiError && err.status === 404;
 }
 
+/**
+ * GET 404 is an empty, saveable form. Any other GET failure must block
+ * save so a blank form cannot PUT over a real profile.
+ */
+export function isFactoryWorkspaceSaveBlocked(err: unknown | null): boolean {
+  if (err == null) return false;
+  return !isMissingFactoryProfile(err);
+}
+
 export type AgentFactoryForm = {
   factoryRole: string;
   profileId: string;
@@ -151,10 +160,15 @@ export function emptyFactoryWorkspaceForm(): FactoryWorkspaceForm {
 
 export function factoryWorkspaceFormFromProfile(
   profile: ProjectFactoryProfile,
+  packs: readonly { id: number; pinSha: string }[] = [],
 ): FactoryWorkspaceForm {
+  const pack =
+    profile.skillPackId == null ? undefined : packs.find((row) => row.id === profile.skillPackId);
   return {
     skillPackId: profile.skillPackId == null ? '' : String(profile.skillPackId),
-    skillPinSha: profile.skillPinSha ?? '',
+    // A profile pin that lags the shared pack must not be offered as a
+    // saveable value — adopt the pack pin so a no-op save cannot revert it.
+    skillPinSha: pack !== undefined ? pack.pinSha : (profile.skillPinSha ?? ''),
     implementerSkillIds: joinCommaList(profile.roleSkillIds.implementer),
     reviewerSkillIds: joinCommaList(profile.roleSkillIds.reviewer),
     qaSkillIds: joinCommaList(profile.roleSkillIds.qa),
@@ -166,6 +180,7 @@ export function factoryWorkspaceFormFromProfile(
 export function buildFactoryProfilePayload(
   form: FactoryWorkspaceForm,
   packs: readonly { id: number; pinSha: string }[],
+  options: { pinChangedInSession?: boolean } = {},
 ): BuildResult<UpsertProjectFactoryProfileRequest> {
   const cycleCap = Number(form.cycleCap);
   if (!Number.isInteger(cycleCap) || cycleCap < 1 || cycleCap > 20) {
@@ -197,11 +212,15 @@ export function buildFactoryProfilePayload(
 
   if (skillPackId === null) {
     payload.skillPinSha = null;
-  } else if (pin !== '') {
+  } else if (options.pinChangedInSession === true && pin !== '') {
     payload.skillPinSha = pin;
     if (pack !== undefined && pin !== pack.pinSha) {
       payload.updatePackPin = true;
     }
+  } else if (pack !== undefined) {
+    payload.skillPinSha = pack.pinSha;
+  } else if (pin !== '') {
+    payload.skillPinSha = pin;
   }
 
   return { ok: true, payload };

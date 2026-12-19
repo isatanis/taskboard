@@ -24,6 +24,7 @@ import {
   buildRegisterSkillPackPayload,
   emptyFactoryWorkspaceForm,
   factoryWorkspaceFormFromProfile,
+  isFactoryWorkspaceSaveBlocked,
   isMissingFactoryProfile,
   type FactoryWorkspaceForm,
 } from '../lib/factorySettings.js';
@@ -572,8 +573,9 @@ function SkillPacksPanel({
 
 /**
  * Per-managed-project factory workspace. GET 404 means no profile yet —
- * that is an empty form, not a page error. autoMerge stays at the
- * server default (hidden in this slice).
+ * that is an empty form, not a page error. Other GET failures block save
+ * until a successful reload so a blank form cannot overwrite a real
+ * profile. autoMerge stays at the server default (hidden in this slice).
  */
 function FactoryWorkspacePanel({
   project,
@@ -585,11 +587,15 @@ function FactoryWorkspacePanel({
   onPacksChanged: () => Promise<void>;
 }) {
   const submitting = useRef(false);
+  const packsRef = useRef(packs);
+  packsRef.current = packs;
   const [form, setForm] = useState<FactoryWorkspaceForm>(emptyFactoryWorkspaceForm);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [saveBlocked, setSaveBlocked] = useState(false);
+  const [pinChangedInSession, setPinChangedInSession] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -597,9 +603,13 @@ function FactoryWorkspacePanel({
       const profile = await api<ProjectFactoryProfile>(
         `/api/v1/work/projects/${String(project.id)}/factory-profile`,
       );
-      setForm(factoryWorkspaceFormFromProfile(profile));
+      setForm(factoryWorkspaceFormFromProfile(profile, packsRef.current));
+      setSaveBlocked(false);
+      setPinChangedInSession(false);
       setError(null);
     } catch (err) {
+      setSaveBlocked(isFactoryWorkspaceSaveBlocked(err));
+      setPinChangedInSession(false);
       if (isMissingFactoryProfile(err)) {
         setForm(emptyFactoryWorkspaceForm());
         setError(null);
@@ -615,31 +625,41 @@ function FactoryWorkspacePanel({
     void load();
   }, [load]);
 
+  useEffect(() => {
+    if (pinChangedInSession) return;
+    setForm((current) => {
+      if (current.skillPackId === '') return current;
+      const pack = packs.find((row) => String(row.id) === current.skillPackId);
+      if (pack === undefined || current.skillPinSha === pack.pinSha) return current;
+      return { ...current, skillPinSha: pack.pinSha };
+    });
+  }, [packs, pinChangedInSession]);
+
   function patch<K extends keyof FactoryWorkspaceForm>(key: K, value: FactoryWorkspaceForm[K]) {
     setForm((current) => ({ ...current, [key]: value }));
+    if (key === 'skillPinSha') setPinChangedInSession(true);
     setSaved(false);
   }
 
   function onPackChange(nextId: string) {
-    setForm((current) => {
-      const previous = packs.find((pack) => String(pack.id) === current.skillPackId);
-      const next = packs.find((pack) => String(pack.id) === nextId);
-      const shouldReplacePin =
-        current.skillPinSha === '' ||
-        (previous !== undefined && current.skillPinSha === previous.pinSha);
-      return {
-        ...current,
-        skillPackId: nextId,
-        skillPinSha: shouldReplacePin ? (next?.pinSha ?? '') : current.skillPinSha,
-      };
-    });
+    const previous = packs.find((pack) => String(pack.id) === form.skillPackId);
+    const next = packs.find((pack) => String(pack.id) === nextId);
+    const shouldReplacePin =
+      form.skillPinSha === '' ||
+      (previous !== undefined && form.skillPinSha === previous.pinSha);
+    setForm((current) => ({
+      ...current,
+      skillPackId: nextId,
+      skillPinSha: shouldReplacePin ? (next?.pinSha ?? '') : current.skillPinSha,
+    }));
+    setPinChangedInSession(!shouldReplacePin && nextId !== '');
     setSaved(false);
   }
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (submitting.current) return;
-    const built = buildFactoryProfilePayload(form, packs);
+    if (submitting.current || saveBlocked || loading) return;
+    const built = buildFactoryProfilePayload(form, packs, { pinChangedInSession });
     if (!built.ok) {
       setError(built.error);
       return;
@@ -653,7 +673,8 @@ function FactoryWorkspacePanel({
         `/api/v1/work/projects/${String(project.id)}/factory-profile`,
         jsonInit('PUT', built.payload),
       );
-      setForm(factoryWorkspaceFormFromProfile(savedProfile));
+      setForm(factoryWorkspaceFormFromProfile(savedProfile, packs));
+      setPinChangedInSession(false);
       setSaved(true);
       if (built.payload.updatePackPin === true) {
         await onPacksChanged();
@@ -666,6 +687,7 @@ function FactoryWorkspacePanel({
     }
   }
 
+  const fieldsDisabled = busy || loading || saveBlocked;
   const idPrefix = `factory-${String(project.id)}`;
   const roleFields: Array<{
     role: (typeof FACTORY_ROLES)[number];
@@ -687,6 +709,9 @@ function FactoryWorkspacePanel({
       {error !== null && (
         <p className="inline-error" role="alert">
           {error}
+          {saveBlocked
+            ? ' Saving is disabled until the workspace loads successfully.'
+            : ''}
         </p>
       )}
       {saved && (
@@ -700,7 +725,7 @@ function FactoryWorkspacePanel({
           <select
             id={`${idPrefix}-pack`}
             value={form.skillPackId}
-            disabled={busy || loading}
+            disabled={fieldsDisabled}
             onChange={(event) => onPackChange(event.target.value)}
           >
             <option value="">None</option>
@@ -723,7 +748,7 @@ function FactoryWorkspacePanel({
             className="mono-input"
             spellCheck={false}
             value={form.skillPinSha}
-            disabled={busy || loading}
+            disabled={fieldsDisabled}
             onChange={(event) => patch('skillPinSha', event.target.value)}
             aria-describedby={`${idPrefix}-pin-hint`}
           />
@@ -740,7 +765,7 @@ function FactoryWorkspacePanel({
               autoComplete="off"
               placeholder="comma-separated skill ids"
               value={form[key]}
-              disabled={busy || loading}
+              disabled={fieldsDisabled}
               onChange={(event) => patch(key, event.target.value)}
             />
           </div>
@@ -754,7 +779,7 @@ function FactoryWorkspacePanel({
               min={1}
               max={20}
               value={form.cycleCap}
-              disabled={busy || loading}
+              disabled={fieldsDisabled}
               onChange={(event) => patch('cycleCap', event.target.value)}
               required
             />
@@ -764,7 +789,7 @@ function FactoryWorkspacePanel({
             <select
               id={`${idPrefix}-start-mode`}
               value={form.defaultStartMode}
-              disabled={busy || loading}
+              disabled={fieldsDisabled}
               onChange={(event) =>
                 patch('defaultStartMode', event.target.value as FactoryWorkspaceForm['defaultStartMode'])
               }
@@ -778,7 +803,7 @@ function FactoryWorkspacePanel({
           </div>
         </div>
         <div className="form-actions">
-          <button type="submit" className="primary-button" disabled={busy || loading}>
+          <button type="submit" className="primary-button" disabled={fieldsDisabled}>
             {busy ? 'Saving…' : 'Save factory workspace'}
           </button>
         </div>

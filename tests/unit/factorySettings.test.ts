@@ -7,6 +7,7 @@ import {
   buildUpdateAgentPayload,
   emptyFactoryWorkspaceForm,
   factoryWorkspaceFormFromProfile,
+  isFactoryWorkspaceSaveBlocked,
   isMissingFactoryProfile,
   parseCommaList,
 } from '../../src/web/lib/factorySettings.js';
@@ -63,6 +64,20 @@ describe('isMissingFactoryProfile', () => {
     );
     expect(isMissingFactoryProfile(new ApiError(500, 'Internal server error'))).toBe(false);
     expect(isMissingFactoryProfile(new Error('network'))).toBe(false);
+  });
+});
+
+describe('isFactoryWorkspaceSaveBlocked', () => {
+  it('blocks save after a 500 or network GET so a blank form cannot overwrite a real profile', () => {
+    expect(isFactoryWorkspaceSaveBlocked(new ApiError(500, 'Internal server error'))).toBe(true);
+    expect(isFactoryWorkspaceSaveBlocked(new Error('Failed to fetch'))).toBe(true);
+  });
+
+  it('does not block save after GET 404 or a successful load', () => {
+    expect(
+      isFactoryWorkspaceSaveBlocked(new ApiError(404, 'Factory profile for project 1 not found')),
+    ).toBe(false);
+    expect(isFactoryWorkspaceSaveBlocked(null)).toBe(false);
   });
 });
 
@@ -181,13 +196,36 @@ describe('buildFactoryProfilePayload', () => {
   });
 
   it('sends updatePackPin true together with a new skillPinSha', () => {
-    const form = factoryWorkspaceFormFromProfile(profile());
+    const form = factoryWorkspaceFormFromProfile(profile(), [PACK]);
     form.skillPinSha = 'c'.repeat(40);
-    const result = buildFactoryProfilePayload(form, [PACK]);
+    const result = buildFactoryProfilePayload(form, [PACK], { pinChangedInSession: true });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.payload.skillPinSha).toBe('c'.repeat(40));
     expect(result.payload.updatePackPin).toBe(true);
+  });
+
+  it('does not send updatePackPin on a no-op save of a stale profile pin', () => {
+    const stalePin = 'a'.repeat(40);
+    const form = factoryWorkspaceFormFromProfile(profile({ skillPinSha: stalePin }), [PACK]);
+    expect(form.skillPinSha).toBe(PACK.pinSha);
+    const result = buildFactoryProfilePayload(form, [PACK], { pinChangedInSession: false });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload.updatePackPin).toBeUndefined();
+    expect(result.payload.skillPinSha).toBe(PACK.pinSha);
+    expect(result.payload.skillPinSha).not.toBe(stalePin);
+  });
+
+  it('does not treat a loaded pin that lags the pack as an owner pin change', () => {
+    const stalePin = 'a'.repeat(40);
+    const form = factoryWorkspaceFormFromProfile(profile({ skillPinSha: stalePin }));
+    form.skillPinSha = stalePin;
+    const result = buildFactoryProfilePayload(form, [PACK], { pinChangedInSession: false });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload.updatePackPin).toBeUndefined();
+    expect(result.payload.skillPinSha).toBe(PACK.pinSha);
   });
 
   it('starts from an empty form when no profile exists', () => {
