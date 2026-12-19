@@ -156,6 +156,7 @@ async function applyFactorySnapshotFields(
   snapshot.startMode = issue.startMode;
   snapshot.factoryCycleCap = profile?.cycleCap ?? 5;
   snapshot.roleSkillIds = profile?.roleSkillIds ?? EMPTY_ROLE_SKILL_IDS;
+  snapshot.alwaysOnRulePath = profile?.alwaysOnRulePath ?? null;
 }
 
 export interface LockedOrderContext {

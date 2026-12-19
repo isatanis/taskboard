@@ -15,8 +15,10 @@ import {
   workReceipts,
 } from '../../src/server/db/schema.js';
 import { createAgentsService } from '../../src/server/services/agents.js';
+import { createFactoryProfilesService } from '../../src/server/services/factoryProfiles.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
 import { createRunsService } from '../../src/server/services/runs.js';
+import { createSkillPacksService } from '../../src/server/services/skillPacks.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
 import { createWorkQueueService } from '../../src/server/services/workQueue.js';
 import { createIssueLinksService } from '../../src/server/services/issueLinks.js';
@@ -692,5 +694,60 @@ describe.skipIf(!url)('work queue acquisition (2C)', () => {
     });
     expect(retried.work!.issueKey).toBe(first.issue.key);
     expect(retried.work!.attempt).toBe(2);
+  });
+
+  it('carries project slug, factory role, and skill index from the live order snapshot', async () => {
+    const repo = await seedRepo();
+    const project = await seedProject('managed', 'IS');
+    const pack = await createSkillPacksService(testDb).register({
+      name: 'agent-skills',
+      gitUrl: 'https://github.com/isatanis/agent-skills.git',
+      pinSha: 'b'.repeat(40),
+    });
+    await createFactoryProfilesService(testDb).upsert(project.id, {
+      skillPackId: pack.id,
+      skillPinSha: pack.pinSha,
+      alwaysOnRulePath: 'skills/agent-onboard/agent-autonomy.md',
+      roleSkillIds: {
+        implementer: ['pre-pr-gate', 'own-pr-shepherd'],
+        reviewer: ['team-pr-review'],
+        qa: [],
+      },
+      cycleCap: 5,
+    });
+    const { issue } = await approvedIssue({
+      title: 'Factory payload',
+      repoId: repo.id,
+      project,
+    });
+    const { agent, owner } = await seedAgent({ projectIds: [project.id], repoIds: [repo.id] });
+    await createAgentsService(testDb).updateAgent(agent.id, { factoryRole: 'implementer' });
+    await createFactoryProfilesService(testDb).upsert(project.id, {
+      skillPackId: pack.id,
+      skillPinSha: 'c'.repeat(40),
+      alwaysOnRulePath: 'skills/changed-after-approval.md',
+      roleSkillIds: {
+        implementer: ['changed-after-approval'],
+        reviewer: ['team-pr-review'],
+        qa: [],
+      },
+      updatePackPin: true,
+    });
+
+    const acquired = await createWorkQueueService(testDb, { now }).acquire(owner, {
+      agentId: agent.id,
+      issueKey: issue.key,
+      requestId: randomUUID(),
+    });
+
+    expect(acquired.work?.projectSlug).toBe(project.slug);
+    expect(acquired.work?.skillIndex?.skillIds).toContain('pre-pr-gate');
+    expect(acquired.work?.factoryRole).toBe('implementer');
+    expect(acquired.work?.skillIndex).toEqual({
+      role: 'implementer',
+      alwaysOnRulePath: 'skills/agent-onboard/agent-autonomy.md',
+      skillIds: ['pre-pr-gate', 'own-pr-shepherd'],
+      pinSha: 'b'.repeat(40),
+    });
   });
 });

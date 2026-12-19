@@ -23,7 +23,9 @@ import {
 } from '../../src/server/db/schema.js';
 import { createAgentsService } from '../../src/server/services/agents.js';
 import { createDeliveriesService } from '../../src/server/services/deliveries.js';
+import { createFactoryProfilesService } from '../../src/server/services/factoryProfiles.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
+import { createSkillPacksService } from '../../src/server/services/skillPacks.js';
 import { createReconcileDeliveryService } from '../../src/server/services/reconcileDelivery.js';
 import { createReviewsService } from '../../src/server/services/reviews.js';
 import { createRunsService } from '../../src/server/services/runs.js';
@@ -201,6 +203,7 @@ interface SetupOptions {
   modelPolicy?: WorkOrderSnapshot['modelPolicy'];
   headSha?: string;
   checkResults?: Array<'pass' | 'fail' | 'unknown'>;
+  withFactoryProfile?: boolean;
 }
 
 async function setup(opts: SetupOptions = {}) {
@@ -224,6 +227,25 @@ async function setup(opts: SetupOptions = {}) {
       defaultBranch: 'main',
     })
     .returning();
+
+  if (opts.withFactoryProfile) {
+    const pack = await createSkillPacksService(testDb).register({
+      name: 'agent-skills',
+      gitUrl: 'https://github.com/isatanis/agent-skills.git',
+      pinSha: 'b'.repeat(40),
+    });
+    await createFactoryProfilesService(testDb).upsert(project!.id, {
+      skillPackId: pack.id,
+      skillPinSha: pack.pinSha,
+      alwaysOnRulePath: 'skills/agent-onboard/agent-autonomy.md',
+      roleSkillIds: {
+        implementer: ['pre-pr-gate'],
+        reviewer: ['team-pr-review'],
+        qa: [],
+      },
+      cycleCap: 5,
+    });
+  }
 
   const issuesSvc = createIssuesService(testDb);
   const issue = await issuesSvc.createIssue({ projectId: project!.id, title: 'Managed task' });
@@ -739,6 +761,35 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     expect(created.state).toBe('pending');
     const reviewOrder = await orderRow(created.reviewOrderId!);
     expect(reviewOrder.snapshot.modelPolicy).toMatchObject({ mode: 'exact', profileId: 'profile-A' });
+  });
+
+  it('stamps the source factory snapshot onto the review order and skill index', async () => {
+    const s = await setup({ requiresIndependentReview: true, withFactoryProfile: true });
+    expect(s.order.snapshot.skillPin).toEqual({ packId: expect.any(Number), sha: 'b'.repeat(40) });
+    expect(s.order.snapshot.roleSkillIds?.reviewer).toEqual(['team-pr-review']);
+    expect(s.order.snapshot.alwaysOnRulePath).toBe('skills/agent-onboard/agent-autonomy.md');
+    await createAgentsService(testDb).updateAgent(s.reviewer.agent.id, { factoryRole: 'reviewer' });
+    await s.submitWork();
+
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewOrder = await orderRow(row!.reviewOrderId!);
+    expect(reviewOrder.snapshot.skillPin).toEqual(s.order.snapshot.skillPin);
+    expect(reviewOrder.snapshot.roleSkillIds).toEqual(s.order.snapshot.roleSkillIds);
+    expect(reviewOrder.snapshot.startMode).toBe(s.order.snapshot.startMode);
+    expect(reviewOrder.snapshot.factoryCycleCap).toBe(s.order.snapshot.factoryCycleCap);
+    expect(reviewOrder.snapshot.alwaysOnRulePath).toBe(s.order.snapshot.alwaysOnRulePath);
+
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+    const acquired = await s.queue.acquire(s.reviewer.owner, {
+      agentId: s.reviewer.agent.id,
+      issueKey: reviewIssue.key,
+      requestId: randomUUID(),
+    });
+    expect(acquired.work?.projectSlug).toBe(s.project.slug);
+    expect(acquired.work?.factoryRole).toBe('reviewer');
+    expect(acquired.work?.skillIndex?.skillIds).toContain('team-pr-review');
+    expect(acquired.work?.skillIndex?.pinSha).toBe('b'.repeat(40));
+    expect(acquired.work?.skillIndex?.role).toBe('reviewer');
   });
 
   it('a reviewer whose profile excludes the review kind never receives the work and manual requirement is shown', async () => {

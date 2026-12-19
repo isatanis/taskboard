@@ -770,6 +770,14 @@ export function createReviewsService(
       onPrMerged: project.onPrMerged,
       projectGuidanceRevision: pinnedGuidance?.revision ?? null,
       projectGuidanceBodyMd: pinnedGuidance?.bodyMd ?? '',
+      // Live review work must keep the source approval's factory pin,
+      // role skills, start mode, and cycle cap — a later profile edit
+      // must not change an in-flight review.
+      skillPin: snapshot.skillPin,
+      startMode: snapshot.startMode,
+      factoryCycleCap: snapshot.factoryCycleCap,
+      roleSkillIds: snapshot.roleSkillIds,
+      alwaysOnRulePath: snapshot.alwaysOnRulePath,
     };
 
     const repoRows =

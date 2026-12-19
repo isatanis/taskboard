@@ -44,8 +44,10 @@ describe('factory contracts', () => {
       startMode: 'human_gated',
       factoryCycleCap: 5,
       roleSkillIds: { implementer: ['pre-pr-gate'], reviewer: ['team-pr-review'], qa: [] },
+      alwaysOnRulePath: 'skills/agent-onboard/agent-autonomy.md',
     });
     expect(parsed.factoryCycleCap).toBe(5);
+    expect(parsed.alwaysOnRulePath).toBe('skills/agent-onboard/agent-autonomy.md');
     expect(parsed.skillPin).toEqual({ packId: 1, sha: 'a'.repeat(40) });
     expect(parsed.startMode).toBe('human_gated');
   });
@@ -64,6 +66,7 @@ describe('factory contracts', () => {
     expect(parsed.startMode).toBeUndefined();
     expect(parsed.factoryCycleCap).toBeUndefined();
     expect(parsed.roleSkillIds).toBeUndefined();
+    expect(parsed.alwaysOnRulePath).toBeUndefined();
   });
 
   it('skill pack and factory profile schemas accept stored rows', () => {

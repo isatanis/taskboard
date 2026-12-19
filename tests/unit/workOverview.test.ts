@@ -26,6 +26,7 @@ function facts(patch: Partial<WorkOverviewFacts> = {}): WorkOverviewFacts {
       priority: 'none',
       assigneeKind: 'agent',
       scopeVersion: 1,
+      startMode: 'autonomous',
     },
     project: { id: 1, keyPrefix: 'IS', executionMode: 'managed', onPrMerged: 'review' },
     order: {
@@ -52,6 +53,7 @@ function facts(patch: Partial<WorkOverviewFacts> = {}): WorkOverviewFacts {
     unmetPredecessors: [],
     duplicateOf: null,
     missingRepositoryIds: [],
+    hasFactoryProfile: true,
     ...patch,
   };
 }
@@ -266,6 +268,38 @@ describe('classifyWorkOverviewItem', () => {
     expect(fits?.section).toBe('ready');
   });
 
+  it('surfaces autonomous unapproved issues that lack a factory profile', () => {
+    const result = classifyWorkOverviewItem(
+      facts({
+        order: null,
+        issue: { ...facts().issue, status: 'backlog', startMode: 'autonomous' },
+        hasFactoryProfile: false,
+      }),
+    );
+    expect(result?.section).toBe('needsAttention');
+    expect(result?.blocker).toBe('missing_factory_profile');
+    expect(result?.summary.toLowerCase()).toContain('factory profile');
+
+    expect(
+      classifyWorkOverviewItem(
+        facts({
+          order: null,
+          issue: { ...facts().issue, status: 'backlog', startMode: 'human_gated' },
+          hasFactoryProfile: false,
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      classifyWorkOverviewItem(
+        facts({
+          order: null,
+          issue: { ...facts().issue, status: 'backlog', startMode: 'autonomous' },
+          hasFactoryProfile: true,
+        }),
+      ),
+    ).toBeNull();
+  });
+
   it('excludes paused, stale-scope handled, non-todo-agent and old accepted work', () => {
     expect(
       classifyWorkOverviewItem(
@@ -381,6 +415,11 @@ describe('web work overview labels', () => {
     expect(workItemKindLabel(item({ section: 'needsAttention', attentionKind: 'held' }))).toBe(
       'Held',
     );
+    expect(
+      workItemKindLabel(
+        item({ section: 'needsAttention', attentionKind: 'missing_factory_profile' }),
+      ),
+    ).toBe('Missing factory profile');
     expect(workItemActionLabel(item({ section: 'ready' }))).toBe('Preview for approval');
     expect(workItemActionLabel(item({ section: 'delivered' }))).toBe('Open delivery');
   });

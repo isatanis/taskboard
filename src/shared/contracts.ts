@@ -632,6 +632,9 @@ function createWorkOrderSnapshotSchema(capped: boolean) {
         qa: z.array(z.string().trim().min(1)),
       })
       .optional(),
+    // Always-on rule path captured at approval so a later profile edit
+    // cannot change a live run. Optional so pre-factory snapshots parse.
+    alwaysOnRulePath: z.string().trim().min(1).nullable().optional(),
   })
   .superRefine((snapshot, ctx) => {
     const allowed = new Set(snapshot.allowedRepositoryIds);
@@ -2700,6 +2703,9 @@ export const workOverviewAttentionKindSchema = z.enum([
   // 7A: queued strict work whose required model profile no registered
   // enabled agent carries — it waits, never substituted.
   'model_profile_unavailable',
+  // Autonomous issue with no factory profile: first slice does not
+  // auto-approve, so the owner must create a profile (or approve).
+  'missing_factory_profile',
 ]);
 
 export const workOverviewRunSchema = z.object({

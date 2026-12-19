@@ -1162,6 +1162,61 @@ describe('HttpMcpClient managed methods (wire mapping + validation)', () => {
     ).rejects.toBeInstanceOf(TaskboardToolError);
   });
 
+  it('accepts project slug, factory role, skill index, and unknown extra work fields', async () => {
+    const { fetchFn } = fakeFetch(() => ({
+      structuredContent: {
+        work: {
+          ...sampleWork,
+          projectSlug: 'taskboard',
+          factoryRole: 'implementer',
+          skillIndex: {
+            role: 'implementer',
+            alwaysOnRulePath: 'skills/agent-onboard/agent-autonomy.md',
+            skillIds: ['pre-pr-gate'],
+            pinSha: 'b'.repeat(40),
+          },
+          extraFutureField: true,
+        },
+        retryAfterMs: 0,
+      },
+    }));
+    const client = new HttpMcpClient({ baseUrl: 'http://localhost:8787', token: 'tb_t', fetchFn });
+    const acq = await client.claimNextIssue({ agentId: 9, requestId: 'req-fields' });
+    expect(acq.work?.projectSlug).toBe('taskboard');
+    expect(acq.work?.factoryRole).toBe('implementer');
+    expect(acq.work?.skillIndex?.skillIds).toContain('pre-pr-gate');
+  });
+
+  it('rejects malformed factory payload fields on managed work', async () => {
+    const clientFor = (work: Record<string, unknown>) => {
+      const { fetchFn } = fakeFetch(() => ({
+        structuredContent: { work, retryAfterMs: 0 },
+      }));
+      return new HttpMcpClient({ baseUrl: 'http://localhost:8787', token: 'tb_t', fetchFn });
+    };
+    await expect(
+      clientFor({ ...sampleWork, factoryRole: 'not-a-role' }).claimNextIssue({
+        agentId: 9,
+        requestId: 'req-bad-role',
+      }),
+    ).rejects.toBeInstanceOf(TaskboardToolError);
+    await expect(
+      clientFor({ ...sampleWork, projectSlug: '   ' }).claimNextIssue({
+        agentId: 9,
+        requestId: 'req-bad-slug',
+      }),
+    ).rejects.toBeInstanceOf(TaskboardToolError);
+    await expect(
+      clientFor({
+        ...sampleWork,
+        skillIndex: { role: 'implementer', skillIds: 'pre-pr-gate' },
+      }).claimNextIssue({
+        agentId: 9,
+        requestId: 'req-bad-index',
+      }),
+    ).rejects.toBeInstanceOf(TaskboardToolError);
+  });
+
   it('tool errorCode metadata is preserved (STALE_RUN) for definite classification', async () => {
     const { fetchFn } = fakeFetch(() => ({
       isError: true,
