@@ -19,6 +19,7 @@ import {
   type PreparedWorkspace,
   type PrepareWorkspaceOptions,
 } from '../../runner/src/workspace.js';
+import type { MaterializeSkillsInput, MaterializeSkillsResult } from '../../runner/src/skills.js';
 import type { RunnerLogger } from '../../runner/src/runner.js';
 import {
   HttpMcpClient,
@@ -329,6 +330,7 @@ interface Harness {
   submitCalls: Array<{ runId: number; requestId: string; submission: CamelSubmission }>;
   workspaceCalls: number[];
   workspaceOptions: Array<PrepareWorkspaceOptions | undefined>;
+  skillCalls: MaterializeSkillsInput[];
   cleanups: Array<{ runId: number; result: CleanupResult }>;
   tempDir: string;
   setWorkspaceImpl: (fn: ManagedRunnerDeps['prepareWorkspace']) => void;
@@ -358,6 +360,7 @@ function makeHarness(opts: {
   submitImpl?: (call: { runId: number; requestId: string; submission: CamelSubmission }, n: number) => Promise<unknown>;
   followupImpl?: (call: { runId: number; requestId: string; title: string; descriptionMd?: string; repositoryIds?: number[] }, n: number) => Promise<unknown>;
   workspaceImpl?: ManagedRunnerDeps['prepareWorkspace'];
+  materializeSkills?: ManagedRunnerDeps['materializeSkills'];
   cleanupResult?: (runId: number, cwd: string) => CleanupResult;
   sleep?: (ms: number) => Promise<void>;
 } = {}): Harness {
@@ -369,6 +372,7 @@ function makeHarness(opts: {
   const submitCalls: Harness['submitCalls'] = [];
   const workspaceCalls: number[] = [];
   const workspaceOptions: Array<PrepareWorkspaceOptions | undefined> = [];
+  const skillCalls: MaterializeSkillsInput[] = [];
   const cleanups: Harness['cleanups'] = [];
   const tempDir = mkdtempSync(join(tmpdir(), 'tb-managed-runner-'));
   let workspaceImpl = opts.workspaceImpl;
@@ -455,6 +459,18 @@ function makeHarness(opts: {
       if (workspaceImpl) return workspaceImpl(w, mappings, o);
       return defaultWorkspace(w, mappings, o);
     },
+    materializeSkills: async (input) => {
+      skillCalls.push(input);
+      if (opts.materializeSkills) return opts.materializeSkills(input);
+      const skillPaths: Record<string, string> = {};
+      for (const id of input.skillIds) {
+        skillPaths[id] = join(input.destDir, 'skills', id);
+      }
+      if (input.alwaysOnRulePath) {
+        skillPaths[input.alwaysOnRulePath] = join(input.destDir, input.alwaysOnRulePath);
+      }
+      return { skillPaths } satisfies MaterializeSkillsResult;
+    },
     // (submit flows through the fake client's submitWork by default;
     // omitSubmit removes that capability entirely below.)
   });
@@ -470,6 +486,7 @@ function makeHarness(opts: {
     submitCalls,
     workspaceCalls,
     workspaceOptions,
+    skillCalls,
     cleanups,
     tempDir,
     setWorkspaceImpl: (fn) => {
@@ -1303,6 +1320,94 @@ describe('workspace appendix in the child prompt', () => {
     expect(req.prompt).toContain('b'.repeat(40));
     h.spawner.resolveFor(42, { exitCode: 1 });
     await p;
+  });
+});
+
+describe('project workspace and skill materialization', () => {
+  const skillIndex = {
+    role: 'implementer' as const,
+    alwaysOnRulePath: 'skills/agent-onboard/agent-autonomy.md',
+    skillIds: ['pre-pr-gate'],
+    pinSha: 'b'.repeat(40),
+  };
+
+  it('passes projectSlug into workspace provisioning', async () => {
+    const h = harness();
+    h.client.claimQueue = [work(42, h.clock, { projectSlug: 'taskboard' })];
+    const p = h.runner.pollOnce();
+    await flush();
+    expect(h.workspaceOptions[0]?.projectSlug).toBe('taskboard');
+    h.spawner.resolveFor(42, { exitCode: 1 });
+    await p;
+  });
+
+  it('refuses to spawn when skillIndex is present and the skill pack URL is unset', async () => {
+    const h = harness();
+    h.client.claimQueue = [work(42, h.clock, { projectSlug: 'taskboard', skillIndex })];
+    const summary = await h.runner.pollOnce();
+    expect(h.spawner.requests).toHaveLength(0);
+    expect(summary.setupBlocked).toBe(1);
+    expect(h.client.asks).toHaveLength(1);
+    expect(h.client.releases).toHaveLength(0);
+  });
+
+  it('materializes pinned skills and appends the skill index to the child prompt', async () => {
+    const h = harness({
+      config: {
+        skillPackGitUrl: 'https://example.invalid/agent-skills.git',
+        managedWorkspaceRoot: '/tmp/tb-managed-root',
+      },
+    });
+    h.client.claimQueue = [
+      work(42, h.clock, { projectSlug: 'taskboard', factoryRole: 'implementer', skillIndex }),
+    ];
+    const p = h.runner.pollOnce();
+    await flush();
+    expect(h.spawner.requests).toHaveLength(1);
+    const prompt = h.spawner.requests[0]!.prompt;
+    expect(prompt).toContain('implementer');
+    expect(prompt).toContain('pre-pr-gate');
+    expect(prompt).toMatch(/skills/);
+    expect(h.skillCalls).toHaveLength(1);
+    expect(h.skillCalls[0]).toMatchObject({
+      pinSha: skillIndex.pinSha,
+      skillIds: ['pre-pr-gate'],
+    });
+    expect(h.skillCalls[0]!.destDir).toContain(join('projects', 'taskboard', 'skills', skillIndex.pinSha));
+    h.spawner.resolveFor(42, { exitCode: 1 });
+    await p;
+  });
+
+  it('does not spawn when the skill pin is missing', async () => {
+    const h = harness({
+      config: { skillPackGitUrl: 'https://example.invalid/agent-skills.git' },
+    });
+    h.client.claimQueue = [
+      work(42, h.clock, {
+        projectSlug: 'taskboard',
+        skillIndex: { ...skillIndex, pinSha: null },
+      }),
+    ];
+    const summary = await h.runner.pollOnce();
+    expect(h.spawner.requests).toHaveLength(0);
+    expect(summary.setupBlocked).toBe(1);
+    expect(h.client.asks.length + h.client.releases.length).toBeGreaterThan(0);
+  });
+});
+
+describe('skill pack runner config', () => {
+  it('parses optional RUNNER_SKILL_PACK_GIT_URL', () => {
+    const unset = parseRunnerConfig({
+      RUNNER_API_TOKEN: 'tb_x',
+      RUNNER_AGENT_COMMAND: 'agent',
+    });
+    expect(unset.skillPackGitUrl).toBeUndefined();
+    const set = parseRunnerConfig({
+      RUNNER_API_TOKEN: 'tb_x',
+      RUNNER_AGENT_COMMAND: 'agent',
+      RUNNER_SKILL_PACK_GIT_URL: 'https://github.com/isatanis/agent-skills.git',
+    });
+    expect(set.skillPackGitUrl).toBe('https://github.com/isatanis/agent-skills.git');
   });
 });
 

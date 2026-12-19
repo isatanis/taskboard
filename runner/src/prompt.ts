@@ -160,3 +160,46 @@ export function buildWorkspaceAppendix(entries: WorkspaceAppendixEntry[]): strin
 export function withWorkspaceAppendix(prompt: string, entries: WorkspaceAppendixEntry[]): string {
   return `${prompt}\n\n${buildWorkspaceAppendix(entries)}\n`;
 }
+
+export interface SkillIndexAppendix {
+  role: string;
+  alwaysOnRulePath: string | null;
+  skillIds: string[];
+  pinSha: string | null;
+}
+
+/**
+ * Appends the materialized skill index to the prompt. The incoming
+ * prompt (server text plus workspace appendix) stays byte-identical as
+ * the prefix.
+ */
+export function withSkillAppendix(
+  prompt: string,
+  skillIndex: SkillIndexAppendix | null | undefined,
+  skillPaths: Record<string, string>,
+): string {
+  if (!skillIndex) return prompt;
+  const lines = [
+    '## Skills (runner-materialized)',
+    '',
+    `Role: ${skillIndex.role}`,
+    `Pin: ${skillIndex.pinSha ?? 'none'}`,
+    '',
+    'Read skills only from these pinned copies. Do not install them into a global Cursor or Claude skill home.',
+    '',
+  ];
+  for (const id of skillIndex.skillIds) {
+    const path = skillPaths[id];
+    lines.push(path ? `- ${id}: ${path}` : `- ${id}: (not materialized)`);
+  }
+  if (skillIndex.alwaysOnRulePath) {
+    const path = skillPaths[skillIndex.alwaysOnRulePath];
+    lines.push(
+      path
+        ? `- always-on ${skillIndex.alwaysOnRulePath}: ${path}`
+        : `- always-on ${skillIndex.alwaysOnRulePath}: (not materialized)`,
+    );
+  }
+  const prefix = prompt.endsWith('\n') ? prompt : `${prompt}\n`;
+  return `${prefix}\n${lines.join('\n')}\n`;
+}

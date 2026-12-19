@@ -74,6 +74,12 @@ export interface PrepareWorkspaceOptions {
    * discipline, not a write barrier against a same-user child.
    */
   readOnly?: boolean;
+  /**
+   * When set, the run directory is
+   * `<root>/projects/<projectSlug>/runs/<issueKey>-r<runId>/`.
+   * Absent keeps the legacy `run-<runId>-<issueKey>` layout.
+   */
+  projectSlug?: string;
 }
 
 export interface CleanupResult {
@@ -201,6 +207,7 @@ interface CreatedWorktree {
 }
 
 const ISSUE_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
+const PROJECT_SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const HEX_SHA_PATTERN = /^[0-9a-f]{4,64}$/i;
 
 function block(message: string, repositoryId?: number): WorkspaceSetupError {
@@ -329,7 +336,29 @@ export async function prepareWorkspace(
   await mkdir(rootAbs, { recursive: true });
   const root = await realpath(rootAbs);
 
-  const runDir = join(root, `run-${work.runId}-${work.issueKey}`);
+  const projectSlug = options.projectSlug?.trim();
+  let runDir: string;
+  if (projectSlug) {
+    if (!PROJECT_SLUG_PATTERN.test(projectSlug)) {
+      throw block(
+        `managed work projectSlug "${projectSlug}" is not a safe directory component`,
+      );
+    }
+    const projectRoot = join(root, 'projects', projectSlug);
+    const runsRoot = join(projectRoot, 'runs');
+    // Durable project dirs stay; only the per-run directory is exclusive.
+    await mkdir(join(projectRoot, 'repos'), { recursive: true });
+    await mkdir(runsRoot, { recursive: true });
+    const runsCanon = await realpath(runsRoot);
+    if (!isInside(runsCanon, root) || runsCanon === root) {
+      throw block(
+        `project runs directory ${runsRoot} escapes the managed root ${root}; refusing to continue`,
+      );
+    }
+    runDir = join(runsRoot, `${work.issueKey}-r${work.runId}`);
+  } else {
+    runDir = join(root, `run-${work.runId}-${work.issueKey}`);
+  }
   try {
     const existing = await lstat(runDir);
     if (existing.isSymbolicLink()) {

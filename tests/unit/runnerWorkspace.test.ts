@@ -437,4 +437,45 @@ describe('prepareWorkspace', () => {
     expect(await readdir(prepared.cwd)).toEqual([]);
     await prepared.cleanup();
   });
+
+  it('creates the run under the project workspace', async () => {
+    const repo = await makeRepo('project-layout');
+    const root = await managedRoot();
+    const mappings: RunnerRepositoryMapping[] = [
+      { id: 7, path: repo.source, expectedRemote: repo.origin },
+    ];
+    const before = await currentHead(repo.source);
+
+    const prepared = await prepareWorkspace(work(81, [repoRef(7, 'app')]), mappings, {
+      root,
+      projectSlug: 'taskboard',
+    });
+
+    expect(prepared.cwd.startsWith(join(root, 'projects', 'taskboard', 'runs'))).toBe(true);
+    expect(prepared.cwd).toContain(join('runs', 'IS-12-r81'));
+    expect(await currentHead(repo.source)).toBe(before);
+    expect(await git(repo.source, 'branch', '--show-current')).toBe('main');
+    await prepared.cleanup();
+  });
+
+  it('keeps the legacy run directory when projectSlug is absent', async () => {
+    const repo = await makeRepo('legacy-layout');
+    const root = await managedRoot();
+    const prepared = await prepareWorkspace(work(82, [repoRef(7, 'app')]), [
+      { id: 7, path: repo.source, expectedRemote: repo.origin },
+    ], { root });
+    expect(prepared.cwd.startsWith(join(await realpath(root), 'run-82-IS-12'))).toBe(true);
+    await prepared.cleanup();
+  });
+
+  it('refuses an unsafe projectSlug before creating a workspace', async () => {
+    const repo = await makeRepo('bad-slug');
+    const root = await managedRoot();
+    const err = await prepareWorkspace(work(83, [repoRef(7, 'app')]), [
+      { id: 7, path: repo.source, expectedRemote: repo.origin },
+    ], { root, projectSlug: '../escape' }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(WorkspaceSetupError);
+    expect((err as WorkspaceSetupError).code).toBe('WORKSPACE_SETUP_BLOCKED');
+    expect(await readdir(root)).toHaveLength(0);
+  });
 });

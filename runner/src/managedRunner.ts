@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, rm, rmdir } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { lstat, mkdir, realpath, rm, rmdir } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import type { RunnerConfig } from './config.js';
 import {
@@ -10,7 +10,12 @@ import {
   type CamelSubmission,
   type CamelUsage,
 } from './outcome.js';
-import { withWorkspaceAppendix } from './prompt.js';
+import { expandHome, withSkillAppendix, withWorkspaceAppendix } from './prompt.js';
+import {
+  materializeSkills as defaultMaterializeSkills,
+  type MaterializeSkillsInput,
+  type MaterializeSkillsResult,
+} from './skills.js';
 import { consoleLogger, type RunnerLogger } from './runner.js';
 import type { AgentSpawner, SpawnOutcome, SpawnRequest } from './spawner.js';
 import {
@@ -85,6 +90,7 @@ export interface ManagedRunnerDeps {
   homeDir?: string;
   cwd?: string;
   prepareWorkspace?: typeof defaultPrepareWorkspace;
+  materializeSkills?: (input: MaterializeSkillsInput) => Promise<MaterializeSkillsResult>;
   /**
    * Optional submit-adapter override (tests). Absent = the client's real
    * `submitWork` HTTP call; a client without one holds the run.
@@ -375,6 +381,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
   const agentId = deps.agentId ?? config.managedAgentId;
   const projectKey = deps.projectKey ?? config.managedProjectKey;
   const prepareFn = deps.prepareWorkspace ?? defaultPrepareWorkspace;
+  const materializeFn = deps.materializeSkills ?? defaultMaterializeSkills;
   const random = deps.random ?? Math.random;
   const uuid = deps.uuid ?? randomUUID;
   const setTimeoutFn =
@@ -806,6 +813,9 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           // a detached, branch-less checkout — read-only by
           // construction on the runner side too.
           readOnly: claimedWork.kind === 'review',
+          ...(claimedWork.projectSlug !== undefined
+            ? { projectSlug: claimedWork.projectSlug }
+            : {}),
           ...(resumeRefs !== undefined ? { resume: resumeRefs } : {}),
         });
       } catch (err) {
@@ -1010,7 +1020,112 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
               : `${freshWork.issueKey}-r${freshWork.runId}-${repo.id}`,
           revision: workspace!.revisions[repo.id] ?? repo.baseSha ?? '',
         }));
-      const prompt = `${withWorkspaceAppendix(freshWork.prompt, appendixEntries)}\n${buildOutcomeInstructions({ runId: freshWork.runId, resultPath })}\n`;
+      let skillAppendixIndex = freshWork.skillIndex ?? claimedWork.skillIndex ?? null;
+      let skillPaths: Record<string, string> = {};
+      if (skillAppendixIndex) {
+        const gitUrl = config.skillPackGitUrl?.trim();
+        if (!gitUrl) {
+          entry.setupBlocked = 1;
+          logger.error(
+            `run ${control.runId}: work carries a skill index but RUNNER_SKILL_PACK_GIT_URL is unset; refusing to spawn`,
+          );
+          const result = await dispatchOnce('ask:setup', (requestId) =>
+            client.askRunQuestion(control.runId, requestId, {
+              questionMd:
+                'Runner cannot start an agent session: managed workspace provisioning failed before any child started (WORKSPACE_SETUP_BLOCKED). Fix the local runner workspace mapping or checkout on the runner machine, then answer this question.',
+              recommendedDefaultMd:
+                'Recheck: set RUNNER_SKILL_PACK_GIT_URL to the skill pack git URL on the runner machine, then answer; the next attempt provisions a fresh workspace.',
+              handoffMd:
+                'Runner workspace setup was blocked before any child process started; no work was attempted in this run.',
+            }),
+          );
+          applyDispatch(result, () => {
+            entry.questioned++;
+          });
+          return entry;
+        }
+        if (!skillAppendixIndex.pinSha) {
+          entry.setupBlocked = 1;
+          logger.error(
+            `run ${control.runId}: skill index pin SHA is missing; refusing to spawn`,
+          );
+          const result = await dispatchOnce('ask:setup', (requestId) =>
+            client.askRunQuestion(control.runId, requestId, {
+              questionMd:
+                'Runner cannot start an agent session: managed workspace provisioning failed before any child started (WORKSPACE_SETUP_BLOCKED). Fix the local runner workspace mapping or checkout on the runner machine, then answer this question.',
+              recommendedDefaultMd:
+                'Recheck: pin the project skill pack to a commit SHA, then answer; the next attempt provisions a fresh workspace.',
+              handoffMd:
+                'Runner skill materialization was blocked before any child process started; no work was attempted in this run.',
+            }),
+          );
+          applyDispatch(result, () => {
+            entry.questioned++;
+          });
+          return entry;
+        }
+        try {
+          const homeDir = deps.homeDir ?? homedir();
+          const rootInput = config.managedWorkspaceRoot?.trim();
+          if (!rootInput) {
+            throw new WorkspaceSetupError(
+              'no managed workspace root configured: set RUNNER_MANAGED_WORKSPACE_ROOT to a dedicated local directory for per-run worktrees',
+            );
+          }
+          const rootRaw = expandHome(rootInput, homeDir);
+          const rootAbs = isAbsolute(rootRaw) ? rootRaw : resolve(cwdBase, rootRaw);
+          await mkdir(rootAbs, { recursive: true });
+          const managedRoot = await realpath(rootAbs);
+          const projectSlug = (freshWork.projectSlug ?? claimedWork.projectSlug)?.trim();
+          const projectRoot = projectSlug
+            ? join(managedRoot, 'projects', projectSlug)
+            : managedRoot;
+          const skills = await materializeFn({
+            gitUrl,
+            pinSha: skillAppendixIndex.pinSha,
+            skillIds: skillAppendixIndex.skillIds,
+            alwaysOnRulePath: skillAppendixIndex.alwaysOnRulePath,
+            destDir: join(projectRoot, 'skills', skillAppendixIndex.pinSha ?? 'none'),
+          });
+          skillPaths = skills.skillPaths;
+        } catch (err) {
+          if (control.leaseLost) {
+            entry.lostLease = 1;
+            logger.error(`run ${control.runId}: lease lost during skill materialization; not spawning`);
+            return entry;
+          }
+          entry.setupBlocked = 1;
+          const setupErr = err instanceof WorkspaceSetupError ? err : null;
+          if (setupErr === null) {
+            logger.error(
+              `run ${control.runId}: skill materialization failed (${err instanceof Error ? err.message : String(err)}); not spawning`,
+            );
+            await dispatchRelease('workspace_uncertain', false);
+          } else {
+            const result = await dispatchOnce('ask:setup', (requestId) =>
+              client.askRunQuestion(control.runId, requestId, {
+                questionMd:
+                  'Runner cannot start an agent session: managed workspace provisioning failed before any child started (WORKSPACE_SETUP_BLOCKED). Fix the local runner workspace mapping or checkout on the runner machine, then answer this question.',
+                recommendedDefaultMd:
+                  'Recheck: verify the skill pack URL, pin SHA, and selected skills on the runner machine, then answer; the next attempt provisions a fresh workspace.',
+                handoffMd:
+                  'Runner skill materialization was blocked before any child process started; no work was attempted in this run.',
+              }),
+            );
+            applyDispatch(result, () => {
+              entry.questioned++;
+            });
+          }
+          return entry;
+        }
+      }
+
+      const workspacePrompt = withWorkspaceAppendix(freshWork.prompt, appendixEntries);
+      const prompt = `${
+        skillAppendixIndex
+          ? withSkillAppendix(workspacePrompt, skillAppendixIndex, skillPaths)
+          : workspacePrompt
+      }\n${buildOutcomeInstructions({ runId: freshWork.runId, resultPath })}\n`;
       const childEnv = buildManagedChildEnv(childEnvSource, {
         TASKBOARD_ISSUE_KEY: freshWork.issueKey,
         TASKBOARD_RUN_ID: String(freshWork.runId),
