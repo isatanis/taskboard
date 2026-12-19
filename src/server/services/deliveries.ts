@@ -51,6 +51,7 @@ import {
   recordReviewVerdictTx,
   REVIEW_VERDICT_ARTIFACT_ROLE,
 } from './reviews.js';
+import { applyFactoryReviewOutcomeTx } from './factoryCycles.js';
 import {
   deliverySubmissionSchema,
   MAX_WORK_ORDER_ARTIFACT_ROLES,
@@ -555,11 +556,14 @@ export function createDeliveriesService(
             content: proposalContent,
           });
         }
+        let recordedReview:
+          | Awaited<ReturnType<typeof recordReviewVerdictTx>>
+          | undefined;
         if (reviewVerdict !== undefined) {
           // Same transaction as the review delivery: the verdict fact
-          // and its delivery commit (or roll back) together. The
-          // source order is never transitioned by recording it.
-          await recordReviewVerdictTx(tx, {
+          // and its delivery commit (or roll back) together. Recording
+          // the verdict does not accept the source delivery.
+          recordedReview = await recordReviewVerdictTx(tx, {
             reviewOrderId: ctx.order.id,
             run: ctx.run,
             verdict: reviewVerdict,
@@ -635,6 +639,21 @@ export function createDeliveriesService(
           fromState: 'running',
           toState: 'submitted',
         });
+
+        // After the review order is submitted, a changes_requested or
+        // inconclusive verdict may revise or hold the source order.
+        // Disposal then supersedes the decided review instead of
+        // cancelling a still-running one, and the later submitted
+        // update cannot reopen it.
+        if (recordedReview !== undefined) {
+          await applyFactoryReviewOutcomeTx(tx, {
+            sourceOrderId: recordedReview.sourceOrderId,
+            reviewRequestId: recordedReview.reviewRequestId,
+            deliveryId: recordedReview.deliveryId,
+            verdict: recordedReview.verdict,
+            findings: recordedReview.findings,
+          });
+        }
 
         return {
           resultRef: `delivery:${delivery.id}`,

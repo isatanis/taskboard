@@ -266,9 +266,13 @@ export function classifyWorkOverviewItem(
     const detail =
       order.holdReason === 'context_budget_exceeded'
         ? 'Held — required context exceeds the 24 KiB budget; consolidate with the owner'
-        : order.holdReason !== null && order.holdReason !== ''
-          ? `Held (${order.holdReason})`
-          : 'Held';
+        : order.holdReason === 'factory_cycle_cap'
+          ? 'Held (factory_cycle_cap)'
+          : order.holdReason === 'factory_review_inconclusive'
+            ? 'Held (factory_review_inconclusive)'
+            : order.holdReason !== null && order.holdReason !== ''
+              ? `Held (${order.holdReason})`
+              : 'Held';
     const unmet =
       facts.unmetPredecessors.length > 0
         ? `; prerequisite not done: ${facts.unmetPredecessors.map((p) => p.key).join(', ')}`

@@ -81,6 +81,29 @@ describe('classifyWorkOverviewItem', () => {
     expect(result?.blocker).toContain('human_stop');
   });
 
+  it('surfaces factory cycle-cap and inconclusive holds as needsAttention blockers', () => {
+    const order = facts().order!;
+    const cap = classifyWorkOverviewItem(
+      facts({
+        issue: { ...facts().issue, status: 'review' },
+        order: { ...order, state: 'held', holdReason: 'factory_cycle_cap' },
+      }),
+    );
+    expect(cap?.section).toBe('needsAttention');
+    expect(cap?.attentionKind).toBe('held');
+    expect(cap?.blocker).toBe('factory_cycle_cap');
+
+    const inconclusive = classifyWorkOverviewItem(
+      facts({
+        issue: { ...facts().issue, status: 'review' },
+        order: { ...order, state: 'held', holdReason: 'factory_review_inconclusive' },
+      }),
+    );
+    expect(inconclusive?.section).toBe('needsAttention');
+    expect(inconclusive?.attentionKind).toBe('held');
+    expect(inconclusive?.blocker).toBe('factory_review_inconclusive');
+  });
+
   it('labels a context-budget hold honestly instead of the raw code alone', () => {
     const order = facts().order!;
     const result = classifyWorkOverviewItem(
