@@ -772,6 +772,8 @@ Expected: FAIL because `projectSlug` is ignored and `skills.ts` does not exist.
 
 Keep current worktree safety: expected remote, base SHA, no force-delete. Change only the run directory prefix when `projectSlug` is present. Durable `projects/<slug>/repos/` clones may be created as fetch sources; the operator primary checkout in `RUNNER_REPOSITORIES` stays the identity source.
 
+Add optional `RUNNER_SKILL_PACK_GIT_URL` in `runner/src/config.ts` and `runner.env.example`. When `work.skillIndex` is present and the URL is unset, refuse to spawn and raise the same typed setup block used for a missing repository mapping.
+
 `managedRunner.ts` after `prepareWorkspace`:
 
 ```ts
