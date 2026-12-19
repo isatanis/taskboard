@@ -89,6 +89,13 @@ export interface RunnerConfig {
    * without spawning — never substituted with another profile.
    */
   modelProfile?: RunnerModelProfile;
+  /**
+   * Git URL of the skill pack this machine clones for factory runs
+   * (`RUNNER_SKILL_PACK_GIT_URL`). Optional: managed work without a
+   * skill index does not need it. When work carries a skill index and
+   * this is unset, the supervisor refuses to spawn.
+   */
+  skillPackGitUrl?: string;
 }
 
 function parseModelProfile(
@@ -355,5 +362,6 @@ export function parseRunnerConfig(
       { min: 1_000 },
     ),
     modelProfile: parseModelProfile(env),
+    skillPackGitUrl: clean(env.RUNNER_SKILL_PACK_GIT_URL),
   };
 }

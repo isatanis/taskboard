@@ -6,6 +6,7 @@ import { hashToken } from '../../src/server/auth/tokens.js';
 import { createProjectsService } from '../../src/server/services/projects.js';
 import { createRepositoriesService } from '../../src/server/services/repositories.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
+import { createFactoryProfilesService } from '../../src/server/services/factoryProfiles.js';
 import { buildInstructionBlock } from '../../src/server/lib/instructions.js';
 
 const RAW_TOKEN = 'tb_mcp-tools-test-token';
@@ -469,6 +470,24 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
     expect(afterBad.isError).toBe(false);
     expect(afterBad.structured.key).toBe('IS-8');
     expect(repoIdsOf(afterBad)).toEqual([apiRepo.id, webRepo.id]);
+  });
+
+  it('create_issue uses the factory profile defaultStartMode', async () => {
+    const project = await createProjectsService(testDb).createProject({
+      name: 'Factory',
+      slug: 'factory',
+      keyPrefix: 'FC',
+    });
+    await createFactoryProfilesService(testDb).upsert(project.id, {
+      roleSkillIds: { implementer: [], reviewer: [], qa: [] },
+      defaultStartMode: 'human_gated',
+    });
+    const created = await callTool('create_issue', {
+      project_key: 'FC',
+      title: 'MCP profile default',
+    });
+    expect(created.isError).toBe(false);
+    expect(created.structured.startMode).toBe('human_gated');
   });
 
   it('validation failure (missing title) is an isError tool result naming the field', async () => {

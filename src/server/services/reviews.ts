@@ -744,6 +744,9 @@ export function createReviewsService(
           .join('\n'),
         repositoryIds: [...snapshot.allowedRepositoryIds],
         parent: null,
+        // Keep the review issue on the source approval's start mode so a
+        // later factory-profile default cannot rewrite it.
+        startMode: snapshot.startMode,
       },
       undefined,
       args.actorKind,
@@ -770,6 +773,14 @@ export function createReviewsService(
       onPrMerged: project.onPrMerged,
       projectGuidanceRevision: pinnedGuidance?.revision ?? null,
       projectGuidanceBodyMd: pinnedGuidance?.bodyMd ?? '',
+      // Live review work must keep the source approval's factory pin,
+      // role skills, start mode, and cycle cap — a later profile edit
+      // must not change an in-flight review.
+      skillPin: snapshot.skillPin,
+      startMode: snapshot.startMode,
+      factoryCycleCap: snapshot.factoryCycleCap,
+      roleSkillIds: snapshot.roleSkillIds,
+      alwaysOnRulePath: snapshot.alwaysOnRulePath,
     };
 
     const repoRows =
@@ -1247,8 +1258,9 @@ export async function assertReviewVerdictAllowedTx(
  * the same transaction: the request row becomes the immutable fact
  * (verdict, findings, reviewer identity, decision time), the source
  * timeline gains the verdict comment, and the review order gains its
- * `review_decided` fact. The source order/issue themselves are never
- * accepted or transitioned by a verdict.
+ * `review_decided` fact. Recording the verdict does not accept the
+ * source delivery; the factory outcome that follows may revise or
+ * hold the source order.
  */
 export async function recordReviewVerdictTx(
   executor: Executor,
@@ -1258,7 +1270,13 @@ export async function recordReviewVerdictTx(
     verdict: ReviewVerdictDocument;
     at: Date;
   },
-): Promise<void> {
+): Promise<{
+  verdict: ReviewVerdictDocument['verdict'];
+  findings: ReviewFinding[];
+  sourceOrderId: number;
+  deliveryId: number;
+  reviewRequestId: number;
+}> {
   const binding = await loadBindingForReviewOrder(executor, args.reviewOrderId);
   assertBindingStillReviewable(binding, args.run);
   const { row } = binding;
@@ -1306,4 +1324,11 @@ export async function recordReviewVerdictTx(
     fromState: 'running',
     toState: 'submitted',
   });
+  return {
+    verdict: args.verdict.verdict,
+    findings: args.verdict.findings as ReviewFinding[],
+    sourceOrderId: row.sourceOrderId,
+    deliveryId: row.deliveryId,
+    reviewRequestId: row.id,
+  };
 }

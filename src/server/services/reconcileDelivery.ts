@@ -1006,9 +1006,14 @@ export function createReconcileDeliveryService(
         if (liveOrder) {
           if (liveOrder.state !== 'submitted') actions.push('stop');
           actions.push('cancel', 'supersede');
+          const factoryHold =
+            liveOrder.state === 'held' &&
+            (liveOrder.holdReason === 'factory_cycle_cap' ||
+              liveOrder.holdReason === 'factory_review_inconclusive');
           if (
             (liveOrder.state === 'held' || liveOrder.state === 'retry_wait') &&
-            !hasOpenQuestion
+            !hasOpenQuestion &&
+            !factoryHold
           ) {
             actions.push('retry');
           }
@@ -1017,12 +1022,14 @@ export function createReconcileDeliveryService(
           // Review orders likewise never accept/revise (7C); their
           // source offers request/cancel of the independent review.
           if (
-            liveOrder.state === 'submitted' &&
+            (liveOrder.state === 'submitted' || factoryHold) &&
             liveOrder.kind !== 'refine' &&
             liveOrder.kind !== 'review'
           ) {
             actions.push('revise');
-            if (acceptBlockedReasons.length === 0) actions.push('accept');
+            if (liveOrder.state === 'submitted' && acceptBlockedReasons.length === 0) {
+              actions.push('accept');
+            }
           }
           if (
             liveOrder.state === 'submitted' &&

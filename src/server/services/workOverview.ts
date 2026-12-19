@@ -9,6 +9,7 @@ import {
   issueQuestions,
   issues,
   projects,
+  projectFactoryProfiles,
   repositories,
   workOrders,
 } from '../db/schema.js';
@@ -29,6 +30,7 @@ import type {
   IssueStatus,
   OnPrMerged,
   Priority,
+  StartMode,
   WorkOrderKind,
   WorkOrderState,
   WorkOverviewAttentionKind,
@@ -125,6 +127,7 @@ export interface WorkOverviewFacts {
     priority: Priority;
     assigneeKind: 'unassigned' | 'user' | 'agent';
     scopeVersion: number;
+    startMode?: StartMode;
   };
   project: {
     id: number;
@@ -157,6 +160,12 @@ export interface WorkOverviewFacts {
    * classifier must not invent a hold (or clear one) from no fact.
    */
   contextBudget?: ContextBudgetProbeResult | null;
+  /**
+   * Whether the project currently has a factory profile. Optional so
+   * hand-built facts in tests need not provide it; absent is treated
+   * as unknown (not a missing-profile hold).
+   */
+  hasFactoryProfile?: boolean;
 }
 
 export interface WorkOverviewClassification {
@@ -266,9 +275,13 @@ export function classifyWorkOverviewItem(
     const detail =
       order.holdReason === 'context_budget_exceeded'
         ? 'Held — required context exceeds the 24 KiB budget; consolidate with the owner'
-        : order.holdReason !== null && order.holdReason !== ''
-          ? `Held (${order.holdReason})`
-          : 'Held';
+        : order.holdReason === 'factory_cycle_cap'
+          ? 'Held (factory_cycle_cap)'
+          : order.holdReason === 'factory_review_inconclusive'
+            ? 'Held (factory_review_inconclusive)'
+            : order.holdReason !== null && order.holdReason !== ''
+              ? `Held (${order.holdReason})`
+              : 'Held';
     const unmet =
       facts.unmetPredecessors.length > 0
         ? `; prerequisite not done: ${facts.unmetPredecessors.map((p) => p.key).join(', ')}`
@@ -377,6 +390,23 @@ export function classifyWorkOverviewItem(
       };
     }
     return null;
+  }
+
+  if (
+    order === null &&
+    project.executionMode === 'managed' &&
+    facts.issue.startMode === 'autonomous' &&
+    facts.hasFactoryProfile === false &&
+    issue.status !== 'done' &&
+    issue.status !== 'cancelled'
+  ) {
+    return {
+      section: 'needsAttention',
+      attentionKind: 'missing_factory_profile',
+      summary:
+        'Autonomous issue is waiting for a factory profile; this slice does not auto-approve',
+      blocker: 'missing_factory_profile',
+    };
   }
 
   if (order === null || (order.state !== 'queued' && order.state !== 'retry_wait')) {
@@ -507,6 +537,7 @@ const ATTENTION_RANK: Record<WorkOverviewAttentionKind, number> = {
   missing_repository: 9,
   retry_cooldown: 10,
   model_profile_unavailable: 11,
+  missing_factory_profile: 12,
 };
 
 function byPriorityThenId(
@@ -591,7 +622,7 @@ export function createWorkOverviewService(
 
   async function classifyAll(): Promise<WorkOverviewItem[]> {
     const at = now();
-    const [projectRows, issueRows, orderRows, runRows, questionRows, deliveryRows, linkRows, repoRows, agentRows] =
+    const [projectRows, issueRows, orderRows, runRows, questionRows, deliveryRows, linkRows, repoRows, agentRows, factoryProfileRows] =
       await Promise.all([
         db.select().from(projects),
         db.select().from(issues).orderBy(asc(issues.id)),
@@ -605,7 +636,9 @@ export function createWorkOverviewService(
         db.select().from(issueLinks),
         db.select({ id: repositories.id }).from(repositories),
         db.select().from(agents),
+        db.select({ projectId: projectFactoryProfiles.projectId }).from(projectFactoryProfiles),
       ]);
+    const factoryProjectIds = new Set(factoryProfileRows.map((row) => row.projectId));
     // Enabled registered profiles (7A): the overview's structural
     // half of the profile gate — an order whose policy no enabled
     // agent matches waits with the reason named, like budget holds.
@@ -725,6 +758,7 @@ export function createWorkOverviewService(
           priority: issue.priority,
           assigneeKind: issue.assigneeKind,
           scopeVersion: issue.scopeVersion,
+          startMode: issue.startMode,
         },
         project: {
           id: project.id,
@@ -793,6 +827,7 @@ export function createWorkOverviewService(
           : null,
         missingRepositoryIds,
         unavailableModelProfiles: unavailableFor(order),
+        hasFactoryProfile: factoryProjectIds.has(project.id),
       };
 
       records.push({

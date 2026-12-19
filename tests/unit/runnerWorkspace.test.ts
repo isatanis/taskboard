@@ -57,7 +57,7 @@ async function makeRepo(label: string): Promise<FixtureRepo> {
   await git(seed, 'config', 'user.name', 'Test');
   await writeFile(join(seed, 'file.txt'), 'base\n');
   await git(seed, 'add', '.');
-  await git(seed, 'commit', '-m', 'base');
+  await git(seed, '-c', 'commit.gpgsign=false', 'commit', '-m', 'base');
   const headSha = await git(seed, 'rev-parse', 'HEAD');
   await mkdir(origin);
   await gitInit(origin, true);
@@ -203,7 +203,7 @@ describe('prepareWorkspace', () => {
     await git(source, 'config', 'user.name', 'Test');
     await writeFile(join(source, 'file.txt'), 'base\n');
     await git(source, 'add', '.');
-    await git(source, 'commit', '-m', 'base');
+    await git(source, '-c', 'commit.gpgsign=false', 'commit', '-m', 'base');
     const root = await managedRoot();
 
     const err = await prepareWorkspace(work(48, [repoRef(7, 'app')]), [
@@ -251,7 +251,7 @@ describe('prepareWorkspace', () => {
     await git(repo.source, 'checkout', '-b', 'IS-12-r50-7');
     await writeFile(join(repo.source, 'handoff.txt'), 'saved\n');
     await git(repo.source, 'add', '.');
-    await git(repo.source, 'commit', '-m', 'handoff');
+    await git(repo.source, '-c', 'commit.gpgsign=false', 'commit', '-m', 'handoff');
     const handoffSha = await currentHead(repo.source);
     await git(repo.source, 'checkout', 'main');
 
@@ -436,5 +436,176 @@ describe('prepareWorkspace', () => {
     expect(prepared.cwd.startsWith(await realpath(root))).toBe(true);
     expect(await readdir(prepared.cwd)).toEqual([]);
     await prepared.cleanup();
+  });
+
+  it('creates the run under the project workspace', async () => {
+    const repo = await makeRepo('project-layout');
+    const root = await managedRoot();
+    const mappings: RunnerRepositoryMapping[] = [
+      { id: 7, path: repo.source, expectedRemote: repo.origin },
+    ];
+    const before = await currentHead(repo.source);
+
+    const prepared = await prepareWorkspace(work(81, [repoRef(7, 'app')]), mappings, {
+      root,
+      projectSlug: 'taskboard',
+    });
+
+    expect(prepared.cwd.startsWith(join(root, 'projects', 'taskboard', 'runs'))).toBe(true);
+    expect(prepared.cwd).toContain(join('runs', 'IS-12-r81'));
+    expect(await currentHead(repo.source)).toBe(before);
+    expect(await git(repo.source, 'branch', '--show-current')).toBe('main');
+    expect((await worktreeList(repo.source)).match(/worktree /g)).toHaveLength(1);
+
+    const durable = join(await realpath(root), 'projects', 'taskboard', 'repos', 'app');
+    expect(await git(durable, 'rev-parse', '--is-inside-work-tree')).toBe('true');
+    expect(await git(durable, 'remote', 'get-url', 'origin')).toBe(repo.origin);
+    expect(await worktreeList(durable)).toContain(prepared.cwd);
+    expect(await git(durable, 'branch', '--list', 'IS-12-r81-7')).toContain('IS-12-r81-7');
+    await prepared.cleanup();
+  });
+
+  it('provisions a project review worktree from the durable clone', async () => {
+    const repo = await makeRepo('project-readonly');
+    const root = await managedRoot();
+    const prepared = await prepareWorkspace(work(87, [repoRef(7, 'app', repo.headSha)]), [
+      { id: 7, path: repo.source, expectedRemote: repo.origin },
+    ], { root, projectSlug: 'taskboard', readOnly: true });
+
+    const durable = join(await realpath(root), 'projects', 'taskboard', 'repos', 'app');
+    expect(await currentHead(prepared.cwd)).toBe(repo.headSha);
+    expect(await git(prepared.cwd, 'branch', '--show-current')).toBe('');
+    expect(await git(durable, 'branch', '--list')).not.toContain('IS-12-r87-7');
+    expect(await git(repo.source, 'branch', '--list')).not.toContain('IS-12-r87-7');
+    expect((await worktreeList(repo.source)).match(/worktree /g)).toHaveLength(1);
+    expect(await worktreeList(durable)).toContain(prepared.cwd);
+    await prepared.cleanup();
+  });
+
+  it('resumes a project handoff that exists only on the durable clone', async () => {
+    const repo = await makeRepo('project-resume');
+    const root = await managedRoot();
+    const mappings: RunnerRepositoryMapping[] = [
+      { id: 7, path: repo.source, expectedRemote: repo.origin },
+    ];
+    const first = await prepareWorkspace(work(88, [repoRef(7, 'app')]), mappings, {
+      root,
+      projectSlug: 'taskboard',
+    });
+    await git(first.cwd, 'config', 'user.email', 'test@example.invalid');
+    await git(first.cwd, 'config', 'user.name', 'Test');
+    await writeFile(join(first.cwd, 'handoff.txt'), 'saved\n');
+    await git(first.cwd, 'add', '.');
+    await git(first.cwd, '-c', 'commit.gpgsign=false', 'commit', '-m', 'handoff');
+    const handoffSha = await currentHead(first.cwd);
+    const branch = await git(first.cwd, 'branch', '--show-current');
+    await first.cleanup();
+
+    expect(await git(repo.source, 'cat-file', '-t', handoffSha).catch(() => 'missing')).toBe(
+      'missing',
+    );
+
+    const resumed = await prepareWorkspace(work(89, [repoRef(7, 'app')]), mappings, {
+      root,
+      projectSlug: 'taskboard',
+      resume: [{ repositoryId: 7, sha: handoffSha, branch }],
+    });
+    expect(resumed.revisions[7]).toBe(handoffSha);
+    expect(await currentHead(resumed.cwd)).toBe(handoffSha);
+    expect(await readFile(join(resumed.cwd, 'handoff.txt'), 'utf8')).toBe('saved\n');
+    expect((await worktreeList(repo.source)).match(/worktree /g)).toHaveLength(1);
+    await resumed.cleanup();
+  });
+
+  it('fetches a newer mapped revision into an existing durable clone', async () => {
+    const repo = await makeRepo('durable-fetch');
+    const root = await managedRoot();
+    const mappings: RunnerRepositoryMapping[] = [
+      { id: 7, path: repo.source, expectedRemote: repo.origin },
+    ];
+    const first = await prepareWorkspace(work(90, [repoRef(7, 'app')]), mappings, {
+      root,
+      projectSlug: 'taskboard',
+    });
+    await first.cleanup();
+
+    await writeFile(join(repo.source, 'later.txt'), 'later\n');
+    await git(repo.source, 'add', '.');
+    await git(repo.source, '-c', 'commit.gpgsign=false', 'commit', '-m', 'later');
+    await git(repo.source, 'push', 'origin', 'main');
+    await git(repo.source, 'fetch', 'origin');
+    const laterSha = await currentHead(repo.source);
+
+    const second = await prepareWorkspace(work(91, [repoRef(7, 'app')]), mappings, {
+      root,
+      projectSlug: 'taskboard',
+    });
+    const durable = join(await realpath(root), 'projects', 'taskboard', 'repos', 'app');
+    expect(second.revisions[7]).toBe(laterSha);
+    expect(await currentHead(second.cwd)).toBe(laterSha);
+    expect(await git(durable, 'cat-file', '-t', laterSha)).toBe('commit');
+    expect((await worktreeList(repo.source)).match(/worktree /g)).toHaveLength(1);
+    await second.cleanup();
+  });
+
+  it('reuses the durable project clone as the worktree fetch source', async () => {
+    const repo = await makeRepo('durable-reuse');
+    const root = await managedRoot();
+    const mappings: RunnerRepositoryMapping[] = [
+      { id: 7, path: repo.source, expectedRemote: repo.origin },
+    ];
+    const first = await prepareWorkspace(work(85, [repoRef(7, 'app')]), mappings, {
+      root,
+      projectSlug: 'taskboard',
+    });
+    await first.cleanup();
+    const durable = join(await realpath(root), 'projects', 'taskboard', 'repos', 'app');
+    const durableHead = await currentHead(durable);
+
+    const second = await prepareWorkspace(work(86, [repoRef(7, 'app')]), mappings, {
+      root,
+      projectSlug: 'taskboard',
+    });
+    expect(await currentHead(durable)).toBe(durableHead);
+    expect(await worktreeList(durable)).toContain(second.cwd);
+    expect((await worktreeList(repo.source)).match(/worktree /g)).toHaveLength(1);
+    await second.cleanup();
+  });
+
+  it('keeps the legacy run directory when projectSlug is absent', async () => {
+    const repo = await makeRepo('legacy-layout');
+    const root = await managedRoot();
+    const prepared = await prepareWorkspace(work(82, [repoRef(7, 'app')]), [
+      { id: 7, path: repo.source, expectedRemote: repo.origin },
+    ], { root });
+    expect(prepared.cwd.startsWith(join(await realpath(root), 'run-82-IS-12'))).toBe(true);
+    await prepared.cleanup();
+  });
+
+  it('refuses an unsafe projectSlug before creating a workspace', async () => {
+    const repo = await makeRepo('bad-slug');
+    const root = await managedRoot();
+    const err = await prepareWorkspace(work(83, [repoRef(7, 'app')]), [
+      { id: 7, path: repo.source, expectedRemote: repo.origin },
+    ], { root, projectSlug: '../escape' }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(WorkspaceSetupError);
+    expect((err as WorkspaceSetupError).code).toBe('WORKSPACE_SETUP_BLOCKED');
+    expect(await readdir(root)).toHaveLength(0);
+  });
+
+  it('does not create project directories through a projects symlink outside the managed root', async () => {
+    const repo = await makeRepo('projects-symlink');
+    const root = await managedRoot();
+    const outside = await mkdtemp(join(tmpdir(), 'tb-3b-projects-outside-'));
+    cleanups.push(() => rm(outside, { recursive: true, force: true }));
+    await symlink(outside, join(root, 'projects'), 'dir');
+
+    const err = await prepareWorkspace(work(84, [repoRef(7, 'app')]), [
+      { id: 7, path: repo.source, expectedRemote: repo.origin },
+    ], { root, projectSlug: 'taskboard' }).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(WorkspaceSetupError);
+    expect((err as WorkspaceSetupError).code).toBe('WORKSPACE_SETUP_BLOCKED');
+    expect(await readdir(outside)).toHaveLength(0);
   });
 });

@@ -347,11 +347,13 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
         ],
       },
     );
+    const beforeRevise = await issueRow(target.id);
     const order2 = await ordersSvc.revise(order1.id, userKey, randomUUID(), {
       feedbackMd: 'One more pass',
-      expectedScopeVersion: (await issueRow(target.id)).scopeVersion,
+      expectedScopeVersion: beforeRevise.scopeVersion,
       snapshot: implementSnapshot(repo.id, { modelPolicy: CHILD_EXACT_POLICY }),
     });
+    expect((await issueRow(target.id)).contextVersion).toBe(beforeRevise.contextVersion + 1);
     const work4 = await acquireNext(owner, agent.id, target.key);
     expect(work4.orderId).toBe(order2.id);
     expect(Buffer.byteLength(work4.prompt, 'utf8')).toBeLessThanOrEqual(24 * 1024);
@@ -365,7 +367,7 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
       expect.objectContaining({ commitSha: PREV_COMMIT, source: 'commit_artifact' }),
     );
     expect(ctx4.decisions).toEqual([]);
-    expect(ctx4.issueDecisions.find((d) => d.id === d2.id)?.historical).toBe(false);
+    expect(ctx4.issueDecisions.find((d) => d.id === d2.id)?.historical).toBe(true);
   });
 
   it('since_version: equal is unchanged on both checked paths, old or future is a full refresh, heartbeat never bumps', async () => {

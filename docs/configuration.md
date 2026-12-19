@@ -72,6 +72,7 @@ The standalone runner (`runner/`) reads `RUNNER_*` keys from `runner.env`, then 
 | `RUNNER_MODEL_PROVIDER` | With `RUNNER_MODEL_PROFILE_ID` + `RUNNER_MODEL` | None | Provider of the local profile (part of its exact identity). |
 | `RUNNER_MODEL` | With `RUNNER_MODEL_PROFILE_ID` + `RUNNER_MODEL_PROVIDER` | None | Exact model/version the agent command runs. An alias or unknown model is not evidence of equivalence. |
 | `RUNNER_MODEL_REASONING_EFFORT` | No | None | Reasoning setting of the local profile, where the provider supports one. |
+| `RUNNER_SKILL_PACK_GIT_URL` | When claimed work carries a `skillIndex` | None | Git URL of the skill pack this machine clones for factory runs. Set it to the same URL registered for that pack (`https://` or `git@` on the server). Unused for managed work with no skill index; the supervisor refuses to spawn if a skill index is present and this is unset, or if the index pin SHA is missing. Skills are never copied into `~/.cursor/skills` or `~/.claude/skills`. See [Agent runner](runner.md#project-workspaces-and-skill-packs). |
 | `RUNNER_MAX_RETRIES` | No | `3` | Consecutive crash/timeout attempts before retrying stops. |
 | `RUNNER_RETRY_BACKOFF_MS` / `RUNNER_RETRY_MAX_BACKOFF_MS` | No | `60000` / `900000` | Exponential retry backoff and its cap. |
 

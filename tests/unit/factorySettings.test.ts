@@ -1,0 +1,266 @@
+import { describe, it, expect } from 'vitest';
+import { ApiError } from '../../src/web/api/client.js';
+import {
+  agentFactoryFormFromAgent,
+  buildFactoryProfilePayload,
+  buildRegisterSkillPackPayload,
+  buildUpdateAgentPayload,
+  emptyFactoryWorkspaceForm,
+  factoryWorkspaceFormFromProfile,
+  isFactoryWorkspaceSaveBlocked,
+  isMissingFactoryProfile,
+  parseCommaList,
+} from '../../src/web/lib/factorySettings.js';
+import type { AgentModelProfile, ProjectFactoryProfile } from '../../src/shared/contracts.js';
+
+const PROFILE: AgentModelProfile = {
+  profileId: 'impl-1',
+  provider: 'anthropic',
+  model: 'claude-sonnet-4-5',
+  reasoningEffort: 'high',
+  allowedKinds: ['implement'],
+  pricingSupported: true,
+};
+
+const PACK = { id: 7, pinSha: 'b'.repeat(40) };
+
+function profile(over: Partial<ProjectFactoryProfile> = {}): ProjectFactoryProfile {
+  return {
+    projectId: 1,
+    skillPackId: PACK.id,
+    skillPinSha: PACK.pinSha,
+    alwaysOnRulePath: null,
+    roleSkillIds: {
+      implementer: ['pre-pr-gate'],
+      reviewer: ['team-pr-review'],
+      qa: [],
+    },
+    defaultStartMode: 'autonomous',
+    defaultModelPolicy: null,
+    cycleCap: 5,
+    wallTimeCapMs: null,
+    requiresIndependentReview: true,
+    autoMerge: true,
+    qaProfile: null,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    ...over,
+  };
+}
+
+describe('parseCommaList', () => {
+  it('trims and drops empty skill ids', () => {
+    expect(parseCommaList(' pre-pr-gate , team-pr-review,,  ')).toEqual([
+      'pre-pr-gate',
+      'team-pr-review',
+    ]);
+  });
+});
+
+describe('isMissingFactoryProfile', () => {
+  it('treats GET 404 as an empty form, not a page error', () => {
+    expect(isMissingFactoryProfile(new ApiError(404, 'Factory profile for project 1 not found'))).toBe(
+      true,
+    );
+    expect(isMissingFactoryProfile(new ApiError(500, 'Internal server error'))).toBe(false);
+    expect(isMissingFactoryProfile(new Error('network'))).toBe(false);
+  });
+});
+
+describe('isFactoryWorkspaceSaveBlocked', () => {
+  it('blocks save after a 500 or network GET so a blank form cannot overwrite a real profile', () => {
+    expect(isFactoryWorkspaceSaveBlocked(new ApiError(500, 'Internal server error'))).toBe(true);
+    expect(isFactoryWorkspaceSaveBlocked(new Error('Failed to fetch'))).toBe(true);
+  });
+
+  it('does not block save after GET 404 or a successful load', () => {
+    expect(
+      isFactoryWorkspaceSaveBlocked(new ApiError(404, 'Factory profile for project 1 not found')),
+    ).toBe(false);
+    expect(isFactoryWorkspaceSaveBlocked(null)).toBe(false);
+  });
+});
+
+describe('buildUpdateAgentPayload', () => {
+  it('PATCHes factory role, capacity, and the existing model tuple', () => {
+    const form = agentFactoryFormFromAgent({
+      factoryRole: 'implementer',
+      capacity: 2,
+      modelProfile: PROFILE,
+    });
+    form.model = 'claude-opus-4-6';
+    form.reasoningEffort = 'high';
+    form.capacity = '3';
+    const result = buildUpdateAgentPayload(form, { modelProfile: PROFILE });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload).toEqual({
+      factoryRole: 'implementer',
+      capacity: 3,
+      modelProfile: {
+        profileId: 'impl-1',
+        provider: 'anthropic',
+        model: 'claude-opus-4-6',
+        reasoningEffort: 'high',
+        allowedKinds: ['implement'],
+        pricingSupported: true,
+      },
+    });
+  });
+
+  it('sends factoryRole null when unset and omits modelProfile when none is declared', () => {
+    const form = agentFactoryFormFromAgent({
+      factoryRole: null,
+      capacity: 1,
+      modelProfile: null,
+    });
+    const result = buildUpdateAgentPayload(form, { modelProfile: null });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload).toEqual({ factoryRole: null, capacity: 1 });
+    expect(result.payload.modelProfile).toBeUndefined();
+  });
+
+  it('refuses capacity outside 1–16', () => {
+    const form = agentFactoryFormFromAgent({
+      factoryRole: null,
+      capacity: 1,
+      modelProfile: null,
+    });
+    form.capacity = '0';
+    const result = buildUpdateAgentPayload(form, { modelProfile: null });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toMatch(/capacity/i);
+  });
+});
+
+describe('buildRegisterSkillPackPayload', () => {
+  it('accepts https and git@ URLs with a 40-char lowercase pin', () => {
+    const https = buildRegisterSkillPackPayload({
+      name: 'agent-skills',
+      gitUrl: 'https://github.com/isatanis/agent-skills.git',
+      pinSha: 'b'.repeat(40),
+    });
+    expect(https).toEqual({
+      ok: true,
+      payload: {
+        name: 'agent-skills',
+        gitUrl: 'https://github.com/isatanis/agent-skills.git',
+        pinSha: 'b'.repeat(40),
+      },
+    });
+    const gitAt = buildRegisterSkillPackPayload({
+      name: 'agent-skills',
+      gitUrl: 'git@github.com:isatanis/agent-skills.git',
+      pinSha: 'c'.repeat(40),
+    });
+    expect(gitAt.ok).toBe(true);
+    const hostless = buildRegisterSkillPackPayload({
+      name: 'agent-skills',
+      gitUrl: 'https://',
+      pinSha: 'b'.repeat(40),
+    });
+    expect(hostless.ok).toBe(false);
+  });
+
+  it('refuses a short or uppercase pin SHA', () => {
+    const short = buildRegisterSkillPackPayload({
+      name: 'agent-skills',
+      gitUrl: 'https://github.com/isatanis/agent-skills.git',
+      pinSha: 'b'.repeat(39),
+    });
+    expect(short.ok).toBe(false);
+    const upper = buildRegisterSkillPackPayload({
+      name: 'agent-skills',
+      gitUrl: 'https://github.com/isatanis/agent-skills.git',
+      pinSha: 'B'.repeat(40),
+    });
+    expect(upper.ok).toBe(false);
+  });
+});
+
+describe('buildFactoryProfilePayload', () => {
+  it('sends role skill ids, cycle cap, and default start mode without autoMerge', () => {
+    const form = factoryWorkspaceFormFromProfile(profile());
+    const result = buildFactoryProfilePayload(form, [PACK]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload).toEqual({
+      skillPackId: PACK.id,
+      skillPinSha: PACK.pinSha,
+      roleSkillIds: {
+        implementer: ['pre-pr-gate'],
+        reviewer: ['team-pr-review'],
+        qa: [],
+      },
+      defaultStartMode: 'autonomous',
+      cycleCap: 5,
+      alwaysOnRulePath: null,
+    });
+    expect(result.payload.autoMerge).toBeUndefined();
+    expect(result.payload.updatePackPin).toBeUndefined();
+  });
+
+  it('sends alwaysOnRulePath when the form sets it', () => {
+    const form = factoryWorkspaceFormFromProfile(
+      profile({ alwaysOnRulePath: 'skills/agent-onboard/agent-autonomy.md' }),
+    );
+    expect(form.alwaysOnRulePath).toBe('skills/agent-onboard/agent-autonomy.md');
+    const result = buildFactoryProfilePayload(form, [PACK]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload.alwaysOnRulePath).toBe('skills/agent-onboard/agent-autonomy.md');
+  });
+
+  it('sends updatePackPin true together with a new skillPinSha', () => {
+    const form = factoryWorkspaceFormFromProfile(profile(), [PACK]);
+    form.skillPinSha = 'c'.repeat(40);
+    const result = buildFactoryProfilePayload(form, [PACK], { pinChangedInSession: true });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload.skillPinSha).toBe('c'.repeat(40));
+    expect(result.payload.updatePackPin).toBe(true);
+  });
+
+  it('does not send updatePackPin on a no-op save of a stale profile pin', () => {
+    const stalePin = 'a'.repeat(40);
+    const form = factoryWorkspaceFormFromProfile(profile({ skillPinSha: stalePin }), [PACK]);
+    expect(form.skillPinSha).toBe(PACK.pinSha);
+    const result = buildFactoryProfilePayload(form, [PACK], { pinChangedInSession: false });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload.updatePackPin).toBeUndefined();
+    expect(result.payload.skillPinSha).toBe(PACK.pinSha);
+    expect(result.payload.skillPinSha).not.toBe(stalePin);
+  });
+
+  it('does not treat a loaded pin that lags the pack as an owner pin change', () => {
+    const stalePin = 'a'.repeat(40);
+    const form = factoryWorkspaceFormFromProfile(profile({ skillPinSha: stalePin }));
+    form.skillPinSha = stalePin;
+    const result = buildFactoryProfilePayload(form, [PACK], { pinChangedInSession: false });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload.updatePackPin).toBeUndefined();
+    expect(result.payload.skillPinSha).toBe(PACK.pinSha);
+  });
+
+  it('starts from an empty form when no profile exists', () => {
+    const form = emptyFactoryWorkspaceForm();
+    expect(form.skillPackId).toBe('');
+    expect(form.defaultStartMode).toBe('autonomous');
+    expect(form.cycleCap).toBe('5');
+    const result = buildFactoryProfilePayload(form, []);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload).toEqual({
+      skillPackId: null,
+      skillPinSha: null,
+      roleSkillIds: { implementer: [], reviewer: [], qa: [] },
+      defaultStartMode: 'autonomous',
+      cycleCap: 5,
+      alwaysOnRulePath: null,
+    });
+  });
+});

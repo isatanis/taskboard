@@ -1,6 +1,6 @@
 import { and, asc, eq, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
-import { agentRuns, apiTokens, issueLinks, issueQuestions, issueRepositories, issues, workOrders } from '../db/schema.js';
+import { agentRuns, apiTokens, issueLinks, issueQuestions, issueRepositories, issues, reviewRequests, workOrders } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
 import type { AgentTokenActor } from '../lib/attribution.js';
 import { insertIssueQuestionRow, type IssueQuestionRow } from '../lib/questions.js';
@@ -185,6 +185,32 @@ export async function lockRunContext(executor: Executor, runId: number): Promise
     .limit(1);
   if (!issuePeek) throw new ApiError(404, `Issue ${peek.issueId} not found`, 'STALE_RUN');
   await lockProjectRow(executor, issuePeek.projectId);
+  const [orderPeek] = await executor
+    .select({ kind: workOrders.kind })
+    .from(workOrders)
+    .where(eq(workOrders.id, peek.orderId))
+    .limit(1);
+  // Review submission mutates the source order. Lock the source issue
+  // before the review issue so this path matches owner revise/cancel.
+  if (orderPeek?.kind === 'review') {
+    const [binding] = await executor
+      .select({
+        sourceIssueId: reviewRequests.sourceIssueId,
+        sourceOrderId: reviewRequests.sourceOrderId,
+      })
+      .from(reviewRequests)
+      .where(eq(reviewRequests.reviewOrderId, peek.orderId))
+      .limit(1);
+    if (binding && binding.sourceIssueId !== peek.issueId) {
+      await lockIssueRow(executor, binding.sourceIssueId);
+      await executor
+        .select({ id: workOrders.id })
+        .from(workOrders)
+        .where(eq(workOrders.id, binding.sourceOrderId))
+        .for('update')
+        .limit(1);
+    }
+  }
   const issue = await lockIssueRow(executor, peek.issueId);
   const [order] = await executor
     .select()

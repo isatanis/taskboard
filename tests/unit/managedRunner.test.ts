@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { parseRunnerConfig, RunnerConfigError, type RunnerConfig } from '../../runner/src/config.js';
 import {
   createManagedRunner,
@@ -19,6 +19,7 @@ import {
   type PreparedWorkspace,
   type PrepareWorkspaceOptions,
 } from '../../runner/src/workspace.js';
+import type { MaterializeSkillsInput, MaterializeSkillsResult } from '../../runner/src/skills.js';
 import type { RunnerLogger } from '../../runner/src/runner.js';
 import {
   HttpMcpClient,
@@ -329,6 +330,7 @@ interface Harness {
   submitCalls: Array<{ runId: number; requestId: string; submission: CamelSubmission }>;
   workspaceCalls: number[];
   workspaceOptions: Array<PrepareWorkspaceOptions | undefined>;
+  skillCalls: MaterializeSkillsInput[];
   cleanups: Array<{ runId: number; result: CleanupResult }>;
   tempDir: string;
   setWorkspaceImpl: (fn: ManagedRunnerDeps['prepareWorkspace']) => void;
@@ -358,6 +360,7 @@ function makeHarness(opts: {
   submitImpl?: (call: { runId: number; requestId: string; submission: CamelSubmission }, n: number) => Promise<unknown>;
   followupImpl?: (call: { runId: number; requestId: string; title: string; descriptionMd?: string; repositoryIds?: number[] }, n: number) => Promise<unknown>;
   workspaceImpl?: ManagedRunnerDeps['prepareWorkspace'];
+  materializeSkills?: ManagedRunnerDeps['materializeSkills'];
   cleanupResult?: (runId: number, cwd: string) => CleanupResult;
   sleep?: (ms: number) => Promise<void>;
 } = {}): Harness {
@@ -369,6 +372,7 @@ function makeHarness(opts: {
   const submitCalls: Harness['submitCalls'] = [];
   const workspaceCalls: number[] = [];
   const workspaceOptions: Array<PrepareWorkspaceOptions | undefined> = [];
+  const skillCalls: MaterializeSkillsInput[] = [];
   const cleanups: Harness['cleanups'] = [];
   const tempDir = mkdtempSync(join(tmpdir(), 'tb-managed-runner-'));
   let workspaceImpl = opts.workspaceImpl;
@@ -455,6 +459,18 @@ function makeHarness(opts: {
       if (workspaceImpl) return workspaceImpl(w, mappings, o);
       return defaultWorkspace(w, mappings, o);
     },
+    materializeSkills: async (input) => {
+      skillCalls.push(input);
+      if (opts.materializeSkills) return opts.materializeSkills(input);
+      const skillPaths: Record<string, string> = {};
+      for (const id of input.skillIds) {
+        skillPaths[id] = join(input.destDir, 'skills', id);
+      }
+      if (input.alwaysOnRulePath) {
+        skillPaths[input.alwaysOnRulePath] = join(input.destDir, input.alwaysOnRulePath);
+      }
+      return { skillPaths } satisfies MaterializeSkillsResult;
+    },
     // (submit flows through the fake client's submitWork by default;
     // omitSubmit removes that capability entirely below.)
   });
@@ -470,6 +486,7 @@ function makeHarness(opts: {
     submitCalls,
     workspaceCalls,
     workspaceOptions,
+    skillCalls,
     cleanups,
     tempDir,
     setWorkspaceImpl: (fn) => {
@@ -1162,6 +1179,61 @@ describe('HttpMcpClient managed methods (wire mapping + validation)', () => {
     ).rejects.toBeInstanceOf(TaskboardToolError);
   });
 
+  it('accepts project slug, factory role, skill index, and unknown extra work fields', async () => {
+    const { fetchFn } = fakeFetch(() => ({
+      structuredContent: {
+        work: {
+          ...sampleWork,
+          projectSlug: 'taskboard',
+          factoryRole: 'implementer',
+          skillIndex: {
+            role: 'implementer',
+            alwaysOnRulePath: 'skills/agent-onboard/agent-autonomy.md',
+            skillIds: ['pre-pr-gate'],
+            pinSha: 'b'.repeat(40),
+          },
+          extraFutureField: true,
+        },
+        retryAfterMs: 0,
+      },
+    }));
+    const client = new HttpMcpClient({ baseUrl: 'http://localhost:8787', token: 'tb_t', fetchFn });
+    const acq = await client.claimNextIssue({ agentId: 9, requestId: 'req-fields' });
+    expect(acq.work?.projectSlug).toBe('taskboard');
+    expect(acq.work?.factoryRole).toBe('implementer');
+    expect(acq.work?.skillIndex?.skillIds).toContain('pre-pr-gate');
+  });
+
+  it('rejects malformed factory payload fields on managed work', async () => {
+    const clientFor = (work: Record<string, unknown>) => {
+      const { fetchFn } = fakeFetch(() => ({
+        structuredContent: { work, retryAfterMs: 0 },
+      }));
+      return new HttpMcpClient({ baseUrl: 'http://localhost:8787', token: 'tb_t', fetchFn });
+    };
+    await expect(
+      clientFor({ ...sampleWork, factoryRole: 'not-a-role' }).claimNextIssue({
+        agentId: 9,
+        requestId: 'req-bad-role',
+      }),
+    ).rejects.toBeInstanceOf(TaskboardToolError);
+    await expect(
+      clientFor({ ...sampleWork, projectSlug: '   ' }).claimNextIssue({
+        agentId: 9,
+        requestId: 'req-bad-slug',
+      }),
+    ).rejects.toBeInstanceOf(TaskboardToolError);
+    await expect(
+      clientFor({
+        ...sampleWork,
+        skillIndex: { role: 'implementer', skillIds: 'pre-pr-gate' },
+      }).claimNextIssue({
+        agentId: 9,
+        requestId: 'req-bad-index',
+      }),
+    ).rejects.toBeInstanceOf(TaskboardToolError);
+  });
+
   it('tool errorCode metadata is preserved (STALE_RUN) for definite classification', async () => {
     const { fetchFn } = fakeFetch(() => ({
       isError: true,
@@ -1248,6 +1320,391 @@ describe('workspace appendix in the child prompt', () => {
     expect(req.prompt).toContain('b'.repeat(40));
     h.spawner.resolveFor(42, { exitCode: 1 });
     await p;
+  });
+});
+
+describe('project workspace and skill materialization', () => {
+  const skillIndex = {
+    role: 'implementer' as const,
+    alwaysOnRulePath: 'skills/agent-onboard/agent-autonomy.md',
+    skillIds: ['pre-pr-gate'],
+    pinSha: 'b'.repeat(40),
+  };
+
+  it('passes projectSlug into workspace provisioning', async () => {
+    const h = harness();
+    h.client.claimQueue = [work(42, h.clock, { projectSlug: 'taskboard' })];
+    const p = h.runner.pollOnce();
+    await flush();
+    expect(h.workspaceOptions[0]?.projectSlug).toBe('taskboard');
+    h.spawner.resolveFor(42, { exitCode: 1 });
+    await p;
+  });
+
+  it('refuses to spawn when skillIndex is present and the skill pack URL is unset', async () => {
+    const h = harness();
+    h.client.claimQueue = [work(42, h.clock, { projectSlug: 'taskboard', skillIndex })];
+    const summary = await h.runner.pollOnce();
+    expect(h.spawner.requests).toHaveLength(0);
+    expect(summary.setupBlocked).toBe(1);
+    expect(h.client.asks).toHaveLength(1);
+    expect(h.client.releases).toHaveLength(0);
+  });
+
+  it('materializes pinned skills and appends the skill index to the child prompt', async () => {
+    const h = harness({
+      config: {
+        skillPackGitUrl: 'https://example.invalid/agent-skills.git',
+        managedWorkspaceRoot: '/tmp/tb-managed-root',
+      },
+    });
+    h.client.claimQueue = [
+      work(42, h.clock, { projectSlug: 'taskboard', factoryRole: 'implementer', skillIndex }),
+    ];
+    const p = h.runner.pollOnce();
+    await flush();
+    expect(h.spawner.requests).toHaveLength(1);
+    const prompt = h.spawner.requests[0]!.prompt;
+    expect(prompt).toContain('implementer');
+    expect(prompt).toContain('pre-pr-gate');
+    expect(prompt).toMatch(/skills/);
+    expect(h.skillCalls).toHaveLength(1);
+    expect(h.skillCalls[0]).toMatchObject({
+      pinSha: skillIndex.pinSha,
+      skillIds: ['pre-pr-gate'],
+    });
+    // Repo-less harness cwd is `<temp>/ws-run-42`; the run directory is its parent.
+    expect(h.skillCalls[0]!.destDir).toBe(join(h.tempDir, 'skills'));
+    expect(h.skillCalls[0]!.destDir).not.toContain(join('projects', 'taskboard', 'skills', skillIndex.pinSha));
+    h.spawner.resolveFor(42, { exitCode: 1 });
+    await p;
+  });
+
+  it('writes a single-repo run skill copy beside the worktree, not inside it', async () => {
+    const h = harness({
+      config: {
+        skillPackGitUrl: 'https://example.invalid/agent-skills.git',
+        managedWorkspaceRoot: '/tmp/tb-managed-root',
+      },
+    });
+    const runDir = join(h.tempDir, 'IS-42-r42');
+    const worktree = join(runDir, '7-app');
+    mkdirSync(worktree, { recursive: true });
+    h.setWorkspaceImpl(async () => ({
+      cwd: worktree,
+      pathsByRepositoryId: { 7: worktree },
+      revisions: { 7: 'b'.repeat(40) },
+      cleanup: async () => ({ removedPaths: [worktree], retainedPaths: [] }),
+    }));
+    h.client.claimQueue = [
+      work(42, h.clock, {
+        projectSlug: 'taskboard',
+        factoryRole: 'implementer',
+        skillIndex,
+        repositories: [{ id: 7, slug: 'app', defaultBranch: 'main', baseSha: null }],
+      }),
+    ];
+    const p = h.runner.pollOnce();
+    await flush();
+    expect(h.skillCalls).toHaveLength(1);
+    expect(h.skillCalls[0]!.destDir).toBe(join(runDir, 'skills'));
+    expect(
+      h.skillCalls[0]!.destDir === worktree || h.skillCalls[0]!.destDir.startsWith(worktree + sep),
+    ).toBe(false);
+    h.spawner.resolveFor(42, { exitCode: 1 });
+    await p;
+  });
+
+  it('writes a multi-repo run skill copy in the run directory', async () => {
+    const h = harness({
+      config: {
+        skillPackGitUrl: 'https://example.invalid/agent-skills.git',
+        managedWorkspaceRoot: '/tmp/tb-managed-root',
+      },
+    });
+    const runDir = join(h.tempDir, 'IS-42-r42');
+    const first = join(runDir, '7-app');
+    const second = join(runDir, '8-lib');
+    mkdirSync(first, { recursive: true });
+    mkdirSync(second, { recursive: true });
+    h.setWorkspaceImpl(async () => ({
+      cwd: runDir,
+      pathsByRepositoryId: { 7: first, 8: second },
+      revisions: { 7: 'b'.repeat(40), 8: 'c'.repeat(40) },
+      cleanup: async () => ({ removedPaths: [first, second], retainedPaths: [] }),
+    }));
+    h.client.claimQueue = [
+      work(42, h.clock, {
+        projectSlug: 'taskboard',
+        factoryRole: 'implementer',
+        skillIndex,
+        repositories: [
+          { id: 7, slug: 'app', defaultBranch: 'main', baseSha: null },
+          { id: 8, slug: 'lib', defaultBranch: 'main', baseSha: null },
+        ],
+      }),
+    ];
+    const p = h.runner.pollOnce();
+    await flush();
+    expect(h.skillCalls).toHaveLength(1);
+    expect(h.skillCalls[0]!.destDir).toBe(join(runDir, 'skills'));
+    h.spawner.resolveFor(42, { exitCode: 1 });
+    await p;
+  });
+
+  it('writes a repo-less research skill copy beside the research directory', async () => {
+    const h = harness({
+      config: {
+        skillPackGitUrl: 'https://example.invalid/agent-skills.git',
+        managedWorkspaceRoot: '/tmp/tb-managed-root',
+      },
+    });
+    const runDir = join(h.tempDir, 'IS-42-r42');
+    const research = join(runDir, 'research');
+    mkdirSync(research, { recursive: true });
+    h.setWorkspaceImpl(async () => ({
+      cwd: research,
+      pathsByRepositoryId: {},
+      revisions: {},
+      cleanup: async () => ({ removedPaths: [research], retainedPaths: [] }),
+    }));
+    h.client.claimQueue = [
+      work(42, h.clock, {
+        projectSlug: 'taskboard',
+        factoryRole: 'implementer',
+        skillIndex,
+        repositories: [],
+      }),
+    ];
+    const p = h.runner.pollOnce();
+    await flush();
+    expect(h.skillCalls).toHaveLength(1);
+    expect(h.skillCalls[0]!.destDir).toBe(join(runDir, 'skills'));
+    h.spawner.resolveFor(42, { exitCode: 1 });
+    await p;
+  });
+
+  it('refuses spawn when the fresh projectSlug differs from the claimed slug', async () => {
+    const h = harness({
+      config: {
+        skillPackGitUrl: 'https://example.invalid/agent-skills.git',
+        managedWorkspaceRoot: '/tmp/tb-managed-root',
+      },
+    });
+    const claimed = work(42, h.clock, { projectSlug: 'taskboard' });
+    h.client.claimQueue = [claimed];
+    h.client.getWorkContextImpl = async () => ({
+      ...claimed,
+      projectSlug: 'renamed',
+    });
+    const p = h.runner.pollOnce();
+    await flush();
+    if (h.spawner.requests.length > 0) {
+      h.spawner.resolveFor(42, { exitCode: 1 });
+    }
+    const summary = await p;
+    expect(h.spawner.requests).toHaveLength(0);
+    expect(h.skillCalls).toHaveLength(0);
+    expect(summary.errors).toBeGreaterThan(0);
+    expect(summary.setupBlocked).toBe(0);
+    expect(h.client.asks).toHaveLength(0);
+    expect(h.client.releases).toHaveLength(0);
+  });
+
+  it('overlapping runs for the same pin keep independent readable skill copies', async () => {
+    const h = harness({
+      config: {
+        skillPackGitUrl: 'https://example.invalid/agent-skills.git',
+        managedWorkspaceRoot: '/tmp/tb-managed-root',
+        maxConcurrent: 2,
+      },
+      materializeSkills: async (input) => {
+        mkdirSync(join(input.destDir, 'skills', 'pre-pr-gate'), { recursive: true });
+        writeFileSync(join(input.destDir, 'skills', 'pre-pr-gate', 'SKILL.md'), `# ${input.destDir}\n`);
+        return {
+          skillPaths: { 'pre-pr-gate': join(input.destDir, 'skills', 'pre-pr-gate') },
+        };
+      },
+    });
+    const layout = (runId: number) => {
+      const runDir = join(h.tempDir, `IS-${runId}-r${runId}`);
+      const worktree = join(runDir, '7-app');
+      mkdirSync(worktree, { recursive: true });
+      return { runDir, worktree };
+    };
+    const first = layout(42);
+    const second = layout(43);
+    h.setWorkspaceImpl(async (w) => {
+      const current = w.runId === 42 ? first : second;
+      return {
+        cwd: current.worktree,
+        pathsByRepositoryId: { 7: current.worktree },
+        revisions: { 7: 'b'.repeat(40) },
+        cleanup: async () => ({ removedPaths: [current.worktree], retainedPaths: [] }),
+      };
+    });
+    h.client.claimQueue = [
+      work(42, h.clock, {
+        projectSlug: 'taskboard',
+        factoryRole: 'implementer',
+        skillIndex,
+        repositories: [{ id: 7, slug: 'app', defaultBranch: 'main', baseSha: null }],
+      }),
+      work(43, h.clock, {
+        projectSlug: 'taskboard',
+        factoryRole: 'implementer',
+        skillIndex,
+        repositories: [{ id: 7, slug: 'app', defaultBranch: 'main', baseSha: null }],
+      }),
+    ];
+    const p = h.runner.pollOnce();
+    await flush();
+    expect(h.skillCalls).toHaveLength(2);
+    const dests = h.skillCalls.map((call) => call.destDir).sort();
+    expect(dests).toEqual([join(first.runDir, 'skills'), join(second.runDir, 'skills')].sort());
+    expect(dests[0]).not.toBe(dests[1]);
+    h.spawner.resolveFor(42, { exitCode: 1 });
+    h.spawner.resolveFor(43, { exitCode: 1 });
+    await p;
+  });
+
+  it('removes per-run skill copies after a clean workspace cleanup', async () => {
+    const h = harness({
+      config: {
+        skillPackGitUrl: 'https://example.invalid/agent-skills.git',
+        managedWorkspaceRoot: '/tmp/tb-managed-root',
+      },
+      materializeSkills: async (input) => {
+        mkdirSync(join(input.destDir, 'skills', 'pre-pr-gate'), { recursive: true });
+        writeFileSync(join(input.destDir, 'skills', 'pre-pr-gate', 'SKILL.md'), '# pinned\n');
+        return {
+          skillPaths: { 'pre-pr-gate': join(input.destDir, 'skills', 'pre-pr-gate') },
+        };
+      },
+    });
+    const runDir = join(h.tempDir, 'IS-42-r42');
+    const worktree = join(runDir, '7-app');
+    mkdirSync(worktree, { recursive: true });
+    h.setWorkspaceImpl(async () => ({
+      cwd: worktree,
+      pathsByRepositoryId: { 7: worktree },
+      revisions: { 7: 'b'.repeat(40) },
+      cleanup: async () => {
+        rmSync(worktree, { recursive: true, force: true });
+        try {
+          rmdirSync(runDir);
+        } catch {
+          // Skills still present keep the run directory until the supervisor removes them.
+        }
+        return { removedPaths: [worktree], retainedPaths: [] };
+      },
+    }));
+    h.client.claimQueue = [
+      work(42, h.clock, {
+        projectSlug: 'taskboard',
+        factoryRole: 'implementer',
+        skillIndex,
+        repositories: [{ id: 7, slug: 'app', defaultBranch: 'main', baseSha: null }],
+      }),
+    ];
+    const p = h.runner.pollOnce();
+    await flush();
+    expect(existsSync(join(runDir, 'skills', 'skills', 'pre-pr-gate', 'SKILL.md'))).toBe(true);
+    h.spawner.resolveFor(42, { exitCode: 1 });
+    await p;
+    expect(existsSync(runDir)).toBe(false);
+  });
+
+  it('keeps per-run skill copies when workspace cleanup retains a worktree', async () => {
+    const h = harness({
+      config: {
+        skillPackGitUrl: 'https://example.invalid/agent-skills.git',
+        managedWorkspaceRoot: '/tmp/tb-managed-root',
+      },
+      materializeSkills: async (input) => {
+        mkdirSync(join(input.destDir, 'skills', 'pre-pr-gate'), { recursive: true });
+        writeFileSync(join(input.destDir, 'skills', 'pre-pr-gate', 'SKILL.md'), '# pinned\n');
+        return {
+          skillPaths: { 'pre-pr-gate': join(input.destDir, 'skills', 'pre-pr-gate') },
+        };
+      },
+    });
+    const runDir = join(h.tempDir, 'IS-42-r42');
+    const worktree = join(runDir, '7-app');
+    mkdirSync(worktree, { recursive: true });
+    h.setWorkspaceImpl(async () => ({
+      cwd: worktree,
+      pathsByRepositoryId: { 7: worktree },
+      revisions: { 7: 'b'.repeat(40) },
+      cleanup: async () => ({ removedPaths: [], retainedPaths: [worktree] }),
+    }));
+    h.client.claimQueue = [
+      work(42, h.clock, {
+        projectSlug: 'taskboard',
+        factoryRole: 'implementer',
+        skillIndex,
+        repositories: [{ id: 7, slug: 'app', defaultBranch: 'main', baseSha: null }],
+      }),
+    ];
+    const p = h.runner.pollOnce();
+    await flush();
+    h.spawner.resolveFor(42, { exitCode: 1 });
+    await p;
+    expect(existsSync(join(runDir, 'skills', 'skills', 'pre-pr-gate', 'SKILL.md'))).toBe(true);
+  });
+
+  it('does not spawn when the skill pin is missing', async () => {
+    const h = harness({
+      config: { skillPackGitUrl: 'https://example.invalid/agent-skills.git' },
+    });
+    h.client.claimQueue = [
+      work(42, h.clock, {
+        projectSlug: 'taskboard',
+        skillIndex: { ...skillIndex, pinSha: null },
+      }),
+    ];
+    const summary = await h.runner.pollOnce();
+    expect(h.spawner.requests).toHaveLength(0);
+    expect(summary.setupBlocked).toBe(1);
+    expect(h.client.asks.length + h.client.releases.length).toBeGreaterThan(0);
+  });
+
+  it('refuses a skill dest built from an unsafe fresh projectSlug', async () => {
+    const h = harness({
+      config: {
+        skillPackGitUrl: 'https://example.invalid/agent-skills.git',
+        managedWorkspaceRoot: '/tmp/tb-managed-root',
+      },
+    });
+    const claimed = work(42, h.clock, { projectSlug: '../../outside', skillIndex });
+    h.client.claimQueue = [claimed];
+    h.client.getWorkContextImpl = async () => claimed;
+    const p = h.runner.pollOnce();
+    await flush();
+    if (h.spawner.requests.length > 0) {
+      h.spawner.resolveFor(42, { exitCode: 1 });
+    }
+    const summary = await p;
+    expect(h.spawner.requests).toHaveLength(0);
+    expect(h.skillCalls).toHaveLength(0);
+    expect(summary.setupBlocked).toBe(1);
+    expect(h.client.asks.length + h.client.releases.length).toBeGreaterThan(0);
+  });
+});
+
+describe('skill pack runner config', () => {
+  it('parses optional RUNNER_SKILL_PACK_GIT_URL', () => {
+    const unset = parseRunnerConfig({
+      RUNNER_API_TOKEN: 'tb_x',
+      RUNNER_AGENT_COMMAND: 'agent',
+    });
+    expect(unset.skillPackGitUrl).toBeUndefined();
+    const set = parseRunnerConfig({
+      RUNNER_API_TOKEN: 'tb_x',
+      RUNNER_AGENT_COMMAND: 'agent',
+      RUNNER_SKILL_PACK_GIT_URL: 'https://github.com/isatanis/agent-skills.git',
+    });
+    expect(set.skillPackGitUrl).toBe('https://github.com/isatanis/agent-skills.git');
   });
 });
 

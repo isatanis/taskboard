@@ -219,6 +219,10 @@ export const activityKindSchema = z.enum([
 const positiveIntSchema = (label: string) =>
   z.number().int(`${label} must be an integer`).positive(`${label} must be positive`);
 
+export const startModeSchema = z.enum(['human_gated', 'autonomous']);
+
+export const factoryRoleSchema = z.enum(['implementer', 'reviewer', 'qa']);
+
 export const createIssueRequestSchema = z.object({
   projectId: positiveIntSchema('Project id'),
   title: z.string().trim().min(1, 'Title is required'),
@@ -230,6 +234,7 @@ export const createIssueRequestSchema = z.object({
   repositoryIds: repositoryIdsSchema,
   // TB-3 single-level sub-issues: omitted/null creates a top-level issue.
   parentId: positiveIntSchema('Parent id').nullable().optional(),
+  startMode: startModeSchema.optional(),
 });
 
 export const updateIssueRequestSchema = z.object({
@@ -608,6 +613,28 @@ function createWorkOrderSnapshotSchema(capped: boolean) {
     // only via a fresh approval. Absent/null on pre-5B snapshots.
     projectGuidanceRevision: positiveIntSchema('Guidance revision').nullable().optional(),
     projectGuidanceBodyMd: z.string().optional(),
+    // Factory pin, start mode, cycle cap, and role skills captured at
+    // approval. Optional so pre-factory snapshots parse; live orders
+    // keep these values even if owner settings change later.
+    skillPin: z
+      .object({
+        packId: positiveIntSchema('Skill pack id'),
+        sha: z.string().regex(/^[0-9a-f]{40}$/),
+      })
+      .nullable()
+      .optional(),
+    startMode: startModeSchema.optional(),
+    factoryCycleCap: z.number().int().min(1).max(20).optional(),
+    roleSkillIds: z
+      .object({
+        implementer: z.array(z.string().trim().min(1)),
+        reviewer: z.array(z.string().trim().min(1)),
+        qa: z.array(z.string().trim().min(1)),
+      })
+      .optional(),
+    // Always-on rule path captured at approval so a later profile edit
+    // cannot change a live run. Optional so pre-factory snapshots parse.
+    alwaysOnRulePath: z.string().trim().min(1).nullable().optional(),
   })
   .superRefine((snapshot, ctx) => {
     const allowed = new Set(snapshot.allowedRepositoryIds);
@@ -692,6 +719,8 @@ export const agentResponseSchema = z.object({
   // Registered exact model profile (7A); null for pre-7A registrations
   // and agents that declared no local profile mapping.
   modelProfile: agentModelProfileSchema.nullable(),
+  factoryRole: factoryRoleSchema.nullable(),
+  modelProfileRevision: z.number().int().min(1),
   runnerLabel: z.string().nullable(),
   lastSeenAt: z.string().nullable(),
   createdAt: z.string(),
@@ -711,14 +740,123 @@ export const registerAgentRequestSchema = z.object({
   allowedProjectIds: z.array(positiveIntSchema('Project id')).optional(),
   allowedRepositoryIds: z.array(positiveIntSchema('Repository id')).optional(),
   capabilityLabels: z.array(z.string().trim().min(1)).optional(),
-  // Immutable at registration: there is no agent-profile update path,
-  // so a changed local mapping is a new registration, and a live run
-  // whose registered profile drifts is refused stale on replay (7A).
+  // Registration is a create path only. Owner updates go through
+  // `updateAgent` / `PATCH /api/v1/work/agents/:id`. A live order keeps
+  // the model tuple snapshotted at approval even if the registered
+  // profile later changes (7A).
   modelProfile: agentModelProfileSchema.nullable().optional(),
   runnerLabel: z.string().trim().min(1).nullable().optional(),
 });
 
 export type RegisterAgentRequest = z.infer<typeof registerAgentRequestSchema>;
+
+export const updateAgentRequestSchema = z.object({
+  displayName: z.string().trim().min(1).optional(),
+  enabled: z.boolean().optional(),
+  factoryRole: factoryRoleSchema.nullable().optional(),
+  capacity: z.number().int().min(1).max(16).optional(),
+  allowedProjectIds: z.array(positiveIntSchema('Project id')).optional(),
+  allowedRepositoryIds: z.array(positiveIntSchema('Repository id')).optional(),
+  capabilityLabels: z.array(z.string().trim().min(1)).optional(),
+  modelProfile: agentModelProfileSchema.nullable().optional(),
+  runnerLabel: z.string().trim().min(1).nullable().optional(),
+});
+
+export type UpdateAgentRequest = z.infer<typeof updateAgentRequestSchema>;
+
+const skillPackPinShaSchema = z
+  .string()
+  .regex(/^[0-9a-f]{40}$/, 'Pin SHA must be 40 lowercase hex characters');
+
+function skillPackGitUrlHasHost(value: string): boolean {
+  if (value.startsWith('https://')) {
+    try {
+      const parsed = new URL(value);
+      return parsed.protocol === 'https:' && parsed.hostname.length > 0;
+    } catch {
+      return false;
+    }
+  }
+  const match = /^git@([^:\s/]+)[:/](.+)$/.exec(value);
+  return match !== null && match[1]!.length > 0 && match[2]!.trim().length > 0;
+}
+
+const skillPackGitUrlSchema = z
+  .string()
+  .trim()
+  .min(1, 'Git URL is required')
+  .refine(
+    (value) =>
+      (value.startsWith('https://') || value.startsWith('git@')) &&
+      skillPackGitUrlHasHost(value),
+    'Git URL must be an https:// or git@ URL with a host',
+  );
+
+export const registerSkillPackRequestSchema = z.object({
+  name: z.string().trim().min(1, 'Name is required'),
+  gitUrl: skillPackGitUrlSchema,
+  pinSha: skillPackPinShaSchema,
+});
+
+export type RegisterSkillPackRequest = z.infer<typeof registerSkillPackRequestSchema>;
+
+const roleSkillIdsSchema = z.object({
+  implementer: z.array(z.string().trim().min(1)),
+  reviewer: z.array(z.string().trim().min(1)),
+  qa: z.array(z.string().trim().min(1)),
+});
+
+export const upsertProjectFactoryProfileRequestSchema = z.object({
+  skillPackId: positiveIntSchema('Skill pack id').nullable().optional(),
+  skillPinSha: skillPackPinShaSchema.nullable().optional(),
+  alwaysOnRulePath: z.string().trim().min(1).nullable().optional(),
+  roleSkillIds: roleSkillIdsSchema,
+  defaultStartMode: startModeSchema.optional(),
+  defaultModelPolicy: modelPolicySchema.nullable().optional(),
+  cycleCap: z.number().int().min(1).max(20).optional(),
+  wallTimeCapMs: z.number().int().positive().nullable().optional(),
+  requiresIndependentReview: z.boolean().optional(),
+  autoMerge: z.boolean().optional(),
+  qaProfile: z.unknown().nullable().optional(),
+  // When true, a skillPinSha that does not match the pack's current pin
+  // updates skill_packs.pin_sha as well as the profile pin.
+  updatePackPin: z.boolean().optional(),
+});
+
+export type UpsertProjectFactoryProfileRequest = z.infer<
+  typeof upsertProjectFactoryProfileRequestSchema
+>;
+
+export const skillPackSchema = z.object({
+  id: z.number(),
+  name: z.string(),
+  gitUrl: z.string(),
+  pinSha: skillPackPinShaSchema,
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const projectFactoryProfileSchema = z.object({
+  projectId: z.number(),
+  skillPackId: z.number().nullable(),
+  skillPinSha: skillPackPinShaSchema.nullable(),
+  alwaysOnRulePath: z.string().nullable(),
+  roleSkillIds: roleSkillIdsSchema,
+  defaultStartMode: startModeSchema,
+  defaultModelPolicy: modelPolicySchema.nullable(),
+  cycleCap: z.number().int().min(1).max(20),
+  wallTimeCapMs: z.number().int().positive().nullable(),
+  requiresIndependentReview: z.boolean(),
+  autoMerge: z.boolean(),
+  qaProfile: z.unknown().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export type StartMode = z.infer<typeof startModeSchema>;
+export type FactoryRole = z.infer<typeof factoryRoleSchema>;
+export type SkillPack = z.infer<typeof skillPackSchema>;
+export type ProjectFactoryProfile = z.infer<typeof projectFactoryProfileSchema>;
 
 export const workOrderResponseSchema = z.object({
   id: z.number(),
@@ -841,6 +979,17 @@ export const workSchema = z.object({
   // verifies its local configured tuple equals this before spawn.
   requiredModelProfile: modelProfileTupleSchema.nullable().optional(),
   cycleLimits: cycleLimitsSchema.nullable().optional(),
+  projectSlug: z.string().trim().min(1).optional(),
+  factoryRole: factoryRoleSchema.nullable().optional(),
+  skillIndex: z
+    .object({
+      role: factoryRoleSchema,
+      alwaysOnRulePath: z.string().nullable(),
+      skillIds: z.array(z.string()),
+      pinSha: z.string().nullable(),
+    })
+    .nullable()
+    .optional(),
 });
 
 export const acquisitionResponseSchema = z.object({
@@ -1079,6 +1228,10 @@ export const issueResponseSchema = z.object({
   // Its project's execution mode (4C): list consumers skip
   // managed-family issues explicitly instead of failing legacy claims.
   executionMode: executionModeSchema,
+  // Factory start mode written on create. An omitted value uses the
+  // project's factory-profile default, or autonomous when no profile
+  // exists. Approval snapshots the stored value onto the work order.
+  startMode: startModeSchema,
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -2566,6 +2719,9 @@ export const workOverviewAttentionKindSchema = z.enum([
   // 7A: queued strict work whose required model profile no registered
   // enabled agent carries — it waits, never substituted.
   'model_profile_unavailable',
+  // Autonomous issue with no factory profile: first slice does not
+  // auto-approve, so the owner must create a profile (or approve).
+  'missing_factory_profile',
 ]);
 
 export const workOverviewRunSchema = z.object({
