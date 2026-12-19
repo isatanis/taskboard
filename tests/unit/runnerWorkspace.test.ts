@@ -517,6 +517,37 @@ describe('prepareWorkspace', () => {
     await resumed.cleanup();
   });
 
+  it('fetches a newer mapped revision into an existing durable clone', async () => {
+    const repo = await makeRepo('durable-fetch');
+    const root = await managedRoot();
+    const mappings: RunnerRepositoryMapping[] = [
+      { id: 7, path: repo.source, expectedRemote: repo.origin },
+    ];
+    const first = await prepareWorkspace(work(90, [repoRef(7, 'app')]), mappings, {
+      root,
+      projectSlug: 'taskboard',
+    });
+    await first.cleanup();
+
+    await writeFile(join(repo.source, 'later.txt'), 'later\n');
+    await git(repo.source, 'add', '.');
+    await git(repo.source, '-c', 'commit.gpgsign=false', 'commit', '-m', 'later');
+    await git(repo.source, 'push', 'origin', 'main');
+    await git(repo.source, 'fetch', 'origin');
+    const laterSha = await currentHead(repo.source);
+
+    const second = await prepareWorkspace(work(91, [repoRef(7, 'app')]), mappings, {
+      root,
+      projectSlug: 'taskboard',
+    });
+    const durable = join(await realpath(root), 'projects', 'taskboard', 'repos', 'app');
+    expect(second.revisions[7]).toBe(laterSha);
+    expect(await currentHead(second.cwd)).toBe(laterSha);
+    expect(await git(durable, 'cat-file', '-t', laterSha)).toBe('commit');
+    expect((await worktreeList(repo.source)).match(/worktree /g)).toHaveLength(1);
+    await second.cleanup();
+  });
+
   it('reuses the durable project clone as the worktree fetch source', async () => {
     const repo = await makeRepo('durable-reuse');
     const root = await managedRoot();

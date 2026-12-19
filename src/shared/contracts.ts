@@ -1228,8 +1228,9 @@ export const issueResponseSchema = z.object({
   // Its project's execution mode (4C): list consumers skip
   // managed-family issues explicitly instead of failing legacy claims.
   executionMode: executionModeSchema,
-  // Factory start mode written on create (default autonomous) and
-  // snapshotted onto the work order at owner approval.
+  // Factory start mode written on create. An omitted value uses the
+  // project's factory-profile default, or autonomous when no profile
+  // exists. Approval snapshots the stored value onto the work order.
   startMode: startModeSchema,
   createdAt: z.string(),
   updatedAt: z.string(),

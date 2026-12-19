@@ -37,6 +37,7 @@ export default function QuickCreate() {
   const [assigneeKind, setAssigneeKind] = useState<AssigneeKind>('unassigned');
   const [startMode, setStartMode] = useState<StartMode>('autonomous');
   const startModeTouched = useRef(false);
+  const [startModeReady, setStartModeReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
@@ -55,6 +56,7 @@ export default function QuickCreate() {
       );
       setStartMode('autonomous');
       startModeTouched.current = false;
+      setStartModeReady(false);
       setError(null);
       setOpen(true);
     };
@@ -91,8 +93,13 @@ export default function QuickCreate() {
   }, [open]);
 
   useEffect(() => {
-    if (!open || projectId === '' || startModeTouched.current) return;
+    if (!open || projectId === '') return;
+    if (startModeTouched.current) {
+      setStartModeReady(true);
+      return;
+    }
     let cancelled = false;
+    setStartModeReady(false);
     api<ProjectFactoryProfile>(`/api/v1/work/projects/${String(projectId)}/factory-profile`)
       .then((profile) => {
         if (!cancelled && !startModeTouched.current) setStartMode(profile.defaultStartMode);
@@ -102,6 +109,9 @@ export default function QuickCreate() {
         // Missing profile means the server default is autonomous. Any other
         // GET failure leaves the select alone; submit still omits startMode.
         if (err instanceof ApiError && err.status === 404) setStartMode('autonomous');
+      })
+      .finally(() => {
+        if (!cancelled) setStartModeReady(true);
       });
     return () => {
       cancelled = true;
@@ -211,7 +221,12 @@ export default function QuickCreate() {
               value={projectId}
               disabled={busy || projectsLoading}
               required
-              onChange={(event) => setProjectId(Number(event.target.value))}
+              onChange={(event) => {
+                startModeTouched.current = false;
+                setStartModeReady(false);
+                setStartMode('autonomous');
+                setProjectId(Number(event.target.value));
+              }}
             >
               {projectsLoading && <option value="">Loading projects…</option>}
               {!projectsLoading &&
@@ -280,7 +295,7 @@ export default function QuickCreate() {
             <select
               id="quick-create-start-mode"
               value={startMode}
-              disabled={busy}
+              disabled={busy || !startModeReady}
               onChange={(event) => {
                 startModeTouched.current = true;
                 setStartMode(event.target.value as StartMode);
@@ -322,7 +337,7 @@ export default function QuickCreate() {
             <button
               type="submit"
               className="primary-button"
-              disabled={busy || projectsLoading || projectId === ''}
+              disabled={busy || projectsLoading || projectId === '' || !startModeReady}
             >
               {busy ? 'Creating…' : 'Create issue'}
             </button>
