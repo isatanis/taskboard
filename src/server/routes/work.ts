@@ -102,6 +102,8 @@ function agentOut(agent: Agent, tokenName: string | null, tokenRevoked: boolean)
     allowedRepositoryIds: [...agent.allowedRepositoryIds],
     capabilityLabels: [...agent.capabilityLabels],
     modelProfile: agent.modelProfile ?? null,
+    factoryRole: agent.factoryRole ?? null,
+    modelProfileRevision: agent.modelProfileRevision,
     runnerLabel: agent.runnerLabel,
     lastSeenAt: iso(agent.lastSeenAt),
     createdAt: agent.createdAt.toISOString(),

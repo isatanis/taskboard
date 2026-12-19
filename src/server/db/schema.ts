@@ -22,6 +22,7 @@ import type {
   AutomationConditions,
   AutomationTrigger,
   DeliveryCheck,
+  ModelPolicy,
   ReviewFinding,
   WorkOrderSnapshot,
   WorkProposalContent,
@@ -92,6 +93,10 @@ export const inboxSourceKindEnum = pgEnum('inbox_source_kind', ['comment', 'acti
 // fallback. `refine` joins in 7B (read-only proposal orders); `review`
 // joins in 7C (independent verdict orders on distinct review issues).
 export const executionModeEnum = pgEnum('execution_mode', ['legacy', 'managed', 'paused']);
+
+export const startModeEnum = pgEnum('start_mode', ['human_gated', 'autonomous']);
+
+export const factoryRoleEnum = pgEnum('factory_role', ['implementer', 'reviewer', 'qa']);
 
 export const workOrderStateEnum = pgEnum('work_order_state', [
   'queued',
@@ -274,6 +279,7 @@ export const issues = pgTable(
     // Bumped only by managed services, never by ordinary issue patches.
     scopeVersion: integer('scope_version').notNull().default(1),
     contextVersion: integer('context_version').notNull().default(1),
+    startMode: startModeEnum('start_mode').notNull().default('autonomous'),
     ...timestamps,
   },
   (table) => [
@@ -367,12 +373,14 @@ export const agents = pgTable(
       .notNull()
       .default(sql`'{}'::integer[]`),
     capabilityLabels: text('capability_labels').array().notNull().default(sql`'{}'::text[]`),
-    // Registered exact model profile (7A): immutable profile id,
-    // provider, exact model/version, reasoning setting, allowed task
-    // kinds and pricing support for one local command mapping. Null
-    // for pre-7A registrations; there is no update path, so a changed
-    // mapping is a new registration.
+    // Registered exact model profile (7A): profile id, provider, exact
+    // model/version, reasoning setting, allowed task kinds and pricing
+    // support for one local command mapping. Null for pre-7A
+    // registrations. Owner updates bump `modelProfileRevision` so a
+    // live order can keep the snapshot it was approved with.
     modelProfile: jsonb('model_profile').$type<AgentModelProfile>(),
+    factoryRole: factoryRoleEnum('factory_role'),
+    modelProfileRevision: integer('model_profile_revision').notNull().default(1),
     runnerLabel: text('runner_label'),
     lastSeenAt: timestamp('last_seen_at', { withTimezone: true }),
     ...timestamps,
@@ -1031,6 +1039,63 @@ export const prMergeRuleReceipts = pgTable(
       table.issueId,
       table.pullRequestId,
       table.automationId,
+    ),
+  ],
+);
+
+export const skillPacks = pgTable('skill_packs', {
+  id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+  name: text('name').notNull(),
+  gitUrl: text('git_url').notNull(),
+  pinSha: text('pin_sha').notNull(),
+  ...timestamps,
+});
+
+export const projectFactoryProfiles = pgTable('project_factory_profiles', {
+  projectId: integer('project_id')
+    .primaryKey()
+    .references(() => projects.id, { onDelete: 'cascade' }),
+  skillPackId: integer('skill_pack_id').references(() => skillPacks.id),
+  skillPinSha: text('skill_pin_sha'),
+  alwaysOnRulePath: text('always_on_rule_path'),
+  roleSkillIds: jsonb('role_skill_ids')
+    .$type<{
+      implementer: string[];
+      reviewer: string[];
+      qa: string[];
+    }>()
+    .notNull(),
+  defaultStartMode: startModeEnum('default_start_mode').notNull().default('autonomous'),
+  defaultModelPolicy: jsonb('default_model_policy').$type<ModelPolicy>(),
+  cycleCap: integer('cycle_cap').notNull().default(5),
+  wallTimeCapMs: integer('wall_time_cap_ms'),
+  requiresIndependentReview: boolean('requires_independent_review').notNull().default(true),
+  autoMerge: boolean('auto_merge').notNull().default(true),
+  qaProfile: jsonb('qa_profile'),
+  ...timestamps,
+});
+
+export const factoryCycles = pgTable(
+  'factory_cycles',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    sourceIssueId: integer('source_issue_id')
+      .notNull()
+      .references(() => issues.id, { onDelete: 'cascade' }),
+    scopeVersion: integer('scope_version').notNull(),
+    cycleNumber: integer('cycle_number').notNull(),
+    deliveryId: integer('delivery_id').references(() => deliveries.id, { onDelete: 'set null' }),
+    reviewRequestId: integer('review_request_id').references(() => reviewRequests.id, {
+      onDelete: 'set null',
+    }),
+    state: text('state').notNull(),
+    ...timestamps,
+  },
+  (table) => [
+    unique('factory_cycles_issue_scope_cycle_unique').on(
+      table.sourceIssueId,
+      table.scopeVersion,
+      table.cycleNumber,
     ),
   ],
 );

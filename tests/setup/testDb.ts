@@ -56,6 +56,9 @@ export async function truncateAll(db: Db): Promise<void> {
     'agents',
     'automations',
     'inbox_states',
+    'skill_packs',
+    'project_factory_profiles',
+    'factory_cycles',
   ];
   await db.execute(
     sql.raw(

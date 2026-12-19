@@ -134,6 +134,13 @@
       "when": 1797343452107,
       "tag": "0018_nasty_sinister_six",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1797686330254,
+      "tag": "0019_regular_lorna_dane",
+      "breakpoints": true
     }
   ]
 }
