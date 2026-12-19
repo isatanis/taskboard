@@ -1086,6 +1086,11 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           const projectRoot = projectSlug
             ? join(managedRoot, 'projects', projectSlug)
             : managedRoot;
+          if (!managedRoot) {
+            throw new WorkspaceSetupError(
+              'skill materialization requires a managed workspace containment root',
+            );
+          }
           const skills = await materializeFn({
             gitUrl,
             pinSha: skillAppendixIndex.pinSha,

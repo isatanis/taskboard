@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { cp, lstat, mkdir, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
+import { cp, lstat, mkdir, mkdtemp, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -24,7 +24,10 @@ export interface MaterializeSkillsInput {
   skillIds: string[];
   destDir: string;
   alwaysOnRulePath?: string | null;
-  /** When set, destDir must realpath inside this managed/project root. */
+  /**
+   * destDir must realpath inside this managed/project root. Required when
+   * materializing from `gitUrl` / `packGitUrl` (production clone path).
+   */
   containmentRoot?: string;
 }
 
@@ -109,6 +112,29 @@ async function assertNoSymlinkComponents(
     if (!lst) return;
     if (lst.isSymbolicLink()) {
       throw new Error(`${label} ${current} is a symlink; refusing to follow it`);
+    }
+  }
+}
+
+/**
+ * Walk every entry under `root` with lstat. A nested symlink is refused
+ * even when the skill directory itself is a real directory.
+ */
+async function assertNoSymlinksInTree(root: string, label: string): Promise<void> {
+  const lst = await lstat(root);
+  if (lst.isSymbolicLink()) {
+    throw new Error(`${label} ${root} is a symlink; refusing to follow it`);
+  }
+  if (!lst.isDirectory()) return;
+  const entries = await readdir(root);
+  for (const name of entries) {
+    const child = join(root, name);
+    const childLst = await lstat(child);
+    if (childLst.isSymbolicLink()) {
+      throw new Error(`${label} ${child} is a symlink; refusing to follow it`);
+    }
+    if (childLst.isDirectory()) {
+      await assertNoSymlinksInTree(child, label);
     }
   }
 }
@@ -231,6 +257,12 @@ export async function materializeSkills(
   if (!sourceDir && !gitUrl) {
     throw new Error('skill pack source is missing: set sourceDir or gitUrl');
   }
+  const containmentRoot = input.containmentRoot?.trim();
+  if (!sourceDir && gitUrl && !containmentRoot) {
+    throw new Error(
+      'skill destination containment root is required when materializing from a git pack',
+    );
+  }
 
   let packRoot: string;
   let cloneTmp: string | undefined;
@@ -252,14 +284,15 @@ export async function materializeSkills(
   }
 
   try {
-    const containmentRoot = input.containmentRoot?.trim();
     if (containmentRoot) {
       await proveDestInsideRoot(input.destDir, containmentRoot);
     }
 
     const resolvedSkills: Array<{ skillId: string; src: string }> = [];
     for (const skillId of input.skillIds) {
-      resolvedSkills.push({ skillId, src: await resolveSkillDir(packRoot, skillId) });
+      const src = await resolveSkillDir(packRoot, skillId);
+      await assertNoSymlinksInTree(src, `skill "${skillId}"`);
+      resolvedSkills.push({ skillId, src });
     }
     const alwaysOn = input.alwaysOnRulePath?.trim();
     const alwaysOnSrc = alwaysOn ? await resolveAlwaysOnSource(packRoot, alwaysOn) : null;
@@ -301,6 +334,7 @@ export async function materializeSkills(
       if (copied.isSymbolicLink() || !copied.isDirectory()) {
         throw new Error(`skill destination "${skillId}" was not materialized as a real directory`);
       }
+      await assertNoSymlinksInTree(dest, `skill destination "${skillId}"`);
       await assertContainedRealpath(dest, destCanon, `skill destination "${skillId}"`);
       skillPaths[skillId] = dest;
     }

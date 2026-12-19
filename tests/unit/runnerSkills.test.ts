@@ -107,6 +107,7 @@ describe('materializeSkills', () => {
       pinSha,
       skillIds: ['pre-pr-gate'],
       destDir: join(root, 'skills', pinSha),
+      containmentRoot: root,
     });
     expect(result.skillPaths['pre-pr-gate']).toContain('pre-pr-gate');
     expect(await readFile(join(result.skillPaths['pre-pr-gate']!, 'SKILL.md'), 'utf8')).toBe(
@@ -119,6 +120,7 @@ describe('materializeSkills', () => {
         pinSha: 'c'.repeat(40),
         skillIds: ['pre-pr-gate'],
         destDir: join(root, 'skills', 'wrong'),
+        containmentRoot: root,
       }),
     ).rejects.toThrow(/pin/i);
   });
@@ -179,6 +181,32 @@ describe('materializeSkills', () => {
 
     const copied = await lstat(join(destDir, 'skills', 'pre-pr-gate')).catch(() => null);
     expect(copied?.isSymbolicLink() ?? false).toBe(false);
+  });
+
+  it('refuses a nested symlink inside an otherwise real skill directory', async () => {
+    const { pack, sha } = await makeFixturePack();
+    const outside = await tempDir('nested-symlink-target');
+    await writeFile(join(outside, 'secret.md'), '# leaked nested\n');
+    await symlink(join(outside, 'secret.md'), join(pack, 'skills', 'pre-pr-gate', 'helper.md'));
+
+    const root = await tempDir('nested-symlink-dest');
+    const destDir = join(root, 'skills');
+    await expect(
+      materializeSkills({
+        sourceDir: pack,
+        pinSha: sha,
+        skillIds: ['pre-pr-gate'],
+        destDir,
+      }),
+    ).rejects.toThrow(/symlink/i);
+
+    const copiedSkill = await lstat(join(destDir, 'skills', 'pre-pr-gate')).catch(() => null);
+    expect(copiedSkill?.isSymbolicLink() ?? false).toBe(false);
+    const nested = await lstat(join(destDir, 'skills', 'pre-pr-gate', 'helper.md')).catch(
+      () => null,
+    );
+    expect(nested?.isSymbolicLink() ?? false).toBe(false);
+    expect(nested).toBeNull();
   });
 });
 
