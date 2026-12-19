@@ -6,6 +6,8 @@ import {
   workOrderSnapshotSchema,
   skillPackSchema,
   projectFactoryProfileSchema,
+  registerSkillPackRequestSchema,
+  upsertProjectFactoryProfileRequestSchema,
   createIssueRequestSchema,
   workSchema,
 } from '../../src/shared/contracts.js';
@@ -93,6 +95,45 @@ describe('factory contracts', () => {
         updatedAt: '2026-01-01T00:00:00.000Z',
       }).cycleCap,
     ).toBe(5);
+  });
+
+  it('skill pack register and factory profile upsert request schemas validate input', () => {
+    expect(
+      registerSkillPackRequestSchema.parse({
+        name: 'agent-skills',
+        gitUrl: 'https://github.com/isatanis/agent-skills.git',
+        pinSha: 'b'.repeat(40),
+      }).gitUrl,
+    ).toBe('https://github.com/isatanis/agent-skills.git');
+    expect(
+      registerSkillPackRequestSchema.parse({
+        name: 'agent-skills',
+        gitUrl: 'git@github.com:isatanis/agent-skills.git',
+        pinSha: 'a'.repeat(40),
+      }).pinSha,
+    ).toBe('a'.repeat(40));
+    expect(() =>
+      registerSkillPackRequestSchema.parse({
+        name: 'agent-skills',
+        gitUrl: 'http://github.com/isatanis/agent-skills.git',
+        pinSha: 'b'.repeat(40),
+      }),
+    ).toThrow();
+    expect(() =>
+      registerSkillPackRequestSchema.parse({
+        name: 'agent-skills',
+        gitUrl: 'https://github.com/isatanis/agent-skills.git',
+        pinSha: 'B'.repeat(40),
+      }),
+    ).toThrow();
+    expect(
+      upsertProjectFactoryProfileRequestSchema.parse({
+        skillPackId: 1,
+        skillPinSha: 'b'.repeat(40),
+        roleSkillIds: { implementer: ['pre-pr-gate'], reviewer: ['team-pr-review'], qa: [] },
+        updatePackPin: true,
+      }).updatePackPin,
+    ).toBe(true);
   });
 
   it('issue create and work payloads accept factory fields', () => {

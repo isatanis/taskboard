@@ -761,11 +761,59 @@ export const updateAgentRequestSchema = z.object({
 
 export type UpdateAgentRequest = z.infer<typeof updateAgentRequestSchema>;
 
+const skillPackPinShaSchema = z
+  .string()
+  .regex(/^[0-9a-f]{40}$/, 'Pin SHA must be 40 lowercase hex characters');
+
+const skillPackGitUrlSchema = z
+  .string()
+  .trim()
+  .min(1, 'Git URL is required')
+  .refine(
+    (value) => value.startsWith('https://') || value.startsWith('git@'),
+    'Git URL must be an https:// or git@ URL',
+  );
+
+export const registerSkillPackRequestSchema = z.object({
+  name: z.string().trim().min(1, 'Name is required'),
+  gitUrl: skillPackGitUrlSchema,
+  pinSha: skillPackPinShaSchema,
+});
+
+export type RegisterSkillPackRequest = z.infer<typeof registerSkillPackRequestSchema>;
+
+const roleSkillIdsSchema = z.object({
+  implementer: z.array(z.string().trim().min(1)),
+  reviewer: z.array(z.string().trim().min(1)),
+  qa: z.array(z.string().trim().min(1)),
+});
+
+export const upsertProjectFactoryProfileRequestSchema = z.object({
+  skillPackId: positiveIntSchema('Skill pack id').nullable().optional(),
+  skillPinSha: skillPackPinShaSchema.nullable().optional(),
+  alwaysOnRulePath: z.string().trim().min(1).nullable().optional(),
+  roleSkillIds: roleSkillIdsSchema,
+  defaultStartMode: startModeSchema.optional(),
+  defaultModelPolicy: modelPolicySchema.nullable().optional(),
+  cycleCap: z.number().int().min(1).max(20).optional(),
+  wallTimeCapMs: z.number().int().positive().nullable().optional(),
+  requiresIndependentReview: z.boolean().optional(),
+  autoMerge: z.boolean().optional(),
+  qaProfile: z.unknown().nullable().optional(),
+  // When true, a skillPinSha that does not match the pack's current pin
+  // updates skill_packs.pin_sha as well as the profile pin.
+  updatePackPin: z.boolean().optional(),
+});
+
+export type UpsertProjectFactoryProfileRequest = z.infer<
+  typeof upsertProjectFactoryProfileRequestSchema
+>;
+
 export const skillPackSchema = z.object({
   id: z.number(),
   name: z.string(),
   gitUrl: z.string(),
-  pinSha: z.string().regex(/^[0-9a-f]{40}$/),
+  pinSha: skillPackPinShaSchema,
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -773,13 +821,9 @@ export const skillPackSchema = z.object({
 export const projectFactoryProfileSchema = z.object({
   projectId: z.number(),
   skillPackId: z.number().nullable(),
-  skillPinSha: z.string().regex(/^[0-9a-f]{40}$/).nullable(),
+  skillPinSha: skillPackPinShaSchema.nullable(),
   alwaysOnRulePath: z.string().nullable(),
-  roleSkillIds: z.object({
-    implementer: z.array(z.string().trim().min(1)),
-    reviewer: z.array(z.string().trim().min(1)),
-    qa: z.array(z.string().trim().min(1)),
-  }),
+  roleSkillIds: roleSkillIdsSchema,
   defaultStartMode: startModeSchema,
   defaultModelPolicy: modelPolicySchema.nullable(),
   cycleCap: z.number().int().min(1).max(20),

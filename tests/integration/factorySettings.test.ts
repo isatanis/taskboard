@@ -12,6 +12,8 @@ import {
 } from '../../src/server/db/schema.js';
 import { hashToken } from '../../src/server/auth/tokens.js';
 import { createAgentsService } from '../../src/server/services/agents.js';
+import { createSkillPacksService } from '../../src/server/services/skillPacks.js';
+import { createFactoryProfilesService } from '../../src/server/services/factoryProfiles.js';
 import { ApiError } from '../../src/server/lib/errors.js';
 import type { WorkOrderSnapshot } from '../../src/shared/contracts.js';
 
@@ -363,5 +365,242 @@ describe.skipIf(!url)('factory settings: owner agent updates', () => {
       provider: 'anthropic',
       model: 'claude-sonnet-4-5',
     });
+  });
+
+  it('stores a workspace skill selection and rejects a token write', async () => {
+    const project = await seedProject();
+    const token = await seedToken();
+    const skillPacks = createSkillPacksService(testDb);
+    const factoryProfiles = createFactoryProfilesService(testDb);
+
+    const pack = await skillPacks.register({
+      name: 'agent-skills',
+      gitUrl: 'https://github.com/isatanis/agent-skills.git',
+      pinSha: 'b'.repeat(40),
+    });
+    const profile = await factoryProfiles.upsert(project.id, {
+      skillPackId: pack.id,
+      skillPinSha: pack.pinSha,
+      alwaysOnRulePath: 'skills/agent-onboard/agent-autonomy.md',
+      roleSkillIds: {
+        implementer: ['pre-pr-gate', 'own-pr-shepherd'],
+        reviewer: ['team-pr-review'],
+        qa: ['post-deploy-qa'],
+      },
+      cycleCap: 5,
+    });
+    expect(profile.roleSkillIds.reviewer).toEqual(['team-pr-review']);
+    expect(profile.cycleCap).toBe(5);
+    expect(profile.skillPackId).toBe(pack.id);
+    expect(profile.skillPinSha).toBe(pack.pinSha);
+
+    // CSRF is checked before requireSession. Supply the CSRF pair without
+    // a session cookie so a Bearer token still reaches the session guard.
+    const tokenRes = await app.request(`/api/v1/work/projects/${project.id}/factory-profile`, {
+      method: 'PUT',
+      headers: {
+        authorization: `Bearer ${token.plaintext}`,
+        'content-type': 'application/json',
+        cookie: `tb_csrf=${session.csrf}`,
+        'x-csrf-token': session.csrf,
+      },
+      body: JSON.stringify({
+        skillPackId: pack.id,
+        skillPinSha: pack.pinSha,
+        roleSkillIds: {
+          implementer: ['pre-pr-gate'],
+          reviewer: ['team-pr-review'],
+          qa: [],
+        },
+      }),
+    });
+    expect(tokenRes.status).toBe(401);
+
+    const tokenPost = await app.request('/api/v1/work/skill-packs', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token.plaintext}`,
+        'content-type': 'application/json',
+        cookie: `tb_csrf=${session.csrf}`,
+        'x-csrf-token': session.csrf,
+      },
+      body: JSON.stringify({
+        name: 'other-skills',
+        gitUrl: 'git@github.com:isatanis/other-skills.git',
+        pinSha: 'c'.repeat(40),
+      }),
+    });
+    expect(tokenPost.status).toBe(401);
+  });
+
+  it('lets the owner register and list skill packs and upsert a factory profile over session+CSRF', async () => {
+    const project = await seedProject();
+
+    const missing = await req('GET', `/api/v1/work/projects/${project.id}/factory-profile`);
+    expect(missing.status).toBe(404);
+
+    const created = await req('POST', '/api/v1/work/skill-packs', {
+      name: 'agent-skills',
+      gitUrl: 'git@github.com:isatanis/agent-skills.git',
+      pinSha: 'b'.repeat(40),
+    });
+    expect(created.status).toBe(201);
+    expect(created.body.name).toBe('agent-skills');
+    expect(created.body.gitUrl).toBe('git@github.com:isatanis/agent-skills.git');
+    expect(created.body.pinSha).toBe('b'.repeat(40));
+    expect(typeof created.body.createdAt).toBe('string');
+    expect(typeof created.body.updatedAt).toBe('string');
+
+    const listed = await req('GET', '/api/v1/work/skill-packs');
+    expect(listed.status).toBe(200);
+    expect(listed.body).toHaveLength(1);
+    expect(listed.body[0].id).toBe(created.body.id);
+
+    const put = await req('PUT', `/api/v1/work/projects/${project.id}/factory-profile`, {
+      skillPackId: created.body.id,
+      skillPinSha: created.body.pinSha,
+      alwaysOnRulePath: 'skills/agent-onboard/agent-autonomy.md',
+      roleSkillIds: {
+        implementer: ['pre-pr-gate', 'own-pr-shepherd'],
+        reviewer: ['team-pr-review'],
+        qa: ['post-deploy-qa'],
+      },
+      cycleCap: 5,
+      autoMerge: false,
+      qaProfile: { command: 'npm test' },
+    });
+    expect(put.status).toBe(200);
+    expect(put.body.projectId).toBe(project.id);
+    expect(put.body.roleSkillIds.reviewer).toEqual(['team-pr-review']);
+    expect(put.body.cycleCap).toBe(5);
+    expect(put.body.defaultStartMode).toBe('autonomous');
+    expect(put.body.autoMerge).toBe(false);
+    expect(put.body.qaProfile).toEqual({ command: 'npm test' });
+    expect(put.body.requiresIndependentReview).toBe(true);
+
+    const got = await req('GET', `/api/v1/work/projects/${project.id}/factory-profile`);
+    expect(got.status).toBe(200);
+    expect(got.body.skillPackId).toBe(created.body.id);
+    expect(got.body.alwaysOnRulePath).toBe('skills/agent-onboard/agent-autonomy.md');
+    expect(got.body.autoMerge).toBe(false);
+
+    const noCsrf = await req(
+      'POST',
+      '/api/v1/work/skill-packs',
+      {
+        name: 'blocked',
+        gitUrl: 'https://github.com/isatanis/blocked.git',
+        pinSha: 'd'.repeat(40),
+      },
+      { csrf: false },
+    );
+    expect(noCsrf.status).toBe(403);
+
+    const unauth = await req(
+      'PUT',
+      `/api/v1/work/projects/${project.id}/factory-profile`,
+      { roleSkillIds: { implementer: [], reviewer: [], qa: [] } },
+      { auth: false, csrf: false },
+    );
+    expect([401, 403]).toContain(unauth.status);
+  });
+
+  it('validates pin SHA and git URL, refuses a mismatched pin unless the pack pin is updated, and 404s unknown projects', async () => {
+    const project = await seedProject();
+    const skillPacks = createSkillPacksService(testDb);
+    const factoryProfiles = createFactoryProfilesService(testDb);
+
+    await expectApiError(
+      skillPacks.register({
+        name: 'bad-sha',
+        gitUrl: 'https://github.com/isatanis/agent-skills.git',
+        pinSha: 'B'.repeat(40),
+      }),
+      400,
+    );
+    await expectApiError(
+      skillPacks.register({
+        name: 'short-sha',
+        gitUrl: 'https://github.com/isatanis/agent-skills.git',
+        pinSha: 'b'.repeat(39),
+      }),
+      400,
+    );
+    await expectApiError(
+      skillPacks.register({
+        name: 'http-url',
+        gitUrl: 'http://github.com/isatanis/agent-skills.git',
+        pinSha: 'b'.repeat(40),
+      }),
+      400,
+    );
+
+    const pack = await skillPacks.register({
+      name: 'agent-skills',
+      gitUrl: 'https://github.com/isatanis/agent-skills.git',
+      pinSha: 'b'.repeat(40),
+    });
+
+    const mismatched = await expectApiError(
+      factoryProfiles.upsert(project.id, {
+        skillPackId: pack.id,
+        skillPinSha: 'c'.repeat(40),
+        roleSkillIds: {
+          implementer: ['pre-pr-gate'],
+          reviewer: ['team-pr-review'],
+          qa: [],
+        },
+      }),
+      422,
+    );
+    expect(mismatched.message).toMatch(/pin/i);
+
+    const updated = await factoryProfiles.upsert(project.id, {
+      skillPackId: pack.id,
+      skillPinSha: 'c'.repeat(40),
+      updatePackPin: true,
+      roleSkillIds: {
+        implementer: ['pre-pr-gate'],
+        reviewer: ['team-pr-review'],
+        qa: [],
+      },
+    });
+    expect(updated.skillPinSha).toBe('c'.repeat(40));
+    const [listed] = await skillPacks.list();
+    expect(listed!.pinSha).toBe('c'.repeat(40));
+
+    const defaults = await factoryProfiles.upsert(project.id, {
+      roleSkillIds: {
+        implementer: ['pre-pr-gate'],
+        reviewer: ['team-pr-review'],
+        qa: [],
+      },
+    });
+    expect(defaults.cycleCap).toBe(5);
+
+    const unknownProject = await expectApiError(
+      factoryProfiles.upsert(999999, {
+        roleSkillIds: { implementer: [], reviewer: [], qa: [] },
+      }),
+      404,
+    );
+    expect(unknownProject.message).toMatch(/Project 999999/);
+
+    const unknownPack = await expectApiError(
+      factoryProfiles.upsert(project.id, {
+        skillPackId: 999999,
+        roleSkillIds: { implementer: [], reviewer: [], qa: [] },
+      }),
+      422,
+    );
+    expect(unknownPack.message).toMatch(/Unknown skill pack id/);
+
+    const unknownGet = await req('GET', '/api/v1/work/projects/999999/factory-profile');
+    expect(unknownGet.status).toBe(404);
+
+    const badId = await req('PUT', '/api/v1/work/projects/nope/factory-profile', {
+      roleSkillIds: { implementer: [], reviewer: [], qa: [] },
+    });
+    expect(badId.status).toBe(404);
   });
 });
