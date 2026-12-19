@@ -1201,6 +1201,18 @@ code {
   margin: 4px 0 0;
 }
 
+.entity-guidance, .entity-factory {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px dashed var(--line);
+}
+
+.entity-guidance h3, .entity-factory h3 {
+  margin: 0 0 12px;
+  font-size: 16px;
+  letter-spacing: -0.02em;
+}
+
 .entity-actions, .entity-description, .token-actions, .token-reveal-actions, .copy-status {
   margin-top: 14px;
 }

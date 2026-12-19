@@ -16,6 +16,12 @@ import type {
 } from '../../shared/contracts.js';
 import { api, ApiError } from '../api/client.js';
 import { githubInstallationLabel } from '../lib/githubInstallationLabel.js';
+import {
+  FACTORY_ROLES,
+  agentFactoryFormFromAgent,
+  buildUpdateAgentPayload,
+  type AgentFactoryForm,
+} from '../lib/factorySettings.js';
 
 function errorMessage(err: unknown): string {
   return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
@@ -32,6 +38,164 @@ function jsonInit(method: string, body: unknown): RequestInit {
 function formatDate(iso: string): string {
   const date = new Date(iso);
   return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
+}
+
+/**
+ * Owner edit controls on a registered agent (factory role, model
+ * tuple, capacity). Registration stays on the form above; this PATCH
+ * does not replace it.
+ */
+function AgentFactoryEditForm({
+  agent,
+  onSaved,
+}: {
+  agent: WorkAgentResponse;
+  onSaved: () => Promise<void>;
+}) {
+  const submitting = useRef(false);
+  const [form, setForm] = useState<AgentFactoryForm>(() => agentFactoryFormFromAgent(agent));
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [saved, setSaved] = useState(false);
+
+  useEffect(() => {
+    setForm(agentFactoryFormFromAgent(agent));
+  }, [agent]);
+
+  function patch<K extends keyof AgentFactoryForm>(key: K, value: AgentFactoryForm[K]) {
+    setForm((current) => ({ ...current, [key]: value }));
+    setSaved(false);
+  }
+
+  async function onSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (submitting.current) return;
+    const built = buildUpdateAgentPayload(form, { modelProfile: agent.modelProfile });
+    if (!built.ok) {
+      setError(built.error);
+      return;
+    }
+    submitting.current = true;
+    setBusy(true);
+    setError(null);
+    setSaved(false);
+    try {
+      await api<WorkAgentResponse>(
+        `/api/v1/work/agents/${String(agent.id)}`,
+        jsonInit('PATCH', built.payload),
+      );
+      await onSaved();
+      setSaved(true);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      submitting.current = false;
+      setBusy(false);
+    }
+  }
+
+  const idPrefix = `agent-edit-${String(agent.id)}`;
+
+  return (
+    <form className="auth-form entity-factory" onSubmit={onSubmit} noValidate>
+      <h3>Factory role and model</h3>
+      {error !== null && (
+        <p className="inline-error" role="alert">
+          {error}
+        </p>
+      )}
+      {saved && (
+        <p className="success-message" role="status">
+          Agent settings saved.
+        </p>
+      )}
+      <div className="field-row">
+        <div className="field">
+          <label htmlFor={`${idPrefix}-role`}>Factory role</label>
+          <select
+            id={`${idPrefix}-role`}
+            value={form.factoryRole}
+            disabled={busy}
+            onChange={(event) => patch('factoryRole', event.target.value)}
+          >
+            <option value="">Unset</option>
+            {FACTORY_ROLES.map((role) => (
+              <option key={role} value={role}>
+                {role}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="field">
+          <label htmlFor={`${idPrefix}-capacity`}>Slots (capacity)</label>
+          <input
+            id={`${idPrefix}-capacity`}
+            type="number"
+            min={1}
+            max={16}
+            value={form.capacity}
+            disabled={busy}
+            onChange={(event) => patch('capacity', event.target.value)}
+            required
+          />
+        </div>
+      </div>
+      <div className="field-row">
+        <div className="field">
+          <label htmlFor={`${idPrefix}-profile-id`}>Model profile id</label>
+          <input
+            id={`${idPrefix}-profile-id`}
+            type="text"
+            autoComplete="off"
+            value={form.profileId}
+            disabled={busy}
+            onChange={(event) => patch('profileId', event.target.value)}
+          />
+        </div>
+        <div className="field">
+          <label htmlFor={`${idPrefix}-provider`}>Model provider</label>
+          <input
+            id={`${idPrefix}-provider`}
+            type="text"
+            autoComplete="off"
+            placeholder="e.g. anthropic"
+            value={form.provider}
+            disabled={busy}
+            onChange={(event) => patch('provider', event.target.value)}
+          />
+        </div>
+        <div className="field">
+          <label htmlFor={`${idPrefix}-model`}>Exact model / version</label>
+          <input
+            id={`${idPrefix}-model`}
+            type="text"
+            autoComplete="off"
+            placeholder="e.g. claude-opus-4-6"
+            value={form.model}
+            disabled={busy}
+            onChange={(event) => patch('model', event.target.value)}
+          />
+        </div>
+      </div>
+      <div className="field">
+        <label htmlFor={`${idPrefix}-reasoning`}>Reasoning effort</label>
+        <input
+          id={`${idPrefix}-reasoning`}
+          type="text"
+          autoComplete="off"
+          placeholder="e.g. high"
+          value={form.reasoningEffort}
+          disabled={busy}
+          onChange={(event) => patch('reasoningEffort', event.target.value)}
+        />
+      </div>
+      <div className="form-actions">
+        <button type="submit" className="primary-button" disabled={busy}>
+          {busy ? 'Saving…' : 'Save agent settings'}
+        </button>
+      </div>
+    </form>
+  );
 }
 
 type CopyState = 'idle' | 'copied' | 'unavailable';
@@ -1035,6 +1199,9 @@ export default function SettingsPage() {
                   <span className="entity-title">{agent.displayName}</span>
                   <span className="chip">{agent.kind}</span>
                   <span className="chip">{agent.enabled ? 'enabled' : 'disabled'}</span>
+                  {agent.factoryRole !== null && (
+                    <span className="chip">{agent.factoryRole}</span>
+                  )}
                   <span className="chip">
                     {String(agent.capacity)} slot{agent.capacity === 1 ? '' : 's'}
                   </span>
@@ -1083,6 +1250,7 @@ export default function SettingsPage() {
                         .map((id) => repositories.find((r) => r.id === id)?.name ?? `#${String(id)}`)
                         .join(', ')}
                 </p>
+                <AgentFactoryEditForm agent={agent} onSaved={loadAgents} />
               </article>
             ))}
           </div>
