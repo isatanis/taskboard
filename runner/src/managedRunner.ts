@@ -27,6 +27,7 @@ import {
 } from './taskboardClient.js';
 import {
   prepareWorkspace as defaultPrepareWorkspace,
+  isSafeProjectSlug,
   WorkspaceSetupError,
   type PreparedWorkspace,
   type ResumeRef,
@@ -1077,6 +1078,11 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           await mkdir(rootAbs, { recursive: true });
           const managedRoot = await realpath(rootAbs);
           const projectSlug = (freshWork.projectSlug ?? claimedWork.projectSlug)?.trim();
+          if (projectSlug && !isSafeProjectSlug(projectSlug)) {
+            throw new WorkspaceSetupError(
+              `managed work projectSlug "${projectSlug}" is not a safe directory component`,
+            );
+          }
           const projectRoot = projectSlug
             ? join(managedRoot, 'projects', projectSlug)
             : managedRoot;
@@ -1086,6 +1092,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
             skillIds: skillAppendixIndex.skillIds,
             alwaysOnRulePath: skillAppendixIndex.alwaysOnRulePath,
             destDir: join(projectRoot, 'skills', skillAppendixIndex.pinSha ?? 'none'),
+            containmentRoot: managedRoot,
           });
           skillPaths = skills.skillPaths;
         } catch (err) {

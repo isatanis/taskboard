@@ -207,11 +207,57 @@ interface CreatedWorktree {
 }
 
 const ISSUE_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
-const PROJECT_SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+export const PROJECT_SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const HEX_SHA_PATTERN = /^[0-9a-f]{4,64}$/i;
+
+export function isSafeProjectSlug(slug: string): boolean {
+  return PROJECT_SLUG_PATTERN.test(slug);
+}
 
 function block(message: string, repositoryId?: number): WorkspaceSetupError {
   return new WorkspaceSetupError(message, { repositoryId });
+}
+
+/**
+ * Prove `path` is a real directory strictly inside `root` without following
+ * a symlink. Missing paths are allowed: the caller creates them only after
+ * the parent has already been proven contained.
+ */
+async function inspectManagedDir(
+  path: string,
+  root: string,
+  label: string,
+): Promise<'missing' | 'ok'> {
+  const lst = await lstat(path).catch((err: NodeJS.ErrnoException) => {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  });
+  if (!lst) return 'missing';
+  if (lst.isSymbolicLink()) {
+    throw block(
+      `${label} ${path} is a symlink; refusing to create project directories through it`,
+    );
+  }
+  if (!lst.isDirectory()) {
+    throw block(`${label} ${path} is not a directory`);
+  }
+  const canon = await realpath(path);
+  if (canon === root || !isInside(canon, root)) {
+    throw block(`${label} ${path} escapes the managed root ${root}; refusing to continue`);
+  }
+  return 'ok';
+}
+
+async function ensureContainedDir(path: string, root: string, label: string): Promise<string> {
+  const before = await inspectManagedDir(path, root, label);
+  if (before === 'missing') {
+    await mkdir(path);
+  }
+  const after = await inspectManagedDir(path, root, label);
+  if (after !== 'ok') {
+    throw block(`${label} ${path} could not be created inside the managed root ${root}`);
+  }
+  return realpath(path);
 }
 
 async function verifyCommit(source: string, sha: string): Promise<string> {
@@ -339,22 +385,22 @@ export async function prepareWorkspace(
   const projectSlug = options.projectSlug?.trim();
   let runDir: string;
   if (projectSlug) {
-    if (!PROJECT_SLUG_PATTERN.test(projectSlug)) {
+    if (!isSafeProjectSlug(projectSlug)) {
       throw block(
         `managed work projectSlug "${projectSlug}" is not a safe directory component`,
       );
     }
-    const projectRoot = join(root, 'projects', projectSlug);
-    const runsRoot = join(projectRoot, 'runs');
-    // Durable project dirs stay; only the per-run directory is exclusive.
-    await mkdir(join(projectRoot, 'repos'), { recursive: true });
-    await mkdir(runsRoot, { recursive: true });
-    const runsCanon = await realpath(runsRoot);
-    if (!isInside(runsCanon, root) || runsCanon === root) {
-      throw block(
-        `project runs directory ${runsRoot} escapes the managed root ${root}; refusing to continue`,
-      );
-    }
+    // Prove each durable component stays inside the managed root before
+    // mkdir: a symlink at `projects` or `projects/<slug>` must not create
+    // directories at the target (including an operator checkout).
+    const projectsRoot = await ensureContainedDir(join(root, 'projects'), root, 'projects directory');
+    const projectRoot = await ensureContainedDir(
+      join(projectsRoot, projectSlug),
+      root,
+      'project directory',
+    );
+    await ensureContainedDir(join(projectRoot, 'repos'), root, 'project repos directory');
+    const runsRoot = await ensureContainedDir(join(projectRoot, 'runs'), root, 'project runs directory');
     runDir = join(runsRoot, `${work.issueKey}-r${work.runId}`);
   } else {
     runDir = join(root, `run-${work.runId}-${work.issueKey}`);

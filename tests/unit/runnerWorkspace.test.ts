@@ -478,4 +478,20 @@ describe('prepareWorkspace', () => {
     expect((err as WorkspaceSetupError).code).toBe('WORKSPACE_SETUP_BLOCKED');
     expect(await readdir(root)).toHaveLength(0);
   });
+
+  it('does not create project directories through a projects symlink outside the managed root', async () => {
+    const repo = await makeRepo('projects-symlink');
+    const root = await managedRoot();
+    const outside = await mkdtemp(join(tmpdir(), 'tb-3b-projects-outside-'));
+    cleanups.push(() => rm(outside, { recursive: true, force: true }));
+    await symlink(outside, join(root, 'projects'), 'dir');
+
+    const err = await prepareWorkspace(work(84, [repoRef(7, 'app')]), [
+      { id: 7, path: repo.source, expectedRemote: repo.origin },
+    ], { root, projectSlug: 'taskboard' }).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(WorkspaceSetupError);
+    expect((err as WorkspaceSetupError).code).toBe('WORKSPACE_SETUP_BLOCKED');
+    expect(await readdir(outside)).toHaveLength(0);
+  });
 });

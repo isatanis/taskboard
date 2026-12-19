@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, writeFile, rm, readdir } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, rm, readdir, symlink, lstat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -135,6 +135,50 @@ describe('materializeSkills', () => {
     });
     expect(destDir.includes(`${join('.cursor', 'skills')}`)).toBe(false);
     expect(destDir.includes(`${join('.claude', 'skills')}`)).toBe(false);
+  });
+
+  it('refuses a skill dest built from an unsafe slug', async () => {
+    const { pack, sha } = await makeFixturePack();
+    const parent = await tempDir('unsafe-slug-parent');
+    const root = join(parent, 'managed');
+    const outside = join(parent, 'outside');
+    await mkdir(root);
+    await mkdir(outside);
+    // path.join collapses `../../outside` the same way managedRunner does
+    // for a fresh projectSlug of `../../outside`.
+    const destDir = join(root, 'projects', '../../outside', 'skills', sha);
+    await expect(
+      materializeSkills({
+        sourceDir: pack,
+        pinSha: sha,
+        skillIds: ['pre-pr-gate'],
+        destDir,
+        containmentRoot: root,
+      }),
+    ).rejects.toThrow(/escape|contain|unsafe|outside|managed/i);
+    expect(await readdir(outside)).toHaveLength(0);
+  });
+
+  it('refuses a pack skill directory that is a symlink and does not copy it as a symlink', async () => {
+    const { pack, sha } = await makeFixturePack();
+    const outside = await tempDir('symlink-skill-target');
+    await writeFile(join(outside, 'SKILL.md'), '# leaked\n');
+    await rm(join(pack, 'skills', 'pre-pr-gate'), { recursive: true, force: true });
+    await symlink(outside, join(pack, 'skills', 'pre-pr-gate'), 'dir');
+
+    const root = await tempDir('symlink-skill-dest');
+    const destDir = join(root, 'skills');
+    await expect(
+      materializeSkills({
+        sourceDir: pack,
+        pinSha: sha,
+        skillIds: ['pre-pr-gate'],
+        destDir,
+      }),
+    ).rejects.toThrow(/symlink|escape|contain|pinned pack/i);
+
+    const copied = await lstat(join(destDir, 'skills', 'pre-pr-gate')).catch(() => null);
+    expect(copied?.isSymbolicLink() ?? false).toBe(false);
   });
 });
 

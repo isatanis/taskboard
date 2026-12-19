@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { cp, lstat, mkdir, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 
 /**
@@ -24,6 +24,8 @@ export interface MaterializeSkillsInput {
   skillIds: string[];
   destDir: string;
   alwaysOnRulePath?: string | null;
+  /** When set, destDir must realpath inside this managed/project root. */
+  containmentRoot?: string;
 }
 
 export interface MaterializeSkillsResult {
@@ -80,6 +82,50 @@ function assertSafeRelative(path: string, label: string): void {
   }
 }
 
+/**
+ * Walk every existing component from `root` to `target` with lstat so an
+ * intermediate symlink cannot hide behind a later realpath of the leaf.
+ */
+async function assertNoSymlinkComponents(
+  root: string,
+  target: string,
+  label: string,
+): Promise<void> {
+  const rootCanon = resolve(root);
+  const targetAbs = resolve(target);
+  if (targetAbs !== rootCanon && !isInside(targetAbs, rootCanon)) {
+    throw new Error(`${label} ${target} escapes ${root}`);
+  }
+  if (targetAbs === rootCanon) return;
+  const rel = relative(rootCanon, targetAbs);
+  let current = rootCanon;
+  for (const part of rel.split(sep)) {
+    if (part === '' || part === '.') continue;
+    current = join(current, part);
+    const lst = await lstat(current).catch((err: NodeJS.ErrnoException) => {
+      if (err?.code === 'ENOENT') return null;
+      throw err;
+    });
+    if (!lst) return;
+    if (lst.isSymbolicLink()) {
+      throw new Error(`${label} ${current} is a symlink; refusing to follow it`);
+    }
+  }
+}
+
+async function assertContainedRealpath(
+  path: string,
+  root: string,
+  label: string,
+): Promise<string> {
+  const canon = await realpath(path);
+  const rootCanon = await realpath(root);
+  if (!isInside(canon, rootCanon)) {
+    throw new Error(`${label} ${path} escapes ${root}`);
+  }
+  return canon;
+}
+
 async function resolveSkillDir(packRoot: string, skillId: string): Promise<string> {
   if (!SKILL_ID_PATTERN.test(skillId)) {
     throw new Error(`skill id "${skillId}" is not a safe directory component`);
@@ -87,10 +133,55 @@ async function resolveSkillDir(packRoot: string, skillId: string): Promise<strin
   const nested = join(packRoot, 'skills', skillId);
   const flat = join(packRoot, skillId);
   for (const candidate of [nested, flat]) {
-    const info = await stat(candidate).catch(() => null);
-    if (info?.isDirectory()) return candidate;
+    const info = await lstat(candidate).catch(() => null);
+    if (!info) continue;
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw new Error(
+        `selected skill "${skillId}" is a symlink or not a directory in the pinned pack`,
+      );
+    }
+    await assertNoSymlinkComponents(packRoot, candidate, `skill "${skillId}"`);
+    const canon = await assertContainedRealpath(candidate, packRoot, `skill "${skillId}"`);
+    if (canon === packRoot) {
+      throw new Error(`selected skill "${skillId}" escapes the pinned pack`);
+    }
+    return candidate;
   }
   throw new Error(`selected skill "${skillId}" is not present in the pinned pack`);
+}
+
+async function resolveAlwaysOnSource(packRoot: string, alwaysOn: string): Promise<string> {
+  assertSafeRelative(alwaysOn, 'always-on rule path');
+  const src = join(packRoot, alwaysOn);
+  await assertNoSymlinkComponents(packRoot, src, `always-on rule path "${alwaysOn}"`);
+  const srcStat = await lstat(src).catch(() => null);
+  if (!srcStat || srcStat.isSymbolicLink() || !srcStat.isFile()) {
+    throw new Error(`always-on rule path "${alwaysOn}" is missing from the pinned pack`);
+  }
+  await assertContainedRealpath(src, packRoot, `always-on rule path "${alwaysOn}"`);
+  return src;
+}
+
+async function ensureDestComponent(destRoot: string, target: string, label: string): Promise<void> {
+  await assertNoSymlinkComponents(destRoot, target, label);
+  const lst = await lstat(target).catch((err: NodeJS.ErrnoException) => {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  });
+  if (lst?.isSymbolicLink()) {
+    throw new Error(`${label} ${target} is a symlink; refusing to write through it`);
+  }
+}
+
+async function proveDestInsideRoot(destDir: string, containmentRoot: string): Promise<void> {
+  const rootCanon = await realpath(containmentRoot);
+  const destAbs = resolve(destDir);
+  if (destAbs !== rootCanon && !isInside(destAbs, rootCanon)) {
+    throw new Error(
+      `skill destination ${destDir} escapes the managed root ${containmentRoot}`,
+    );
+  }
+  await assertNoSymlinkComponents(rootCanon, destAbs, 'skill destination');
 }
 
 async function gitHead(cwd: string): Promise<string | null> {
@@ -157,38 +248,77 @@ export async function materializeSkills(
     }
   } else {
     cloneTmp = await clonePinnedPack(gitUrl!, pinSha);
-    packRoot = join(cloneTmp, 'pack');
+    packRoot = await realpath(join(cloneTmp, 'pack'));
   }
 
   try {
+    const containmentRoot = input.containmentRoot?.trim();
+    if (containmentRoot) {
+      await proveDestInsideRoot(input.destDir, containmentRoot);
+    }
+
+    const resolvedSkills: Array<{ skillId: string; src: string }> = [];
+    for (const skillId of input.skillIds) {
+      resolvedSkills.push({ skillId, src: await resolveSkillDir(packRoot, skillId) });
+    }
+    const alwaysOn = input.alwaysOnRulePath?.trim();
+    const alwaysOnSrc = alwaysOn ? await resolveAlwaysOnSource(packRoot, alwaysOn) : null;
+
+    const destExisting = await lstat(input.destDir).catch((err: NodeJS.ErrnoException) => {
+      if (err?.code === 'ENOENT') return null;
+      throw err;
+    });
+    if (destExisting?.isSymbolicLink()) {
+      throw new Error(`skill destination ${input.destDir} is a symlink; refusing to write through it`);
+    }
     await mkdir(input.destDir, { recursive: true });
     const destCanon = await realpath(input.destDir);
     refuseGlobalSkillHome(destCanon);
+    if (containmentRoot) {
+      const rootCanon = await realpath(containmentRoot);
+      if (!isInside(destCanon, rootCanon)) {
+        throw new Error(
+          `skill destination ${input.destDir} escapes the managed root ${containmentRoot}`,
+        );
+      }
+    }
+    const destLst = await lstat(input.destDir);
+    if (destLst.isSymbolicLink() || !destLst.isDirectory()) {
+      throw new Error(`skill destination ${input.destDir} is a symlink or not a directory`);
+    }
 
     const skillPaths: Record<string, string> = {};
-    for (const skillId of input.skillIds) {
-      const src = await resolveSkillDir(packRoot, skillId);
-      const dest = join(destCanon, 'skills', skillId);
-      await mkdir(join(destCanon, 'skills'), { recursive: true });
+    for (const { skillId, src } of resolvedSkills) {
+      const skillsDir = join(destCanon, 'skills');
+      const dest = join(skillsDir, skillId);
+      await ensureDestComponent(destCanon, skillsDir, 'skill destination skills directory');
+      await mkdir(skillsDir, { recursive: true });
+      await ensureDestComponent(destCanon, dest, `skill destination "${skillId}"`);
       await rm(dest, { recursive: true, force: true });
-      await cp(src, dest, { recursive: true });
+      await ensureDestComponent(destCanon, dest, `skill destination "${skillId}"`);
+      await cp(src, dest, { recursive: true, dereference: false });
+      const copied = await lstat(dest);
+      if (copied.isSymbolicLink() || !copied.isDirectory()) {
+        throw new Error(`skill destination "${skillId}" was not materialized as a real directory`);
+      }
+      await assertContainedRealpath(dest, destCanon, `skill destination "${skillId}"`);
       skillPaths[skillId] = dest;
     }
 
-    const alwaysOn = input.alwaysOnRulePath?.trim();
-    if (alwaysOn) {
-      assertSafeRelative(alwaysOn, 'always-on rule path');
-      const src = join(packRoot, alwaysOn);
-      const srcStat = await lstat(src).catch(() => null);
-      if (!srcStat || srcStat.isSymbolicLink() || !srcStat.isFile()) {
-        throw new Error(`always-on rule path "${alwaysOn}" is missing from the pinned pack`);
-      }
+    if (alwaysOn && alwaysOnSrc) {
       const dest = join(destCanon, alwaysOn);
       if (!isInside(dest, destCanon)) {
         throw new Error(`always-on rule path "${alwaysOn}" escapes the skill destination`);
       }
+      await ensureDestComponent(destCanon, dirname(dest), `always-on destination "${alwaysOn}"`);
       await mkdir(dirname(dest), { recursive: true });
-      await cp(src, dest);
+      await ensureDestComponent(destCanon, dest, `always-on destination "${alwaysOn}"`);
+      await cp(alwaysOnSrc, dest, { dereference: false });
+      const copied = await lstat(dest);
+      if (copied.isSymbolicLink() || !copied.isFile()) {
+        throw new Error(`always-on rule path "${alwaysOn}" was not materialized as a real file`);
+      }
+      await assertContainedRealpath(dest, destCanon, `always-on destination "${alwaysOn}"`);
       skillPaths[alwaysOn] = dest;
     }
 

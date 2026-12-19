@@ -1393,6 +1393,31 @@ describe('project workspace and skill materialization', () => {
     expect(summary.setupBlocked).toBe(1);
     expect(h.client.asks.length + h.client.releases.length).toBeGreaterThan(0);
   });
+
+  it('refuses a skill dest built from an unsafe fresh projectSlug', async () => {
+    const h = harness({
+      config: {
+        skillPackGitUrl: 'https://example.invalid/agent-skills.git',
+        managedWorkspaceRoot: '/tmp/tb-managed-root',
+      },
+    });
+    const claimed = work(42, h.clock, { projectSlug: 'taskboard', skillIndex });
+    h.client.claimQueue = [claimed];
+    h.client.getWorkContextImpl = async () => ({
+      ...claimed,
+      projectSlug: '../../outside',
+    });
+    const p = h.runner.pollOnce();
+    await flush();
+    if (h.spawner.requests.length > 0) {
+      h.spawner.resolveFor(42, { exitCode: 1 });
+    }
+    const summary = await p;
+    expect(h.spawner.requests).toHaveLength(0);
+    expect(h.skillCalls).toHaveLength(0);
+    expect(summary.setupBlocked).toBe(1);
+    expect(h.client.asks.length + h.client.releases.length).toBeGreaterThan(0);
+  });
 });
 
 describe('skill pack runner config', () => {
