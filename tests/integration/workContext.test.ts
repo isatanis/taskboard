@@ -365,7 +365,7 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
       expect.objectContaining({ commitSha: PREV_COMMIT, source: 'commit_artifact' }),
     );
     expect(ctx4.decisions).toEqual([]);
-    expect(ctx4.issueDecisions.find((d) => d.id === d2.id)?.historical).toBe(false);
+    expect(ctx4.issueDecisions.find((d) => d.id === d2.id)?.historical).toBe(true);
   });
 
   it('since_version: equal is unchanged on both checked paths, old or future is a full refresh, heartbeat never bumps', async () => {

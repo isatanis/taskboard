@@ -367,6 +367,7 @@ export function createDeliveriesService(
     // `replayed`), so hooks fire exactly once per recorded delivery.
     let submittedIssueId: number | undefined;
     let submittedFromStatus: string | undefined;
+    let submittedToStatus: SubmitWorkResponse['issueStatus'] | undefined;
     let submittedOrderId: number | undefined;
     let submittedRequiresIndependentReview = false;
 
@@ -655,9 +656,22 @@ export function createDeliveriesService(
           });
         }
 
+        // Factory disposal may complete the review issue in this same
+        // transaction. Report the committed status, not the submit-time
+        // `review` move, so MCP and automations see the actual row.
+        const [submittedIssue] = await tx
+          .select({ status: issues.status })
+          .from(issues)
+          .where(eq(issues.id, ctx.issue.id))
+          .limit(1);
+        if (!submittedIssue) {
+          throw new ApiError(409, `Issue ${ctx.issue.id} no longer exists`);
+        }
+        submittedToStatus = submittedIssue.status;
+
         return {
           resultRef: `delivery:${delivery.id}`,
-          value: { deliveryId: delivery.id, issueStatus: 'review' },
+          value: { deliveryId: delivery.id, issueStatus: submittedIssue.status },
         };
       },
       async (executor: ReceiptExecutor, resultRef: string): Promise<SubmitOutcome> => {
@@ -705,14 +719,19 @@ export function createDeliveriesService(
     // and the summary comment must NOT also fire `agent_comment` (it is
     // recorded as `agent_completed`, and the inbox derives exactly one
     // completion item from it, never a plain agent comment).
-    if (!outcome.replayed && submittedIssueId !== undefined && submittedFromStatus !== undefined) {
+    if (
+      !outcome.replayed &&
+      submittedIssueId !== undefined &&
+      submittedFromStatus !== undefined &&
+      submittedToStatus !== undefined
+    ) {
       try {
         await automations.runForEvent(
           {
             type: 'status_changed',
             issueId: submittedIssueId,
             from: submittedFromStatus as SubmitWorkResponse['issueStatus'],
-            to: 'review',
+            to: submittedToStatus,
           },
           createAutomationRunContext(),
         );

@@ -1133,6 +1133,17 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
             `Work order ${orderId} is held because a prerequisite was reopened; supersede this order and approve a fresh revision after its prerequisites are done again instead of retrying it`,
           );
         }
+        // Factory holds keep the cycle counter. Retrying the same
+        // order would immediately re-hold; the owner revises or cancels.
+        if (
+          order.holdReason === 'factory_cycle_cap' ||
+          order.holdReason === 'factory_review_inconclusive'
+        ) {
+          throw new ApiError(
+            409,
+            `Work order ${orderId} is held for ${order.holdReason}; revise or cancel it instead of retrying`,
+          );
+        }
         const at = now();
         const [updated] = await tx
           .update(workOrders)
@@ -1217,14 +1228,13 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
   }
 
   /**
-   * Revise a submitted delivery (4C). The submitted order is the only
-   * revisable state: its evidence stays immutable and reachable
-   * through the superseded order, the written feedback lands as a
-   * user comment on the issue timeline, and the replacement snapshot
-   * the owner inspected is approved against the current scope
-   * version — all in one receipted transaction, so a crash cannot
-   * leave the issue order-less or double-approved. Revision is the
-   * answer to incomplete evidence; it never overrides the gate.
+   * Revise a submitted delivery (4C), or a factory hold waiting on a
+   * human (`factory_cycle_cap` / `factory_review_inconclusive`).
+   * Evidence stays immutable and reachable through the superseded
+   * order, the written feedback lands as a user comment, and the
+   * replacement is approved at a new issue scope version so a human
+   * revision starts a new factory cycle cap. Factory auto-revision
+   * does not take this path and does not bump scope.
    */
   async function revise(
     orderId: number,
@@ -1266,10 +1276,14 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
             `Project ${project.keyPrefix} uses legacy execution; managed revision requires a managed project`,
           );
         }
-        if (order.state !== 'submitted') {
+        const factoryHold =
+          order.state === 'held' &&
+          (order.holdReason === 'factory_cycle_cap' ||
+            order.holdReason === 'factory_review_inconclusive');
+        if (order.state !== 'submitted' && !factoryHold) {
           throw new ApiError(
             409,
-            `Work order ${orderId} is ${order.state}; only a submitted delivery can be revised`,
+            `Work order ${orderId} is ${order.state}; only a submitted delivery or a factory hold can be revised`,
           );
         }
         // A refinement proposal is answered by preview/edit/apply/
@@ -1382,11 +1396,19 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           authorKind: 'user',
           bodyMd: feedbackMd,
         });
+        // A human revision starts a new factory cycle cap, keyed by
+        // source issue + scope version. Factory repair keeps the live
+        // version so the counter can still reach the snapshotted cap.
+        const nextScopeVersion = issue.scopeVersion + 1;
+        await tx
+          .update(issues)
+          .set({ scopeVersion: nextScopeVersion })
+          .where(eq(issues.id, issue.id));
         const replacement = await insertApprovedOrder(
           tx,
           issue.id,
           issue.key,
-          issue.scopeVersion,
+          nextScopeVersion,
           resolvedKind,
           effectiveSnapshot,
           at,

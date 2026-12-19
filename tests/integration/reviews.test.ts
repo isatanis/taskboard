@@ -1,6 +1,6 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
-import { and, asc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq } from 'drizzle-orm';
 import { setupTestDb, testDb, truncateAll, closeTestDb } from '../setup/testDb.js';
 import { createApp } from '../../src/server/app.js';
 import {
@@ -995,6 +995,296 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     const item = overview.sections.needsAttention.items.find((row) => row.issueId === s.issue.id);
     expect(item?.attentionKind).toBe('held');
     expect(item?.blocker).toBe('factory_cycle_cap');
+  });
+
+  it('an owner revision after four factory repairs starts a new cycle cap', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    let currentOrderId = s.order.id;
+    const heads = [HEAD_A, HEAD_B, HEAD_C, 'd'.repeat(40), 'e'.repeat(40), 'f'.repeat(40)];
+
+    for (let cycle = 1; cycle <= 4; cycle += 1) {
+      if (cycle === 1) {
+        await s.submitWork(heads[0]);
+      } else {
+        const acquired = await s.queue.acquire(s.implementer.owner, {
+          agentId: s.implementer.agent.id,
+          issueKey: s.issue.key,
+          requestId: randomUUID(),
+        });
+        expect(acquired.work?.orderId).toBe(currentOrderId);
+        await createDeliveriesService(testDb).submit(
+          s.implementer.owner,
+          { runId: acquired.work!.runId, requestId: randomUUID() },
+          {
+            summary: `Shipped cycle ${String(cycle)}`,
+            checks: [
+              { criterionId: 'c1', result: 'pass', evidence: 'pr opened' },
+              { criterionId: 'c2', result: 'pass', evidence: 'report attached' },
+            ],
+            artifacts: [
+              {
+                role: 'patch-a',
+                kind: 'pr' as const,
+                value: 'https://github.com/owner/repo-a/pull/11',
+                repositoryId: s.repo.id,
+                headSha: heads[cycle - 1],
+              },
+              { role: 'report', kind: 'report' as const, value: `Report body ${String(cycle)}` },
+            ],
+          },
+        );
+      }
+
+      const pending = (await testDb.select().from(reviewRequestsTable)).find(
+        (request) => request.sourceOrderId === currentOrderId && request.state === 'pending',
+      );
+      expect(pending).toBeDefined();
+      const reviewIssue = await issueRow(pending!.reviewIssueId);
+      await submitVerdict({
+        reviewerOwner: s.reviewer.owner,
+        reviewerAgentId: s.reviewer.agent.id,
+        reviewKey: reviewIssue.key,
+        verdict: 'changes_requested',
+        findings: [{ criterionId: 'c1', message: `Cycle ${String(cycle)} still failing` }],
+      });
+
+      const sourceOrders = await testDb
+        .select()
+        .from(workOrdersTable)
+        .where(eq(workOrdersTable.issueId, s.issue.id));
+      const queued = sourceOrders.find((order) => order.state === 'queued');
+      expect(queued).toBeDefined();
+      currentOrderId = queued!.id;
+    }
+
+    const acquiredFifth = await s.queue.acquire(s.implementer.owner, {
+      agentId: s.implementer.agent.id,
+      issueKey: s.issue.key,
+      requestId: randomUUID(),
+    });
+    expect(acquiredFifth.work?.orderId).toBe(currentOrderId);
+    const fifth = await createDeliveriesService(testDb).submit(
+      s.implementer.owner,
+      { runId: acquiredFifth.work!.runId, requestId: randomUUID() },
+      {
+        summary: 'Shipped cycle 5 before owner revision',
+        checks: [
+          { criterionId: 'c1', result: 'pass', evidence: 'pr opened' },
+          { criterionId: 'c2', result: 'pass', evidence: 'report attached' },
+        ],
+        artifacts: [
+          {
+            role: 'patch-a',
+            kind: 'pr' as const,
+            value: 'https://github.com/owner/repo-a/pull/11',
+            repositoryId: s.repo.id,
+            headSha: heads[4],
+          },
+          { role: 'report', kind: 'report' as const, value: 'Report body 5' },
+        ],
+      },
+    );
+
+    const issueBeforeRevise = await issueRow(s.issue.id);
+    const ownerReplacement = await createWorkOrdersService(testDb).revise(
+      currentOrderId,
+      ownerKey,
+      randomUUID(),
+      {
+        feedbackMd: 'Owner revises scope after four factory repairs.',
+        expectedScopeVersion: issueBeforeRevise.scopeVersion,
+        expectedDeliveryId: fifth.deliveryId,
+        snapshot: { ...s.snapshot, objective: 'Ship the fix (owner revision after four repairs)' },
+        kind: 'implement',
+      },
+    );
+    expect(ownerReplacement.state).toBe('queued');
+    expect(ownerReplacement.scopeVersion).toBe(issueBeforeRevise.scopeVersion + 1);
+    expect((await issueRow(s.issue.id)).scopeVersion).toBe(issueBeforeRevise.scopeVersion + 1);
+
+    const acquiredRevised = await s.queue.acquire(s.implementer.owner, {
+      agentId: s.implementer.agent.id,
+      issueKey: s.issue.key,
+      requestId: randomUUID(),
+    });
+    expect(acquiredRevised.work?.orderId).toBe(ownerReplacement.id);
+    await createDeliveriesService(testDb).submit(
+      s.implementer.owner,
+      { runId: acquiredRevised.work!.runId, requestId: randomUUID() },
+      {
+        summary: 'Shipped the owner revision',
+        checks: [
+          { criterionId: 'c1', result: 'pass', evidence: 'pr opened' },
+          { criterionId: 'c2', result: 'pass', evidence: 'report attached' },
+        ],
+        artifacts: [
+          {
+            role: 'patch-a',
+            kind: 'pr' as const,
+            value: 'https://github.com/owner/repo-a/pull/11',
+            repositoryId: s.repo.id,
+            headSha: heads[5],
+          },
+          { role: 'report', kind: 'report' as const, value: 'Report body owner revision' },
+        ],
+      },
+    );
+
+    const pendingAfterRevise = (await testDb.select().from(reviewRequestsTable)).find(
+      (request) => request.sourceOrderId === ownerReplacement.id && request.state === 'pending',
+    );
+    expect(pendingAfterRevise).toBeDefined();
+    const reviewAfterRevise = await issueRow(pendingAfterRevise!.reviewIssueId);
+    await submitVerdict({
+      reviewerOwner: s.reviewer.owner,
+      reviewerAgentId: s.reviewer.agent.id,
+      reviewKey: reviewAfterRevise.key,
+      verdict: 'changes_requested',
+      findings: [{ criterionId: 'c1', message: 'Owner revision still needs repair' }],
+    });
+
+    const held = await orderRow(ownerReplacement.id);
+    expect(held.state).not.toBe('held');
+    expect(held.holdReason).not.toBe('factory_cycle_cap');
+    expect(held.state).toBe('superseded');
+    const afterReviseOrders = await testDb
+      .select()
+      .from(workOrdersTable)
+      .where(eq(workOrdersTable.issueId, s.issue.id));
+    const queuedAfterRevise = afterReviseOrders.find((order) => order.state === 'queued');
+    expect(queuedAfterRevise).toBeDefined();
+    expect(queuedAfterRevise!.scopeVersion).toBe(ownerReplacement.scopeVersion);
+
+    const newScopeCycles = await testDb
+      .select()
+      .from(factoryCyclesTable)
+      .where(
+        and(
+          eq(factoryCyclesTable.sourceIssueId, s.issue.id),
+          eq(factoryCyclesTable.scopeVersion, ownerReplacement.scopeVersion),
+        ),
+      );
+    expect(newScopeCycles).toHaveLength(1);
+    expect(newScopeCycles[0]).toMatchObject({ cycleNumber: 1, state: 'repairing' });
+  });
+
+  it('after the fifth failed cycle the owner can revise the held order', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    let currentOrderId = s.order.id;
+    const heads = [HEAD_A, HEAD_B, HEAD_C, 'd'.repeat(40), 'e'.repeat(40)];
+    let lastDeliveryId = 0;
+
+    for (let cycle = 1; cycle <= 5; cycle += 1) {
+      if (cycle === 1) {
+        lastDeliveryId = (await s.submitWork(heads[0])).deliveryId;
+      } else {
+        const acquired = await s.queue.acquire(s.implementer.owner, {
+          agentId: s.implementer.agent.id,
+          issueKey: s.issue.key,
+          requestId: randomUUID(),
+        });
+        expect(acquired.work?.orderId).toBe(currentOrderId);
+        lastDeliveryId = (
+          await createDeliveriesService(testDb).submit(
+            s.implementer.owner,
+            { runId: acquired.work!.runId, requestId: randomUUID() },
+            {
+              summary: `Shipped cycle ${String(cycle)}`,
+              checks: [
+                { criterionId: 'c1', result: 'pass', evidence: 'pr opened' },
+                { criterionId: 'c2', result: 'pass', evidence: 'report attached' },
+              ],
+              artifacts: [
+                {
+                  role: 'patch-a',
+                  kind: 'pr' as const,
+                  value: 'https://github.com/owner/repo-a/pull/11',
+                  repositoryId: s.repo.id,
+                  headSha: heads[cycle - 1],
+                },
+                { role: 'report', kind: 'report' as const, value: `Report body ${String(cycle)}` },
+              ],
+            },
+          )
+        ).deliveryId;
+      }
+
+      const pending = (await testDb.select().from(reviewRequestsTable)).find(
+        (request) => request.sourceOrderId === currentOrderId && request.state === 'pending',
+      );
+      expect(pending).toBeDefined();
+      const reviewIssue = await issueRow(pending!.reviewIssueId);
+      await submitVerdict({
+        reviewerOwner: s.reviewer.owner,
+        reviewerAgentId: s.reviewer.agent.id,
+        reviewKey: reviewIssue.key,
+        verdict: 'changes_requested',
+        findings: [{ criterionId: 'c1', message: `Cycle ${String(cycle)} still failing` }],
+      });
+
+      if (cycle < 5) {
+        const sourceOrders = await testDb
+          .select()
+          .from(workOrdersTable)
+          .where(eq(workOrdersTable.issueId, s.issue.id));
+        const queued = sourceOrders.find((order) => order.state === 'queued');
+        expect(queued).toBeDefined();
+        currentOrderId = queued!.id;
+      }
+    }
+
+    const held = await orderRow(currentOrderId);
+    expect(held.state).toBe('held');
+    expect(held.holdReason).toBe('factory_cycle_cap');
+
+    const issueNow = await issueRow(s.issue.id);
+    const [heldDelivery] = await testDb
+      .select()
+      .from(deliveriesTable)
+      .where(eq(deliveriesTable.orderId, currentOrderId))
+      .orderBy(desc(deliveriesTable.id))
+      .limit(1);
+    expect(heldDelivery?.id).toBe(lastDeliveryId);
+
+    const replacement = await createWorkOrdersService(testDb).revise(
+      currentOrderId,
+      ownerKey,
+      randomUUID(),
+      {
+        feedbackMd: 'Owner revises the held factory-cap order.',
+        expectedScopeVersion: issueNow.scopeVersion,
+        expectedDeliveryId: heldDelivery!.id,
+        snapshot: { ...s.snapshot, objective: 'Ship the fix (revise after cycle cap)' },
+        kind: 'implement',
+      },
+    );
+    expect(replacement.state).toBe('queued');
+    expect(replacement.id).not.toBe(currentOrderId);
+    expect((await orderRow(currentOrderId)).state).toBe('superseded');
+    expect((await issueRow(s.issue.id)).status).toBe('todo');
+    const sourceOrders = await testDb
+      .select()
+      .from(workOrdersTable)
+      .where(eq(workOrdersTable.issueId, s.issue.id));
+    expect(sourceOrders.find((order) => order.state === 'queued')?.id).toBe(replacement.id);
+  });
+
+  it('factory changes_requested reports the review issue actual status after disposal', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+    const { submitted } = await submitVerdict({
+      reviewerOwner: s.reviewer.owner,
+      reviewerAgentId: s.reviewer.agent.id,
+      reviewKey: reviewIssue.key,
+      verdict: 'changes_requested',
+      findings: [{ criterionId: 'c1', message: 'Needs another pass' }],
+    });
+
+    expect((await issueRow(reviewIssue.id)).status).toBe('done');
+    expect(submitted.issueStatus).toBe('done');
+    expect(submitted.issueStatus).toBe((await issueRow(reviewIssue.id)).status);
   });
 
   it('inconclusive verdict holds the source order for a human and blocks the gate', async () => {
