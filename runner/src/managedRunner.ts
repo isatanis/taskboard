@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, realpath, rm, rmdir } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import type { RunnerConfig } from './config.js';
 import {
   buildOutcomeInstructions,
@@ -353,6 +353,19 @@ function isInsidePath(child: string, parent: string): boolean {
   return child === parent || child.startsWith(parent + sep);
 }
 
+/**
+ * Skill copies belong in the run directory beside the worktrees, never
+ * inside a git worktree. Single-repo `cwd` is the worktree; repo-less
+ * `cwd` is the research directory; multi-repo `cwd` is the run directory.
+ */
+function skillCopyRunDir(
+  cwd: string,
+  pathsByRepositoryId: Record<number, string>,
+): string {
+  if (Object.keys(pathsByRepositoryId).length > 1) return cwd;
+  return dirname(cwd);
+}
+
 type DispatchResult<T> =
   | { status: 'acked'; value: T; requestId: string }
   | { status: 'definite'; error: unknown; requestId: string }
@@ -599,6 +612,8 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
     let workspace: PreparedWorkspace | null = null;
     let outcomeDir: string | null = null;
     let resultPath: string | null = null;
+    let skillDestDir: string | null = null;
+    let skillRunDir: string | null = null;
 
     const applyDispatch = <T,>(
       result: DispatchResult<T>,
@@ -1083,20 +1098,35 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
               `managed work projectSlug "${projectSlug}" is not a safe directory component`,
             );
           }
-          const projectRoot = projectSlug
-            ? join(managedRoot, 'projects', projectSlug)
-            : managedRoot;
           if (!managedRoot) {
             throw new WorkspaceSetupError(
               'skill materialization requires a managed workspace containment root',
             );
           }
+          if (!workspace) {
+            throw new WorkspaceSetupError(
+              'skill materialization requires a provisioned workspace',
+            );
+          }
+          const runDir = skillCopyRunDir(workspace.cwd, workspace.pathsByRepositoryId);
+          const destDir = join(runDir, 'skills');
+          for (const worktree of Object.values(workspace.pathsByRepositoryId)) {
+            const worktreeAbs = resolve(worktree);
+            const destAbs = resolve(destDir);
+            if (destAbs === worktreeAbs || isInsidePath(destAbs, worktreeAbs)) {
+              throw new WorkspaceSetupError(
+                `skill destination ${destDir} is inside a git worktree; refusing to dirty the checkout`,
+              );
+            }
+          }
+          skillRunDir = runDir;
+          skillDestDir = destDir;
           const skills = await materializeFn({
             gitUrl,
             pinSha: skillAppendixIndex.pinSha,
             skillIds: skillAppendixIndex.skillIds,
             alwaysOnRulePath: skillAppendixIndex.alwaysOnRulePath,
-            destDir: join(projectRoot, 'skills', skillAppendixIndex.pinSha ?? 'none'),
+            destDir,
             containmentRoot: managedRoot,
           });
           skillPaths = skills.skillPaths;
@@ -1284,6 +1314,13 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
             logger.warn(
               `run ${control.runId}: retained workspace path(s) for recovery: ${cleanup.retainedPaths.join(', ')}`,
             );
+          } else if (skillDestDir) {
+            // Clean worktrees are gone; leftover skill copies would keep
+            // the run directory from being removed.
+            await rm(skillDestDir, { recursive: true, force: true }).catch(() => undefined);
+            if (skillRunDir) {
+              await rmdir(skillRunDir).catch(() => undefined);
+            }
           }
         } catch {
           entry.retainedWorkspacePaths.push(workspace.cwd);

@@ -183,6 +183,41 @@ describe('materializeSkills', () => {
     expect(copied?.isSymbolicLink() ?? false).toBe(false);
   });
 
+  it('overlapping materializations leave both copies readable', async () => {
+    const { pack, sha } = await makeFixturePack();
+    const root = await tempDir('overlap');
+    const destA = join(root, 'run-a', 'skills');
+    const destB = join(root, 'run-b', 'skills');
+    const [first, second] = await Promise.all([
+      materializeSkills({
+        sourceDir: pack,
+        pinSha: sha,
+        skillIds: ['pre-pr-gate'],
+        alwaysOnRulePath: 'skills/agent-onboard/agent-autonomy.md',
+        destDir: destA,
+      }),
+      materializeSkills({
+        sourceDir: pack,
+        pinSha: sha,
+        skillIds: ['pre-pr-gate'],
+        alwaysOnRulePath: 'skills/agent-onboard/agent-autonomy.md',
+        destDir: destB,
+      }),
+    ]);
+    expect(await readFile(join(first.skillPaths['pre-pr-gate']!, 'SKILL.md'), 'utf8')).toBe(
+      '# pre-pr-gate\n',
+    );
+    expect(await readFile(join(second.skillPaths['pre-pr-gate']!, 'SKILL.md'), 'utf8')).toBe(
+      '# pre-pr-gate\n',
+    );
+    expect(await readFile(first.skillPaths['skills/agent-onboard/agent-autonomy.md']!, 'utf8')).toBe(
+      '# always on\n',
+    );
+    expect(await readFile(second.skillPaths['skills/agent-onboard/agent-autonomy.md']!, 'utf8')).toBe(
+      '# always on\n',
+    );
+  });
+
   it('refuses a nested symlink inside an otherwise real skill directory', async () => {
     const { pack, sha } = await makeFixturePack();
     const outside = await tempDir('nested-symlink-target');

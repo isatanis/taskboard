@@ -139,7 +139,7 @@ The Insights **Managed outcomes** block measures accepted outcomes from attempt 
 |---|---|---|
 | First pass | Accepted cycles with exactly one attempt, it succeeded, and no failed/expired attempt or revision (a `waiting_answer` attempt counts as an attempt) | Accepted cycles in window* |
 | Rework | Accepted cycles containing a revision (more than one order) | Accepted cycles in window* |
-| Intervention | Accepted cycles with an owner answer, a manual retry, or a revision (routine final acceptance does not count) | Accepted cycles in window* |
+| Intervention | Accepted cycles with an owner answer, a manual retry, or an owner revision (routine final acceptance does not count). A factory system repair counts as rework | Accepted cycles in window* |
 | Reopen (7d) | Accepted cycles reopened within seven days of acceptance (`issue_reopened` fact) | Accepted cycles in window* with a full seven-day follow-up elapsed by window end |
 
 \* **Partial history:** cycles whose first approval predates the first recorded work event (`coverageStart`) are excluded from these rate denominators and from the paired-event wait samples; they are counted and labelled as `partialHistoryAcceptedCycles`. Their persisted run intervals still count toward active time, because run start/finish timestamps reconstruct earlier active time without inventing events. Partial-history cycles **are** included in the remaining counts, because those count persisted facts rather than event-inferred rates: the cost-coverage denominator (every accepted cycle in window; only fully priced ones contribute cost), per-delivering-agent credit, cancelled-cycle counts, per-state run outcomes, and open-cycle counts.
