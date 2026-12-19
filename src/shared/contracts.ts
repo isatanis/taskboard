@@ -737,9 +737,10 @@ export const registerAgentRequestSchema = z.object({
   allowedProjectIds: z.array(positiveIntSchema('Project id')).optional(),
   allowedRepositoryIds: z.array(positiveIntSchema('Repository id')).optional(),
   capabilityLabels: z.array(z.string().trim().min(1)).optional(),
-  // Immutable at registration: there is no agent-profile update path,
-  // so a changed local mapping is a new registration, and a live run
-  // whose registered profile drifts is refused stale on replay (7A).
+  // Registration is a create path only. Owner updates go through
+  // `updateAgent` / `PATCH /api/v1/work/agents/:id`. A live order keeps
+  // the model tuple snapshotted at approval even if the registered
+  // profile later changes (7A).
   modelProfile: agentModelProfileSchema.nullable().optional(),
   runnerLabel: z.string().trim().min(1).nullable().optional(),
 });

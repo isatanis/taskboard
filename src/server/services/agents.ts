@@ -5,7 +5,9 @@ import { ApiError } from '../lib/errors.js';
 import { modelProfileCapabilityLabel } from '../lib/modelPolicy.js';
 import {
   registerAgentRequestSchema,
+  updateAgentRequestSchema,
   type RegisterAgentRequest,
+  type UpdateAgentRequest,
 } from '../../shared/contracts.js';
 
 export type Agent = typeof agents.$inferSelect;
@@ -21,6 +23,7 @@ export type RegisterAgentInput = RegisterAgentRequest;
 
 export interface AgentsService {
   registerAgent(input: RegisterAgentInput): Promise<Agent>;
+  updateAgent(agentId: number, input: UpdateAgentRequest): Promise<Agent>;
   /** Registered profiles with paired-token metadata, in id order (4C). */
   listAgents(): Promise<AgentWithToken[]>;
 }
@@ -37,14 +40,17 @@ function dedupe<T>(values: readonly T[]): T[] {
 }
 
 /**
- * Agent registration (2B service; owner-facing pairing in 4C).
- * One agent per API token/profile: the token id is unique, so a second
- * registration for the same token conflicts (409) rather than creating a
- * shadow identity. Allowlist project/repository references are deduped
- * and must exist (422) — array columns cannot carry FKs, so the service
- * validates them here and acquisition revalidates them in 2C. An empty
- * allowlist is stored as-is and allows nothing. No secret is duplicated:
- * the row references the token by its public id only.
+ * Agent registration (2B service; owner-facing pairing in 4C) and owner
+ * updates (`updateAgent`). One agent per API token/profile: the token id
+ * is unique, so a second registration for the same token conflicts (409)
+ * rather than creating a shadow identity. Allowlist project/repository
+ * references are deduped and must exist (422) — array columns cannot
+ * carry FKs, so the service validates them here and acquisition
+ * revalidates them in 2C. An empty allowlist is stored as-is and allows
+ * nothing. No secret is duplicated: the row references the token by its
+ * public id only. Profile changes bump `modelProfileRevision` and
+ * recompute the derived `model-profile:<id>` label; live order snapshots
+ * are not rewritten here.
  */
 export function createAgentsService(db: Db): AgentsService {
   async function registerAgent(input: RegisterAgentInput): Promise<Agent> {
@@ -129,7 +135,97 @@ export function createAgentsService(db: Db): AgentsService {
     }));
   }
 
-  return { registerAgent, listAgents };
+  async function updateAgent(agentId: number, raw: UpdateAgentRequest): Promise<Agent> {
+    const parsed = updateAgentRequestSchema.safeParse(raw);
+    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
+    const data = parsed.data;
+    return db.transaction(async (tx) => {
+      const [row] = await tx.select().from(agents).where(eq(agents.id, agentId)).limit(1);
+      if (!row) throw new ApiError(404, `Unknown agent ${agentId}`);
+
+      const allowedProjectIds =
+        data.allowedProjectIds === undefined ? row.allowedProjectIds : dedupe(data.allowedProjectIds);
+      const allowedRepositoryIds =
+        data.allowedRepositoryIds === undefined
+          ? row.allowedRepositoryIds
+          : dedupe(data.allowedRepositoryIds);
+      if (data.allowedProjectIds !== undefined) {
+        await assertRefsExist(tx, allowedProjectIds, projects.id, 'project');
+      }
+      if (data.allowedRepositoryIds !== undefined) {
+        await assertRefsExist(tx, allowedRepositoryIds, repositories.id, 'repository');
+      }
+
+      const nextProfile = data.modelProfile === undefined ? row.modelProfile : data.modelProfile;
+      const profileChanged =
+        data.modelProfile !== undefined &&
+        profileIdentity(data.modelProfile) !== profileIdentity(row.modelProfile);
+      const capabilityLabels = nextCapabilityLabels(
+        row.capabilityLabels,
+        data.capabilityLabels,
+        row.modelProfile,
+        nextProfile,
+      );
+
+      const [updated] = await tx
+        .update(agents)
+        .set({
+          displayName: data.displayName ?? row.displayName,
+          enabled: data.enabled ?? row.enabled,
+          factoryRole: data.factoryRole === undefined ? row.factoryRole : data.factoryRole,
+          capacity: data.capacity ?? row.capacity,
+          allowedProjectIds,
+          allowedRepositoryIds,
+          capabilityLabels,
+          modelProfile: nextProfile,
+          modelProfileRevision: profileChanged ? row.modelProfileRevision + 1 : row.modelProfileRevision,
+          runnerLabel: data.runnerLabel === undefined ? row.runnerLabel : data.runnerLabel,
+        })
+        .where(eq(agents.id, agentId))
+        .returning();
+      if (!updated) throw new ApiError(404, `Unknown agent ${agentId}`);
+      return updated;
+    });
+  }
+
+  return { registerAgent, updateAgent, listAgents };
+}
+
+/** Canonical identity so jsonb key order cannot bump the revision. */
+function profileIdentity(profile: Agent['modelProfile']): string {
+  if (profile === null || profile === undefined) return 'null';
+  return JSON.stringify({
+    profileId: profile.profileId,
+    provider: profile.provider,
+    model: profile.model,
+    reasoningEffort: profile.reasoningEffort ?? null,
+    allowedKinds: [...profile.allowedKinds],
+    pricingSupported: profile.pricingSupported ?? null,
+  });
+}
+
+/**
+ * Owner updates (and registration) derive `model-profile:<id>` into
+ * capability labels. When the stored profile changes, drop the previous
+ * profile label if present and add the new one; other labels stay.
+ */
+function nextCapabilityLabels(
+  current: string[],
+  requested: string[] | undefined,
+  previousProfile: Agent['modelProfile'],
+  nextProfile: Agent['modelProfile'],
+): string[] {
+  const labels = dedupe(requested ?? current);
+  const prevLabel = previousProfile
+    ? modelProfileCapabilityLabel(previousProfile.profileId)
+    : null;
+  const nextLabel = nextProfile ? modelProfileCapabilityLabel(nextProfile.profileId) : null;
+  const withoutPrev =
+    prevLabel && prevLabel !== nextLabel ? labels.filter((label) => label !== prevLabel) : labels;
+  if (nextLabel && !withoutPrev.includes(nextLabel)) {
+    return [...withoutPrev, nextLabel];
+  }
+  return withoutPrev;
 }
 
 async function assertRefsExist(

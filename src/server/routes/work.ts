@@ -49,6 +49,7 @@ import {
   requestReviewRequestSchema,
   reviseDeliveryRequestSchema,
   setProjectExecutionModeRequestSchema,
+  updateAgentRequestSchema,
   workOrderActionRequestSchema,
   type AgentRunResponse,
   type WorkAgentResponse,
@@ -404,6 +405,26 @@ export function createWorkRoutes(): Hono<AuthEnv> {
     } catch (err) {
       const response = apiErrorResponse(c, err);
       if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.patch('/agents/:id', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 400, 'Agent id must be a positive integer');
+    const parsed = updateAgentRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const svc = createAgentsService(db);
+      const agent = await svc.updateAgent(id, parsed.data);
+      const listed = await svc.listAgents();
+      const paired = listed.find((a) => a.id === agent.id);
+      return c.json(paired ? agentWithTokenOut(paired) : agentOut(agent, null, false));
+    } catch (err) {
+      const mapped = apiErrorResponse(c, err);
+      if (mapped) return mapped;
       throw err;
     }
   });
