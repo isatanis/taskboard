@@ -97,7 +97,7 @@ describe('materializeSkills', () => {
     await exec('git', ['config', 'user.email', 'test@example.invalid'], { cwd: origin });
     await exec('git', ['config', 'user.name', 'Test'], { cwd: origin });
     await exec('git', ['add', '.'], { cwd: origin });
-    await exec('git', ['commit', '-m', 'pack'], { cwd: origin });
+    await exec('git', ['-c', 'commit.gpgsign=false', 'commit', '-m', 'pack'], { cwd: origin });
     const { stdout } = await exec('git', ['rev-parse', 'HEAD'], { cwd: origin });
     const pinSha = stdout.trim();
 

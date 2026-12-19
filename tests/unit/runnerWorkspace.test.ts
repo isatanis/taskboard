@@ -57,7 +57,7 @@ async function makeRepo(label: string): Promise<FixtureRepo> {
   await git(seed, 'config', 'user.name', 'Test');
   await writeFile(join(seed, 'file.txt'), 'base\n');
   await git(seed, 'add', '.');
-  await git(seed, 'commit', '-m', 'base');
+  await git(seed, '-c', 'commit.gpgsign=false', 'commit', '-m', 'base');
   const headSha = await git(seed, 'rev-parse', 'HEAD');
   await mkdir(origin);
   await gitInit(origin, true);
@@ -203,7 +203,7 @@ describe('prepareWorkspace', () => {
     await git(source, 'config', 'user.name', 'Test');
     await writeFile(join(source, 'file.txt'), 'base\n');
     await git(source, 'add', '.');
-    await git(source, 'commit', '-m', 'base');
+    await git(source, '-c', 'commit.gpgsign=false', 'commit', '-m', 'base');
     const root = await managedRoot();
 
     const err = await prepareWorkspace(work(48, [repoRef(7, 'app')]), [
@@ -251,7 +251,7 @@ describe('prepareWorkspace', () => {
     await git(repo.source, 'checkout', '-b', 'IS-12-r50-7');
     await writeFile(join(repo.source, 'handoff.txt'), 'saved\n');
     await git(repo.source, 'add', '.');
-    await git(repo.source, 'commit', '-m', 'handoff');
+    await git(repo.source, '-c', 'commit.gpgsign=false', 'commit', '-m', 'handoff');
     const handoffSha = await currentHead(repo.source);
     await git(repo.source, 'checkout', 'main');
 
