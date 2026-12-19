@@ -913,6 +913,15 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         );
         return entry;
       }
+      const claimedSlug = claimedWork.projectSlug?.trim() ?? '';
+      const freshSlug = freshWork.projectSlug?.trim() ?? '';
+      if (claimedSlug !== freshSlug) {
+        entry.errors++;
+        logger.error(
+          `run ${control.runId}: revalidated projectSlug differs from the claim; not spawning into the provisioned workspace`,
+        );
+        return entry;
+      }
 
       // Strict model tuple verification before spawn (7A review C1):
       // when the work carries a full required tuple, the locally
@@ -1092,7 +1101,14 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           const rootAbs = isAbsolute(rootRaw) ? rootRaw : resolve(cwdBase, rootRaw);
           await mkdir(rootAbs, { recursive: true });
           const managedRoot = await realpath(rootAbs);
-          const projectSlug = (freshWork.projectSlug ?? claimedWork.projectSlug)?.trim();
+          const claimedSlug = claimedWork.projectSlug?.trim();
+          const freshSlug = freshWork.projectSlug?.trim();
+          if (claimedSlug && freshSlug && claimedSlug !== freshSlug) {
+            throw new WorkspaceSetupError(
+              `managed work projectSlug changed from "${claimedSlug}" to "${freshSlug}" after claim; refusing to split the run workspace`,
+            );
+          }
+          const projectSlug = claimedSlug || freshSlug;
           if (projectSlug && !isSafeProjectSlug(projectSlug)) {
             throw new WorkspaceSetupError(
               `managed work projectSlug "${projectSlug}" is not a safe directory component`,

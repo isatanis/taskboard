@@ -769,6 +769,16 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     expect(s.order.snapshot.roleSkillIds?.reviewer).toEqual(['team-pr-review']);
     expect(s.order.snapshot.alwaysOnRulePath).toBe('skills/agent-onboard/agent-autonomy.md');
     await createAgentsService(testDb).updateAgent(s.reviewer.agent.id, { factoryRole: 'reviewer' });
+    // A later profile default must not rewrite the review issue away from
+    // the source approval's snapshotted start mode.
+    await createFactoryProfilesService(testDb).upsert(s.project.id, {
+      roleSkillIds: {
+        implementer: ['pre-pr-gate'],
+        reviewer: ['team-pr-review'],
+        qa: [],
+      },
+      defaultStartMode: 'human_gated',
+    });
     await s.submitWork();
 
     const [row] = await testDb.select().from(reviewRequestsTable);
@@ -780,6 +790,7 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     expect(reviewOrder.snapshot.alwaysOnRulePath).toBe(s.order.snapshot.alwaysOnRulePath);
 
     const reviewIssue = await issueRow(row!.reviewIssueId);
+    expect(reviewIssue.startMode).toBe(s.order.snapshot.startMode);
     const acquired = await s.queue.acquire(s.reviewer.owner, {
       agentId: s.reviewer.agent.id,
       issueKey: reviewIssue.key,

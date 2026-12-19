@@ -130,6 +130,19 @@ export function buildRegisterSkillPackPayload(form: SkillPackForm): BuildResult<
   if (!gitUrl.startsWith('https://') && !gitUrl.startsWith('git@')) {
     return { ok: false, error: 'Git URL must be an https:// or git@ URL' };
   }
+  const hostOk = gitUrl.startsWith('https://')
+    ? (() => {
+        try {
+          const parsed = new URL(gitUrl);
+          return parsed.protocol === 'https:' && parsed.hostname.length > 0;
+        } catch {
+          return false;
+        }
+      })()
+    : /^git@[^:\s/]+[:/].+/.test(gitUrl);
+  if (!hostOk) {
+    return { ok: false, error: 'Git URL must include a host' };
+  }
   if (!PIN_SHA.test(pinSha)) {
     return { ok: false, error: 'Pin SHA must be 40 lowercase hex characters' };
   }
@@ -142,6 +155,7 @@ export type FactoryWorkspaceForm = {
   implementerSkillIds: string;
   reviewerSkillIds: string;
   qaSkillIds: string;
+  alwaysOnRulePath: string;
   cycleCap: string;
   defaultStartMode: StartMode;
 };
@@ -153,6 +167,7 @@ export function emptyFactoryWorkspaceForm(): FactoryWorkspaceForm {
     implementerSkillIds: '',
     reviewerSkillIds: '',
     qaSkillIds: '',
+    alwaysOnRulePath: '',
     cycleCap: '5',
     defaultStartMode: 'autonomous',
   };
@@ -172,6 +187,7 @@ export function factoryWorkspaceFormFromProfile(
     implementerSkillIds: joinCommaList(profile.roleSkillIds.implementer),
     reviewerSkillIds: joinCommaList(profile.roleSkillIds.reviewer),
     qaSkillIds: joinCommaList(profile.roleSkillIds.qa),
+    alwaysOnRulePath: profile.alwaysOnRulePath ?? '',
     cycleCap: String(profile.cycleCap),
     defaultStartMode: profile.defaultStartMode,
   };
@@ -208,6 +224,7 @@ export function buildFactoryProfilePayload(
     },
     defaultStartMode: form.defaultStartMode,
     cycleCap,
+    alwaysOnRulePath: form.alwaysOnRulePath.trim() === '' ? null : form.alwaysOnRulePath.trim(),
   };
 
   if (skillPackId === null) {

@@ -88,7 +88,18 @@ export function createFactoryProfilesService(db: Db): FactoryProfilesService {
           skillPinSha = data.skillPinSha;
         }
 
-        if (skillPinSha !== null && skillPinSha !== pack.pinSha) {
+        if (
+          data.updatePackPin === true &&
+          (data.skillPinSha === undefined ||
+            data.skillPinSha === null ||
+            data.skillPinSha === pack.pinSha)
+        ) {
+          throw new ApiError(422, 'updatePackPin requires a new skill pin SHA');
+        }
+        if (skillPinSha === null) {
+          throw new ApiError(422, 'Skill pin SHA is required when a skill pack is set');
+        }
+        if (skillPinSha !== pack.pinSha) {
           if (data.updatePackPin !== true) {
             throw new ApiError(
               422,

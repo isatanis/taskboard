@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, writeFile, rm, readdir, symlink, lstat } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -32,7 +32,14 @@ async function makeFixturePack(): Promise<{ pack: string; sha: string }> {
   await writeSkill(pack, 'team-pr-review', '# team-pr-review\n');
   await mkdir(join(pack, 'skills', 'agent-onboard'), { recursive: true });
   await writeFile(join(pack, 'skills', 'agent-onboard', 'agent-autonomy.md'), '# always on\n');
-  return { pack, sha: 'a'.repeat(40) };
+  await exec('git', ['init', `--template=${await tempDir('tmpl')}`], { cwd: pack });
+  await exec('git', ['symbolic-ref', 'HEAD', 'refs/heads/main'], { cwd: pack });
+  await exec('git', ['config', 'user.email', 'test@example.invalid'], { cwd: pack });
+  await exec('git', ['config', 'user.name', 'Test'], { cwd: pack });
+  await exec('git', ['add', '.'], { cwd: pack });
+  await exec('git', ['-c', 'commit.gpgsign=false', 'commit', '-m', 'pack'], { cwd: pack });
+  const { stdout } = await exec('git', ['rev-parse', 'HEAD'], { cwd: pack });
+  return { pack, sha: stdout.trim() };
 }
 
 describe('materializeSkills', () => {
@@ -69,7 +76,7 @@ describe('materializeSkills', () => {
   });
 
   it('refuses a missing pin or a selected skill that is not in the pack', async () => {
-    const { pack } = await makeFixturePack();
+    const { pack, sha } = await makeFixturePack();
     const root = await tempDir('refuse');
     await expect(
       materializeSkills({
@@ -82,7 +89,7 @@ describe('materializeSkills', () => {
     await expect(
       materializeSkills({
         sourceDir: pack,
-        pinSha: 'b'.repeat(40),
+        pinSha: sha,
         skillIds: ['missing-skill'],
         destDir: join(root, 'missing'),
       }),
@@ -137,6 +144,39 @@ describe('materializeSkills', () => {
     });
     expect(destDir.includes(`${join('.cursor', 'skills')}`)).toBe(false);
     expect(destDir.includes(`${join('.claude', 'skills')}`)).toBe(false);
+  });
+
+  it('refuses to materialize into the operator global skill homes', async () => {
+    const { pack, sha } = await makeFixturePack();
+    await expect(
+      materializeSkills({
+        sourceDir: pack,
+        pinSha: sha,
+        skillIds: ['pre-pr-gate'],
+        destDir: join(homedir(), '.cursor', 'skills', 'tb-factory-refuse'),
+      }),
+    ).rejects.toThrow(/global skill home/i);
+    await expect(
+      materializeSkills({
+        sourceDir: pack,
+        pinSha: sha,
+        skillIds: ['pre-pr-gate'],
+        destDir: join(homedir(), '.claude', 'skills', 'tb-factory-refuse'),
+      }),
+    ).rejects.toThrow(/global skill home/i);
+  });
+
+  it('refuses a git sourceDir whose HEAD does not match the pin', async () => {
+    const { pack } = await makeFixturePack();
+    const root = await tempDir('source-pin');
+    await expect(
+      materializeSkills({
+        sourceDir: pack,
+        pinSha: 'c'.repeat(40),
+        skillIds: ['pre-pr-gate'],
+        destDir: join(root, 'skills'),
+      }),
+    ).rejects.toThrow(/pin/i);
   });
 
   it('refuses a skill dest built from an unsafe slug', async () => {

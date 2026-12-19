@@ -726,6 +726,10 @@ export default function IssueDetailPage() {
             </select>
           </div>
           <div className="field">
+            <span className="property-label">Start mode</span>
+            <span>{issue.startMode === 'human_gated' ? 'Human gated' : 'Autonomous'}</span>
+          </div>
+          <div className="field">
             <label htmlFor="issue-property-assignee">Assignee</label>
             <select
               id="issue-property-assignee"

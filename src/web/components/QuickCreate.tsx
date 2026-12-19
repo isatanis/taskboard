@@ -5,6 +5,7 @@ import type {
   CreateIssueRequest,
   IssueResponse,
   Priority,
+  ProjectFactoryProfile,
   ProjectResponse,
   StartMode,
 } from '../../shared/contracts.js';
@@ -35,6 +36,7 @@ export default function QuickCreate() {
   // the caller — the `+` menu and this select agree on the seed value.
   const [assigneeKind, setAssigneeKind] = useState<AssigneeKind>('unassigned');
   const [startMode, setStartMode] = useState<StartMode>('autonomous');
+  const startModeTouched = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
@@ -52,6 +54,7 @@ export default function QuickCreate() {
           : 'unassigned',
       );
       setStartMode('autonomous');
+      startModeTouched.current = false;
       setError(null);
       setOpen(true);
     };
@@ -86,6 +89,24 @@ export default function QuickCreate() {
       cancelled = true;
     };
   }, [open]);
+
+  useEffect(() => {
+    if (!open || projectId === '' || startModeTouched.current) return;
+    let cancelled = false;
+    api<ProjectFactoryProfile>(`/api/v1/work/projects/${String(projectId)}/factory-profile`)
+      .then((profile) => {
+        if (!cancelled && !startModeTouched.current) setStartMode(profile.defaultStartMode);
+      })
+      .catch((err: unknown) => {
+        if (cancelled || startModeTouched.current) return;
+        // Missing profile means the server default is autonomous. Any other
+        // GET failure leaves the select alone; submit still omits startMode.
+        if (err instanceof ApiError && err.status === 404) setStartMode('autonomous');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, projectId]);
 
   useEffect(() => {
     if (open) titleRef.current?.focus();
@@ -127,7 +148,9 @@ export default function QuickCreate() {
       ...(descriptionMd.trim() !== '' ? { descriptionMd } : {}),
       priority,
       assigneeKind,
-      startMode,
+      // Omit until the owner changes the select so a fast submit cannot
+      // override the project's factory-profile default with autonomous.
+      ...(startModeTouched.current ? { startMode } : {}),
     };
     submitting.current = true;
     setBusy(true);
@@ -258,7 +281,10 @@ export default function QuickCreate() {
               id="quick-create-start-mode"
               value={startMode}
               disabled={busy}
-              onChange={(event) => setStartMode(event.target.value as StartMode)}
+              onChange={(event) => {
+                startModeTouched.current = true;
+                setStartMode(event.target.value as StartMode);
+              }}
             >
               <option value="autonomous">Autonomous</option>
               <option value="human_gated">Human gated</option>

@@ -558,6 +558,62 @@ describe.skipIf(!url)('factory settings: owner agent updates', () => {
     );
     expect(mismatched.message).toMatch(/pin/i);
 
+    await expectApiError(
+      factoryProfiles.upsert(project.id, {
+        skillPackId: pack.id,
+        skillPinSha: null,
+        roleSkillIds: {
+          implementer: ['pre-pr-gate'],
+          reviewer: ['team-pr-review'],
+          qa: [],
+        },
+      }),
+      422,
+    );
+
+    await expectApiError(
+      skillPacks.register({
+        name: 'hostless-https',
+        gitUrl: 'https://',
+        pinSha: 'b'.repeat(40),
+      }),
+      400,
+    );
+    await expectApiError(
+      skillPacks.register({
+        name: 'hostless-git',
+        gitUrl: 'git@',
+        pinSha: 'b'.repeat(40),
+      }),
+      400,
+    );
+
+    await expectApiError(
+      factoryProfiles.upsert(project.id, {
+        skillPackId: pack.id,
+        updatePackPin: true,
+        roleSkillIds: {
+          implementer: ['pre-pr-gate'],
+          reviewer: ['team-pr-review'],
+          qa: [],
+        },
+      }),
+      422,
+    );
+    await expectApiError(
+      factoryProfiles.upsert(project.id, {
+        skillPackId: pack.id,
+        skillPinSha: pack.pinSha,
+        updatePackPin: true,
+        roleSkillIds: {
+          implementer: ['pre-pr-gate'],
+          reviewer: ['team-pr-review'],
+          qa: [],
+        },
+      }),
+      422,
+    );
+
     const updated = await factoryProfiles.upsert(project.id, {
       skillPackId: pack.id,
       skillPinSha: 'c'.repeat(40),
@@ -653,6 +709,44 @@ describe.skipIf(!url)('factory settings: owner agent updates', () => {
     );
     expect(order.snapshot.startMode).toBe('human_gated');
     expect(order.snapshot.factoryCycleCap).toBe(5);
+  });
+
+  it('uses the factory profile defaultStartMode when create omits startMode', async () => {
+    const project = await seedProject();
+    const repo = await seedRepo();
+    const issues = createIssuesService(testDb);
+    const factoryProfiles = createFactoryProfilesService(testDb);
+
+    await factoryProfiles.upsert(project.id, {
+      roleSkillIds: { implementer: [], reviewer: [], qa: [] },
+      defaultStartMode: 'human_gated',
+    });
+
+    const omitted = await issues.createIssue({
+      projectId: project.id,
+      title: 'Profile default',
+      assigneeKind: 'agent',
+      repositoryIds: [repo.id],
+    });
+    expect(omitted.startMode).toBe('human_gated');
+
+    const rest = await req('POST', '/api/v1/issues', {
+      projectId: project.id,
+      title: 'REST profile default',
+      assigneeKind: 'agent',
+      repositoryIds: [repo.id],
+    });
+    expect(rest.status).toBe(201);
+    expect(issueResponseSchema.parse(rest.body).startMode).toBe('human_gated');
+
+    const explicit = await issues.createIssue({
+      projectId: project.id,
+      title: 'Explicit autonomous',
+      startMode: 'autonomous',
+      assigneeKind: 'agent',
+      repositoryIds: [repo.id],
+    });
+    expect(explicit.startMode).toBe('autonomous');
   });
 
   it('does not rewrite a live work-order snapshot when the factory profile changes', async () => {

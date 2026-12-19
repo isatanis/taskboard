@@ -125,6 +125,20 @@ describe('factory contracts', () => {
     expect(() =>
       registerSkillPackRequestSchema.parse({
         name: 'agent-skills',
+        gitUrl: 'https://',
+        pinSha: 'b'.repeat(40),
+      }),
+    ).toThrow();
+    expect(() =>
+      registerSkillPackRequestSchema.parse({
+        name: 'agent-skills',
+        gitUrl: 'git@',
+        pinSha: 'b'.repeat(40),
+      }),
+    ).toThrow();
+    expect(() =>
+      registerSkillPackRequestSchema.parse({
+        name: 'agent-skills',
         gitUrl: 'https://github.com/isatanis/agent-skills.git',
         pinSha: 'B'.repeat(40),
       }),

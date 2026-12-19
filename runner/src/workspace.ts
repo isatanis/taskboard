@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { lstat, mkdir, readdir, realpath, rmdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isAbsolute, join, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { RunnerRepositoryMapping } from './config.js';
 import { expandHome, slugifyRepoName } from './prompt.js';
@@ -12,9 +12,11 @@ import { expandHome, slugifyRepoName } from './prompt.js';
  * One run = one isolated directory under a dedicated local root, with one
  * `git worktree` per repository created from an immutable recorded
  * revision. The operator's primary checkout is never checked out, switched,
- * or cleaned: provisioning only reads it and asks git to add a worktree
- * elsewhere. Worktrees isolate files, **not** OS permissions — the agent
- * still runs with the operator's ordinary user rights.
+ * or cleaned: provisioning only reads it. When `projectSlug` is set, a
+ * durable clone under `projects/<slug>/repos/<repoSlug>/` is the worktree
+ * fetch source; otherwise worktrees are added from the mapped checkout.
+ * Worktrees isolate files, **not** OS permissions — the agent still runs
+ * with the operator's ordinary user rights.
  *
  * Identity comes from the local allowlist (`RUNNER_REPOSITORIES`: server
  * repository id → checkout path + expected `origin`), never from a display
@@ -194,8 +196,12 @@ async function acquireGuard(key: string): Promise<() => void> {
 
 interface RepoPlan {
   repo: ManagedWorkRepository;
+  /** Operator checkout used for identity. Worktrees are added from `source`. */
+  mappedSource: string;
+  expectedRemote: string;
   source: string;
   revision: string;
+  resumeBranch?: string;
 }
 
 interface CreatedWorktree {
@@ -258,6 +264,64 @@ async function ensureContainedDir(path: string, root: string, label: string): Pr
     throw block(`${label} ${path} could not be created inside the managed root ${root}`);
   }
   return realpath(path);
+}
+
+function durableRepoDirName(repo: ManagedWorkRepository): string {
+  return slugifyRepoName(repo.slug) || `repo-${repo.id}`;
+}
+
+async function ensureDurableClone(
+  mappedSource: string,
+  dest: string,
+  expectedRemote: string,
+  root: string,
+  repositoryId: number,
+): Promise<string> {
+  const before = await inspectManagedDir(dest, root, 'durable repository clone');
+  if (before === 'missing') {
+    try {
+      await git(dirname(dest), ['clone', '--no-hardlinks', mappedSource, dest]);
+    } catch (err) {
+      throw block(
+        `failed to create durable clone for repository ${repositoryId} at ${dest}: ${err instanceof Error ? err.message : String(err)}`,
+        repositoryId,
+      );
+    }
+    await git(dest, ['remote', 'set-url', 'origin', expectedRemote]);
+  }
+  const after = await inspectManagedDir(dest, root, 'durable repository clone');
+  if (after !== 'ok') {
+    throw block(
+      `durable clone for repository ${repositoryId} at ${dest} could not be created inside the managed root ${root}`,
+      repositoryId,
+    );
+  }
+  const canon = await realpath(dest);
+  const toplevel = await gitMaybe(canon, ['rev-parse', '--show-toplevel']);
+  if (toplevel === null) {
+    throw block(
+      `durable clone for repository ${repositoryId} at ${canon} is not a git working tree`,
+      repositoryId,
+    );
+  }
+  const origin = await gitMaybe(canon, ['remote', 'get-url', 'origin']);
+  if (origin === null || origin === '' || normalizeRemote(origin) !== normalizeRemote(expectedRemote)) {
+    throw block(
+      `durable clone for repository ${repositoryId} at ${canon} has remote origin "${origin ?? ''}", expected "${expectedRemote}"`,
+      repositoryId,
+    );
+  }
+  return canon;
+}
+
+async function fetchRevisionIntoDurable(
+  durable: string,
+  mappedSource: string,
+  sha: string,
+): Promise<void> {
+  const have = await gitMaybe(durable, ['rev-parse', '--verify', `${sha}^{commit}`]);
+  if (have !== null && have !== '') return;
+  await git(durable, ['fetch', '--no-tags', mappedSource, sha]);
 }
 
 async function verifyCommit(source: string, sha: string): Promise<string> {
@@ -384,6 +448,7 @@ export async function prepareWorkspace(
 
   const projectSlug = options.projectSlug?.trim();
   let runDir: string;
+  let reposDir: string | undefined;
   if (projectSlug) {
     if (!isSafeProjectSlug(projectSlug)) {
       throw block(
@@ -399,7 +464,7 @@ export async function prepareWorkspace(
       root,
       'project directory',
     );
-    await ensureContainedDir(join(projectRoot, 'repos'), root, 'project repos directory');
+    reposDir = await ensureContainedDir(join(projectRoot, 'repos'), root, 'project repos directory');
     const runsRoot = await ensureContainedDir(join(projectRoot, 'runs'), root, 'project runs directory');
     runDir = join(runsRoot, `${work.issueKey}-r${work.runId}`);
   } else {
@@ -523,7 +588,28 @@ export async function prepareWorkspace(
         repo.id,
       );
     }
-    plans.push({ repo, source, revision: '' });
+    plans.push({
+      repo,
+      mappedSource: source,
+      expectedRemote: mapping.expectedRemote,
+      source,
+      revision: '',
+    });
+  }
+
+  if (reposDir !== undefined) {
+    const seenDurable = new Map<string, number>();
+    for (const plan of plans) {
+      const name = durableRepoDirName(plan.repo);
+      const prior = seenDurable.get(name);
+      if (prior !== undefined) {
+        throw block(
+          `repositories ${prior} and ${plan.repo.id} resolve to the same durable clone directory "${name}"`,
+          plan.repo.id,
+        );
+      }
+      seenDurable.set(name, plan.repo.id);
+    }
   }
 
   // --- Resolve every immutable revision before creating anything -----------
@@ -541,6 +627,13 @@ export async function prepareWorkspace(
             { code: 'WORKSPACE_HELD', repositoryId: repo.id, retainedPaths: [prev] },
           );
         }
+      }
+      if (reposDir !== undefined) {
+        // Project runs keep handoff commits on the durable clone. The
+        // mapped checkout may not have that SHA; finalize after fetch.
+        plan.revision = resume.sha;
+        plan.resumeBranch = resume.branch;
+        continue;
       }
       try {
         plan.revision = await verifyCommit(source, resume.sha);
@@ -611,12 +704,109 @@ export async function prepareWorkspace(
   }
 
   // --- Create per-run worktrees under creation guards -----------------------
-  const guardKeys = [...new Set(plans.map((p) => p.source))].sort();
+  const durableGuardKeys =
+    reposDir === undefined
+      ? []
+      : plans.map((plan) => join(reposDir, durableRepoDirName(plan.repo))).sort();
+  const guardKeys = [...new Set(reposDir === undefined ? plans.map((p) => p.source) : durableGuardKeys)];
   const releases: Array<() => void> = [];
   const created: CreatedWorktree[] = [];
   let researchDir: string | undefined;
   try {
     for (const key of guardKeys) releases.push(await acquireGuard(key));
+    if (reposDir !== undefined) {
+      for (const plan of plans) {
+        const durable = await ensureDurableClone(
+          plan.mappedSource,
+          join(reposDir, durableRepoDirName(plan.repo)),
+          plan.expectedRemote,
+          root,
+          plan.repo.id,
+        );
+        const resume = resumeById.get(plan.repo.id);
+        if (resume) {
+          if (!HEX_SHA_PATTERN.test(resume.sha.trim())) {
+            throw block(
+              `handoff SHA for repository ${plan.repo.id} cannot be used: "${resume.sha}" is not a commit SHA`,
+              plan.repo.id,
+            );
+          }
+          try {
+            await fetchRevisionIntoDurable(durable, plan.mappedSource, resume.sha.trim());
+          } catch (err) {
+            throw block(
+              `handoff SHA for repository ${plan.repo.id} cannot be fetched: ${err instanceof Error ? err.message : String(err)}`,
+              plan.repo.id,
+            );
+          }
+          try {
+            plan.revision = await verifyCommit(durable, resume.sha);
+          } catch (err) {
+            throw block(
+              `handoff SHA for repository ${plan.repo.id} cannot be used: ${err instanceof Error ? err.message : String(err)}`,
+              plan.repo.id,
+            );
+          }
+          if (plan.resumeBranch) {
+            let branchTip = await gitMaybe(durable, [
+              'rev-parse',
+              '--verify',
+              `refs/heads/${plan.resumeBranch}^{commit}`,
+            ]);
+            if (branchTip === null) {
+              try {
+                await git(durable, [
+                  'fetch',
+                  '--no-tags',
+                  plan.mappedSource,
+                  `refs/heads/${plan.resumeBranch}:refs/heads/${plan.resumeBranch}`,
+                ]);
+              } catch (err) {
+                throw block(
+                  `handoff branch "${plan.resumeBranch}" for repository ${plan.repo.id} cannot be fetched: ${err instanceof Error ? err.message : String(err)}`,
+                  plan.repo.id,
+                );
+              }
+              branchTip = await gitMaybe(durable, [
+                'rev-parse',
+                '--verify',
+                `refs/heads/${plan.resumeBranch}^{commit}`,
+              ]);
+            }
+            if (branchTip === null) {
+              throw block(
+                `handoff branch "${plan.resumeBranch}" for repository ${plan.repo.id} does not exist in the expected repository`,
+                plan.repo.id,
+              );
+            }
+            if (branchTip !== plan.revision) {
+              throw block(
+                `handoff branch "${plan.resumeBranch}" for repository ${plan.repo.id} points at ${branchTip}, not the handoff SHA ${plan.revision}`,
+                plan.repo.id,
+              );
+            }
+          }
+        } else {
+          try {
+            await fetchRevisionIntoDurable(durable, plan.mappedSource, plan.revision);
+          } catch (err) {
+            throw block(
+              `revision ${plan.revision} for repository ${plan.repo.id} cannot be fetched into the durable clone: ${err instanceof Error ? err.message : String(err)}`,
+              plan.repo.id,
+            );
+          }
+          try {
+            plan.revision = await verifyCommit(durable, plan.revision);
+          } catch (err) {
+            throw block(
+              `revision ${plan.revision} for repository ${plan.repo.id} is missing from the durable clone: ${err instanceof Error ? err.message : String(err)}`,
+              plan.repo.id,
+            );
+          }
+        }
+        plan.source = durable;
+      }
+    }
     await mkdir(runDir);
     const runDirCanon = await realpath(runDir);
     if (!isInside(runDirCanon, root) || runDirCanon === root) {

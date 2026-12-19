@@ -890,6 +890,9 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
         <span className="chip">Scope v{String(view.issue.scopeVersion)}</span>
         {view.openQuestion !== null && <span className="chip">Waiting on an answer</span>}
         {order?.state === 'submitted' && <span className="chip">Delivery awaiting review</span>}
+        {order?.state === 'held' && order.holdReason !== null && (
+          <span className="chip">Hold: {order.holdReason}</span>
+        )}
         {view.independentReview !== null && (
           <span className="chip">
             Independent review: {view.independentReview.state}

@@ -1415,6 +1415,102 @@ describe('project workspace and skill materialization', () => {
     await p;
   });
 
+  it('writes a multi-repo run skill copy in the run directory', async () => {
+    const h = harness({
+      config: {
+        skillPackGitUrl: 'https://example.invalid/agent-skills.git',
+        managedWorkspaceRoot: '/tmp/tb-managed-root',
+      },
+    });
+    const runDir = join(h.tempDir, 'IS-42-r42');
+    const first = join(runDir, '7-app');
+    const second = join(runDir, '8-lib');
+    mkdirSync(first, { recursive: true });
+    mkdirSync(second, { recursive: true });
+    h.setWorkspaceImpl(async () => ({
+      cwd: runDir,
+      pathsByRepositoryId: { 7: first, 8: second },
+      revisions: { 7: 'b'.repeat(40), 8: 'c'.repeat(40) },
+      cleanup: async () => ({ removedPaths: [first, second], retainedPaths: [] }),
+    }));
+    h.client.claimQueue = [
+      work(42, h.clock, {
+        projectSlug: 'taskboard',
+        factoryRole: 'implementer',
+        skillIndex,
+        repositories: [
+          { id: 7, slug: 'app', defaultBranch: 'main', baseSha: null },
+          { id: 8, slug: 'lib', defaultBranch: 'main', baseSha: null },
+        ],
+      }),
+    ];
+    const p = h.runner.pollOnce();
+    await flush();
+    expect(h.skillCalls).toHaveLength(1);
+    expect(h.skillCalls[0]!.destDir).toBe(join(runDir, 'skills'));
+    h.spawner.resolveFor(42, { exitCode: 1 });
+    await p;
+  });
+
+  it('writes a repo-less research skill copy beside the research directory', async () => {
+    const h = harness({
+      config: {
+        skillPackGitUrl: 'https://example.invalid/agent-skills.git',
+        managedWorkspaceRoot: '/tmp/tb-managed-root',
+      },
+    });
+    const runDir = join(h.tempDir, 'IS-42-r42');
+    const research = join(runDir, 'research');
+    mkdirSync(research, { recursive: true });
+    h.setWorkspaceImpl(async () => ({
+      cwd: research,
+      pathsByRepositoryId: {},
+      revisions: {},
+      cleanup: async () => ({ removedPaths: [research], retainedPaths: [] }),
+    }));
+    h.client.claimQueue = [
+      work(42, h.clock, {
+        projectSlug: 'taskboard',
+        factoryRole: 'implementer',
+        skillIndex,
+        repositories: [],
+      }),
+    ];
+    const p = h.runner.pollOnce();
+    await flush();
+    expect(h.skillCalls).toHaveLength(1);
+    expect(h.skillCalls[0]!.destDir).toBe(join(runDir, 'skills'));
+    h.spawner.resolveFor(42, { exitCode: 1 });
+    await p;
+  });
+
+  it('refuses spawn when the fresh projectSlug differs from the claimed slug', async () => {
+    const h = harness({
+      config: {
+        skillPackGitUrl: 'https://example.invalid/agent-skills.git',
+        managedWorkspaceRoot: '/tmp/tb-managed-root',
+      },
+    });
+    const claimed = work(42, h.clock, { projectSlug: 'taskboard' });
+    h.client.claimQueue = [claimed];
+    h.client.getWorkContextImpl = async () => ({
+      ...claimed,
+      projectSlug: 'renamed',
+    });
+    const p = h.runner.pollOnce();
+    await flush();
+    if (h.spawner.requests.length > 0) {
+      h.spawner.resolveFor(42, { exitCode: 1 });
+    }
+    const summary = await p;
+    expect(h.spawner.requests).toHaveLength(0);
+    expect(h.skillCalls).toHaveLength(0);
+    expect(summary.errors).toBeGreaterThan(0);
+    expect(summary.setupBlocked).toBe(0);
+    expect(h.client.asks).toHaveLength(0);
+    expect(h.client.releases).toHaveLength(0);
+  });
+
   it('overlapping runs for the same pin keep independent readable skill copies', async () => {
     const h = harness({
       config: {
@@ -1580,12 +1676,9 @@ describe('project workspace and skill materialization', () => {
         managedWorkspaceRoot: '/tmp/tb-managed-root',
       },
     });
-    const claimed = work(42, h.clock, { projectSlug: 'taskboard', skillIndex });
+    const claimed = work(42, h.clock, { projectSlug: '../../outside', skillIndex });
     h.client.claimQueue = [claimed];
-    h.client.getWorkContextImpl = async () => ({
-      ...claimed,
-      projectSlug: '../../outside',
-    });
+    h.client.getWorkContextImpl = async () => claimed;
     const p = h.runner.pollOnce();
     await flush();
     if (h.spawner.requests.length > 0) {

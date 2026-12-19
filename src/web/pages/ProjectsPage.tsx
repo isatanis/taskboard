@@ -707,12 +707,19 @@ function FactoryWorkspacePanel({
         </p>
       )}
       {error !== null && (
-        <p className="inline-error" role="alert">
-          {error}
-          {saveBlocked
-            ? ' Saving is disabled until the workspace loads successfully.'
-            : ''}
-        </p>
+        <div className="inline-error" role="alert">
+          <p>
+            {error}
+            {saveBlocked
+              ? ' Saving is disabled until the workspace loads successfully.'
+              : ''}
+          </p>
+          {saveBlocked && (
+            <button type="button" className="secondary-button" onClick={() => void load()}>
+              Retry
+            </button>
+          )}
+        </div>
       )}
       {saved && (
         <p className="success-message" role="status">
@@ -770,6 +777,23 @@ function FactoryWorkspacePanel({
             />
           </div>
         ))}
+        <div className="field">
+          <label htmlFor={`${idPrefix}-always-on`}>Always-on rule path</label>
+          <input
+            id={`${idPrefix}-always-on`}
+            type="text"
+            autoComplete="off"
+            className="mono-input"
+            spellCheck={false}
+            placeholder="skills/agent-onboard/agent-autonomy.md"
+            value={form.alwaysOnRulePath}
+            disabled={fieldsDisabled}
+            onChange={(event) => patch('alwaysOnRulePath', event.target.value)}
+          />
+          <span className="field-hint">
+            Optional path inside the pinned pack, copied into every run.
+          </span>
+        </div>
         <div className="field-row">
           <div className="field">
             <label htmlFor={`${idPrefix}-cycle-cap`}>Cycle cap</label>

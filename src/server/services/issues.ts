@@ -10,6 +10,7 @@ import {
   issueRepositories,
   issues,
   projectRepositories,
+  projectFactoryProfiles,
   projects,
   pullRequests,
   repositories,
@@ -63,8 +64,8 @@ export interface CreateIssueInput {
   assigneeKind?: AssigneeKind;
   repositoryIds?: number[];
   parentId?: number | null;
-  // Omitted writes `autonomous` (the column default). Not inherited
-  // from the parent; follow-up and review issues also default.
+  // Omitted uses the project's factory-profile defaultStartMode, or
+  // `autonomous` when no profile exists. Not inherited from the parent.
   startMode?: StartMode;
   // Service-only (not part of `createIssueRequestSchema`): who is creating
   // the issue. MCP passes 'agent'; the REST route passes 'user'. Recorded
@@ -566,6 +567,20 @@ function escapeLike(term: string): string {
   return term.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
 }
 
+async function resolveCreateStartMode(
+  tx: Executor,
+  projectId: number,
+  explicit: StartMode | undefined,
+): Promise<StartMode> {
+  if (explicit !== undefined) return explicit;
+  const [profile] = await tx
+    .select({ defaultStartMode: projectFactoryProfiles.defaultStartMode })
+    .from(projectFactoryProfiles)
+    .where(eq(projectFactoryProfiles.projectId, projectId))
+    .limit(1);
+  return profile?.defaultStartMode ?? 'autonomous';
+}
+
 /**
  * Transaction-taking issue creation core (5C): counter allocation,
  * repository validation, the row + `created` activity, family bumps
@@ -611,6 +626,7 @@ export async function insertIssueTx(
   const key = `${project.keyPrefix}-${project.issueCounter}`;
 
   const parent = input.parent;
+  const startMode = await resolveCreateStartMode(tx, input.projectId, input.startMode);
   const [inserted] = await tx
     .insert(issues)
     .values({
@@ -624,7 +640,7 @@ export async function insertIssueTx(
       priority: input.priority ?? parent?.priority ?? 'none',
       labels: input.labels ?? (parent !== null ? [...parent.labels] : []),
       assigneeKind: input.assigneeKind ?? 'unassigned',
-      startMode: input.startMode ?? 'autonomous',
+      startMode,
       parentId: parent?.id ?? null,
     })
     .returning();
@@ -738,7 +754,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           priority: data.priority,
           labels: data.labels,
           assigneeKind: data.assigneeKind,
-          startMode: data.startMode ?? 'autonomous',
+          startMode: data.startMode,
           repositoryIds,
           parent,
         },

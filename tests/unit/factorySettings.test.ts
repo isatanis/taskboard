@@ -156,6 +156,12 @@ describe('buildRegisterSkillPackPayload', () => {
       pinSha: 'c'.repeat(40),
     });
     expect(gitAt.ok).toBe(true);
+    const hostless = buildRegisterSkillPackPayload({
+      name: 'agent-skills',
+      gitUrl: 'https://',
+      pinSha: 'b'.repeat(40),
+    });
+    expect(hostless.ok).toBe(false);
   });
 
   it('refuses a short or uppercase pin SHA', () => {
@@ -190,9 +196,21 @@ describe('buildFactoryProfilePayload', () => {
       },
       defaultStartMode: 'autonomous',
       cycleCap: 5,
+      alwaysOnRulePath: null,
     });
     expect(result.payload.autoMerge).toBeUndefined();
     expect(result.payload.updatePackPin).toBeUndefined();
+  });
+
+  it('sends alwaysOnRulePath when the form sets it', () => {
+    const form = factoryWorkspaceFormFromProfile(
+      profile({ alwaysOnRulePath: 'skills/agent-onboard/agent-autonomy.md' }),
+    );
+    expect(form.alwaysOnRulePath).toBe('skills/agent-onboard/agent-autonomy.md');
+    const result = buildFactoryProfilePayload(form, [PACK]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload.alwaysOnRulePath).toBe('skills/agent-onboard/agent-autonomy.md');
   });
 
   it('sends updatePackPin true together with a new skillPinSha', () => {
@@ -242,6 +260,7 @@ describe('buildFactoryProfilePayload', () => {
       roleSkillIds: { implementer: [], reviewer: [], qa: [] },
       defaultStartMode: 'autonomous',
       cycleCap: 5,
+      alwaysOnRulePath: null,
     });
   });
 });

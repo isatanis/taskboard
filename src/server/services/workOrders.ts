@@ -1405,6 +1405,9 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           .update(issues)
           .set({ scopeVersion: nextScopeVersion })
           .where(eq(issues.id, issue.id));
+        // Owner revise writes a comment and a new scope; managed
+        // context readers must see that fact on the next poll.
+        await bumpContext(tx, issue.id);
         const replacement = await insertApprovedOrder(
           tx,
           issue.id,

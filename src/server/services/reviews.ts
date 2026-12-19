@@ -744,6 +744,9 @@ export function createReviewsService(
           .join('\n'),
         repositoryIds: [...snapshot.allowedRepositoryIds],
         parent: null,
+        // Keep the review issue on the source approval's start mode so a
+        // later factory-profile default cannot rewrite it.
+        startMode: snapshot.startMode,
       },
       undefined,
       args.actorKind,

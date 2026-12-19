@@ -768,13 +768,28 @@ const skillPackPinShaSchema = z
   .string()
   .regex(/^[0-9a-f]{40}$/, 'Pin SHA must be 40 lowercase hex characters');
 
+function skillPackGitUrlHasHost(value: string): boolean {
+  if (value.startsWith('https://')) {
+    try {
+      const parsed = new URL(value);
+      return parsed.protocol === 'https:' && parsed.hostname.length > 0;
+    } catch {
+      return false;
+    }
+  }
+  const match = /^git@([^:\s/]+)[:/](.+)$/.exec(value);
+  return match !== null && match[1]!.length > 0 && match[2]!.trim().length > 0;
+}
+
 const skillPackGitUrlSchema = z
   .string()
   .trim()
   .min(1, 'Git URL is required')
   .refine(
-    (value) => value.startsWith('https://') || value.startsWith('git@'),
-    'Git URL must be an https:// or git@ URL',
+    (value) =>
+      (value.startsWith('https://') || value.startsWith('git@')) &&
+      skillPackGitUrlHasHost(value),
+    'Git URL must be an https:// or git@ URL with a host',
   );
 
 export const registerSkillPackRequestSchema = z.object({
