@@ -271,6 +271,17 @@ export interface ManagedWorkPayload {
     currency?: string;
     pricingSupported?: boolean;
   } | null;
+  /** Owning project slug, when the server sends it (factory workspace layout). */
+  projectSlug?: string;
+  /** Agent factory role at acquisition, when the server sends it. */
+  factoryRole?: 'implementer' | 'reviewer' | 'qa' | null;
+  /** Snapshotted skill index for this run's role, when the server sends it. */
+  skillIndex?: {
+    role: 'implementer' | 'reviewer' | 'qa';
+    alwaysOnRulePath: string | null;
+    skillIds: string[];
+    pinSha: string | null;
+  } | null;
   /**
    * Known-good commit references from earlier deliveries (5B), carried
    * only by the full `get_work_context` response — acquisition work
@@ -478,6 +489,34 @@ function validWorkPayload(value: unknown, tool: string): ManagedWorkPayload {
       (typeof limits.maxWallTimeMs !== 'number' || !(limits.maxWallTimeMs > 0))
     ) {
       throw bad('cycleLimits.maxWallTimeMs is malformed');
+    }
+  }
+  if (
+    value.projectSlug !== undefined &&
+    (typeof value.projectSlug !== 'string' || value.projectSlug.trim() === '')
+  ) {
+    throw bad('projectSlug is malformed');
+  }
+  if (
+    value.factoryRole !== undefined &&
+    value.factoryRole !== null &&
+    (typeof value.factoryRole !== 'string' ||
+      !['implementer', 'reviewer', 'qa'].includes(value.factoryRole))
+  ) {
+    throw bad('factoryRole is malformed');
+  }
+  if (value.skillIndex !== undefined && value.skillIndex !== null) {
+    if (!isRecord(value.skillIndex)) throw bad('skillIndex is malformed');
+    const index = value.skillIndex;
+    if (
+      typeof index.role !== 'string' ||
+      !['implementer', 'reviewer', 'qa'].includes(index.role) ||
+      !(index.alwaysOnRulePath === null || typeof index.alwaysOnRulePath === 'string') ||
+      !Array.isArray(index.skillIds) ||
+      index.skillIds.some((id) => typeof id !== 'string') ||
+      !(index.pinSha === null || typeof index.pinSha === 'string')
+    ) {
+      throw bad('skillIndex fields are malformed');
     }
   }
   return value as unknown as ManagedWorkPayload;

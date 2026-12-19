@@ -8,6 +8,7 @@ import {
   deliveries,
   issues,
   issueQuestions,
+  projectFactoryProfiles,
   projects,
   repositories,
   reviewRequests,
@@ -30,7 +31,7 @@ import {
   buildRunnerWorkInstructions,
 } from '../lib/instructions.js';
 import { loadLatestGuidance } from './projects.js';
-import { bumpQueueRevision, lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
+import { bumpContext, bumpQueueRevision, lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import { insertWorkEvent } from './workEvents.js';
 import {
@@ -124,6 +125,38 @@ const ENDED_STATES: readonly WorkOrder['state'][] = ['accepted', 'superseded', '
 
 function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
   return errorObj.issues[0]?.message ?? 'Invalid request';
+}
+
+const EMPTY_ROLE_SKILL_IDS = {
+  implementer: [] as string[],
+  reviewer: [] as string[],
+  qa: [] as string[],
+};
+
+/**
+ * Capture the project's factory settings into the approval snapshot.
+ * Live orders keep these values even if the owner later edits the
+ * profile; absent profile → null pin, default cycle cap 5, empty
+ * role skill ids.
+ */
+async function applyFactorySnapshotFields(
+  tx: Executor,
+  issue: Pick<typeof issues.$inferSelect, 'startMode' | 'projectId'>,
+  snapshot: WorkOrderSnapshot,
+): Promise<void> {
+  const [profile] = await tx
+    .select()
+    .from(projectFactoryProfiles)
+    .where(eq(projectFactoryProfiles.projectId, issue.projectId))
+    .limit(1);
+  snapshot.skillPin =
+    profile?.skillPackId && profile.skillPinSha
+      ? { packId: profile.skillPackId, sha: profile.skillPinSha }
+      : null;
+  snapshot.startMode = issue.startMode;
+  snapshot.factoryCycleCap = profile?.cycleCap ?? 5;
+  snapshot.roleSkillIds = profile?.roleSkillIds ?? EMPTY_ROLE_SKILL_IDS;
+  snapshot.alwaysOnRulePath = profile?.alwaysOnRulePath ?? null;
 }
 
 export interface LockedOrderContext {
@@ -939,6 +972,7 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           projectGuidanceRevision: pinnedGuidance?.revision ?? null,
           projectGuidanceBodyMd: pinnedGuidance?.bodyMd ?? '',
         };
+        await applyFactorySnapshotFields(tx, issue, effectiveSnapshot);
         assertSnapshotFitsBudget({
           snapshot: effectiveSnapshot,
           issueKey: issue.key,
@@ -1100,6 +1134,17 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
             `Work order ${orderId} is held because a prerequisite was reopened; supersede this order and approve a fresh revision after its prerequisites are done again instead of retrying it`,
           );
         }
+        // Factory holds keep the cycle counter. Retrying the same
+        // order would immediately re-hold; the owner revises or cancels.
+        if (
+          order.holdReason === 'factory_cycle_cap' ||
+          order.holdReason === 'factory_review_inconclusive'
+        ) {
+          throw new ApiError(
+            409,
+            `Work order ${orderId} is held for ${order.holdReason}; revise or cancel it instead of retrying`,
+          );
+        }
         const at = now();
         const [updated] = await tx
           .update(workOrders)
@@ -1184,14 +1229,13 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
   }
 
   /**
-   * Revise a submitted delivery (4C). The submitted order is the only
-   * revisable state: its evidence stays immutable and reachable
-   * through the superseded order, the written feedback lands as a
-   * user comment on the issue timeline, and the replacement snapshot
-   * the owner inspected is approved against the current scope
-   * version — all in one receipted transaction, so a crash cannot
-   * leave the issue order-less or double-approved. Revision is the
-   * answer to incomplete evidence; it never overrides the gate.
+   * Revise a submitted delivery (4C), or a factory hold waiting on a
+   * human (`factory_cycle_cap` / `factory_review_inconclusive`).
+   * Evidence stays immutable and reachable through the superseded
+   * order, the written feedback lands as a user comment, and the
+   * replacement is approved at a new issue scope version so a human
+   * revision starts a new factory cycle cap. Factory auto-revision
+   * does not take this path and does not bump scope.
    */
   async function revise(
     orderId: number,
@@ -1233,10 +1277,14 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
             `Project ${project.keyPrefix} uses legacy execution; managed revision requires a managed project`,
           );
         }
-        if (order.state !== 'submitted') {
+        const factoryHold =
+          order.state === 'held' &&
+          (order.holdReason === 'factory_cycle_cap' ||
+            order.holdReason === 'factory_review_inconclusive');
+        if (order.state !== 'submitted' && !factoryHold) {
           throw new ApiError(
             409,
-            `Work order ${orderId} is ${order.state}; only a submitted delivery can be revised`,
+            `Work order ${orderId} is ${order.state}; only a submitted delivery or a factory hold can be revised`,
           );
         }
         // A refinement proposal is answered by preview/edit/apply/
@@ -1329,6 +1377,7 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           projectGuidanceRevision: pinnedGuidance?.revision ?? null,
           projectGuidanceBodyMd: pinnedGuidance?.bodyMd ?? '',
         };
+        await applyFactorySnapshotFields(tx, issue, effectiveSnapshot);
         assertSnapshotFitsBudget({
           snapshot: effectiveSnapshot,
           issueKey: issue.key,
@@ -1348,11 +1397,22 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           authorKind: 'user',
           bodyMd: feedbackMd,
         });
+        // A human revision starts a new factory cycle cap, keyed by
+        // source issue + scope version. Factory repair keeps the live
+        // version so the counter can still reach the snapshotted cap.
+        const nextScopeVersion = issue.scopeVersion + 1;
+        await tx
+          .update(issues)
+          .set({ scopeVersion: nextScopeVersion })
+          .where(eq(issues.id, issue.id));
+        // Owner revise writes a comment and a new scope; managed
+        // context readers must see that fact on the next poll.
+        await bumpContext(tx, issue.id);
         const replacement = await insertApprovedOrder(
           tx,
           issue.id,
           issue.key,
-          issue.scopeVersion,
+          nextScopeVersion,
           resolvedKind,
           effectiveSnapshot,
           at,
@@ -1569,4 +1629,159 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
   }
 
   return { approve, stop, cancel, retry, supersede, revise, acknowledgeChildren };
+}
+
+/**
+ * Hold a submitted source order for a human factory decision. The
+ * issue stays in `review` so the hold is visible without accepting.
+ */
+export async function holdSourceOrderTx(
+  tx: Executor,
+  sourceOrderId: number,
+  holdReason: 'factory_cycle_cap' | 'factory_review_inconclusive',
+): Promise<void> {
+  const { issue, order } = await lockWorkOrderContext(tx, sourceOrderId);
+  if (order.state === 'held' && order.holdReason === holdReason) return;
+  if (order.state !== 'submitted') {
+    throw new ApiError(
+      409,
+      `Work order ${sourceOrderId} is ${order.state}; only a submitted source order can be held for ${holdReason}`,
+    );
+  }
+  const at = new Date();
+  await tx
+    .update(workOrders)
+    .set({ state: 'held', holdReason, retryAt: null })
+    .where(eq(workOrders.id, sourceOrderId));
+  await insertWorkEvent(tx, {
+    issueId: issue.id,
+    orderId: sourceOrderId,
+    kind: 'order_held',
+    at,
+    actorKind: 'system',
+    reason: holdReason,
+    fromState: order.state,
+    toState: 'held',
+  });
+  await bumpContext(tx, issue.id);
+}
+
+/**
+ * Factory repair revision: copy the live snapshot, supersede the
+ * submitted source order, queue a replacement, and write findings as
+ * a system comment. Does not go through the human owner receipt path
+ * and does not accept the delivery. A second call for an already
+ * superseded source is a no-op so the same review cannot mint two
+ * replacements.
+ */
+export async function reviseFromFactoryTx(
+  tx: Executor,
+  sourceOrderId: number,
+  feedbackMd: string,
+): Promise<WorkOrder | null> {
+  const trimmed = feedbackMd.trim();
+  if (trimmed === '') {
+    throw new ApiError(400, 'Revision feedback is required');
+  }
+  const { issue, order, project } = await lockWorkOrderContext(tx, sourceOrderId);
+  if (order.state === 'superseded') return null;
+  if (project.executionMode === 'legacy') {
+    throw new ApiError(
+      409,
+      `Project ${project.keyPrefix} uses legacy execution; factory revision requires a managed project`,
+    );
+  }
+  if (order.state !== 'submitted') {
+    throw new ApiError(
+      409,
+      `Work order ${sourceOrderId} is ${order.state}; only a submitted delivery can be revised`,
+    );
+  }
+  if (order.kind === 'review' || order.kind === 'refine') {
+    throw new ApiError(
+      409,
+      `Work order ${sourceOrderId} is a ${order.kind} order and cannot be factory-revised`,
+    );
+  }
+
+  const at = new Date();
+  await endLiveWorkTx(tx, order, at, 'system', 'source_superseded');
+  await tx
+    .update(workOrders)
+    .set({ state: 'superseded', endedAt: at, retryAt: null, holdReason: null })
+    .where(eq(workOrders.id, sourceOrderId));
+  await tx.insert(comments).values({
+    issueId: issue.id,
+    authorKind: 'system',
+    bodyMd: trimmed,
+  });
+
+  const snapshot: WorkOrderSnapshot = { ...order.snapshot };
+  let replacement: WorkOrder;
+  try {
+    const [inserted] = await tx
+      .insert(workOrders)
+      .values({
+        issueId: issue.id,
+        state: 'queued',
+        kind: order.kind,
+        scopeVersion: issue.scopeVersion,
+        snapshot,
+        approvedAt: at,
+      })
+      .returning();
+    replacement = inserted;
+  } catch (err) {
+    const code =
+      (err as { code?: unknown; cause?: { code?: unknown } })?.code ??
+      (err as { cause?: { code?: unknown } })?.cause?.code;
+    if (code === '23505') {
+      throw new ApiError(
+        409,
+        `Issue ${issue.key} already has a current work order; stop, cancel or supersede it before approving new work`,
+      );
+    }
+    throw err;
+  }
+
+  await insertWorkEvent(tx, {
+    issueId: issue.id,
+    orderId: replacement.id,
+    supersedesOrderId: sourceOrderId,
+    kind: 'order_approved',
+    at,
+    actorKind: 'system',
+    toState: 'queued',
+  });
+  await bumpQueueRevision(tx, issue.projectId);
+  await disposeReviewsForSourceOrderTx(tx, {
+    sourceOrderId,
+    at,
+    actorKind: 'system',
+    reason: 'source_superseded',
+  });
+  await insertWorkEvent(tx, {
+    issueId: issue.id,
+    orderId: sourceOrderId,
+    supersedesOrderId: replacement.id,
+    kind: 'order_superseded',
+    at,
+    actorKind: 'system',
+    fromState: order.state,
+    toState: 'superseded',
+  });
+  await transitionIssue(tx, issue, {
+    actor: { kind: 'system' },
+    cause: 'work_order',
+    toStatus: 'todo',
+    toAssigneeKind: 'agent',
+    at,
+    statusPayloadExtra: {
+      workOrderId: replacement.id,
+      supersedesOrderId: sourceOrderId,
+      factoryRevise: true,
+    },
+  });
+  await bumpContext(tx, issue.id);
+  return replacement;
 }

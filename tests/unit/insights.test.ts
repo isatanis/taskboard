@@ -163,6 +163,48 @@ describe('summarizeManagedCycle', () => {
     expect(sample.costCurrencies).toEqual(['EUR', 'USD']);
   });
 
+  it('a factory system repair is rework and not intervention', () => {
+    const facts = briefFixture();
+    facts.runs = [
+      {
+        id: 2, orderId: 1, state: 'succeeded',
+        startedAtMs: T0, finishedAtMs: T0 + 10 * MIN, expiresAtMs: T0 + 15 * MIN,
+        costMicros: null, currency: null, agentId: 7, agentDisplayName: 'Agent A',
+      },
+      {
+        id: 3, orderId: 2, state: 'succeeded',
+        startedAtMs: T0 + 20 * MIN, finishedAtMs: T0 + 30 * MIN, expiresAtMs: T0 + 35 * MIN,
+        costMicros: null, currency: null, agentId: 7, agentDisplayName: 'Agent A',
+      },
+    ];
+    facts.orders[0] = {
+      ...facts.orders[0],
+      state: 'superseded',
+      submittedAtMs: T0 + 10 * MIN,
+      acceptedAtMs: null,
+      endedAtMs: T0 + 20 * MIN,
+    };
+    facts.orders.push({
+      id: 2, issueId: 1, state: 'accepted',
+      approvedAtMs: T0 + 20 * MIN, submittedAtMs: T0 + 30 * MIN,
+      acceptedAtMs: T0 + 40 * MIN, endedAtMs: T0 + 40 * MIN,
+    });
+    facts.events = [
+      { kind: 'order_approved', atMs: T0, orderId: 1, runId: null, questionId: null, supersedesOrderId: null, actorKind: 'user' },
+      { kind: 'run_started', atMs: T0, orderId: 1, runId: 2, questionId: null, supersedesOrderId: null, actorKind: 'agent' },
+      { kind: 'delivery_submitted', atMs: T0 + 10 * MIN, orderId: 1, runId: 2, questionId: null, supersedesOrderId: null, actorKind: 'agent' },
+      { kind: 'order_approved', atMs: T0 + 20 * MIN, orderId: 2, runId: null, questionId: null, supersedesOrderId: 1, actorKind: 'system' },
+      { kind: 'run_started', atMs: T0 + 20 * MIN, orderId: 2, runId: 3, questionId: null, supersedesOrderId: null, actorKind: 'agent' },
+      { kind: 'delivery_submitted', atMs: T0 + 30 * MIN, orderId: 2, runId: 3, questionId: null, supersedesOrderId: null, actorKind: 'agent' },
+      { kind: 'order_accepted', atMs: T0 + 40 * MIN, orderId: 2, runId: 3, questionId: null, supersedesOrderId: null, actorKind: 'user' },
+    ];
+    facts.questions = [];
+    const sample = summarizeManagedCycle(facts, T0 + 8 * DAY);
+    expect(sample.hasRevision).toBe(true);
+    expect(sample.firstPass).toBe(false);
+    expect(sample.intervention).toBe(false);
+  });
+
   it('a revision in the cycle marks rework and intervention, never first pass', () => {
     const facts = briefFixture();
     facts.orders.push({

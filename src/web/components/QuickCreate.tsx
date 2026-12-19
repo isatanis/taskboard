@@ -5,7 +5,9 @@ import type {
   CreateIssueRequest,
   IssueResponse,
   Priority,
+  ProjectFactoryProfile,
   ProjectResponse,
+  StartMode,
 } from '../../shared/contracts.js';
 import { api, ApiError } from '../api/client.js';
 import { PRIORITIES, priorityLabel } from './PriorityPill.js';
@@ -33,6 +35,9 @@ export default function QuickCreate() {
   // Capture (unassigned) vs assign (agent) are distinct acts chosen by
   // the caller — the `+` menu and this select agree on the seed value.
   const [assigneeKind, setAssigneeKind] = useState<AssigneeKind>('unassigned');
+  const [startMode, setStartMode] = useState<StartMode>('autonomous');
+  const startModeTouched = useRef(false);
+  const [startModeReady, setStartModeReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
@@ -49,6 +54,9 @@ export default function QuickCreate() {
           ? detail.assigneeKind
           : 'unassigned',
       );
+      setStartMode('autonomous');
+      startModeTouched.current = false;
+      setStartModeReady(false);
       setError(null);
       setOpen(true);
     };
@@ -83,6 +91,32 @@ export default function QuickCreate() {
       cancelled = true;
     };
   }, [open]);
+
+  useEffect(() => {
+    if (!open || projectId === '') return;
+    if (startModeTouched.current) {
+      setStartModeReady(true);
+      return;
+    }
+    let cancelled = false;
+    setStartModeReady(false);
+    api<ProjectFactoryProfile>(`/api/v1/work/projects/${String(projectId)}/factory-profile`)
+      .then((profile) => {
+        if (!cancelled && !startModeTouched.current) setStartMode(profile.defaultStartMode);
+      })
+      .catch((err: unknown) => {
+        if (cancelled || startModeTouched.current) return;
+        // Missing profile means the server default is autonomous. Any other
+        // GET failure leaves the select alone; submit still omits startMode.
+        if (err instanceof ApiError && err.status === 404) setStartMode('autonomous');
+      })
+      .finally(() => {
+        if (!cancelled) setStartModeReady(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, projectId]);
 
   useEffect(() => {
     if (open) titleRef.current?.focus();
@@ -124,6 +158,9 @@ export default function QuickCreate() {
       ...(descriptionMd.trim() !== '' ? { descriptionMd } : {}),
       priority,
       assigneeKind,
+      // Omit until the owner changes the select so a fast submit cannot
+      // override the project's factory-profile default with autonomous.
+      ...(startModeTouched.current ? { startMode } : {}),
     };
     submitting.current = true;
     setBusy(true);
@@ -184,7 +221,12 @@ export default function QuickCreate() {
               value={projectId}
               disabled={busy || projectsLoading}
               required
-              onChange={(event) => setProjectId(Number(event.target.value))}
+              onChange={(event) => {
+                startModeTouched.current = false;
+                setStartModeReady(false);
+                setStartMode('autonomous');
+                setProjectId(Number(event.target.value));
+              }}
             >
               {projectsLoading && <option value="">Loading projects…</option>}
               {!projectsLoading &&
@@ -249,6 +291,25 @@ export default function QuickCreate() {
           </div>
 
           <div className="field">
+            <label htmlFor="quick-create-start-mode">Start mode</label>
+            <select
+              id="quick-create-start-mode"
+              value={startMode}
+              disabled={busy || !startModeReady}
+              onChange={(event) => {
+                startModeTouched.current = true;
+                setStartMode(event.target.value as StartMode);
+              }}
+            >
+              <option value="autonomous">Autonomous</option>
+              <option value="human_gated">Human gated</option>
+            </select>
+            <span className="field-hint">
+              Autonomous still needs owner approval in this slice; it does not start work by itself.
+            </span>
+          </div>
+
+          <div className="field">
             <label htmlFor="quick-create-priority">Priority</label>
             <select
               id="quick-create-priority"
@@ -276,7 +337,7 @@ export default function QuickCreate() {
             <button
               type="submit"
               className="primary-button"
-              disabled={busy || projectsLoading || projectId === ''}
+              disabled={busy || projectsLoading || projectId === '' || !startModeReady}
             >
               {busy ? 'Creating…' : 'Create issue'}
             </button>

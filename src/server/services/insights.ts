@@ -101,9 +101,11 @@ export interface InsightsService {
 // - first pass: accepted, exactly one attempt, it succeeded, no
 //   failed/expired attempt and no revision. A waiting_answer attempt
 //   counts as an attempt, so ask-then-succeed is not first pass.
-// - rework: the cycle contains a revision (more than one order).
-// - intervention: an owner answer, a manual retry, or a revision
-//   occurred (routine final acceptance alone does not count).
+// - rework: the cycle contains a revision (more than one order),
+//   including a factory system repair.
+// - intervention: an owner answer, a manual retry, or an owner
+//   revision occurred (routine final acceptance alone does not count).
+//   A factory system repair counts as rework.
 // - reopen: a reopen event within seven days of acceptance; null
 //   until seven days of follow-up have elapsed in the window.
 // - cost: summed over ALL attempts only when every attempt is priced
@@ -232,6 +234,12 @@ export function summarizeManagedCycle(
     events.some(
       (e) => e.kind === 'order_approved' && e.supersedesOrderId !== null,
     );
+  const hasOwnerRevision = events.some(
+    (e) =>
+      e.kind === 'order_approved' &&
+      e.supersedesOrderId !== null &&
+      e.actorKind === 'user',
+  );
   const hasOwnerAnswer =
     facts.questions.some(
       (q) => q.answeredByKind === 'user' && q.answeredAtMs !== null,
@@ -240,7 +248,7 @@ export function summarizeManagedCycle(
       (e) => e.kind === 'question_answered' && e.actorKind === 'user',
     );
   const hasManualRetry = events.some((e) => e.kind === 'order_retried');
-  const intervention = hasOwnerAnswer || hasManualRetry || hasRevision;
+  const intervention = hasOwnerAnswer || hasManualRetry || hasOwnerRevision;
   const firstPass =
     acceptedAtMs !== null &&
     runs.length === 1 &&

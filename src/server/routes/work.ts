@@ -3,6 +3,11 @@ import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { requireSession, type AuthContext, type AuthEnv } from '../auth/middleware.js';
 import { ApiError } from '../lib/errors.js';
 import { createAgentsService, type Agent, type AgentWithToken } from '../services/agents.js';
+import { createSkillPacksService, type SkillPackRow } from '../services/skillPacks.js';
+import {
+  createFactoryProfilesService,
+  type FactoryProfileRow,
+} from '../services/factoryProfiles.js';
 import { createProjectsService, type Project, type ProjectGuidance } from '../services/projects.js';
 import {
   createWorkContextService,
@@ -45,12 +50,17 @@ import {
   editWorkProposalRequestSchema,
   reconcileProjectWorkRequestSchema,
   registerAgentRequestSchema,
+  registerSkillPackRequestSchema,
   rejectWorkProposalRequestSchema,
   requestReviewRequestSchema,
   reviseDeliveryRequestSchema,
   setProjectExecutionModeRequestSchema,
+  updateAgentRequestSchema,
+  upsertProjectFactoryProfileRequestSchema,
   workOrderActionRequestSchema,
   type AgentRunResponse,
+  type ProjectFactoryProfile,
+  type SkillPack,
   type WorkAgentResponse,
   type WorkOrderResponse,
 } from '../../shared/contracts.js';
@@ -102,6 +112,8 @@ function agentOut(agent: Agent, tokenName: string | null, tokenRevoked: boolean)
     allowedRepositoryIds: [...agent.allowedRepositoryIds],
     capabilityLabels: [...agent.capabilityLabels],
     modelProfile: agent.modelProfile ?? null,
+    factoryRole: agent.factoryRole ?? null,
+    modelProfileRevision: agent.modelProfileRevision,
     runnerLabel: agent.runnerLabel,
     lastSeenAt: iso(agent.lastSeenAt),
     createdAt: agent.createdAt.toISOString(),
@@ -113,6 +125,36 @@ function agentOut(agent: Agent, tokenName: string | null, tokenRevoked: boolean)
 
 function agentWithTokenOut(agent: AgentWithToken): WorkAgentResponse {
   return agentOut(agent, agent.tokenName, agent.tokenRevoked);
+}
+
+function skillPackOut(pack: SkillPackRow): SkillPack {
+  return {
+    id: pack.id,
+    name: pack.name,
+    gitUrl: pack.gitUrl,
+    pinSha: pack.pinSha,
+    createdAt: pack.createdAt.toISOString(),
+    updatedAt: pack.updatedAt.toISOString(),
+  };
+}
+
+function factoryProfileOut(row: FactoryProfileRow): ProjectFactoryProfile {
+  return {
+    projectId: row.projectId,
+    skillPackId: row.skillPackId,
+    skillPinSha: row.skillPinSha,
+    alwaysOnRulePath: row.alwaysOnRulePath,
+    roleSkillIds: row.roleSkillIds,
+    defaultStartMode: row.defaultStartMode,
+    defaultModelPolicy: row.defaultModelPolicy ?? null,
+    cycleCap: row.cycleCap,
+    wallTimeCapMs: row.wallTimeCapMs,
+    requiresIndependentReview: row.requiresIndependentReview,
+    autoMerge: row.autoMerge,
+    qaProfile: row.qaProfile ?? null,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
 }
 
 function orderOut(order: WorkOrder): WorkOrderResponse {
@@ -399,6 +441,90 @@ export function createWorkRoutes(): Hono<AuthEnv> {
     try {
       const agents = await createAgentsService(db).listAgents();
       return c.json(agents.map(agentWithTokenOut));
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.patch('/agents/:id', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 400, 'Agent id must be a positive integer');
+    const parsed = updateAgentRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const svc = createAgentsService(db);
+      const agent = await svc.updateAgent(id, parsed.data);
+      const listed = await svc.listAgents();
+      const paired = listed.find((a) => a.id === agent.id);
+      return c.json(paired ? agentWithTokenOut(paired) : agentOut(agent, null, false));
+    } catch (err) {
+      const mapped = apiErrorResponse(c, err);
+      if (mapped) return mapped;
+      throw err;
+    }
+  });
+
+  // Factory workspace settings: skill packs and per-project profiles.
+  // Session + CSRF only (mounted after csrfProtection); tokens cannot
+  // register packs or write profiles. qaProfile and autoMerge are stored
+  // here but QA orders and merge are not implemented in this slice.
+  routes.post('/skill-packs', requireSession, async (c) => {
+    const parsed = registerSkillPackRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const pack = await createSkillPacksService(db).register(parsed.data);
+      return c.json(skillPackOut(pack), 201);
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.get('/skill-packs', requireSession, async (c) => {
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const packs = await createSkillPacksService(db).list();
+      return c.json(packs.map(skillPackOut));
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.put('/projects/:id/factory-profile', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = upsertProjectFactoryProfileRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const profile = await createFactoryProfilesService(db).upsert(id, parsed.data);
+      return c.json(factoryProfileOut(profile));
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.get('/projects/:id/factory-profile', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const profile = await createFactoryProfilesService(db).get(id);
+      return c.json(factoryProfileOut(profile));
     } catch (err) {
       const response = apiErrorResponse(c, err);
       if (response) return response;

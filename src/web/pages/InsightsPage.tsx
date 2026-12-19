@@ -415,7 +415,7 @@ export default function InsightsPage() {
                     </span>
                   </div>
                   <div className="insights-stat-row">
-                    <span>Intervention (answer, retry or revision)</span>
+                    <span>Intervention (owner answer, retry or owner revision)</span>
                     <span className="insights-stat-value">
                       {formatRate(data.managed.intervention)}
                     </span>

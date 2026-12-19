@@ -85,6 +85,8 @@ export function workItemKindLabel(item: WorkOverviewItem): string {
       return 'Context too large — consolidate with owner';
     case 'model_profile_unavailable':
       return 'Waiting for its model profile';
+    case 'missing_factory_profile':
+      return 'Missing factory profile';
     case null:
       return item.section === 'running'
         ? 'Running'

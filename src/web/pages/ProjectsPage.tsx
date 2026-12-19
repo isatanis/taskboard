@@ -3,9 +3,11 @@ import type {
   CreateProjectRequest,
   ExecutionMode,
   OnPrMerged,
+  ProjectFactoryProfile,
   ProjectGuidanceResponse,
   ProjectResponse,
   RepositoryResponse,
+  SkillPack,
   UpdateProjectRequest,
   WorkAgentResponse,
 } from '../../shared/contracts.js';
@@ -15,6 +17,17 @@ function executionModeLabel(mode: ExecutionMode): string {
 }
 import { api, ApiError } from '../api/client.js';
 import Markdown from '../components/Markdown.js';
+import {
+  FACTORY_ROLES,
+  START_MODES,
+  buildFactoryProfilePayload,
+  buildRegisterSkillPackPayload,
+  emptyFactoryWorkspaceForm,
+  factoryWorkspaceFormFromProfile,
+  isFactoryWorkspaceSaveBlocked,
+  isMissingFactoryProfile,
+  type FactoryWorkspaceForm,
+} from '../lib/factorySettings.js';
 
 function errorMessage(err: unknown): string {
   return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
@@ -417,6 +430,412 @@ function RegisteredProfilesPanel() {
   );
 }
 
+/**
+ * Owner-registered skill packs. The pack select on each managed
+ * project's factory workspace needs at least one pack; this form
+ * creates them and refreshes the list.
+ */
+function SkillPacksPanel({
+  packs,
+  error,
+  onChange,
+}: {
+  packs: SkillPack[];
+  error: string | null;
+  onChange: () => Promise<void>;
+}) {
+  const submitting = useRef(false);
+  const [name, setName] = useState('');
+  const [gitUrl, setGitUrl] = useState('');
+  const [pinSha, setPinSha] = useState('');
+  const [formError, setFormError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function onSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (submitting.current) return;
+    const built = buildRegisterSkillPackPayload({ name, gitUrl, pinSha });
+    if (!built.ok) {
+      setFormError(built.error);
+      return;
+    }
+    submitting.current = true;
+    setBusy(true);
+    setFormError(null);
+    try {
+      await api<SkillPack>('/api/v1/work/skill-packs', jsonInit('POST', built.payload));
+      setName('');
+      setGitUrl('');
+      setPinSha('');
+      await onChange();
+    } catch (err) {
+      setFormError(errorMessage(err));
+    } finally {
+      submitting.current = false;
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="detail-section" aria-labelledby="skill-packs-title">
+      <h2 id="skill-packs-title">Skill packs</h2>
+      <p className="state-message">
+        A skill pack is a git URL pinned to a 40-character SHA. Managed projects pick one pack
+        and a set of per-role skill ids; changing the pin SHA also updates the pack when you save.
+      </p>
+      <form className="auth-form" onSubmit={onSubmit} noValidate>
+        {formError !== null && (
+          <p className="inline-error" role="alert">
+            {formError}
+          </p>
+        )}
+        <div className="field-row">
+          <div className="field">
+            <label htmlFor="skill-pack-name">Name</label>
+            <input
+              id="skill-pack-name"
+              type="text"
+              autoComplete="off"
+              value={name}
+              disabled={busy}
+              onChange={(event) => setName(event.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="skill-pack-git-url">Git URL</label>
+            <input
+              id="skill-pack-git-url"
+              type="text"
+              autoComplete="off"
+              className="mono-input"
+              placeholder="https://… or git@…"
+              value={gitUrl}
+              disabled={busy}
+              onChange={(event) => setGitUrl(event.target.value)}
+              required
+            />
+          </div>
+        </div>
+        <div className="field">
+          <label htmlFor="skill-pack-pin">Pin SHA</label>
+          <input
+            id="skill-pack-pin"
+            type="text"
+            autoComplete="off"
+            className="mono-input"
+            spellCheck={false}
+            value={pinSha}
+            disabled={busy}
+            onChange={(event) => setPinSha(event.target.value)}
+            required
+            aria-describedby="skill-pack-pin-hint"
+          />
+          <span className="field-hint" id="skill-pack-pin-hint">
+            40 lowercase hex characters.
+          </span>
+        </div>
+        <div className="form-actions">
+          <button type="submit" className="primary-button" disabled={busy}>
+            {busy ? 'Registering…' : 'Register skill pack'}
+          </button>
+        </div>
+      </form>
+      {error !== null && (
+        <div className="inline-error" role="alert">
+          <p>{error}</p>
+          <button type="button" className="secondary-button" onClick={() => void onChange()}>
+            Retry
+          </button>
+        </div>
+      )}
+      {error === null && packs.length === 0 && (
+        <p className="state-message">No skill packs yet — register one above to use it on a project.</p>
+      )}
+      {packs.length > 0 && (
+        <div className="entity-list">
+          {packs.map((pack) => (
+            <article key={pack.id} className="entity-card">
+              <div className="entity-top">
+                <span className="entity-title">{pack.name}</span>
+              </div>
+              <p className="entity-slug">{pack.gitUrl}</p>
+              <p className="field-hint">
+                Pin <code>{pack.pinSha}</code>
+              </p>
+            </article>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+/**
+ * Per-managed-project factory workspace. GET 404 means no profile yet —
+ * that is an empty form, not a page error. Other GET failures block save
+ * until a successful reload so a blank form cannot overwrite a real
+ * profile. autoMerge stays at the server default (hidden in this slice).
+ */
+function FactoryWorkspacePanel({
+  project,
+  packs,
+  onPacksChanged,
+}: {
+  project: ProjectResponse;
+  packs: SkillPack[];
+  onPacksChanged: () => Promise<void>;
+}) {
+  const submitting = useRef(false);
+  const packsRef = useRef(packs);
+  packsRef.current = packs;
+  const [form, setForm] = useState<FactoryWorkspaceForm>(emptyFactoryWorkspaceForm);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [saveBlocked, setSaveBlocked] = useState(false);
+  const [pinChangedInSession, setPinChangedInSession] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const profile = await api<ProjectFactoryProfile>(
+        `/api/v1/work/projects/${String(project.id)}/factory-profile`,
+      );
+      setForm(factoryWorkspaceFormFromProfile(profile, packsRef.current));
+      setSaveBlocked(false);
+      setPinChangedInSession(false);
+      setError(null);
+    } catch (err) {
+      setSaveBlocked(isFactoryWorkspaceSaveBlocked(err));
+      setPinChangedInSession(false);
+      if (isMissingFactoryProfile(err)) {
+        setForm(emptyFactoryWorkspaceForm());
+        setError(null);
+      } else {
+        setError(errorMessage(err));
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [project.id]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  useEffect(() => {
+    if (pinChangedInSession) return;
+    setForm((current) => {
+      if (current.skillPackId === '') return current;
+      const pack = packs.find((row) => String(row.id) === current.skillPackId);
+      if (pack === undefined || current.skillPinSha === pack.pinSha) return current;
+      return { ...current, skillPinSha: pack.pinSha };
+    });
+  }, [packs, pinChangedInSession]);
+
+  function patch<K extends keyof FactoryWorkspaceForm>(key: K, value: FactoryWorkspaceForm[K]) {
+    setForm((current) => ({ ...current, [key]: value }));
+    if (key === 'skillPinSha') setPinChangedInSession(true);
+    setSaved(false);
+  }
+
+  function onPackChange(nextId: string) {
+    const previous = packs.find((pack) => String(pack.id) === form.skillPackId);
+    const next = packs.find((pack) => String(pack.id) === nextId);
+    const shouldReplacePin =
+      form.skillPinSha === '' ||
+      (previous !== undefined && form.skillPinSha === previous.pinSha);
+    setForm((current) => ({
+      ...current,
+      skillPackId: nextId,
+      skillPinSha: shouldReplacePin ? (next?.pinSha ?? '') : current.skillPinSha,
+    }));
+    setPinChangedInSession(!shouldReplacePin && nextId !== '');
+    setSaved(false);
+  }
+
+  async function onSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (submitting.current || saveBlocked || loading) return;
+    const built = buildFactoryProfilePayload(form, packs, { pinChangedInSession });
+    if (!built.ok) {
+      setError(built.error);
+      return;
+    }
+    submitting.current = true;
+    setBusy(true);
+    setError(null);
+    setSaved(false);
+    try {
+      const savedProfile = await api<ProjectFactoryProfile>(
+        `/api/v1/work/projects/${String(project.id)}/factory-profile`,
+        jsonInit('PUT', built.payload),
+      );
+      setForm(factoryWorkspaceFormFromProfile(savedProfile, packs));
+      setPinChangedInSession(false);
+      setSaved(true);
+      if (built.payload.updatePackPin === true) {
+        await onPacksChanged();
+      }
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      submitting.current = false;
+      setBusy(false);
+    }
+  }
+
+  const fieldsDisabled = busy || loading || saveBlocked;
+  const idPrefix = `factory-${String(project.id)}`;
+  const roleFields: Array<{
+    role: (typeof FACTORY_ROLES)[number];
+    key: 'implementerSkillIds' | 'reviewerSkillIds' | 'qaSkillIds';
+  }> = [
+    { role: 'implementer', key: 'implementerSkillIds' },
+    { role: 'reviewer', key: 'reviewerSkillIds' },
+    { role: 'qa', key: 'qaSkillIds' },
+  ];
+
+  return (
+    <div className="entity-factory">
+      <h3>Factory workspace</h3>
+      {loading && (
+        <p className="state-message" aria-busy="true">
+          Loading factory workspace…
+        </p>
+      )}
+      {error !== null && (
+        <div className="inline-error" role="alert">
+          <p>
+            {error}
+            {saveBlocked
+              ? ' Saving is disabled until the workspace loads successfully.'
+              : ''}
+          </p>
+          {saveBlocked && (
+            <button type="button" className="secondary-button" onClick={() => void load()}>
+              Retry
+            </button>
+          )}
+        </div>
+      )}
+      {saved && (
+        <p className="success-message" role="status">
+          Factory workspace saved.
+        </p>
+      )}
+      <form className="auth-form" onSubmit={onSubmit} noValidate>
+        <div className="field">
+          <label htmlFor={`${idPrefix}-pack`}>Skill pack</label>
+          <select
+            id={`${idPrefix}-pack`}
+            value={form.skillPackId}
+            disabled={fieldsDisabled}
+            onChange={(event) => onPackChange(event.target.value)}
+          >
+            <option value="">None</option>
+            {packs.map((pack) => (
+              <option key={pack.id} value={pack.id}>
+                {pack.name}
+              </option>
+            ))}
+          </select>
+          {packs.length === 0 && (
+            <span className="field-hint">Register a skill pack above to select one here.</span>
+          )}
+        </div>
+        <div className="field">
+          <label htmlFor={`${idPrefix}-pin`}>Pin SHA</label>
+          <input
+            id={`${idPrefix}-pin`}
+            type="text"
+            autoComplete="off"
+            className="mono-input"
+            spellCheck={false}
+            value={form.skillPinSha}
+            disabled={fieldsDisabled}
+            onChange={(event) => patch('skillPinSha', event.target.value)}
+            aria-describedby={`${idPrefix}-pin-hint`}
+          />
+          <span className="field-hint" id={`${idPrefix}-pin-hint`}>
+            Changing this pin updates the pack pin on save.
+          </span>
+        </div>
+        {roleFields.map(({ role, key }) => (
+          <div className="field" key={role}>
+            <label htmlFor={`${idPrefix}-skills-${role}`}>{role} skill ids</label>
+            <input
+              id={`${idPrefix}-skills-${role}`}
+              type="text"
+              autoComplete="off"
+              placeholder="comma-separated skill ids"
+              value={form[key]}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch(key, event.target.value)}
+            />
+          </div>
+        ))}
+        <div className="field">
+          <label htmlFor={`${idPrefix}-always-on`}>Always-on rule path</label>
+          <input
+            id={`${idPrefix}-always-on`}
+            type="text"
+            autoComplete="off"
+            className="mono-input"
+            spellCheck={false}
+            placeholder="skills/agent-onboard/agent-autonomy.md"
+            value={form.alwaysOnRulePath}
+            disabled={fieldsDisabled}
+            onChange={(event) => patch('alwaysOnRulePath', event.target.value)}
+          />
+          <span className="field-hint">
+            Optional path inside the pinned pack, copied into every run.
+          </span>
+        </div>
+        <div className="field-row">
+          <div className="field">
+            <label htmlFor={`${idPrefix}-cycle-cap`}>Cycle cap</label>
+            <input
+              id={`${idPrefix}-cycle-cap`}
+              type="number"
+              min={1}
+              max={20}
+              value={form.cycleCap}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('cycleCap', event.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-start-mode`}>Default start mode</label>
+            <select
+              id={`${idPrefix}-start-mode`}
+              value={form.defaultStartMode}
+              disabled={fieldsDisabled}
+              onChange={(event) =>
+                patch('defaultStartMode', event.target.value as FactoryWorkspaceForm['defaultStartMode'])
+              }
+            >
+              {START_MODES.map((mode) => (
+                <option key={mode} value={mode}>
+                  {mode === 'autonomous' ? 'Autonomous' : 'Human gated'}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+        <div className="form-actions">
+          <button type="submit" className="primary-button" disabled={fieldsDisabled}>
+            {busy ? 'Saving…' : 'Save factory workspace'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 export default function ProjectsPage() {
   const [projects, setProjects] = useState<ProjectResponse[]>([]);
   const [repositories, setRepositories] = useState<RepositoryResponse[]>([]);
@@ -427,6 +846,8 @@ export default function ProjectsPage() {
   const [editingId, setEditingId] = useState<number | null>(null);
   const [modeBusyId, setModeBusyId] = useState<number | null>(null);
   const [modeError, setModeError] = useState<string | null>(null);
+  const [skillPacks, setSkillPacks] = useState<SkillPack[]>([]);
+  const [skillPacksError, setSkillPacksError] = useState<string | null>(null);
 
   const loadRepositories = useCallback(async () => {
     try {
@@ -434,6 +855,15 @@ export default function ProjectsPage() {
       setRepositoriesError(null);
     } catch (err) {
       setRepositoriesError(errorMessage(err));
+    }
+  }, []);
+
+  const loadSkillPacks = useCallback(async () => {
+    try {
+      setSkillPacks(await api<SkillPack[]>('/api/v1/work/skill-packs'));
+      setSkillPacksError(null);
+    } catch (err) {
+      setSkillPacksError(errorMessage(err));
     }
   }, []);
 
@@ -452,10 +882,11 @@ export default function ProjectsPage() {
         if (!cancelled) setLoading(false);
       });
     void loadRepositories();
+    void loadSkillPacks();
     return () => {
       cancelled = true;
     };
-  }, [retryNonce, loadRepositories]);
+  }, [retryNonce, loadRepositories, loadSkillPacks]);
 
   const refetch = useCallback(async () => {
     try {
@@ -533,6 +964,12 @@ export default function ProjectsPage() {
       </section>
 
       <RegisteredProfilesPanel />
+
+      <SkillPacksPanel
+        packs={skillPacks}
+        error={skillPacksError}
+        onChange={loadSkillPacks}
+      />
 
       <section aria-labelledby="project-list-title">
         <h2 id="project-list-title" className="section-heading">
@@ -668,6 +1105,13 @@ export default function ProjectsPage() {
                   </p>
                 )}
                 {project.executionMode !== 'legacy' && <ProjectGuidancePanel project={project} />}
+                {project.executionMode !== 'legacy' && (
+                  <FactoryWorkspacePanel
+                    project={project}
+                    packs={skillPacks}
+                    onPacksChanged={loadSkillPacks}
+                  />
+                )}
               </article>
             );
           })}

@@ -324,7 +324,11 @@ describe.skipIf(!url)('work overview (6A)', () => {
     await approve(readyIssue.id, user.id, researchSnapshot());
 
     // 5. Dependency waiting: linked before approval, predecessor not done.
-    const predIssue = await issuesSvc.createIssue({ projectId: project.id, title: 'Predecessor' });
+    const predIssue = await issuesSvc.createIssue({
+      projectId: project.id,
+      title: 'Predecessor',
+      startMode: 'human_gated',
+    });
     const depIssue = await issuesSvc.createIssue({ projectId: project.id, title: 'Dependent' });
     await createIssueLinksService(testDb).createLink(predIssue.id, `user:${user.id}`, randomUUID(), {
       otherIssueId: depIssue.id,
@@ -553,5 +557,20 @@ describe.skipIf(!url)('work overview (6A)', () => {
     expect(
       await testDb.select().from(agentRuns).where(eq(agentRuns.orderId, order.id)),
     ).toHaveLength(0);
+  });
+
+  it('surfaces autonomous issues that have no factory profile as missing_factory_profile', async () => {
+    const project = await seedProject();
+    const issuesSvc = createIssuesService(testDb);
+    const issue = await issuesSvc.createIssue({
+      projectId: project.id,
+      title: 'Needs a factory profile',
+      startMode: 'autonomous',
+    });
+    expect(issue.status).toBe('backlog');
+    const overview = await getOverview();
+    const found = sectionOf(overview, issue.key);
+    expect(found?.section).toBe('needsAttention');
+    expect(found?.item.blocker).toBe('missing_factory_profile');
   });
 });

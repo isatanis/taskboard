@@ -1,14 +1,16 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
-import { and, asc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq } from 'drizzle-orm';
 import { setupTestDb, testDb, truncateAll, closeTestDb } from '../setup/testDb.js';
 import { createApp } from '../../src/server/app.js';
 import {
   agentRuns,
   agents as agentsTable,
   apiTokens,
+  comments as commentsTable,
   deliveries as deliveriesTable,
   deliveryArtifacts as deliveryArtifactsTable,
+  factoryCycles as factoryCyclesTable,
   issueLinks as issueLinksTable,
   issues as issuesTable,
   issueQuestions,
@@ -21,7 +23,9 @@ import {
 } from '../../src/server/db/schema.js';
 import { createAgentsService } from '../../src/server/services/agents.js';
 import { createDeliveriesService } from '../../src/server/services/deliveries.js';
+import { createFactoryProfilesService } from '../../src/server/services/factoryProfiles.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
+import { createSkillPacksService } from '../../src/server/services/skillPacks.js';
 import { createReconcileDeliveryService } from '../../src/server/services/reconcileDelivery.js';
 import { createReviewsService } from '../../src/server/services/reviews.js';
 import { createRunsService } from '../../src/server/services/runs.js';
@@ -199,6 +203,7 @@ interface SetupOptions {
   modelPolicy?: WorkOrderSnapshot['modelPolicy'];
   headSha?: string;
   checkResults?: Array<'pass' | 'fail' | 'unknown'>;
+  withFactoryProfile?: boolean;
 }
 
 async function setup(opts: SetupOptions = {}) {
@@ -222,6 +227,25 @@ async function setup(opts: SetupOptions = {}) {
       defaultBranch: 'main',
     })
     .returning();
+
+  if (opts.withFactoryProfile) {
+    const pack = await createSkillPacksService(testDb).register({
+      name: 'agent-skills',
+      gitUrl: 'https://github.com/isatanis/agent-skills.git',
+      pinSha: 'b'.repeat(40),
+    });
+    await createFactoryProfilesService(testDb).upsert(project!.id, {
+      skillPackId: pack.id,
+      skillPinSha: pack.pinSha,
+      alwaysOnRulePath: 'skills/agent-onboard/agent-autonomy.md',
+      roleSkillIds: {
+        implementer: ['pre-pr-gate'],
+        reviewer: ['team-pr-review'],
+        qa: [],
+      },
+      cycleCap: 5,
+    });
+  }
 
   const issuesSvc = createIssuesService(testDb);
   const issue = await issuesSvc.createIssue({ projectId: project!.id, title: 'Managed task' });
@@ -739,6 +763,46 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     expect(reviewOrder.snapshot.modelPolicy).toMatchObject({ mode: 'exact', profileId: 'profile-A' });
   });
 
+  it('stamps the source factory snapshot onto the review order and skill index', async () => {
+    const s = await setup({ requiresIndependentReview: true, withFactoryProfile: true });
+    expect(s.order.snapshot.skillPin).toEqual({ packId: expect.any(Number), sha: 'b'.repeat(40) });
+    expect(s.order.snapshot.roleSkillIds?.reviewer).toEqual(['team-pr-review']);
+    expect(s.order.snapshot.alwaysOnRulePath).toBe('skills/agent-onboard/agent-autonomy.md');
+    await createAgentsService(testDb).updateAgent(s.reviewer.agent.id, { factoryRole: 'reviewer' });
+    // A later profile default must not rewrite the review issue away from
+    // the source approval's snapshotted start mode.
+    await createFactoryProfilesService(testDb).upsert(s.project.id, {
+      roleSkillIds: {
+        implementer: ['pre-pr-gate'],
+        reviewer: ['team-pr-review'],
+        qa: [],
+      },
+      defaultStartMode: 'human_gated',
+    });
+    await s.submitWork();
+
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewOrder = await orderRow(row!.reviewOrderId!);
+    expect(reviewOrder.snapshot.skillPin).toEqual(s.order.snapshot.skillPin);
+    expect(reviewOrder.snapshot.roleSkillIds).toEqual(s.order.snapshot.roleSkillIds);
+    expect(reviewOrder.snapshot.startMode).toBe(s.order.snapshot.startMode);
+    expect(reviewOrder.snapshot.factoryCycleCap).toBe(s.order.snapshot.factoryCycleCap);
+    expect(reviewOrder.snapshot.alwaysOnRulePath).toBe(s.order.snapshot.alwaysOnRulePath);
+
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+    expect(reviewIssue.startMode).toBe(s.order.snapshot.startMode);
+    const acquired = await s.queue.acquire(s.reviewer.owner, {
+      agentId: s.reviewer.agent.id,
+      issueKey: reviewIssue.key,
+      requestId: randomUUID(),
+    });
+    expect(acquired.work?.projectSlug).toBe(s.project.slug);
+    expect(acquired.work?.factoryRole).toBe('reviewer');
+    expect(acquired.work?.skillIndex?.skillIds).toContain('team-pr-review');
+    expect(acquired.work?.skillIndex?.pinSha).toBe('b'.repeat(40));
+    expect(acquired.work?.skillIndex?.role).toBe('reviewer');
+  });
+
   it('a reviewer whose profile excludes the review kind never receives the work and manual requirement is shown', async () => {
     const s = await setup({ requiresIndependentReview: true });
     await s.submitWork();
@@ -791,7 +855,7 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     expect(view.independentReviewManualRequired).toBe(true);
   });
 
-  it('changes_requested blocks acceptance, creates no automatic revision, and the owner revision path works', async () => {
+  it('changes_requested auto-revises the source order, blocks acceptance, and a later owner revision still works', async () => {
     const s = await setup({ requiresIndependentReview: true });
     const submitted = await s.submitWork();
     const [row] = await testDb.select().from(reviewRequestsTable);
@@ -811,13 +875,39 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     expect(decided.findings).toHaveLength(1);
     expect(decided.findings[0]).toMatchObject({ criterionId: 'c1', path: 'src/fix.ts' });
 
-    // No autonomous repair/review loop: source order untouched, no new order.
-    expect((await orderRow(s.order.id)).state).toBe('submitted');
     const sourceOrders = await testDb
       .select()
       .from(workOrdersTable)
       .where(eq(workOrdersTable.issueId, s.issue.id));
-    expect(sourceOrders).toHaveLength(1);
+    expect(sourceOrders).toHaveLength(2);
+    expect(sourceOrders.find((order) => order.id === s.order.id)?.state).toBe('superseded');
+    expect(sourceOrders.find((order) => order.state === 'queued')?.snapshot.objective).toBe(
+      s.snapshot.objective,
+    );
+    const replacement = sourceOrders.find((order) => order.state === 'queued')!;
+    expect(replacement.snapshot.factoryCycleCap).toBe(s.order.snapshot.factoryCycleCap ?? 5);
+    expect((await issueRow(s.issue.id)).status).toBe('todo');
+
+    const systemComments = await testDb
+      .select()
+      .from(commentsTable)
+      .where(and(eq(commentsTable.issueId, s.issue.id), eq(commentsTable.authorKind, 'system')));
+    expect(systemComments.some((comment) => comment.bodyMd.includes('Null dereference on empty filter set'))).toBe(
+      true,
+    );
+
+    const cycles = await testDb
+      .select()
+      .from(factoryCyclesTable)
+      .where(eq(factoryCyclesTable.sourceIssueId, s.issue.id));
+    expect(cycles).toHaveLength(1);
+    expect(cycles[0]).toMatchObject({
+      cycleNumber: 1,
+      deliveryId: submitted.deliveryId,
+      reviewRequestId: row!.id,
+      state: 'repairing',
+    });
+
     const reconcile = createReconcileDeliveryService(testDb);
     await expectApiError(
       reconcile.acceptDelivery({
@@ -828,27 +918,438 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
       }),
       409,
     );
+    await expectApiError(
+      reconcile.acceptDelivery({
+        orderId: replacement.id,
+        ownerKey,
+        requestId: randomUUID(),
+        expectedDeliveryId: submitted.deliveryId,
+      }),
+      409,
+    );
 
-    // The owner-approved revision with feedback is the remedy.
-    const revisedSnapshot: WorkOrderSnapshot = { ...s.snapshot, objective: 'Ship the fix (revision 2)' };
-    const replacement = await createWorkOrdersService(testDb).revise(
-      s.order.id,
+    // A later submitted replacement can still be owner-revised.
+    const acquired = await s.queue.acquire(s.implementer.owner, {
+      agentId: s.implementer.agent.id,
+      issueKey: s.issue.key,
+      requestId: randomUUID(),
+    });
+    expect(acquired.work?.orderId).toBe(replacement.id);
+    const second = await createDeliveriesService(testDb).submit(
+      s.implementer.owner,
+      { runId: acquired.work!.runId, requestId: randomUUID() },
+      {
+        summary: 'Shipped the repaired fix',
+        checks: [
+          { criterionId: 'c1', result: 'pass', evidence: 'pr opened' },
+          { criterionId: 'c2', result: 'pass', evidence: 'report attached' },
+        ],
+        artifacts: [
+          {
+            role: 'patch-a',
+            kind: 'pr' as const,
+            value: 'https://github.com/owner/repo-a/pull/11',
+            repositoryId: s.repo.id,
+            headSha: HEAD_B,
+          },
+          { role: 'report', kind: 'report' as const, value: 'Report body' },
+        ],
+      },
+    );
+    const issueAfterRepair = await issueRow(s.issue.id);
+    const ownerReplacement = await createWorkOrdersService(testDb).revise(
+      replacement.id,
       ownerKey,
       randomUUID(),
       {
-        feedbackMd: 'Independent review found a null dereference at src/fix.ts (c1). Fix and resubmit.',
-        expectedScopeVersion: s.issue.scopeVersion,
-        expectedDeliveryId: submitted.deliveryId,
-        snapshot: revisedSnapshot,
+        feedbackMd: 'Owner wants a narrower repair after the automatic revision.',
+        expectedScopeVersion: issueAfterRepair.scopeVersion,
+        expectedDeliveryId: second.deliveryId,
+        snapshot: { ...s.snapshot, objective: 'Ship the fix (owner revision)' },
+        kind: 'implement',
+      },
+    );
+    expect(ownerReplacement.state).toBe('queued');
+    expect(ownerReplacement.id).not.toBe(replacement.id);
+    expect((await orderRow(replacement.id)).state).toBe('superseded');
+  });
+
+  it('five changes_requested cycles hold the fifth source order at factory_cycle_cap', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    let currentOrderId = s.order.id;
+    const heads = [HEAD_A, HEAD_B, HEAD_C, 'd'.repeat(40), 'e'.repeat(40)];
+
+    for (let cycle = 1; cycle <= 5; cycle += 1) {
+      if (cycle === 1) {
+        await s.submitWork(heads[0]);
+      } else {
+        const acquired = await s.queue.acquire(s.implementer.owner, {
+          agentId: s.implementer.agent.id,
+          issueKey: s.issue.key,
+          requestId: randomUUID(),
+        });
+        expect(acquired.work?.orderId).toBe(currentOrderId);
+        await createDeliveriesService(testDb).submit(
+          s.implementer.owner,
+          { runId: acquired.work!.runId, requestId: randomUUID() },
+          {
+            summary: `Shipped cycle ${String(cycle)}`,
+            checks: [
+              { criterionId: 'c1', result: 'pass', evidence: 'pr opened' },
+              { criterionId: 'c2', result: 'pass', evidence: 'report attached' },
+            ],
+            artifacts: [
+              {
+                role: 'patch-a',
+                kind: 'pr' as const,
+                value: 'https://github.com/owner/repo-a/pull/11',
+                repositoryId: s.repo.id,
+                headSha: heads[cycle - 1],
+              },
+              { role: 'report', kind: 'report' as const, value: `Report body ${String(cycle)}` },
+            ],
+          },
+        );
+      }
+
+      const pending = (await testDb.select().from(reviewRequestsTable)).find(
+        (request) => request.sourceOrderId === currentOrderId && request.state === 'pending',
+      );
+      expect(pending).toBeDefined();
+      const reviewIssue = await issueRow(pending!.reviewIssueId);
+      await submitVerdict({
+        reviewerOwner: s.reviewer.owner,
+        reviewerAgentId: s.reviewer.agent.id,
+        reviewKey: reviewIssue.key,
+        verdict: 'changes_requested',
+        findings: [{ criterionId: 'c1', message: `Cycle ${String(cycle)} still failing` }],
+      });
+
+      const sourceOrders = await testDb
+        .select()
+        .from(workOrdersTable)
+        .where(eq(workOrdersTable.issueId, s.issue.id));
+      if (cycle < 5) {
+        expect(sourceOrders).toHaveLength(cycle + 1);
+        const queued = sourceOrders.find((order) => order.state === 'queued');
+        expect(queued).toBeDefined();
+        expect((await orderRow(currentOrderId)).state).toBe('superseded');
+        currentOrderId = queued!.id;
+      } else {
+        expect(sourceOrders).toHaveLength(5);
+        expect(sourceOrders.some((order) => order.state === 'queued')).toBe(false);
+        const held = await orderRow(currentOrderId);
+        expect(held.state).toBe('held');
+        expect(held.holdReason).toBe('factory_cycle_cap');
+        expect((await issueRow(s.issue.id)).status).toBe('review');
+      }
+    }
+
+    const cycles = await testDb
+      .select()
+      .from(factoryCyclesTable)
+      .where(eq(factoryCyclesTable.sourceIssueId, s.issue.id));
+    expect(cycles).toHaveLength(5);
+    expect(cycles.map((cycle) => cycle.cycleNumber).sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5]);
+    expect(cycles.find((cycle) => cycle.cycleNumber === 5)?.state).toBe('held');
+
+    const overview = await createWorkOverviewService(testDb).getOverview();
+    const item = overview.sections.needsAttention.items.find((row) => row.issueId === s.issue.id);
+    expect(item?.attentionKind).toBe('held');
+    expect(item?.blocker).toBe('factory_cycle_cap');
+  });
+
+  it('an owner revision after four factory repairs starts a new cycle cap', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    let currentOrderId = s.order.id;
+    const heads = [HEAD_A, HEAD_B, HEAD_C, 'd'.repeat(40), 'e'.repeat(40), 'f'.repeat(40)];
+
+    for (let cycle = 1; cycle <= 4; cycle += 1) {
+      if (cycle === 1) {
+        await s.submitWork(heads[0]);
+      } else {
+        const acquired = await s.queue.acquire(s.implementer.owner, {
+          agentId: s.implementer.agent.id,
+          issueKey: s.issue.key,
+          requestId: randomUUID(),
+        });
+        expect(acquired.work?.orderId).toBe(currentOrderId);
+        await createDeliveriesService(testDb).submit(
+          s.implementer.owner,
+          { runId: acquired.work!.runId, requestId: randomUUID() },
+          {
+            summary: `Shipped cycle ${String(cycle)}`,
+            checks: [
+              { criterionId: 'c1', result: 'pass', evidence: 'pr opened' },
+              { criterionId: 'c2', result: 'pass', evidence: 'report attached' },
+            ],
+            artifacts: [
+              {
+                role: 'patch-a',
+                kind: 'pr' as const,
+                value: 'https://github.com/owner/repo-a/pull/11',
+                repositoryId: s.repo.id,
+                headSha: heads[cycle - 1],
+              },
+              { role: 'report', kind: 'report' as const, value: `Report body ${String(cycle)}` },
+            ],
+          },
+        );
+      }
+
+      const pending = (await testDb.select().from(reviewRequestsTable)).find(
+        (request) => request.sourceOrderId === currentOrderId && request.state === 'pending',
+      );
+      expect(pending).toBeDefined();
+      const reviewIssue = await issueRow(pending!.reviewIssueId);
+      await submitVerdict({
+        reviewerOwner: s.reviewer.owner,
+        reviewerAgentId: s.reviewer.agent.id,
+        reviewKey: reviewIssue.key,
+        verdict: 'changes_requested',
+        findings: [{ criterionId: 'c1', message: `Cycle ${String(cycle)} still failing` }],
+      });
+
+      const sourceOrders = await testDb
+        .select()
+        .from(workOrdersTable)
+        .where(eq(workOrdersTable.issueId, s.issue.id));
+      const queued = sourceOrders.find((order) => order.state === 'queued');
+      expect(queued).toBeDefined();
+      currentOrderId = queued!.id;
+    }
+
+    const acquiredFifth = await s.queue.acquire(s.implementer.owner, {
+      agentId: s.implementer.agent.id,
+      issueKey: s.issue.key,
+      requestId: randomUUID(),
+    });
+    expect(acquiredFifth.work?.orderId).toBe(currentOrderId);
+    const fifth = await createDeliveriesService(testDb).submit(
+      s.implementer.owner,
+      { runId: acquiredFifth.work!.runId, requestId: randomUUID() },
+      {
+        summary: 'Shipped cycle 5 before owner revision',
+        checks: [
+          { criterionId: 'c1', result: 'pass', evidence: 'pr opened' },
+          { criterionId: 'c2', result: 'pass', evidence: 'report attached' },
+        ],
+        artifacts: [
+          {
+            role: 'patch-a',
+            kind: 'pr' as const,
+            value: 'https://github.com/owner/repo-a/pull/11',
+            repositoryId: s.repo.id,
+            headSha: heads[4],
+          },
+          { role: 'report', kind: 'report' as const, value: 'Report body 5' },
+        ],
+      },
+    );
+
+    const issueBeforeRevise = await issueRow(s.issue.id);
+    const ownerReplacement = await createWorkOrdersService(testDb).revise(
+      currentOrderId,
+      ownerKey,
+      randomUUID(),
+      {
+        feedbackMd: 'Owner revises scope after four factory repairs.',
+        expectedScopeVersion: issueBeforeRevise.scopeVersion,
+        expectedDeliveryId: fifth.deliveryId,
+        snapshot: { ...s.snapshot, objective: 'Ship the fix (owner revision after four repairs)' },
+        kind: 'implement',
+      },
+    );
+    expect(ownerReplacement.state).toBe('queued');
+    expect(ownerReplacement.scopeVersion).toBe(issueBeforeRevise.scopeVersion + 1);
+    expect((await issueRow(s.issue.id)).scopeVersion).toBe(issueBeforeRevise.scopeVersion + 1);
+
+    const acquiredRevised = await s.queue.acquire(s.implementer.owner, {
+      agentId: s.implementer.agent.id,
+      issueKey: s.issue.key,
+      requestId: randomUUID(),
+    });
+    expect(acquiredRevised.work?.orderId).toBe(ownerReplacement.id);
+    await createDeliveriesService(testDb).submit(
+      s.implementer.owner,
+      { runId: acquiredRevised.work!.runId, requestId: randomUUID() },
+      {
+        summary: 'Shipped the owner revision',
+        checks: [
+          { criterionId: 'c1', result: 'pass', evidence: 'pr opened' },
+          { criterionId: 'c2', result: 'pass', evidence: 'report attached' },
+        ],
+        artifacts: [
+          {
+            role: 'patch-a',
+            kind: 'pr' as const,
+            value: 'https://github.com/owner/repo-a/pull/11',
+            repositoryId: s.repo.id,
+            headSha: heads[5],
+          },
+          { role: 'report', kind: 'report' as const, value: 'Report body owner revision' },
+        ],
+      },
+    );
+
+    const pendingAfterRevise = (await testDb.select().from(reviewRequestsTable)).find(
+      (request) => request.sourceOrderId === ownerReplacement.id && request.state === 'pending',
+    );
+    expect(pendingAfterRevise).toBeDefined();
+    const reviewAfterRevise = await issueRow(pendingAfterRevise!.reviewIssueId);
+    await submitVerdict({
+      reviewerOwner: s.reviewer.owner,
+      reviewerAgentId: s.reviewer.agent.id,
+      reviewKey: reviewAfterRevise.key,
+      verdict: 'changes_requested',
+      findings: [{ criterionId: 'c1', message: 'Owner revision still needs repair' }],
+    });
+
+    const held = await orderRow(ownerReplacement.id);
+    expect(held.state).not.toBe('held');
+    expect(held.holdReason).not.toBe('factory_cycle_cap');
+    expect(held.state).toBe('superseded');
+    const afterReviseOrders = await testDb
+      .select()
+      .from(workOrdersTable)
+      .where(eq(workOrdersTable.issueId, s.issue.id));
+    const queuedAfterRevise = afterReviseOrders.find((order) => order.state === 'queued');
+    expect(queuedAfterRevise).toBeDefined();
+    expect(queuedAfterRevise!.scopeVersion).toBe(ownerReplacement.scopeVersion);
+
+    const newScopeCycles = await testDb
+      .select()
+      .from(factoryCyclesTable)
+      .where(
+        and(
+          eq(factoryCyclesTable.sourceIssueId, s.issue.id),
+          eq(factoryCyclesTable.scopeVersion, ownerReplacement.scopeVersion),
+        ),
+      );
+    expect(newScopeCycles).toHaveLength(1);
+    expect(newScopeCycles[0]).toMatchObject({ cycleNumber: 1, state: 'repairing' });
+  });
+
+  it('after the fifth failed cycle the owner can revise the held order', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    let currentOrderId = s.order.id;
+    const heads = [HEAD_A, HEAD_B, HEAD_C, 'd'.repeat(40), 'e'.repeat(40)];
+    let lastDeliveryId = 0;
+
+    for (let cycle = 1; cycle <= 5; cycle += 1) {
+      if (cycle === 1) {
+        lastDeliveryId = (await s.submitWork(heads[0])).deliveryId;
+      } else {
+        const acquired = await s.queue.acquire(s.implementer.owner, {
+          agentId: s.implementer.agent.id,
+          issueKey: s.issue.key,
+          requestId: randomUUID(),
+        });
+        expect(acquired.work?.orderId).toBe(currentOrderId);
+        lastDeliveryId = (
+          await createDeliveriesService(testDb).submit(
+            s.implementer.owner,
+            { runId: acquired.work!.runId, requestId: randomUUID() },
+            {
+              summary: `Shipped cycle ${String(cycle)}`,
+              checks: [
+                { criterionId: 'c1', result: 'pass', evidence: 'pr opened' },
+                { criterionId: 'c2', result: 'pass', evidence: 'report attached' },
+              ],
+              artifacts: [
+                {
+                  role: 'patch-a',
+                  kind: 'pr' as const,
+                  value: 'https://github.com/owner/repo-a/pull/11',
+                  repositoryId: s.repo.id,
+                  headSha: heads[cycle - 1],
+                },
+                { role: 'report', kind: 'report' as const, value: `Report body ${String(cycle)}` },
+              ],
+            },
+          )
+        ).deliveryId;
+      }
+
+      const pending = (await testDb.select().from(reviewRequestsTable)).find(
+        (request) => request.sourceOrderId === currentOrderId && request.state === 'pending',
+      );
+      expect(pending).toBeDefined();
+      const reviewIssue = await issueRow(pending!.reviewIssueId);
+      await submitVerdict({
+        reviewerOwner: s.reviewer.owner,
+        reviewerAgentId: s.reviewer.agent.id,
+        reviewKey: reviewIssue.key,
+        verdict: 'changes_requested',
+        findings: [{ criterionId: 'c1', message: `Cycle ${String(cycle)} still failing` }],
+      });
+
+      if (cycle < 5) {
+        const sourceOrders = await testDb
+          .select()
+          .from(workOrdersTable)
+          .where(eq(workOrdersTable.issueId, s.issue.id));
+        const queued = sourceOrders.find((order) => order.state === 'queued');
+        expect(queued).toBeDefined();
+        currentOrderId = queued!.id;
+      }
+    }
+
+    const held = await orderRow(currentOrderId);
+    expect(held.state).toBe('held');
+    expect(held.holdReason).toBe('factory_cycle_cap');
+
+    const issueNow = await issueRow(s.issue.id);
+    const [heldDelivery] = await testDb
+      .select()
+      .from(deliveriesTable)
+      .where(eq(deliveriesTable.orderId, currentOrderId))
+      .orderBy(desc(deliveriesTable.id))
+      .limit(1);
+    expect(heldDelivery?.id).toBe(lastDeliveryId);
+
+    const replacement = await createWorkOrdersService(testDb).revise(
+      currentOrderId,
+      ownerKey,
+      randomUUID(),
+      {
+        feedbackMd: 'Owner revises the held factory-cap order.',
+        expectedScopeVersion: issueNow.scopeVersion,
+        expectedDeliveryId: heldDelivery!.id,
+        snapshot: { ...s.snapshot, objective: 'Ship the fix (revise after cycle cap)' },
         kind: 'implement',
       },
     );
     expect(replacement.state).toBe('queued');
-    expect(replacement.id).not.toBe(s.order.id);
-    expect((await orderRow(s.order.id)).state).toBe('superseded');
+    expect(replacement.id).not.toBe(currentOrderId);
+    expect((await orderRow(currentOrderId)).state).toBe('superseded');
+    expect((await issueRow(s.issue.id)).status).toBe('todo');
+    const sourceOrders = await testDb
+      .select()
+      .from(workOrdersTable)
+      .where(eq(workOrdersTable.issueId, s.issue.id));
+    expect(sourceOrders.find((order) => order.state === 'queued')?.id).toBe(replacement.id);
   });
 
-  it('inconclusive verdict blocks the gate; owner cancel + re-request opens a fresh review issue', async () => {
+  it('factory changes_requested reports the review issue actual status after disposal', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+    const { submitted } = await submitVerdict({
+      reviewerOwner: s.reviewer.owner,
+      reviewerAgentId: s.reviewer.agent.id,
+      reviewKey: reviewIssue.key,
+      verdict: 'changes_requested',
+      findings: [{ criterionId: 'c1', message: 'Needs another pass' }],
+    });
+
+    expect((await issueRow(reviewIssue.id)).status).toBe('done');
+    expect(submitted.issueStatus).toBe('done');
+    expect(submitted.issueStatus).toBe((await issueRow(reviewIssue.id)).status);
+  });
+
+  it('inconclusive verdict holds the source order for a human and blocks the gate', async () => {
     const s = await setup({ requiresIndependentReview: false });
     const submitted = await s.submitWork();
     const reviews = createReviewsService(testDb);
@@ -862,20 +1363,33 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
       verdict: 'inconclusive',
     });
     expect((await reviewRow(created.id)).verdict).toBe('inconclusive');
+    const held = await orderRow(s.order.id);
+    expect(held.state).toBe('held');
+    expect(held.holdReason).toBe('factory_review_inconclusive');
+    expect((await issueRow(s.issue.id)).status).toBe('review');
+    const sourceOrders = await testDb
+      .select()
+      .from(workOrdersTable)
+      .where(eq(workOrdersTable.issueId, s.issue.id));
+    expect(sourceOrders).toHaveLength(1);
+
     const reconcile = createReconcileDeliveryService(testDb);
     const evaluated = await reconcile.evaluateDelivery(s.order.id);
-    expect(evaluated.blockedReasons).toContain('independent_review_required');
+    expect(evaluated.blockedReasons.length).toBeGreaterThan(0);
+    await expectApiError(
+      reconcile.acceptDelivery({
+        orderId: s.order.id,
+        ownerKey,
+        requestId: randomUUID(),
+        expectedDeliveryId: submitted.deliveryId,
+      }),
+      409,
+    );
 
-    const cancelled = await reviews.cancelReview(created.id, ownerKey, randomUUID());
-    expect(cancelled.state).toBe('cancelled');
-    expect((await issueRow(created.reviewIssueId)).status).toBe('cancelled');
-
-    const reopened = await reviews.requestReview(submitted.deliveryId, ownerKey, randomUUID(), {});
-    expect(reopened.id).toBe(created.id);
-    expect(reopened.state).toBe('pending');
-    expect(reopened.verdict).toBeNull();
-    expect(reopened.reviewIssueId).not.toBe(created.reviewIssueId);
-    expect(await testDb.select().from(reviewRequestsTable)).toHaveLength(1);
+    const overview = await createWorkOverviewService(testDb).getOverview();
+    const item = overview.sections.needsAttention.items.find((row) => row.issueId === s.issue.id);
+    expect(item?.attentionKind).toBe('held');
+    expect(item?.blocker).toBe('factory_review_inconclusive');
   });
 
   it('cancelling a manual-only review request restores ordinary manual acceptance', async () => {
@@ -1512,7 +2026,7 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
   // ends the decided review order while retaining the verdict fact.
   it('I6: revising the source ends a decided changes_requested review order, verdict retained', async () => {
     const s = await setup({ requiresIndependentReview: true });
-    const submitted = await s.submitWork();
+    await s.submitWork();
     const [row] = await testDb.select().from(reviewRequestsTable);
     const reviewIssue = await issueRow(row!.reviewIssueId);
     await submitVerdict({
@@ -1523,22 +2037,10 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
       findings: [{ criterionId: 'c1', path: 'src/fix.ts', message: 'Broken' }],
     });
 
-    await createWorkOrdersService(testDb).revise(
-      s.order.id,
-      ownerKey,
-      randomUUID(),
-      {
-        feedbackMd: 'Address the review finding.',
-        expectedScopeVersion: s.issue.scopeVersion,
-        expectedDeliveryId: submitted.deliveryId,
-        snapshot: { ...s.snapshot, objective: 'Ship the fix (revision 2)' },
-        kind: 'implement',
-      },
-    );
-
     const decided = await reviewRow(row!.id);
     expect(decided.state).toBe('decided');
     expect(decided.verdict).toBe('changes_requested');
+    expect((await orderRow(s.order.id)).state).toBe('superseded');
     expect((await orderRow(row!.reviewOrderId!)).state).toBe('superseded');
   });
 

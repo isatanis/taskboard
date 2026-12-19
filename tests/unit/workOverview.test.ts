@@ -26,6 +26,7 @@ function facts(patch: Partial<WorkOverviewFacts> = {}): WorkOverviewFacts {
       priority: 'none',
       assigneeKind: 'agent',
       scopeVersion: 1,
+      startMode: 'autonomous',
     },
     project: { id: 1, keyPrefix: 'IS', executionMode: 'managed', onPrMerged: 'review' },
     order: {
@@ -52,6 +53,7 @@ function facts(patch: Partial<WorkOverviewFacts> = {}): WorkOverviewFacts {
     unmetPredecessors: [],
     duplicateOf: null,
     missingRepositoryIds: [],
+    hasFactoryProfile: true,
     ...patch,
   };
 }
@@ -79,6 +81,29 @@ describe('classifyWorkOverviewItem', () => {
     );
     expect(result?.attentionKind).toBe('held');
     expect(result?.blocker).toContain('human_stop');
+  });
+
+  it('surfaces factory cycle-cap and inconclusive holds as needsAttention blockers', () => {
+    const order = facts().order!;
+    const cap = classifyWorkOverviewItem(
+      facts({
+        issue: { ...facts().issue, status: 'review' },
+        order: { ...order, state: 'held', holdReason: 'factory_cycle_cap' },
+      }),
+    );
+    expect(cap?.section).toBe('needsAttention');
+    expect(cap?.attentionKind).toBe('held');
+    expect(cap?.blocker).toBe('factory_cycle_cap');
+
+    const inconclusive = classifyWorkOverviewItem(
+      facts({
+        issue: { ...facts().issue, status: 'review' },
+        order: { ...order, state: 'held', holdReason: 'factory_review_inconclusive' },
+      }),
+    );
+    expect(inconclusive?.section).toBe('needsAttention');
+    expect(inconclusive?.attentionKind).toBe('held');
+    expect(inconclusive?.blocker).toBe('factory_review_inconclusive');
   });
 
   it('labels a context-budget hold honestly instead of the raw code alone', () => {
@@ -243,6 +268,38 @@ describe('classifyWorkOverviewItem', () => {
     expect(fits?.section).toBe('ready');
   });
 
+  it('surfaces autonomous unapproved issues that lack a factory profile', () => {
+    const result = classifyWorkOverviewItem(
+      facts({
+        order: null,
+        issue: { ...facts().issue, status: 'backlog', startMode: 'autonomous' },
+        hasFactoryProfile: false,
+      }),
+    );
+    expect(result?.section).toBe('needsAttention');
+    expect(result?.blocker).toBe('missing_factory_profile');
+    expect(result?.summary.toLowerCase()).toContain('factory profile');
+
+    expect(
+      classifyWorkOverviewItem(
+        facts({
+          order: null,
+          issue: { ...facts().issue, status: 'backlog', startMode: 'human_gated' },
+          hasFactoryProfile: false,
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      classifyWorkOverviewItem(
+        facts({
+          order: null,
+          issue: { ...facts().issue, status: 'backlog', startMode: 'autonomous' },
+          hasFactoryProfile: true,
+        }),
+      ),
+    ).toBeNull();
+  });
+
   it('excludes paused, stale-scope handled, non-todo-agent and old accepted work', () => {
     expect(
       classifyWorkOverviewItem(
@@ -358,6 +415,11 @@ describe('web work overview labels', () => {
     expect(workItemKindLabel(item({ section: 'needsAttention', attentionKind: 'held' }))).toBe(
       'Held',
     );
+    expect(
+      workItemKindLabel(
+        item({ section: 'needsAttention', attentionKind: 'missing_factory_profile' }),
+      ),
+    ).toBe('Missing factory profile');
     expect(workItemActionLabel(item({ section: 'ready' }))).toBe('Preview for approval');
     expect(workItemActionLabel(item({ section: 'delivered' }))).toBe('Open delivery');
   });

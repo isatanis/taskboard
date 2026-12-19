@@ -12,6 +12,7 @@ import {
   issueLinks,
   issuePullRequests,
   issueQuestions,
+  projectFactoryProfiles,
   projects,
   pullRequests,
   repositories,
@@ -51,6 +52,7 @@ import {
   type AppendIssueDecisionRequest,
   type IssueStatus,
   type PullRequestResponse,
+  type FactoryRole,
   type Work,
   type WorkContextDecision,
   type WorkContextDependency,
@@ -95,6 +97,37 @@ export const KNOWN_GOOD_COMMIT_LIMIT = 10;
 
 function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
   return errorObj.issues[0]?.message ?? 'Invalid request';
+}
+
+/**
+ * Skill index for a live run: role from the acquiring agent, skill ids
+ * and pin from the order snapshot so a later profile edit cannot change
+ * in-flight work. `alwaysOnRulePath` prefers the snapshotted path;
+ * pre-factory snapshots that already carry a pin fall back to the live
+ * project profile once.
+ */
+async function skillIndexForWork(
+  executor: Executor,
+  projectId: number,
+  factoryRole: FactoryRole | null,
+  snapshot: WorkOrderSnapshot,
+): Promise<Work['skillIndex']> {
+  if (factoryRole === null) return null;
+  let alwaysOnRulePath = snapshot.alwaysOnRulePath ?? null;
+  if (snapshot.alwaysOnRulePath === undefined && snapshot.skillPin != null) {
+    const [profile] = await executor
+      .select({ alwaysOnRulePath: projectFactoryProfiles.alwaysOnRulePath })
+      .from(projectFactoryProfiles)
+      .where(eq(projectFactoryProfiles.projectId, projectId))
+      .limit(1);
+    alwaysOnRulePath = profile?.alwaysOnRulePath ?? null;
+  }
+  return {
+    role: factoryRole,
+    alwaysOnRulePath,
+    skillIds: [...(snapshot.roleSkillIds?.[factoryRole] ?? [])],
+    pinSha: snapshot.skillPin?.sha ?? null,
+  };
 }
 
 function assertHumanOwner(ownerKey: string): void {
@@ -639,10 +672,21 @@ export async function buildWorkContext(
   }));
 
   const [agentRow] = await executor
-    .select({ kind: agents.kind, modelProfile: agents.modelProfile })
+    .select({
+      kind: agents.kind,
+      modelProfile: agents.modelProfile,
+      factoryRole: agents.factoryRole,
+    })
     .from(agents)
     .where(eq(agents.id, run.agentId))
     .limit(1);
+  const [project] = await executor
+    .select({ slug: projects.slug })
+    .from(projects)
+    .where(eq(projects.id, issue.projectId))
+    .limit(1);
+  const factoryRole = agentRow?.factoryRole ?? null;
+  const skillIndex = await skillIndexForWork(executor, issue.projectId, factoryRole, snapshot);
   const instructions =
     order.kind === 'review'
       ? agentRow?.kind === 'runner'
@@ -1023,6 +1067,9 @@ export async function buildWorkContext(
         agentRow?.modelProfile ?? null,
       ),
       cycleLimits: snapshot.cycleLimits ?? null,
+      projectSlug: project?.slug,
+      factoryRole,
+      skillIndex,
     },
     decisions,
     issueDecisions: issueDecisionsView,

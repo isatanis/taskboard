@@ -51,6 +51,7 @@ import {
   recordReviewVerdictTx,
   REVIEW_VERDICT_ARTIFACT_ROLE,
 } from './reviews.js';
+import { applyFactoryReviewOutcomeTx } from './factoryCycles.js';
 import {
   deliverySubmissionSchema,
   MAX_WORK_ORDER_ARTIFACT_ROLES,
@@ -366,6 +367,7 @@ export function createDeliveriesService(
     // `replayed`), so hooks fire exactly once per recorded delivery.
     let submittedIssueId: number | undefined;
     let submittedFromStatus: string | undefined;
+    let submittedToStatus: SubmitWorkResponse['issueStatus'] | undefined;
     let submittedOrderId: number | undefined;
     let submittedRequiresIndependentReview = false;
 
@@ -555,11 +557,14 @@ export function createDeliveriesService(
             content: proposalContent,
           });
         }
+        let recordedReview:
+          | Awaited<ReturnType<typeof recordReviewVerdictTx>>
+          | undefined;
         if (reviewVerdict !== undefined) {
           // Same transaction as the review delivery: the verdict fact
-          // and its delivery commit (or roll back) together. The
-          // source order is never transitioned by recording it.
-          await recordReviewVerdictTx(tx, {
+          // and its delivery commit (or roll back) together. Recording
+          // the verdict does not accept the source delivery.
+          recordedReview = await recordReviewVerdictTx(tx, {
             reviewOrderId: ctx.order.id,
             run: ctx.run,
             verdict: reviewVerdict,
@@ -636,9 +641,37 @@ export function createDeliveriesService(
           toState: 'submitted',
         });
 
+        // After the review order is submitted, a changes_requested or
+        // inconclusive verdict may revise or hold the source order.
+        // Disposal then supersedes the decided review instead of
+        // cancelling a still-running one, and the later submitted
+        // update cannot reopen it.
+        if (recordedReview !== undefined) {
+          await applyFactoryReviewOutcomeTx(tx, {
+            sourceOrderId: recordedReview.sourceOrderId,
+            reviewRequestId: recordedReview.reviewRequestId,
+            deliveryId: recordedReview.deliveryId,
+            verdict: recordedReview.verdict,
+            findings: recordedReview.findings,
+          });
+        }
+
+        // Factory disposal may complete the review issue in this same
+        // transaction. Report the committed status, not the submit-time
+        // `review` move, so MCP and automations see the actual row.
+        const [submittedIssue] = await tx
+          .select({ status: issues.status })
+          .from(issues)
+          .where(eq(issues.id, ctx.issue.id))
+          .limit(1);
+        if (!submittedIssue) {
+          throw new ApiError(409, `Issue ${ctx.issue.id} no longer exists`);
+        }
+        submittedToStatus = submittedIssue.status;
+
         return {
           resultRef: `delivery:${delivery.id}`,
-          value: { deliveryId: delivery.id, issueStatus: 'review' },
+          value: { deliveryId: delivery.id, issueStatus: submittedIssue.status },
         };
       },
       async (executor: ReceiptExecutor, resultRef: string): Promise<SubmitOutcome> => {
@@ -686,14 +719,19 @@ export function createDeliveriesService(
     // and the summary comment must NOT also fire `agent_comment` (it is
     // recorded as `agent_completed`, and the inbox derives exactly one
     // completion item from it, never a plain agent comment).
-    if (!outcome.replayed && submittedIssueId !== undefined && submittedFromStatus !== undefined) {
+    if (
+      !outcome.replayed &&
+      submittedIssueId !== undefined &&
+      submittedFromStatus !== undefined &&
+      submittedToStatus !== undefined
+    ) {
       try {
         await automations.runForEvent(
           {
             type: 'status_changed',
             issueId: submittedIssueId,
             from: submittedFromStatus as SubmitWorkResponse['issueStatus'],
-            to: 'review',
+            to: submittedToStatus,
           },
           createAutomationRunContext(),
         );
