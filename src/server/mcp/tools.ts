@@ -262,6 +262,7 @@ function toIssueListItemOutput(item: IssueListItem): IssueListItemResponse {
     parentKey: item.parentKey,
     subIssueCounts: item.subIssueCounts,
     executionMode: item.executionMode,
+    startMode: item.startMode,
     createdAt: item.createdAt.toISOString(),
     updatedAt: item.updatedAt.toISOString(),
     repositories: item.repositories.map(toRepositoryOutput),

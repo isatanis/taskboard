@@ -8,14 +8,17 @@ import {
   issues as issuesTable,
   projects,
   repositories,
+  users,
   workOrders,
 } from '../../src/server/db/schema.js';
 import { hashToken } from '../../src/server/auth/tokens.js';
 import { createAgentsService } from '../../src/server/services/agents.js';
 import { createSkillPacksService } from '../../src/server/services/skillPacks.js';
 import { createFactoryProfilesService } from '../../src/server/services/factoryProfiles.js';
+import { createIssuesService } from '../../src/server/services/issues.js';
+import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
 import { ApiError } from '../../src/server/lib/errors.js';
-import type { WorkOrderSnapshot } from '../../src/shared/contracts.js';
+import { issueResponseSchema, type WorkOrderSnapshot } from '../../src/shared/contracts.js';
 
 const url = process.env.TEST_DATABASE_URL;
 const EMAIL = 'owner@example.com';
@@ -602,5 +605,121 @@ describe.skipIf(!url)('factory settings: owner agent updates', () => {
       roleSkillIds: { implementer: [], reviewer: [], qa: [] },
     });
     expect(badId.status).toBe(404);
+  });
+
+  it('defaults new issues to autonomous and snapshots factory settings at approval', async () => {
+    const project = await seedProject();
+    const repo = await seedRepo();
+    const issues = createIssuesService(testDb);
+    const workOrdersSvc = createWorkOrdersService(testDb);
+    const [owner] = await testDb.select().from(users);
+    const ownerKey = `user:${owner!.id}`;
+    const baseSnapshot = implementSnapshot(repo.id);
+
+    const issue = await issues.createIssue({
+      projectId: project.id,
+      title: 'Factory start',
+      assigneeKind: 'agent',
+      repositoryIds: [repo.id],
+    });
+    expect(issue.startMode).toBe('autonomous');
+    // Autonomous issues still need today's owner approval in this slice.
+    expect(issue.status).toBe('backlog');
+    const live = await testDb.select().from(workOrders).where(eq(workOrders.issueId, issue.id));
+    expect(live).toEqual([]);
+
+    const rest = await req('POST', '/api/v1/issues', {
+      projectId: project.id,
+      title: 'REST factory start',
+      assigneeKind: 'agent',
+      repositoryIds: [repo.id],
+    });
+    expect(rest.status).toBe(201);
+    expect(issueResponseSchema.parse(rest.body).startMode).toBe('autonomous');
+
+    const gated = await issues.createIssue({
+      projectId: project.id,
+      title: 'Human gated',
+      startMode: 'human_gated',
+      assigneeKind: 'agent',
+      repositoryIds: [repo.id],
+    });
+    const order = await workOrdersSvc.approve(
+      gated.id,
+      gated.scopeVersion,
+      baseSnapshot,
+      ownerKey,
+      randomUUID(),
+    );
+    expect(order.snapshot.startMode).toBe('human_gated');
+    expect(order.snapshot.factoryCycleCap).toBe(5);
+  });
+
+  it('does not rewrite a live work-order snapshot when the factory profile changes', async () => {
+    const project = await seedProject();
+    const repo = await seedRepo();
+    const issues = createIssuesService(testDb);
+    const workOrdersSvc = createWorkOrdersService(testDb);
+    const skillPacks = createSkillPacksService(testDb);
+    const factoryProfiles = createFactoryProfilesService(testDb);
+    const [owner] = await testDb.select().from(users);
+    const ownerKey = `user:${owner!.id}`;
+
+    const pack = await skillPacks.register({
+      name: 'agent-skills',
+      gitUrl: 'https://github.com/isatanis/agent-skills.git',
+      pinSha: 'b'.repeat(40),
+    });
+    await factoryProfiles.upsert(project.id, {
+      skillPackId: pack.id,
+      skillPinSha: pack.pinSha,
+      roleSkillIds: {
+        implementer: ['pre-pr-gate'],
+        reviewer: ['team-pr-review'],
+        qa: ['post-deploy-qa'],
+      },
+      cycleCap: 5,
+    });
+
+    const gated = await issues.createIssue({
+      projectId: project.id,
+      title: 'Pinned factory work',
+      startMode: 'human_gated',
+      assigneeKind: 'agent',
+      repositoryIds: [repo.id],
+    });
+    const order = await workOrdersSvc.approve(
+      gated.id,
+      gated.scopeVersion,
+      implementSnapshot(repo.id),
+      ownerKey,
+      randomUUID(),
+    );
+    expect(order.snapshot.skillPin).toEqual({ packId: pack.id, sha: 'b'.repeat(40) });
+    expect(order.snapshot.startMode).toBe('human_gated');
+    expect(order.snapshot.factoryCycleCap).toBe(5);
+    expect(order.snapshot.roleSkillIds).toEqual({
+      implementer: ['pre-pr-gate'],
+      reviewer: ['team-pr-review'],
+      qa: ['post-deploy-qa'],
+    });
+    const frozen = structuredClone(order.snapshot);
+
+    await factoryProfiles.upsert(project.id, {
+      skillPackId: pack.id,
+      skillPinSha: 'c'.repeat(40),
+      updatePackPin: true,
+      roleSkillIds: {
+        implementer: ['own-pr-shepherd'],
+        reviewer: [],
+        qa: [],
+      },
+      cycleCap: 8,
+    });
+
+    const [again] = await testDb.select().from(workOrders).where(eq(workOrders.id, order.id));
+    expect(again!.snapshot).toEqual(frozen);
+    expect(again!.snapshot.skillPin).toEqual({ packId: pack.id, sha: 'b'.repeat(40) });
+    expect(again!.snapshot.factoryCycleCap).toBe(5);
   });
 });

@@ -8,6 +8,7 @@ import {
   deliveries,
   issues,
   issueQuestions,
+  projectFactoryProfiles,
   projects,
   repositories,
   reviewRequests,
@@ -124,6 +125,37 @@ const ENDED_STATES: readonly WorkOrder['state'][] = ['accepted', 'superseded', '
 
 function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
   return errorObj.issues[0]?.message ?? 'Invalid request';
+}
+
+const EMPTY_ROLE_SKILL_IDS = {
+  implementer: [] as string[],
+  reviewer: [] as string[],
+  qa: [] as string[],
+};
+
+/**
+ * Capture the project's factory settings into the approval snapshot.
+ * Live orders keep these values even if the owner later edits the
+ * profile; absent profile → null pin, default cycle cap 5, empty
+ * role skill ids.
+ */
+async function applyFactorySnapshotFields(
+  tx: Executor,
+  issue: Pick<typeof issues.$inferSelect, 'startMode' | 'projectId'>,
+  snapshot: WorkOrderSnapshot,
+): Promise<void> {
+  const [profile] = await tx
+    .select()
+    .from(projectFactoryProfiles)
+    .where(eq(projectFactoryProfiles.projectId, issue.projectId))
+    .limit(1);
+  snapshot.skillPin =
+    profile?.skillPackId && profile.skillPinSha
+      ? { packId: profile.skillPackId, sha: profile.skillPinSha }
+      : null;
+  snapshot.startMode = issue.startMode;
+  snapshot.factoryCycleCap = profile?.cycleCap ?? 5;
+  snapshot.roleSkillIds = profile?.roleSkillIds ?? EMPTY_ROLE_SKILL_IDS;
 }
 
 export interface LockedOrderContext {
@@ -939,6 +971,7 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           projectGuidanceRevision: pinnedGuidance?.revision ?? null,
           projectGuidanceBodyMd: pinnedGuidance?.bodyMd ?? '',
         };
+        await applyFactorySnapshotFields(tx, issue, effectiveSnapshot);
         assertSnapshotFitsBudget({
           snapshot: effectiveSnapshot,
           issueKey: issue.key,
@@ -1329,6 +1362,7 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           projectGuidanceRevision: pinnedGuidance?.revision ?? null,
           projectGuidanceBodyMd: pinnedGuidance?.bodyMd ?? '',
         };
+        await applyFactorySnapshotFields(tx, issue, effectiveSnapshot);
         assertSnapshotFitsBudget({
           snapshot: effectiveSnapshot,
           issueKey: issue.key,

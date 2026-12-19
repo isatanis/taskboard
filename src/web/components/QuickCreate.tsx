@@ -6,6 +6,7 @@ import type {
   IssueResponse,
   Priority,
   ProjectResponse,
+  StartMode,
 } from '../../shared/contracts.js';
 import { api, ApiError } from '../api/client.js';
 import { PRIORITIES, priorityLabel } from './PriorityPill.js';
@@ -33,6 +34,7 @@ export default function QuickCreate() {
   // Capture (unassigned) vs assign (agent) are distinct acts chosen by
   // the caller — the `+` menu and this select agree on the seed value.
   const [assigneeKind, setAssigneeKind] = useState<AssigneeKind>('unassigned');
+  const [startMode, setStartMode] = useState<StartMode>('autonomous');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
@@ -49,6 +51,7 @@ export default function QuickCreate() {
           ? detail.assigneeKind
           : 'unassigned',
       );
+      setStartMode('autonomous');
       setError(null);
       setOpen(true);
     };
@@ -124,6 +127,7 @@ export default function QuickCreate() {
       ...(descriptionMd.trim() !== '' ? { descriptionMd } : {}),
       priority,
       assigneeKind,
+      startMode,
     };
     submitting.current = true;
     setBusy(true);
@@ -245,6 +249,22 @@ export default function QuickCreate() {
             </select>
             <span className="field-hint">
               Assigning queues the issue for an agent; it never approves managed scope by itself.
+            </span>
+          </div>
+
+          <div className="field">
+            <label htmlFor="quick-create-start-mode">Start mode</label>
+            <select
+              id="quick-create-start-mode"
+              value={startMode}
+              disabled={busy}
+              onChange={(event) => setStartMode(event.target.value as StartMode)}
+            >
+              <option value="autonomous">Autonomous</option>
+              <option value="human_gated">Human gated</option>
+            </select>
+            <span className="field-hint">
+              Autonomous still needs owner approval in this slice; it does not start work by itself.
             </span>
           </div>
 
