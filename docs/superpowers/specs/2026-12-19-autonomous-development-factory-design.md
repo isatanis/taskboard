@@ -1,7 +1,7 @@
 # Autonomous development factory
 
 Date: 2026-12-19  
-Status: approved design, awaiting spec review  
+Status: approved  
 Scope: Taskboard managed runner, project workspaces, skill packs, review/fix loop, gated merge, and post-merge QA
 
 ## Goal
