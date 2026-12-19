@@ -17,8 +17,9 @@ Taskboard remains the control plane. The runner remains the execution plane. Fac
 | Start mode | Chosen per task at creation. `human_gated` keeps today's owner approval. `autonomous` lets the factory start from project defaults. Default is `autonomous`. |
 | Merge | Gated auto-merge for autonomous work: independent review `pass`, required CI green, and pre-merge smoke pass. |
 | Architecture | Extend the managed control plane. Keep leases, receipts, deliveries, and independent review. |
-| First implementation slice | Project workspace, skill binding, and the review/fix loop. QA orders and auto-merge ship in later slices. |
+| First implementation slice | Project workspace, skill binding, owner settings for agents and workspace skills, and the review/fix loop. QA orders and auto-merge ship in later slices. |
 | Human role | On the loop. The human does not babysit a healthy cycle. |
+| Settings | The owner edits agent and workspace settings in Taskboard. Changes apply to orders approved after the save. A live order keeps its snapshot. |
 
 ## Current gaps
 
@@ -33,6 +34,7 @@ The factory loop is missing:
 - GitHub App permissions are Metadata read and Pull requests read. The factory cannot post reviews, read checks as a merge gate, or merge.
 - There is no QA order kind, no pre-merge smoke gate, and no post-merge verification run.
 - Cycle count, escalation, and a factory attention path do not exist. The inbox already surfaces `needsAttention`, which this design reuses.
+- Agent model profiles cannot be edited after registration, and Taskboard has no workspace-level skill picker.
 
 ## Architecture
 
@@ -108,7 +110,7 @@ Project factory profile stores:
 
 At spawn the runner materializes the pinned pack into the run workspace under a skills directory the child can read, and appends a short skill index to the prompt: role, skill ids, and filesystem paths. Skills are read from the pinned copy. The runner does not install packs into the operator's global Cursor or Claude skill homes, so two projects cannot leak skills into each other.
 
-Pack scripts run with the child's ordinary user rights. A pack is trusted operator configuration, same trust model as `RUNNER_AGENT_COMMAND`. Updating a pin is an owner action and applies to orders approved after the change. A live order keeps the pin snapshotted at approval.
+Pack scripts run with the child's ordinary user rights. A pack is trusted operator configuration, same trust model as `RUNNER_AGENT_COMMAND`. Updating a pin or the selected skill ids is an owner action in the project workspace settings and applies to orders approved after the change. A live order keeps the pin and skill ids snapshotted at approval.
 
 `rfc-lifecycle`, `stakeholder-draft`, and `weekly-update` stay out of the hot loop. `agent-onboard` is an operator setup skill, not a per-run skill.
 
@@ -134,6 +136,52 @@ Per run:
 Cleanup rules stay: remove clean worktrees, retain dirty/unpushed/uncertain paths, never force-delete. Durable project clones and pinned skill copies remain.
 
 The project's linked repositories are the workspace membership. An issue may narrow that set; it may not add a repository outside the project.
+
+## Owner settings
+
+The owner configures the factory from Taskboard. Session routes stay owner-only. Tokens cannot change these settings.
+
+Two surfaces:
+
+1. **Settings → Managed agents.** One card per registered agent.
+2. **Project → Factory workspace.** One card per managed project. This is the workspace the runner materializes.
+
+### Agent settings
+
+Each implementer, reviewer, and QA agent exposes:
+
+- display name, enabled, runner label
+- factory role: `implementer`, `reviewer`, or `qa`
+- capacity (1–16)
+- allowed projects and repositories
+- allowed task kinds
+- model provider
+- exact model/version
+- reasoning effort, when the provider supports one
+
+Today a registered model profile is immutable, so a mapping change requires a new registration. Factory settings replace that rule: the owner may update provider, exact model, and reasoning effort on the existing agent. The update writes a new profile revision. Orders approved after the save use the new tuple. A live or already approved order keeps the tuple snapshotted at approval. Acquisition still matches the snapshotted tuple exactly. The runner still refuses to spawn when its local command cannot run that tuple. There is no silent downgrade.
+
+`RUNNER_MODEL_*` on the machine remains the runner's local capability check. Taskboard is where the owner chooses the required model and effort. If the machine cannot run the saved tuple, work for that agent holds with an attention item that names the mismatch.
+
+### Project workspace settings
+
+Each managed project workspace exposes:
+
+- linked repositories that belong in the workspace
+- skill packs and pinned SHAs
+- skill ids per role, chosen from the skills present in the pinned packs plus any project-local skills
+- always-on rule from the selected pack
+- default start mode (`autonomous` or `human_gated`)
+- default model policy for autonomous start
+- cycle cap (default 5)
+- wall-time cap
+- whether independent review is required (default on for autonomous work)
+- whether gated auto-merge is enabled (default on for autonomous work)
+- QA profile: start command, health probe, UI base URL, test command, runner-side env file path, timeout
+
+Skill selection is workspace-scoped. Project A can enable `pre-pr-gate` and `team-pr-review` from `agent-skills` plus a project-local skill. Project B can pin a different pack or a different subset. The runner materializes only the skills selected for that workspace and role.
+
+Secrets stay out of Taskboard: API tokens, git credentials, and QA env file contents remain on the runner machine.
 
 ## QA profile
 
@@ -186,7 +234,9 @@ Additive, snapshotted at approval where a live order must stay stable:
 
 - `issues.start_mode` — `human_gated` \| `autonomous`, default `autonomous`
 - `skill_packs` — name, git URL, default pin SHA
-- `project_factory_profiles` — project id, pack pins, per-role skill ids, QA profile JSON, default model policy, default artifact roles, cycle cap (default 5)
+- `project_factory_profiles` — project id, pack pins, per-role skill ids, QA profile JSON, default model policy, default artifact roles, default start mode, cycle cap (default 5), wall-time cap, independent-review default, auto-merge default
+- `agents.factory_role` — `implementer` \| `reviewer` \| `qa`
+- `agents.model_profile` becomes owner-updatable; each save increments `model_profile_revision`
 - `work_orders.kind` adds `qa`
 - `factory_cycles` — source issue, scope version, cycle number, delivery id, review request id, smoke result, state
 - `work_orders.snapshot` gains `skillPin`, `startMode`, and `factoryCycleCap`
@@ -199,6 +249,7 @@ In scope:
 
 - project factory workspace layout and provisioning from linked repositories
 - skill pack registration, pin, project binding, and run materialization
+- owner UI for agent model/effort/role/capacity and project workspace skill selection
 - implementer and reviewer skill injection
 - automatic revision on `changes_requested` with findings as feedback
 - cycle counter, cap of 5, and human escalation
@@ -215,7 +266,7 @@ Out of scope for the first slice:
 
 Later slices, in order:
 
-1. Autonomous starter defaults and project factory profile UI
+1. Autonomous starter defaults
 2. QA order kind, pre-merge smoke, post-merge QA, follow-up issue creation
 3. GitHub checks read, gated auto-merge, factory acceptance gate
 
@@ -231,8 +282,8 @@ Later slices, in order:
 
 ## Testing
 
-- Unit: skill pin resolution, role-to-skill mapping, cycle counter, start-mode default, workspace path layout.
-- Integration: `changes_requested` creates a revision and a new queued order without a human session; cap at 5 holds; reviewer still cannot be the implementer; skill pin is snapshotted and a later pin change does not alter a live order.
+- Unit: skill pin resolution, role-to-skill mapping, cycle counter, start-mode default, workspace path layout, model-profile revision snapshot.
+- Integration: `changes_requested` creates a revision and a new queued order without a human session; cap at 5 holds; reviewer still cannot be the implementer; skill pin and model tuple are snapshotted and a later settings change does not alter a live order; a token cannot patch agent or workspace settings.
 - Runner unit: materialize a fake pack into the run workspace; implementer prompt lists implementer skills; reviewer checkout stays detached.
 - First slice does not claim QA or merge automation coverage.
 
@@ -251,6 +302,8 @@ These are specified defaults, not open product questions:
 
 - Cycle cap default is 5.
 - Default start mode is `autonomous`.
-- First slice stops at review/fix; starter defaults, then QA, then merge follow.
+- First slice includes owner settings, workspace, skills, and review/fix; starter defaults, then QA, then merge follow.
 - Three runner processes, three tokens.
+- Agent model and effort are edited in Taskboard; live orders keep the snapshot.
+- Skills are selected per project workspace and role.
 - English durable artifacts, including this spec.
