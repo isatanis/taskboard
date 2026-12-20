@@ -23,11 +23,10 @@ import { HttpMcpClient } from './taskboardClient.js';
  * still stripped from agent children by the runner core. The token is
  * never logged.
  *
- * `RUNNER_MODE` (4C) selects the supervisor: `legacy` (default) polls
- * legacy projects only; `managed` runs the managed supervisor, which
- * claims owner-approved work in managed projects and supervises each
- * attempt (isolated worktrees, lease renewal, one structured outcome
- * per run). `--once` is a real execution cycle in both modes — it
+ * `RUNNER_MODE` defaults to `managed` and runs the managed supervisor,
+ * which claims queued backlog work and supervises each attempt
+ * (isolated worktrees, lease renewal, one structured outcome per run).
+ * `legacy` refuses to start. `--once` is a real execution cycle: it
  * fills capacity, drains, and exits; it is never a dry run.
  */
 
@@ -41,7 +40,7 @@ export async function main(
   }
 
   const config = parseRunnerConfig(loadRunnerEnv(env));
-  const mode = config.mode ?? 'legacy';
+  const mode = config.mode ?? 'managed';
   const client = new HttpMcpClient({ baseUrl: config.baseUrl, token: config.apiToken });
   const spawner = new NodeAgentSpawner();
   const runner =

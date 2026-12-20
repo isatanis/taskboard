@@ -19,6 +19,7 @@ import { createRunsService } from '../../src/server/services/runs.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
 import { createWorkQueueService } from '../../src/server/services/workQueue.js';
 import { ApiError } from '../../src/server/lib/errors.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 
 const url = process.env.TEST_DATABASE_URL;
 const BASE_MS = Date.parse('2026-01-01T00:00:00.000Z');
@@ -69,7 +70,7 @@ async function expectApiError(promise: Promise<unknown>, status: number) {
 async function acquiredRun(opts: { capacity?: number; keyPrefix?: string } = {}) {
   const project = await seedProject('managed', opts.keyPrefix ?? 'IS');
   const issuesSvc = createIssuesService(testDb, { now });
-  const issue = await issuesSvc.createIssue({ projectId: project.id, title: 'Managed task' });
+  const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Managed task' });
   const user = await seedUser(`approver-${randomUUID()}@example.com`);
   const ordersSvc = createWorkOrdersService(testDb, { now });
   const order = await ordersSvc.approve(
@@ -483,7 +484,7 @@ describe.skipIf(!url)('agent runs: leases, fencing, release and expiry (2C)', ()
     const user = await seedUser('exp-human@example.com');
     const runs: { runId: number; orderId: number; issueId: number }[] = [];
     for (let i = 0; i < 3; i += 1) {
-      const issue = await issuesSvc.createIssue({ projectId: project.id, title: `Expiring ${i}` });
+      const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: `Expiring ${i}` });
       const order = await ordersSvc.approve(
         issue.id,
         1,

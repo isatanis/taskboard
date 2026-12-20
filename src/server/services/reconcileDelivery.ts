@@ -394,7 +394,9 @@ export function createReconcileDeliveryService(
     // `paused` stays acceptable: pausing stops admission, and draining
     // already-verified evidence is exactly what a pause is for.
     if (project.executionMode === 'legacy') blockedReasons.push('project_not_managed');
-    if (order.kind !== 'implement') blockedReasons.push('not_implement');
+    if (order.kind !== 'implement' && order.kind !== 'research') {
+      blockedReasons.push('not_implement');
+    }
     // Refinement deliveries are proposals, not implementation
     // evidence (7B): acceptance — automatic or manual — is never the
     // finishing act; applying or rejecting the proposal is. This
@@ -429,7 +431,10 @@ export function createReconcileDeliveryService(
       blockedReasons.push(reason);
     }
     if (snapshot.requiresHumanReview) blockedReasons.push('human_review_required');
-    if (effectivePolicy(snapshot, project.onPrMerged) !== 'done') {
+    if (
+      snapshot.requiresHumanReview &&
+      effectivePolicy(snapshot, project.onPrMerged) !== 'done'
+    ) {
       blockedReasons.push('policy_not_done');
     }
     if (issue.status !== 'review') blockedReasons.push('issue_not_in_review');
@@ -472,11 +477,10 @@ export function createReconcileDeliveryService(
     }
     if (!artifactsPresent) blockedReasons.push('missing_artifact');
 
-    // A non-PR outcome has no merge requirement but always requires
-    // human acceptance: `requiredPrCount === 0` therefore blocks here
-    // alongside the kind/human-review gates above.
+    // Research deliveries carry a report, not a pull request. Implement
+    // orders still require at least one verified PR role.
     if (requiredPrRoles.length === 0) {
-      blockedReasons.push('no_required_pr');
+      if (order.kind !== 'research') blockedReasons.push('no_required_pr');
     } else if (verifiedRequiredPrCount !== requiredPrRoles.length) {
       blockedReasons.push('required_pr_unverified');
     }

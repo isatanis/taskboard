@@ -16,6 +16,7 @@ import { createAgentsService } from '../../src/server/services/agents.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
 import type { WorkOrderSnapshot } from '../../src/shared/contracts.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 
 const url = process.env.TEST_DATABASE_URL;
 
@@ -154,7 +155,7 @@ async function approvedIssue(
   opts: { title?: string; priority?: 'urgent' | 'high' | 'medium' | 'low' | 'none'; snapshot?: WorkOrderSnapshot } = {},
 ) {
   const issuesSvc = createIssuesService(testDb);
-  const issue = await issuesSvc.createIssue({
+  const issue = await insertUnqueuedIssue(testDb, {
     projectId: project.id,
     title: opts.title ?? 'Managed task',
     priority: opts.priority ?? 'none',
@@ -594,7 +595,7 @@ describe.skipIf(!url)('managed MCP operations (3A)', () => {
     const claimed = await callTool(legacyAgent.raw, 'claim_issue', {
       issue_key: legacyIssue.key,
     });
-    expect(claimed.isError).toBe(false);
+    expect(claimed.isError).toBe(true);
     const legacyAsked = await callTool(legacyAgent.raw, 'ask_question', {
       issue_key: legacyIssue.key,
       question_md: 'Legacy decision?',

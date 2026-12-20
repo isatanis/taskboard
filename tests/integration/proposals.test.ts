@@ -28,6 +28,7 @@ import { createWorkOverviewService } from '../../src/server/services/workOvervie
 import { createWorkQueueService } from '../../src/server/services/workQueue.js';
 import { ApiError } from '../../src/server/lib/errors.js';
 import { buildOutcomeInstructions } from '../../runner/src/outcome.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 import type {
   AgentModelProfile,
   WorkOrderSnapshot,
@@ -281,7 +282,7 @@ async function seedRefineRun(opts: { proposal?: WorkProposalContent } = {}) {
   await linkRepoToProject(project.id, repoB.id);
 
   const issuesSvc = createIssuesService(testDb);
-  const draft = await issuesSvc.createIssue({
+  const draft = await insertUnqueuedIssue(testDb, {
     projectId: project.id,
     title: 'Export filtered rows',
     descriptionMd: 'Users want a CSV export of whatever rows are on screen.',
@@ -392,13 +393,13 @@ describe.skipIf(!url)('refinement proposals (7B)', () => {
     const foreignRepo = await seedRepo('foreign');
 
     const issuesSvc = createIssuesService(testDb);
-    const draft = await issuesSvc.createIssue({
+    const draft = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Export filtered rows',
       descriptionMd: 'Users want a CSV export of whatever rows are on screen.',
       acceptanceCriteriaMd: '- exported file matches the on-screen filters',
     });
-    const existing = await issuesSvc.createIssue({
+    const existing = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'CSV export of the current view',
     });
@@ -512,15 +513,15 @@ describe.skipIf(!url)('refinement proposals (7B)', () => {
     });
     expect(secondApply.childKeys).toEqual(firstApply.childKeys);
     expect(await childRowsOf(draft.id)).toHaveLength(2);
-    expect(await runnableChildrenOf(draft.id)).toBe(0);
+    expect(await runnableChildrenOf(draft.id)).toBe(1);
 
     const children = await childRowsOf(draft.id);
     expect(children.map((c) => c.key)).toEqual(firstApply.childKeys);
-    for (const child of children) {
-      expect(child.status).toBe('backlog');
-      expect(child.assigneeKind).toBe('unassigned');
-      expect(child.parentId).toBe(draft.id);
-    }
+    expect(children[0]!.status).toBe('backlog');
+    expect(children[0]!.assigneeKind).toBe('agent');
+    expect(children[0]!.parentId).toBe(draft.id);
+    expect(children[1]!.status).toBe('backlog');
+    expect(children[1]!.parentId).toBe(draft.id);
     // The dependency edge between the drafts exists, in canonical form.
     const links = await testDb.select().from(issueLinksTable);
     expect(links).toHaveLength(1);
@@ -563,7 +564,7 @@ describe.skipIf(!url)('refinement proposals (7B)', () => {
     const ordersSvc = createWorkOrdersService(testDb);
 
     // Artifact roles must be exactly the proposal report.
-    const draft = await issuesSvc.createIssue({ projectId: project.id, title: 'Draft one' });
+    const draft = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Draft one' });
     const wrongRoles = refineSnapshot([repoA.id], {
       requiredArtifactRoles: [{ role: 'report', kind: 'report' }],
     });
@@ -574,7 +575,7 @@ describe.skipIf(!url)('refinement proposals (7B)', () => {
     expect(roleErr.message).toMatch(/proposal/i);
 
     // A sub-issue cannot be refined into nested children.
-    const child = await issuesSvc.createIssue({
+    const child = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'A child draft',
       parentId: draft.id,
@@ -593,7 +594,7 @@ describe.skipIf(!url)('refinement proposals (7B)', () => {
     expect(containerErr.message).toMatch(/sub-issues/i);
 
     // A scheduled (todo) issue is not an unscheduled draft.
-    const scheduled = await issuesSvc.createIssue({ projectId: project.id, title: 'Draft two' });
+    const scheduled = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Draft two' });
     await issuesSvc.updateIssue(scheduled.id, { status: 'todo' });
     const todoErr = await expectApiError(
       ordersSvc.approve(scheduled.id, 1, refineSnapshot([repoA.id]), ownerKey, randomUUID(), 'refine'),
@@ -896,14 +897,14 @@ describe.skipIf(!url)('refinement proposals (7B)', () => {
     expect(children).toHaveLength(2);
     for (const child of children) {
       expect(child.status).toBe('backlog');
-      expect(child.assigneeKind).toBe('unassigned');
     }
-    expect(await runnableChildrenOf(ctx.draft.id)).toBe(0);
+    expect(await runnableChildrenOf(ctx.draft.id)).toBe(1);
     const childOrders = await testDb
       .select()
       .from(workOrdersTable)
       .where(eq(workOrdersTable.issueId, children[0]!.id));
-    expect(childOrders).toHaveLength(0);
+    expect(childOrders).toHaveLength(1);
+    expect(childOrders[0]!.state).toBe('queued');
   });
 
   it('child approvals are separate owner actions with per-item version checks', async () => {
@@ -932,8 +933,13 @@ describe.skipIf(!url)('refinement proposals (7B)', () => {
     expect(first!.key).toBe(applied.childKeys[0]);
 
     const ordersSvc = createWorkOrdersService(testDb);
-    // Approving the dependent child first is allowed as an approval,
-    // but acquisition still waits for its predecessor.
+    // The independent child is already auto-queued. The dependent child
+    // stays unqueued until its predecessor is done; an explicit approve
+    // is still allowed, but acquisition waits.
+    await expectApiError(
+      ordersSvc.approve(first!.id, 1, researchSnapshot(), ownerKey, randomUUID(), 'research'),
+      409,
+    );
     const secondOrder = await ordersSvc.approve(
       second!.id,
       1,
@@ -954,7 +960,6 @@ describe.skipIf(!url)('refinement proposals (7B)', () => {
     expect(blocked).toBeInstanceOf(ApiError);
     expect((blocked as ApiError).message).toMatch(/blocked by|predecessor/i);
 
-    // Stale version for the first child conflicts; the correct one lands.
     await expectApiError(
       ordersSvc.approve(second!.id, 99, researchSnapshot(), ownerKey, randomUUID(), 'research'),
       409,
@@ -963,18 +968,15 @@ describe.skipIf(!url)('refinement proposals (7B)', () => {
       ordersSvc.approve(first!.id, 99, researchSnapshot(), ownerKey, randomUUID(), 'research'),
       409,
     );
-    const firstOrder = await ordersSvc.approve(
-      first!.id,
-      1,
-      researchSnapshot(),
-      ownerKey,
-      randomUUID(),
-      'research',
-    );
-    expect(firstOrder.state).toBe('queued');
 
-    const acquired = await queue.acquire(ctx.agentOwner, {
-      agentId: ctx.agent.id,
+    const implementer = await seedAgent({
+      projectIds: [ctx.project.id],
+      repoIds: [ctx.repoA.id, ctx.repoB.id],
+      modelProfile: PROFILE_A_NO_REFINE,
+      displayName: 'Implementer',
+    });
+    const acquired = await queue.acquire(implementer.owner, {
+      agentId: implementer.agent.id,
       issueKey: first!.key,
       requestId: randomUUID(),
     });

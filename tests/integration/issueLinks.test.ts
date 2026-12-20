@@ -17,6 +17,7 @@ import {
 import { createAgentsService } from '../../src/server/services/agents.js';
 import { createDeliveriesService } from '../../src/server/services/deliveries.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 import { createIssueLinksService } from '../../src/server/services/issueLinks.js';
 import { createReconcileDeliveryService } from '../../src/server/services/reconcileDelivery.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
@@ -130,7 +131,7 @@ async function orderRow(orderId: number) {
 }
 
 async function createIssue(projectId: number, title: string, extra: { parentId?: number } = {}) {
-  return createIssuesService(testDb, { now }).createIssue({
+  return insertUnqueuedIssue(testDb, {
     projectId,
     title,
     repositoryIds: [],
@@ -555,19 +556,16 @@ describe.skipIf(!url)('issue dependency links and readiness (5A)', () => {
     });
     expect(next.work!.issueKey).toBe(canon.key);
 
-    // Resolving (deleting) the duplicate link re-enables selection; the
-    // duplicate's current order requires supersede first for the scope
-    // change, so supersede, resolve, re-approve, then acquire.
-    await createWorkOrdersService(testDb, { now }).supersede(
-      dupOrder.id,
-      `user:${owner.id}`,
-      randomUUID(),
-    );
+    // Resolving the duplicate link requeues the still-queued order.
     await links.deleteLink(dup.id, dupLink.id, `user:${owner.id}`, randomUUID(), {
       confirmUnresolved: true,
     });
-    const freshOrder = await approveIssue(dup.id, owner.id);
-    expect(freshOrder.state).toBe('queued');
+    const liveOrders = await testDb
+      .select()
+      .from(workOrders)
+      .where(eq(workOrders.issueId, dup.id));
+    const freshOrder = liveOrders.find((row) => row.state === 'queued');
+    expect(freshOrder).toBeDefined();
     const acquired = await queue.acquire(seeded.owner, {
       agentId: seeded.agent.id,
       issueKey: dup.key,
@@ -638,6 +636,12 @@ describe.skipIf(!url)('issue dependency links and readiness (5A)', () => {
     const c = await createIssue(project.id, 'C');
     const cOrder = await approveIssue(c.id, owner.id);
     const scopeAtApprove = (await orderRow(cOrder.id)).scopeVersion;
+    const seeded = await seedAgent([project.id]);
+    await createWorkQueueService(testDb, { now }).acquire(seeded.owner, {
+      agentId: seeded.agent.id,
+      issueKey: c.key,
+      requestId: randomUUID(),
+    });
 
     const refused = await expectApiError(
       links.createLink(a.id, `user:${owner.id}`, randomUUID(), {
@@ -770,6 +774,12 @@ describe.skipIf(!url)('issue dependency links and readiness (5A)', () => {
     });
     await testDb.update(issuesTable).set({ status: 'done' }).where(eq(issuesTable.id, f.id));
     const gOrder = await approveIssue(g.id, owner.id);
+    const seeded = await seedAgent([project.id]);
+    await createWorkQueueService(testDb, { now }).acquire(seeded.owner, {
+      agentId: seeded.agent.id,
+      issueKey: g.key,
+      requestId: randomUUID(),
+    });
     const held = await expectApiError(
       links.deleteLink(g.id, fgLink.id, `user:${owner.id}`, randomUUID(), {
         confirmUnresolved: true,
@@ -922,6 +932,12 @@ describe.skipIf(!url)('issue dependency links and readiness (5A)', () => {
     const issuesSvc = createIssuesService(testDb, { now });
     const approved = await createIssue(project.id, 'Approved leaf');
     await approveIssue(approved.id, owner.id);
+    const seeded = await seedAgent([project.id]);
+    await createWorkQueueService(testDb, { now }).acquire(seeded.owner, {
+      agentId: seeded.agent.id,
+      issueKey: approved.key,
+      requestId: randomUUID(),
+    });
     const plain = await createIssue(project.id, 'Plain');
     await expectApiError(
       issuesSvc.createIssue({ projectId: project.id, title: 'Sub of approved', parentId: approved.id }),
@@ -934,7 +950,7 @@ describe.skipIf(!url)('issue dependency links and readiness (5A)', () => {
     expect(attached.parentId).toBe(container.id);
   });
 
-  it('legacy projects ignore links for legacy claims (legacy behavior unchanged)', async () => {
+  it('legacy claims refuse even when a leftover legacy project still has links', async () => {
     const owner = await seedUser();
     const project = await seedProject('legacy', 'LG');
     const links = createIssueLinksService(testDb, { now });
@@ -945,12 +961,7 @@ describe.skipIf(!url)('issue dependency links and readiness (5A)', () => {
       relation: 'blocks',
     });
     const issuesSvc = createIssuesService(testDb, { now });
-    const claimed = await issuesSvc.claimIssue(c.key);
-    expect(claimed.status).toBe('in_progress');
-    // Legacy versions never move: link writes left both issues untouched.
-    expect((await issueRow(a.id)).scopeVersion).toBe(1);
-    expect((await issueRow(c.id)).scopeVersion).toBe(1);
-    expect((await issueRow(c.id)).contextVersion).toBe(1);
+    await expectApiError(issuesSvc.claimIssue(c.key), 409);
   });
 
   async function seedChain() {

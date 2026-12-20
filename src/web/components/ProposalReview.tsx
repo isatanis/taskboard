@@ -199,6 +199,8 @@ export default function ProposalReview({
   const proposal = preview?.proposal ?? null;
   const pending = proposal?.state === 'pending';
 
+  if (proposals.length === 0 && loadError === null) return null;
+
   return (
     <section className="detail-section" aria-labelledby="proposal-review-title">
       <h2 id="proposal-review-title">Refinement proposals</h2>
@@ -211,11 +213,6 @@ export default function ProposalReview({
       {loadError !== null && (
         <p className="inline-error" role="alert">
           {loadError}
-        </p>
-      )}
-      {proposals.length === 0 && loadError === null && (
-        <p className="state-message">
-          No refinement proposals yet. Approve a <code>refine</code> order above to request one.
         </p>
       )}
       {proposals.length > 1 && (

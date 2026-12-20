@@ -31,10 +31,10 @@ import { loadDirectLinkNeighborIds, lockIssueRow, lockProjectRow, transitionIssu
 import { bumpContext } from './workContext.js';
 import { insertWorkEvent } from './workEvents.js';
 import {
-  findLiveWorkOrderForIssue,
   hasDependencyLink,
   holdDependentsAfterPredecessorReopen,
 } from './issueLinks.js';
+import { autoQueueIssueTx, releaseQueuedParentForContainerTx, requeueIssueTx } from './autoQueue.js';
 import { countSubIssues, maybeCompleteParent, type SubIssueCounts } from '../lib/subIssues.js';
 import {
   addCommentRequestSchema,
@@ -360,13 +360,7 @@ export async function assertValidParent(
   // container (5A): a dependency endpoint and an active approved leaf
   // must never silently become one — containers are unschedulable, so
   // the conversion is refused while either fact holds.
-  const parentLiveOrder = await findLiveWorkOrderForIssue(executor, parent.id);
-  if (parentLiveOrder) {
-    throw new ApiError(
-      409,
-      `Issue ${parent.key} has a current approved work order (${parentLiveOrder.state}) and cannot become a planning container; stop, cancel or supersede it before attaching sub-issues`,
-    );
-  }
+  await releaseQueuedParentForContainerTx(executor, parent);
   if (await hasDependencyLink(executor, parent.id)) {
     throw new ApiError(
       409,
@@ -477,6 +471,15 @@ async function lockProjectForIssueKey(
     .where(eq(issues.key, normalizedKey))
     .limit(1);
   if (peek) await lockProjectRow(tx, peek.projectId);
+}
+
+async function hasRunningRun(executor: Executor, issueId: number): Promise<boolean> {
+  const [row] = await executor
+    .select({ id: agentRuns.id })
+    .from(agentRuns)
+    .where(and(eq(agentRuns.issueId, issueId), eq(agentRuns.state, 'running')))
+    .limit(1);
+  return row !== undefined;
 }
 
 async function findLiveWorkOrder(executor: Executor, issueId: number) {
@@ -709,10 +712,9 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     const row = await db.transaction(async (tx) => {
       // Parent validation runs before the counter moves so a rejected
       // sub-issue create never burns an issue number (same for repos).
-      // The project lock comes first when a parent is named so the
-      // container guards in assertValidParent serialize against link
-      // creation under the same lock (5A).
-      if (parentId !== null) await lockProjectRow(tx, data.projectId);
+      // The project lock serializes auto-queue and container conversion
+      // against acquisition and link creation.
+      await lockProjectRow(tx, data.projectId);
       const parent =
         parentId !== null
           ? await assertValidParent(tx, parentId, data.projectId)
@@ -744,7 +746,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       // (5C) so follow-up capture mints issues identically inside its
       // own run-locked transaction; repository existence is asserted
       // there, still before the counter moves.
-      return insertIssueTx(
+      const inserted = await insertIssueTx(
         tx,
         {
           projectId: data.projectId,
@@ -761,10 +763,12 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         actor,
         actorKind,
       );
+      await autoQueueIssueTx(tx, inserted.id);
+      return inserted;
     });
 
     await runAutomations([{ type: 'issue_created', issueId: row.id }]);
-    // Reload: automations may have changed fields after the insert.
+    // Reload: auto-queue and automations may have changed fields after the insert.
     return toDetail(db, await findIssueById(db, row.id));
   }
 
@@ -987,6 +991,10 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       const mode = await loadExecutionMode(tx, existing.projectId);
       const managed = mode !== 'legacy';
       const liveOrder = managed ? await findLiveWorkOrder(tx, id) : undefined;
+      const queuedEditable =
+        liveOrder !== undefined &&
+        (liveOrder.state === 'queued' || liveOrder.state === 'retry_wait') &&
+        !(await hasRunningRun(tx, id));
       if (managed) {
         const protectedPresent =
           data.title !== undefined ||
@@ -996,10 +1004,20 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           data.assigneeKind !== undefined ||
           data.parentId !== undefined;
         if (liveOrder && protectedPresent) {
-          throw managedDenied(
-            existing.key,
-            `work order ${liveOrder.id} (${liveOrder.state}) is current, so scope, status and assignment edits are refused; stop, cancel or supersede the order first`,
-          );
+          const frozenField =
+            data.status !== undefined ||
+            (!queuedEditable &&
+              (data.title !== undefined ||
+                data.descriptionMd !== undefined ||
+                data.acceptanceCriteriaMd !== undefined ||
+                data.assigneeKind !== undefined ||
+                data.parentId !== undefined));
+          if (!queuedEditable || frozenField) {
+            throw managedDenied(
+              existing.key,
+              `work order ${liveOrder.id} (${liveOrder.state}) is current, so scope, status and assignment edits are refused; stop, cancel or supersede the order first`,
+            );
+          }
         }
         if (!liveOrder && (data.status === 'done' || data.status === 'review')) {
           throw managedDenied(
@@ -1078,7 +1096,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           bumpIds.push(id);
         }
       }
-      if (managed && !liveOrder) {
+      if (managed && (!liveOrder || queuedEditable)) {
         const titleChanged = data.title !== undefined && data.title !== existing.title;
         const scopeChanged =
           titleChanged ||
@@ -1190,6 +1208,10 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       // was acquired or submitted against this prerequisite, inside
       // the same project-locked transaction, so acceptance can never
       // race ahead of the hold.
+      if (queuedEditable && current.scopeVersion !== existing.scopeVersion) {
+        await requeueIssueTx(tx, id);
+        current = await findIssueById(tx, id);
+      }
       if (beforeStatus === 'done' && current.status !== 'done') {
         // Immutable reopen fact (6B): starts the accepted cycle's
         // seven-day reopen window and, with the new cycle it enables,
@@ -1257,14 +1279,19 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       await lockProjectRow(tx, peek.projectId);
       const existing = await findIssueByIdLocked(tx, issueId);
       await assertRepositoriesExist(tx, ids);
-      // Repository links are approved scope in managed mode: frozen while
-      // a live order exists, and a real change without one bumps the
-      // scope revision like any other scope edit (2B).
+      // Repository links are approved scope in managed mode: frozen once
+      // a run is live, editable while the order is still queued, and a
+      // real change bumps the scope revision like any other scope edit.
       const mode = await loadExecutionMode(tx, existing.projectId);
       let resultRow = existing;
+      let reposChanged = mode === 'legacy';
       if (mode !== 'legacy') {
         const liveOrder = await findLiveWorkOrder(tx, issueId);
-        if (liveOrder) {
+        const queuedEditable =
+          liveOrder !== undefined &&
+          (liveOrder.state === 'queued' || liveOrder.state === 'retry_wait') &&
+          !(await hasRunningRun(tx, issueId));
+        if (liveOrder && !queuedEditable) {
           throw managedDenied(
             existing.key,
             `work order ${liveOrder.id} (${liveOrder.state}) is current, so repository changes are refused; stop, cancel or supersede the order first`,
@@ -1276,7 +1303,8 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           .where(eq(issueRepositories.issueId, issueId));
         const currentIds = currentLinks.map((l) => l.repositoryId).sort((a, b) => a - b);
         const nextIds = [...ids].sort((a, b) => a - b);
-        if (JSON.stringify(currentIds) !== JSON.stringify(nextIds)) {
+        reposChanged = JSON.stringify(currentIds) !== JSON.stringify(nextIds);
+        if (reposChanged) {
           const [bumped] = await tx
             .update(issues)
             .set({ scopeVersion: existing.scopeVersion + 1 })
@@ -1286,13 +1314,26 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           resultRow = bumped;
         }
       }
-      await tx.delete(issueRepositories).where(eq(issueRepositories.issueId, issueId));
-      if (ids.length > 0) {
-        await tx
-          .insert(issueRepositories)
-          .values(ids.map((repositoryId) => ({ issueId, repositoryId })));
+      if (mode === 'legacy' || reposChanged) {
+        await tx.delete(issueRepositories).where(eq(issueRepositories.issueId, issueId));
+        if (ids.length > 0) {
+          await tx
+            .insert(issueRepositories)
+            .values(ids.map((repositoryId) => ({ issueId, repositoryId })));
+        }
+        await insertActivity(tx, issueId, 'repo_linked', { repositoryIds: ids }, 'user');
       }
-      await insertActivity(tx, issueId, 'repo_linked', { repositoryIds: ids }, 'user');
+      if (mode !== 'legacy' && reposChanged) {
+        const liveOrder = await findLiveWorkOrder(tx, issueId);
+        if (
+          liveOrder &&
+          (liveOrder.state === 'queued' || liveOrder.state === 'retry_wait') &&
+          !(await hasRunningRun(tx, issueId))
+        ) {
+          await requeueIssueTx(tx, issueId);
+          resultRow = await findIssueById(tx, issueId);
+        }
+      }
       return resultRow;
     });
 
@@ -1363,15 +1404,10 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
 
   async function claimIssue(
     key: string,
-    actor?: AgentTokenActor,
+    _actor?: AgentTokenActor,
   ): Promise<IssueDetail> {
     const normalized = normalizeKey(key);
-    let beforeStatus: IssueStatus | undefined;
-    const row = await db.transaction(async (tx) => {
-      // Managed projects refuse legacy claims outright (2B) — even
-      // without a current order, an old claim must never start managed
-      // work. Peek only for the project lock/mode; the locked re-read
-      // below remains authoritative for the transition itself.
+    const existing = await db.transaction(async (tx) => {
       const [peek] = normalized
         ? await tx
             .select({ projectId: issues.projectId })
@@ -1382,10 +1418,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       if (peek) {
         await lockProjectRow(tx, peek.projectId);
       }
-      // Lock the row so `existing.status` below is the status this claim
-      // actually transitions from (activity payload + 409 message), not a
-      // stale read taken before a concurrent status change.
-      const [existing] = normalized
+      const [row] = normalized
         ? await tx
             .select()
             .from(issues)
@@ -1393,182 +1426,40 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
             .for('update')
             .limit(1)
         : [];
-      if (!existing) {
+      if (!row) {
         throw new ApiError(404, `Issue ${normalized || key} not found`);
       }
-      beforeStatus = existing.status;
-      if ((await loadExecutionMode(tx, existing.projectId)) !== 'legacy') {
-        throw managedDenied(normalized, 'legacy claims cannot start managed work');
-      }
-      // An open question refuses the claim even when the status was moved
-      // to todo/backlog manually: only answering the structured question
-      // (which returns a question-blocked issue to todo) reopens claiming.
-      const [openQuestion] = await tx
-        .select({ id: issueQuestions.id })
-        .from(issueQuestions)
-        .where(
-          and(eq(issueQuestions.issueId, existing.id), eq(issueQuestions.status, 'open')),
-        )
-        .for('update')
-        .limit(1);
-      if (openQuestion) {
-        throw new ApiError(
-          409,
-          `Issue ${normalized} cannot be claimed from status ${existing.status} while a question is open`,
-        );
-      }
-      // The row lock above is the guard: only a backlog/todo row is
-      // claimable, or an in_progress row reclaimable as a stale agent
-      // claim. Reclaim requires explicit claim evidence — agent
-      // assignment plus both lease stamps with an old heartbeat. Legacy
-      // rows with unknown provenance (no stamps, however old their
-      // updated_at) are never guessed at; they need a human reset first.
-      const stamp = now();
-      const staleBefore = new Date(stamp.getTime() - STALE_CLAIM_MS);
-      const reclaimable =
-        existing.status === 'in_progress' &&
-        existing.assigneeKind === 'agent' &&
-        existing.claimedAt !== null &&
-        existing.heartbeatAt !== null &&
-        existing.heartbeatAt.getTime() < staleBefore.getTime();
-      const claimable =
-        existing.status === 'backlog' || existing.status === 'todo' || reclaimable;
-      if (!claimable) {
-        throw new ApiError(
-          409,
-          existing.status === 'in_progress'
-            ? `Issue ${normalized} cannot be claimed from status ${existing.status}: no stale agent claim to reclaim (reset to todo for owner review)`
-            : `Issue ${normalized} cannot be claimed from status ${existing.status}`,
-        );
-      }
-      const result = await transitionIssue(tx, existing, {
-        actor: { kind: 'agent', token: actor },
-        cause: 'claim',
-        toStatus: 'in_progress',
-        toAssigneeKind: 'agent',
-        at: stamp,
-        stampClaim: true,
-        statusPayloadExtra:
-          existing.status === 'in_progress' ? { reclaimed: true } : {},
-      });
-      return result.after;
+      return row;
     });
-
-    // A successful claim is an `agent_claimed` event (and, like
-    // `updateIssue`, the status change evaluates first). One shared run
-    // context bounds the whole claim cascade.
-    const events: AutomationEvent[] = [];
-    if (beforeStatus !== undefined && beforeStatus !== 'in_progress') {
-      events.push({
-        type: 'status_changed',
-        issueId: row.id,
-        from: beforeStatus,
-        to: 'in_progress',
-      });
-    }
-    events.push({ type: 'agent_claimed', issueId: row.id });
-    await runAutomations(events);
-    return toDetail(db, await findIssueById(db, row.id));
+    throw managedDenied(existing.key, 'legacy claims cannot start managed work');
   }
 
   async function heartbeatIssue(key: string): Promise<IssueDetail> {
     const normalized = normalizeKey(key);
-    const row = await db.transaction(async (tx) => {
-      // Unknown keys still 404 (findIssueByKeyLocked); a known issue only
-      // heartbeats when an accepted agent claim is actually live —
-      // in_progress, agent-assigned, and stamped. Manual in_progress work
-      // has no claim to extend and conflicts instead of growing a lease.
-      // The project lock comes first (4C carry-forward) so the managed
-      // refusal below cannot race a mode switch.
+    const existing = await db.transaction(async (tx) => {
       await lockProjectForIssueKey(tx, normalized);
-      const existing = await findIssueByKeyLocked(tx, normalized);
-      if ((await loadExecutionMode(tx, existing.projectId)) !== 'legacy') {
-        throw managedDenied(normalized, 'legacy heartbeats do not extend managed runs; use the managed run heartbeat');
-      }
-      if (
-        existing.status !== 'in_progress' ||
-        existing.assigneeKind !== 'agent' ||
-        existing.claimedAt === null
-      ) {
-        throw new ApiError(
-          409,
-          `Issue ${normalized} cannot be heartbeated from status ${existing.status}`,
-        );
-      }
-      const [updated] = await tx
-        .update(issues)
-        .set({ heartbeatAt: now() })
-        .where(eq(issues.id, existing.id))
-        .returning();
-      return updated;
+      return findIssueByKeyLocked(tx, normalized);
     });
-
-    return toDetail(db, row);
+    throw managedDenied(
+      existing.key,
+      'legacy heartbeats do not extend managed runs; use the managed run heartbeat',
+    );
   }
 
   async function completeIssue(
     key: string,
     input: CompleteIssueInput,
-    actor?: AgentTokenActor,
+    _actor?: AgentTokenActor,
   ): Promise<IssueDetail> {
     const parsed = completeIssueRequestSchema.safeParse(input);
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
     const normalized = normalizeKey(key);
-    // Managed completion is a submitted delivery, never this legacy
-    // summary-completion — refused (before any PR linking) even when no
-    // work order is current. The mode read is project-lock-first (4C
-    // carry-forward): peek → project lock → issue lock → mode, inside
-    // one short transaction, so it cannot race the mode switch the way
-    // the previous unlocked reads on `db` could. (The link/comment
-    // writes below keep their pre-existing per-step transactions; a
-    // switch attempted mid-completion still sees this issue's legacy
-    // claim/blockers under its own project lock, and the completion
-    // comment re-reads the mode under its own project lock — Fix A.)
     const existing = await db.transaction(async (tx) => {
       if (!normalized) throw new ApiError(404, `Issue ${key} not found`);
       await lockProjectForIssueKey(tx, normalized);
-      const locked = await findIssueByKeyLocked(tx, normalized);
-      if ((await loadExecutionMode(tx, locked.projectId)) !== 'legacy') {
-        throw managedDenied(normalized, 'legacy completion cannot complete managed work');
-      }
-      return locked;
+      return findIssueByKeyLocked(tx, normalized);
     });
-
-    // URLs link first: linking is idempotent (upsert + PK-ignore link +
-    // activity only on a new link), so a failed link persists no summary
-    // comment and a retry cannot duplicate it.
-    const urls = parsed.data.pullRequestUrls ?? [];
-    if (urls.length > 0) {
-      // Loaded lazily so this module and the PR service never form an
-      // ESM import cycle.
-      const specifier: string = './pullRequests.js';
-      const mod = (await import(specifier)) as {
-        createPullRequestsService: (
-          serviceDb: Db,
-          serviceDeps?: IssuesServiceDeps,
-        ) => {
-          linkPullRequestByUrl: (
-            issueKey: string,
-            linkInput: { url: string; repositoryId?: number; actorKind?: AuthorKind },
-            actor?: AgentTokenActor,
-          ) => Promise<unknown>;
-        };
-      };
-      const prService = mod.createPullRequestsService(db, {
-        githubClient: deps?.githubClient,
-      });
-      for (const url of urls) {
-        await prService.linkPullRequestByUrl(normalized, { url, actorKind: 'agent' }, actor);
-      }
-    }
-
-    await addComment(
-      existing.id,
-      { authorKind: 'agent', bodyMd: parsed.data.summary, completion: true },
-      actor,
-    );
-
-    return getIssueByKey(normalized);
+    throw managedDenied(existing.key, 'legacy completion cannot complete managed work');
   }
 
   async function askQuestion(key: string, input: AskQuestionInput): Promise<IssueQuestion> {
@@ -1852,6 +1743,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           expectedStatus: 'blocked',
         });
       }
+      await autoQueueIssueTx(tx, issueId);
       return answered;
     });
   }
@@ -1949,21 +1841,48 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         );
       }
       if ((await loadExecutionMode(tx, existing.projectId)) !== 'legacy') {
-        const [live] = await tx
-          .select({ id: workOrders.id, issueId: workOrders.issueId })
+        const liveRows = await tx
+          .select({
+            id: workOrders.id,
+            issueId: workOrders.issueId,
+            state: workOrders.state,
+          })
           .from(workOrders)
           .where(
             and(
               sql`${workOrders.issueId} IN (${sql.join(affectedIds.map((x) => sql`${x}`), sql`, `)})`,
               sql`${workOrders.state} NOT IN ('accepted', 'superseded', 'cancelled')`,
             ),
-          )
-          .limit(1);
-        if (live) {
-          throw managedDenied(
-            existing.key,
-            `work order ${live.id} is current on an affected issue, so deletion is refused; cancel or supersede all current work first`,
           );
+        for (const live of liveRows) {
+          const queuedEditable =
+            (live.state === 'queued' || live.state === 'retry_wait') &&
+            !(await hasRunningRun(tx, live.issueId));
+          if (!queuedEditable) {
+            throw managedDenied(
+              existing.key,
+              `work order ${live.id} is current on an affected issue, so deletion is refused; cancel or supersede all current work first`,
+            );
+          }
+        }
+        if (liveRows.length > 0) {
+          const at = now();
+          for (const live of liveRows) {
+            await tx
+              .update(workOrders)
+              .set({ state: 'superseded', endedAt: at, retryAt: null, holdReason: null })
+              .where(eq(workOrders.id, live.id));
+            await insertWorkEvent(tx, {
+              issueId: live.issueId,
+              orderId: live.id,
+              kind: 'order_superseded',
+              at,
+              actorKind: 'user',
+              fromState: live.state,
+              toState: 'superseded',
+              reason: 'issue_deleted',
+            });
+          }
         }
       }
       // Deleting a sub-issue changes its surviving parent's sub-issue

@@ -1142,11 +1142,15 @@ export function registerTools(
     },
     async (args) => {
       try {
-        const pr = await services.pullRequests.linkPullRequestByUrl(args.issue_key, {
-          url: args.url,
-          repositoryId: args.repository_id,
-          actorKind: 'agent',
-        });
+        const pr = await services.pullRequests.linkPullRequestByUrl(
+          args.issue_key,
+          {
+            url: args.url,
+            repositoryId: args.repository_id,
+            actorKind: 'agent',
+          },
+          actor,
+        );
         return toolSuccess(toPullRequestOutput(pr));
       } catch (err) {
         return toolFailure(err);

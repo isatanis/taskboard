@@ -23,6 +23,7 @@ import { createAutomationsService } from '../../src/server/services/automations.
 import { createInboxService } from '../../src/server/services/inbox.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 import {
   workOrderResponseSchema,
   type WorkOrderSnapshot,
@@ -187,7 +188,7 @@ async function approvedIssue(
   snapshot: WorkOrderSnapshot = RESEARCH_SNAPSHOT,
 ) {
   const issuesSvc = createIssuesService(testDb);
-  const issue = await issuesSvc.createIssue({ projectId: project.id, title: 'Managed task' });
+  const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Managed task' });
   const [user] = await testDb
     .insert(users)
     .values({ email: `approver-${randomUUID()}@example.com`, passwordHash: 'hash' })
@@ -1094,7 +1095,7 @@ describe.skipIf(!url)('deliveries and submit_work (4A)', () => {
   // fail-closes with INVALID_RESULT and records nothing.
   it('legacy oversized order (33 criteria, direct insert) reads everywhere but cannot submit', async () => {
     const project = await seedProject();
-    const issue = await createIssuesService(testDb).createIssue({
+    const issue = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Legacy oversized scope',
     });

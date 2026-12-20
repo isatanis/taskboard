@@ -6,9 +6,11 @@ import {
   agents,
   comments,
   deliveries,
+  issueRepositories,
   issues,
   issueQuestions,
   projectFactoryProfiles,
+  projectRepositories,
   projects,
   repositories,
   reviewRequests,
@@ -30,6 +32,7 @@ import {
   buildReviewRunnerWorkInstructions,
   buildRunnerWorkInstructions,
 } from '../lib/instructions.js';
+import { buildDefaultWorkSnapshot } from '../lib/defaultWorkSnapshot.js';
 import { loadLatestGuidance } from './projects.js';
 import { bumpContext, bumpQueueRevision, lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
@@ -59,7 +62,7 @@ export interface WorkOrdersService {
   approve(
     issueId: number,
     expectedScopeVersion: number,
-    snapshot: WorkOrderSnapshot,
+    snapshot: WorkOrderSnapshot | undefined,
     ownerKey: string,
     requestId: string,
     kind?: WorkOrderKind,
@@ -101,7 +104,7 @@ export interface ReviseWorkOrderInput {
   feedbackMd: string;
   expectedScopeVersion: number;
   expectedDeliveryId?: number;
-  snapshot: WorkOrderSnapshot;
+  snapshot?: WorkOrderSnapshot;
   kind?: WorkOrderKind;
 }
 
@@ -139,7 +142,7 @@ const EMPTY_ROLE_SKILL_IDS = {
  * profile; absent profile → null pin, default cycle cap 5, empty
  * role skill ids.
  */
-async function applyFactorySnapshotFields(
+export async function applyFactorySnapshotFields(
   tx: Executor,
   issue: Pick<typeof issues.$inferSelect, 'startMode' | 'projectId'>,
   snapshot: WorkOrderSnapshot,
@@ -157,6 +160,67 @@ async function applyFactorySnapshotFields(
   snapshot.factoryCycleCap = profile?.cycleCap ?? 5;
   snapshot.roleSkillIds = profile?.roleSkillIds ?? EMPTY_ROLE_SKILL_IDS;
   snapshot.alwaysOnRulePath = profile?.alwaysOnRulePath ?? null;
+}
+
+export async function deriveSnapshotForIssue(
+  tx: Executor,
+  issue: Pick<
+    typeof issues.$inferSelect,
+    'id' | 'title' | 'descriptionMd' | 'acceptanceCriteriaMd' | 'projectId'
+  >,
+): Promise<{ kind: 'implement' | 'research'; snapshot: WorkOrderSnapshot }> {
+  const issueRepoRows = await tx
+    .select({ repositoryId: issueRepositories.repositoryId })
+    .from(issueRepositories)
+    .where(eq(issueRepositories.issueId, issue.id))
+    .orderBy(asc(issueRepositories.repositoryId));
+  const projectRepoRows = await tx
+    .select({ repositoryId: projectRepositories.repositoryId })
+    .from(projectRepositories)
+    .where(eq(projectRepositories.projectId, issue.projectId))
+    .orderBy(asc(projectRepositories.repositoryId));
+  const projectRepoIds = new Set(projectRepoRows.map((row) => row.repositoryId));
+  const linked = issueRepoRows
+    .map((row) => row.repositoryId)
+    .filter((id) => projectRepoIds.has(id));
+  const repositoryIds =
+    linked.length > 0 ? linked : projectRepoRows.map((row) => row.repositoryId);
+  return buildDefaultWorkSnapshot({
+    title: issue.title,
+    descriptionMd: issue.descriptionMd,
+    acceptanceCriteriaMd: issue.acceptanceCriteriaMd,
+    repositoryIds,
+  });
+}
+
+async function hydrateDerivedSnapshot(
+  tx: Executor,
+  issue: Pick<
+    typeof issues.$inferSelect,
+    'id' | 'title' | 'descriptionMd' | 'acceptanceCriteriaMd' | 'projectId' | 'parentId'
+  >,
+  previous?: WorkOrderSnapshot,
+): Promise<{ kind: 'implement' | 'research'; snapshot: WorkOrderSnapshot }> {
+  const derived = await deriveSnapshotForIssue(tx, issue);
+  const [profile] = await tx
+    .select()
+    .from(projectFactoryProfiles)
+    .where(eq(projectFactoryProfiles.projectId, issue.projectId))
+    .limit(1);
+  const candidatePolicy = previous?.modelPolicy ?? profile?.defaultModelPolicy ?? undefined;
+  const modelPolicy =
+    candidatePolicy !== undefined &&
+    !(issue.parentId !== null && candidatePolicy.mode === 'allowed')
+      ? candidatePolicy
+      : undefined;
+  const snapshot: WorkOrderSnapshot = {
+    ...derived.snapshot,
+    ...(modelPolicy !== undefined ? { modelPolicy } : {}),
+    ...(previous?.requiresIndependentReview !== undefined
+      ? { requiresIndependentReview: previous.requiresIndependentReview }
+      : {}),
+  };
+  return { kind: derived.kind, snapshot };
 }
 
 export interface LockedOrderContext {
@@ -551,17 +615,18 @@ export async function resolveModelPolicyForApproval(
     parentId: number | null;
     kind: WorkOrderKind;
     snapshot: WorkOrderSnapshot;
+    allowMissingStrictPolicy?: boolean;
   },
 ): Promise<ModelPolicy | undefined> {
   const policy = args.snapshot.modelPolicy;
   if (isStrictProfileTask({ kind: args.kind, parentId: args.parentId })) {
-    if (policy === undefined) {
+    if (policy === undefined && args.allowMissingStrictPolicy !== true) {
       throw new ApiError(
         409,
         `Issue ${args.issueKey} is a child/review task and requires a strict model policy before approval: use modelPolicy inherit with the explicit parent (controller) profile, or exact with an explicit profile when no parent identity exists — a different model profile is never substituted for this work`,
       );
     }
-    if (policy.mode === 'allowed') {
+    if (policy?.mode === 'allowed') {
       throw new ApiError(
         409,
         `Issue ${args.issueKey} is a child/review task and cannot be approved with an allowed-profile list: use modelPolicy inherit with the explicit parent (controller) profile, or exact with an explicit profile when no parent identity exists`,
@@ -811,21 +876,29 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
   async function approve(
     issueId: number,
     expectedScopeVersion: number,
-    snapshot: WorkOrderSnapshot,
+    snapshot: WorkOrderSnapshot | undefined,
     ownerKey: string,
     requestId: string,
     kind?: WorkOrderKind,
   ): Promise<WorkOrder> {
     assertHumanOwner(ownerKey);
-    const parsed = workOrderSnapshotSchema.safeParse(snapshot);
-    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
-    const parsedSnapshot = parsed.data;
-    const resolvedKind: WorkOrderKind =
-      kind ?? (parsedSnapshot.allowedRepositoryIds.length > 0 ? 'implement' : 'research');
+    let explicitSnapshot: WorkOrderSnapshot | undefined;
+    if (snapshot !== undefined) {
+      const parsed = workOrderSnapshotSchema.safeParse(snapshot);
+      if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
+      explicitSnapshot = parsed.data;
+    }
+    const explicitKind: WorkOrderKind | undefined =
+      kind ??
+      (explicitSnapshot === undefined
+        ? undefined
+        : explicitSnapshot.allowedRepositoryIds.length > 0
+          ? 'implement'
+          : 'research');
     // Review orders (7C) are created only by the reviews service from a
     // submitted delivery binding — generic approval must never mint one
     // (that would let an implementer approve their own review).
-    if (resolvedKind === 'review') {
+    if (explicitKind === 'review') {
       throw new ApiError(
         409,
         'Review orders are created by an independent review request on a submitted delivery, not by generic approval',
@@ -838,7 +911,12 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
         ownerKey,
         operation: 'approve_work_order',
         requestId,
-        input: { issueId, expectedScopeVersion, kind: resolvedKind, snapshot: parsedSnapshot },
+        input: {
+          issueId,
+          expectedScopeVersion,
+          kind: explicitKind ?? null,
+          snapshot: explicitSnapshot ?? null,
+        },
       },
       async (tx) => {
         const [peek] = await tx.select({ projectId: issues.projectId }).from(issues).where(eq(issues.id, issueId)).limit(1);
@@ -859,6 +937,27 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
             `Stale scope version for issue ${issue.key}: expected ${expectedScopeVersion}, current is ${issue.scopeVersion}; re-read the issue and approve the current scope`,
           );
         }
+        let previousSnapshot: WorkOrderSnapshot | undefined;
+        if (explicitSnapshot === undefined) {
+          const [latest] = await tx
+            .select({ snapshot: workOrders.snapshot })
+            .from(workOrders)
+            .where(eq(workOrders.issueId, issueId))
+            .orderBy(desc(workOrders.id))
+            .limit(1);
+          previousSnapshot = latest?.snapshot;
+        }
+        const derived =
+          explicitSnapshot === undefined
+            ? await hydrateDerivedSnapshot(tx, issue, previousSnapshot)
+            : null;
+        let parsedSnapshot = explicitSnapshot ?? derived!.snapshot;
+        if (explicitSnapshot === undefined) {
+          const parsed = workOrderSnapshotSchema.safeParse(parsedSnapshot);
+          if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
+          parsedSnapshot = parsed.data;
+        }
+        const resolvedKind: WorkOrderKind = explicitKind ?? derived!.kind;
         if (issue.status !== 'backlog' && issue.status !== 'todo') {
           throw new ApiError(
             409,
@@ -931,6 +1030,7 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           parentId: issue.parentId,
           kind: resolvedKind,
           snapshot: parsedSnapshot,
+          allowMissingStrictPolicy: explicitSnapshot === undefined,
         });
         let repoRows: { id: number; slug: string; folderHint: string | null; defaultBranch: string }[] = [];
         if (parsedSnapshot.allowedRepositoryIds.length > 0) {
@@ -1248,11 +1348,19 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
     if (feedbackMd === '') {
       throw new ApiError(400, 'Revision feedback is required');
     }
-    const parsed = workOrderSnapshotSchema.safeParse(input.snapshot);
-    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
-    const parsedSnapshot = parsed.data;
-    const resolvedKind: WorkOrderKind =
-      input.kind ?? (parsedSnapshot.allowedRepositoryIds.length > 0 ? 'implement' : 'research');
+    let explicitSnapshot: WorkOrderSnapshot | undefined;
+    if (input.snapshot !== undefined) {
+      const parsed = workOrderSnapshotSchema.safeParse(input.snapshot);
+      if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
+      explicitSnapshot = parsed.data;
+    }
+    const explicitKind: WorkOrderKind | undefined =
+      input.kind ??
+      (explicitSnapshot === undefined
+        ? undefined
+        : explicitSnapshot.allowedRepositoryIds.length > 0
+          ? 'implement'
+          : 'research');
 
     const outcome = await withReceipt(
       db,
@@ -1265,12 +1373,23 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           feedbackMd,
           expectedScopeVersion: input.expectedScopeVersion,
           expectedDeliveryId: input.expectedDeliveryId ?? null,
-          kind: resolvedKind,
-          snapshot: parsedSnapshot,
+          kind: explicitKind ?? null,
+          snapshot: explicitSnapshot ?? null,
         },
       },
       async (tx) => {
         const { issue, order, project } = await lockOrderContext(tx, orderId);
+        const derived =
+          explicitSnapshot === undefined
+            ? await hydrateDerivedSnapshot(tx, issue, order.snapshot)
+            : null;
+        let parsedSnapshot = explicitSnapshot ?? derived!.snapshot;
+        if (explicitSnapshot === undefined) {
+          const parsed = workOrderSnapshotSchema.safeParse(parsedSnapshot);
+          if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
+          parsedSnapshot = parsed.data;
+        }
+        const resolvedKind: WorkOrderKind = explicitKind ?? derived!.kind;
         if (project.executionMode === 'legacy') {
           throw new ApiError(
             409,
@@ -1363,6 +1482,7 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           parentId: issue.parentId,
           kind: resolvedKind,
           snapshot: parsedSnapshot,
+          allowMissingStrictPolicy: explicitSnapshot === undefined,
         });
 
         // Pin the newest guidance revision into the replacement snapshot

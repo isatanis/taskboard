@@ -1073,17 +1073,17 @@ describe('managed runner supervisor', () => {
 });
 
 describe('managed config additions', () => {
-  it('RUNNER_MODE defaults to legacy, accepts managed, and managed requires RUNNER_AGENT_ID (4C)', () => {
-    const legacy = parseRunnerConfig({
-      RUNNER_API_TOKEN: 'tb_x',
-      RUNNER_AGENT_COMMAND: 'agent',
-    });
-    expect(legacy.mode).toBe('legacy');
+  it('RUNNER_MODE defaults to managed, requires RUNNER_AGENT_ID, and refuses legacy', () => {
+    expect(() =>
+      parseRunnerConfig({
+        RUNNER_API_TOKEN: 'tb_x',
+        RUNNER_AGENT_COMMAND: 'agent',
+      }),
+    ).toThrow(/RUNNER_AGENT_ID is required/);
 
     const managed = parseRunnerConfig({
       RUNNER_API_TOKEN: 'tb_x',
       RUNNER_AGENT_COMMAND: 'agent',
-      RUNNER_MODE: 'managed',
       RUNNER_AGENT_ID: '9',
     });
     expect(managed.mode).toBe('managed');
@@ -1093,14 +1093,16 @@ describe('managed config additions', () => {
       parseRunnerConfig({
         RUNNER_API_TOKEN: 'tb_x',
         RUNNER_AGENT_COMMAND: 'agent',
-        RUNNER_MODE: 'managed',
+        RUNNER_MODE: 'legacy',
+        RUNNER_AGENT_ID: '9',
       }),
-    ).toThrow(/RUNNER_AGENT_ID is required/);
+    ).toThrow(/RUNNER_MODE=legacy is no longer supported/);
     expect(() =>
       parseRunnerConfig({
         RUNNER_API_TOKEN: 'tb_x',
         RUNNER_AGENT_COMMAND: 'agent',
         RUNNER_MODE: 'turbo',
+        RUNNER_AGENT_ID: '9',
       }),
     ).toThrow(/RUNNER_MODE/);
   });
@@ -1697,11 +1699,13 @@ describe('skill pack runner config', () => {
     const unset = parseRunnerConfig({
       RUNNER_API_TOKEN: 'tb_x',
       RUNNER_AGENT_COMMAND: 'agent',
+      RUNNER_AGENT_ID: '1',
     });
     expect(unset.skillPackGitUrl).toBeUndefined();
     const set = parseRunnerConfig({
       RUNNER_API_TOKEN: 'tb_x',
       RUNNER_AGENT_COMMAND: 'agent',
+      RUNNER_AGENT_ID: '1',
       RUNNER_SKILL_PACK_GIT_URL: 'https://github.com/isatanis/agent-skills.git',
     });
     expect(set.skillPackGitUrl).toBe('https://github.com/isatanis/agent-skills.git');

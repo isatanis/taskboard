@@ -13,6 +13,7 @@ import {
   type AutomationsService,
 } from './automations.js';
 import { insertIssueTx } from './issues.js';
+import { autoQueueIssueTx } from './autoQueue.js';
 import { assertNotContainer } from './issueLinks.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import { insertWorkEvent, runUsageColumns } from './workEvents.js';
@@ -949,6 +950,7 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
           actor,
           'agent',
         );
+        await autoQueueIssueTx(tx, followup.id);
         await assertNotContainer(tx, followup);
         // `related_to` is stored with sorted ids (5A canonical form).
         const [sourceId, targetId] =

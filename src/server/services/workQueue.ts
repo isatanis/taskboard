@@ -239,7 +239,7 @@ interface CandidateHint {
 /**
  * Unlocked candidate scan (a hint only — every condition is rechecked
  * under locks): managed projects in the agent allowlist, due orders at
- * the current scope version on todo+agent issues with no open question
+ * the current scope version on backlog/todo+agent issues with no open question
  * and no live run, ranked urgent→none then earliest approval. Repository
  * scope, repository existence and required capabilities are filtered
  * over the ranked rows before any limit is applied, so ineligible
@@ -256,8 +256,10 @@ async function peekCandidates(
   const conditions = [
     inArray(projects.id, agent.allowedProjectIds),
     eq(projects.executionMode, 'managed'),
-    eq(issues.status, 'todo'),
-    eq(issues.assigneeKind, 'agent'),
+    sql`(
+      ${issues.status}::text = 'backlog'
+      or (${issues.status}::text = 'todo' and ${issues.assigneeKind}::text = 'agent')
+    )`,
     sql`${workOrders.state}::text in ('queued', 'retry_wait')`,
     sql`(${workOrders.state}::text = 'queued' or ${workOrders.retryAt} is null or ${workOrders.retryAt} <= ${peekNow})`,
     sql`${workOrders.scopeVersion} = ${issues.scopeVersion}`,
@@ -759,9 +761,12 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                 `Work order ${order.id} for ${issue.key} is ${order.state}, not queued work`,
               );
             }
-            if (issue.status !== 'todo' || issue.assigneeKind !== 'agent') {
+            if (
+              issue.status !== 'backlog' &&
+              !(issue.status === 'todo' && issue.assigneeKind === 'agent')
+            ) {
               failCandidate(
-                `Issue ${issue.key} is ${issue.status}/${issue.assigneeKind}, not todo+agent approved work`,
+                `Issue ${issue.key} is ${issue.status}/${issue.assigneeKind}, not queued backlog or leftover todo+agent work`,
               );
             }
             if (order.scopeVersion !== issue.scopeVersion) {
@@ -970,6 +975,7 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
               actor,
               cause: 'work_order',
               toStatus: 'in_progress',
+              toAssigneeKind: 'agent',
               at,
               statusPayloadExtra: {
                 workOrderId: order.id,

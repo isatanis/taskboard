@@ -208,6 +208,11 @@ describe('classifyWorkOverviewItem', () => {
     );
     expect(running?.section).toBe('running');
     expect(classifyWorkOverviewItem(facts())?.section).toBe('ready');
+    expect(
+      classifyWorkOverviewItem(
+        facts({ issue: { ...facts().issue, status: 'backlog' } }),
+      )?.section,
+    ).toBe('ready');
   });
 
   it('never labels dependency-blocked, duplicate, missing-repo or cooling-down work ready', () => {
@@ -268,23 +273,12 @@ describe('classifyWorkOverviewItem', () => {
     expect(fits?.section).toBe('ready');
   });
 
-  it('surfaces autonomous unapproved issues that lack a factory profile', () => {
-    const result = classifyWorkOverviewItem(
-      facts({
-        order: null,
-        issue: { ...facts().issue, status: 'backlog', startMode: 'autonomous' },
-        hasFactoryProfile: false,
-      }),
-    );
-    expect(result?.section).toBe('needsAttention');
-    expect(result?.blocker).toBe('missing_factory_profile');
-    expect(result?.summary.toLowerCase()).toContain('factory profile');
-
+  it('does not treat an unapproved autonomous issue as missing a factory profile', () => {
     expect(
       classifyWorkOverviewItem(
         facts({
           order: null,
-          issue: { ...facts().issue, status: 'backlog', startMode: 'human_gated' },
+          issue: { ...facts().issue, status: 'backlog', startMode: 'autonomous' },
           hasFactoryProfile: false,
         }),
       ),
@@ -293,8 +287,8 @@ describe('classifyWorkOverviewItem', () => {
       classifyWorkOverviewItem(
         facts({
           order: null,
-          issue: { ...facts().issue, status: 'backlog', startMode: 'autonomous' },
-          hasFactoryProfile: true,
+          issue: { ...facts().issue, status: 'backlog', startMode: 'human_gated' },
+          hasFactoryProfile: false,
         }),
       ),
     ).toBeNull();

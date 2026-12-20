@@ -12,13 +12,14 @@ For end-user setup see `README.md` and `docs/` (`getting-started`,
 ## Project overview
 
 Taskboard is a self-hosted issue tracker that also exposes a remote MCP
-server over HTTP, so AI agents can claim, comment on, and complete issues.
+server over HTTP, so AI agents can acquire, comment on, and submit issues.
 
 - Projects own an immutable `keyPrefix` (2–5 uppercase letters); issues get
-  sequential keys like `IS-12` from the project's counter.
+  sequential keys like `IS-12` from the project's counter. Every project is
+  `managed`. Eligible backlog leaves are queued automatically.
 - Issues link to repositories and to GitHub pull requests. A GitHub App
-  webhook links PRs that mention an issue key and applies the project's
-  `onPrMerged` rule (`none` | `review` | `done`) when a PR merges.
+  webhook links PRs that mention an issue key and records a verified merge
+  observation. A merge does not move issue status.
 - Auth: email/password (argon2) with session cookies, double-submit CSRF,
   and personal API tokens (`tb_…`, hashed at rest) for MCP access.
 
@@ -150,8 +151,8 @@ These are load-bearing; relaxing any of them is a behavior change, not a refacto
   `src/server/lib/prLink.ts` (e.g. branch `IS-15-fix-auth`). Reuse these
   helpers; keep the regex rules covered by `tests/unit/prLink.test.ts`.
 - Handled webhook actions: `opened`, `reopened`, `synchronize`, `closed`.
-  Applying a merge is idempotent per issue + PR and follows the project's
-  `onPrMerged` target status.
+  Applying a merge is idempotent per issue + PR. It records `pr_merged` and a
+  verified observation; it does not move issue status.
 
 ## Code style
 

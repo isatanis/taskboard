@@ -2052,6 +2052,21 @@ code {
   }
 }
 
+.factory-advanced {
+  border-top: 1px solid var(--ink);
+  padding-block: 18px 24px;
+}
+
+.factory-advanced > summary {
+  cursor: pointer;
+  font: 600 18px/1.2 var(--display);
+  letter-spacing: -0.03em;
+}
+
+.factory-advanced[open] > summary {
+  margin-bottom: 16px;
+}
+
 /* Managed work controls (4C): owner approval, delivery review and
    parent acknowledgment on the issue page. Mobile-first stacking,
    matching the existing print-inspired language. */

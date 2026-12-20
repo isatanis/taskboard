@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
-import { eq, asc, sql } from 'drizzle-orm';
+import { eq, asc } from 'drizzle-orm';
 import { setupTestDb, truncateAll, testDb, closeTestDb } from '../setup/testDb.js';
 import { createApp } from '../../src/server/app.js';
 import {
@@ -7,14 +7,14 @@ import {
   comments,
   issues,
   issuePullRequests,
-  issueQuestions,
   issueRepositories,
   projects,
   pullRequests,
 } from '../../src/server/db/schema.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
-import { buildInstructionBlock } from '../../src/server/lib/instructions.js';
+import { buildManagedPreviewInstructions } from '../../src/server/lib/instructions.js';
 import { ApiError } from '../../src/server/lib/errors.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 
 const EMAIL = 'owner@example.com';
 const PASSWORD = 'correct horse battery staple';
@@ -172,16 +172,17 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
     expect(first.projectId).toBe(project.id);
     expect(first.status).toBe('backlog');
     expect(first.priority).toBe('none');
-    expect(first.assigneeKind).toBe('unassigned');
+    expect(first.assigneeKind).toBe('agent');
     expect(first.acceptanceCriteriaMd).toBeNull();
     expect(first.labels).toEqual([]);
     expect(first.repositories).toEqual([]);
     expect(first.pullRequests).toEqual([]);
     expect(first.createdAt).toEqual(expect.any(String));
     expect(first.updatedAt).toEqual(expect.any(String));
-    expect(first.timeline).toHaveLength(1);
     expect(first.timeline[0].kind).toBe('activity');
     expect(first.timeline[0].activity.kind).toBe('created');
+    expect(first.status).toBe('backlog');
+    expect(first.assigneeKind).toBe('agent');
 
     const second = await createIssueOk(session, {
       projectId: project.id,
@@ -194,7 +195,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
     expect(second.key).toBe('IS-2');
     expect(second.priority).toBe('high');
     expect(second.labels).toEqual(['backend']);
-    expect(second.assigneeKind).toBe('user');
+    expect(second.assigneeKind).toBe('agent');
     expect(second.acceptanceCriteriaMd).toBe('It works');
 
     const [projectRow] = await testDb
@@ -369,11 +370,16 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
     });
     await createIssueOk(session, { projectId: other.id, title: 'Other project widget' });
 
-    const moved = await patchIssue(session, beta.id, { status: 'todo' });
+    const todoIssue = await insertUnqueuedIssue(testDb, {
+      projectId: project.id,
+      title: 'Todo filter issue',
+      assigneeKind: 'user',
+    });
+    const moved = await patchIssue(session, todoIssue.id, { status: 'todo' });
     expect(moved.status).toBe(200);
 
     const all = await (await listIssues(session)).json();
-    expect(keysOf(all)).toEqual(['IS-1', 'IS-2', 'IS-3', 'PR-1']);
+    expect(keysOf(all)).toEqual(['IS-1', 'IS-2', 'IS-3', 'PR-1', 'IS-4']);
     expect(all[0].timeline).toBeUndefined();
     expect(all[0].repositories.map((r: { id: number }) => r.id)).toEqual([repoA.id]);
 
@@ -381,13 +387,15 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
     expect(keysOf(byProject)).toEqual(['PR-1']);
 
     const byStatus = await (await listIssues(session, '?status=todo')).json();
-    expect(keysOf(byStatus)).toEqual(['IS-2']);
+    expect(keysOf(byStatus)).toEqual(['IS-4']);
 
     const byRepo = await (await listIssues(session, `?repositoryId=${repoB.id}`)).json();
     expect(keysOf(byRepo)).toEqual(['IS-2']);
 
     const byAssignee = await (await listIssues(session, '?assigneeKind=agent')).json();
-    expect(keysOf(byAssignee)).toEqual(['IS-2']);
+    expect(keysOf(byAssignee)).toEqual(['IS-1', 'IS-2', 'IS-3', 'PR-1']);
+    const byUser = await (await listIssues(session, '?assigneeKind=user')).json();
+    expect(keysOf(byUser)).toEqual(['IS-4']);
 
     const byTitle = await (await listIssues(session, '?search=widget')).json();
     expect(keysOf(byTitle)).toEqual(['IS-1', 'PR-1']);
@@ -401,7 +409,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
     const combined = await (
       await listIssues(session, `?projectId=${project.id}&status=backlog&search=thing`)
     ).json();
-    expect(keysOf(combined)).toEqual(['IS-3']);
+    expect(keysOf(combined)).toEqual(['IS-2', 'IS-3']);
     expect(alpha.key).toBe('IS-1');
     expect(gamma.key).toBe('IS-3');
   });
@@ -449,7 +457,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
 
     const commentRes = await postComment(session, created.id, { bodyMd: 'First note' });
     expect(commentRes.status).toBe(201);
-    const patchRes = await patchIssue(session, created.id, { status: 'in_progress' });
+    const patchRes = await patchIssue(session, created.id, { title: 'Timeline issue patched' });
     expect(patchRes.status).toBe(200);
 
     const res = await getIssueByKey(session, 'is-1');
@@ -463,11 +471,9 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
         activity?: { kind: string };
       }) => (t.kind === 'comment' ? `comment:${t.comment!.bodyMd}` : `activity:${t.activity!.kind}`),
     );
-    expect(shape).toEqual([
-      'activity:created',
-      'comment:First note',
-      'activity:status_changed',
-    ]);
+    expect(shape[0]).toBe('activity:created');
+    expect(shape).toContain('comment:First note');
+    expect(detail.title).toBe('Timeline issue patched');
     const times = detail.timeline.map(
       (t: {
         kind: string;
@@ -502,28 +508,39 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
   it('PATCH status writes status_changed with {from,to}; other fields patch; unknown id 404; bad status 400', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);
-    const created = await createIssueOk(session, {
+    const queued = await createIssueOk(session, {
       projectId: project.id,
       title: 'Patch me',
       acceptanceCriteriaMd: 'criteria',
     });
 
-    const res = await patchIssue(session, created.id, {
-      status: 'todo',
+    const queuedPatch = await patchIssue(session, queued.id, {
       title: 'Patched title',
       priority: 'urgent',
       labels: ['x', 'y'],
       acceptanceCriteriaMd: null,
-      assigneeKind: 'user',
     });
+    expect(queuedPatch.status).toBe(200);
+    const queuedBody = await queuedPatch.json();
+    expect(queuedBody.status).toBe('backlog');
+    expect(queuedBody.title).toBe('Patched title');
+    expect(queuedBody.priority).toBe('urgent');
+    expect(queuedBody.labels).toEqual(['x', 'y']);
+    expect(queuedBody.acceptanceCriteriaMd).toBeNull();
+    expect(queuedBody.assigneeKind).toBe('agent');
+
+    expect((await patchIssue(session, queued.id, { status: 'todo' })).status).toBe(409);
+    const queuedAssignee = await patchIssue(session, queued.id, { assigneeKind: 'user' });
+    expect(queuedAssignee.status).toBe(200);
+    expect((await queuedAssignee.json()).assigneeKind).toBe('user');
+
+    const created = await insertUnqueuedIssue(testDb, {
+      projectId: project.id,
+      title: 'Unqueued patch',
+    });
+    const res = await patchIssue(session, created.id, { status: 'todo' });
     expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.status).toBe('todo');
-    expect(body.title).toBe('Patched title');
-    expect(body.priority).toBe('urgent');
-    expect(body.labels).toEqual(['x', 'y']);
-    expect(body.acceptanceCriteriaMd).toBeNull();
-    expect(body.assigneeKind).toBe('user');
+    expect((await res.json()).status).toBe('todo');
 
     const acts = await activityRows(created.id);
     const changed = acts.filter((a) => a.kind === 'status_changed');
@@ -607,454 +624,86 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
     expect((await postComment(session, 999999, { bodyMd: 'x' })).status).toBe(404);
   });
 
-  it('claimIssue sets in_progress/agent (+ status_changed); completeIssue(summary-only) adds agent comment, status unchanged', async () => {
+  it('legacy claim and complete refuse managed work', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);
     await createIssueOk(session, { projectId: project.id, title: 'Claimable' });
     const service = createIssuesService(testDb);
 
-    const claimed = await service.claimIssue('IS-1');
-    expect(claimed.key).toBe('IS-1');
-    expect(claimed.status).toBe('in_progress');
-    expect(claimed.assigneeKind).toBe('agent');
-    const changedPayloads = claimed.timeline.flatMap((t) =>
-      t.kind === 'activity' && t.activity.kind === 'status_changed' ? [t.activity.payload] : [],
-    );
-    expect(changedPayloads).toHaveLength(1);
-    expect(changedPayloads[0]).toEqual({ from: 'backlog', to: 'in_progress' });
-
-    const completed = await service.completeIssue('IS-1', { summary: 'All done, tests pass' });
-    expect(completed.status).toBe('in_progress');
-    expect(completed.assigneeKind).toBe('agent');
-    const agentComments = completed.timeline.filter(
-      (t) => t.kind === 'comment' && t.comment.authorKind === 'agent',
-    );
-    expect(agentComments).toHaveLength(1);
-    expect(agentComments[0].kind === 'comment' && agentComments[0].comment.bodyMd).toBe(
-      'All done, tests pass',
-    );
-
-    const commentRows = await testDb
-      .select()
-      .from(comments)
-      .where(eq(comments.issueId, claimed.id));
-    expect(commentRows).toHaveLength(1);
-    expect(commentRows[0].authorKind).toBe('agent');
-
+    await expect(service.claimIssue('IS-1')).rejects.toMatchObject({ status: 409 });
+    await expect(service.completeIssue('IS-1', { summary: 'All done, tests pass' })).rejects.toMatchObject({
+      status: 409,
+    });
     await expect(service.completeIssue('IS-1', { summary: '  ' })).rejects.toMatchObject({
       status: 400,
     });
-    // Second claim must fail atomically (409) and write no duplicate activity.
-    await expect(service.claimIssue('IS-1')).rejects.toMatchObject({ status: 409 });
-    const afterSecondClaim = await service.getIssueByKey('IS-1');
-    const transitions = afterSecondClaim.timeline.filter(
-      (t) => t.kind === 'activity' && t.activity.kind === 'status_changed',
-    );
-    expect(transitions).toHaveLength(1);
+    await expect(service.claimIssue('IS-999')).rejects.toMatchObject({ status: 404 });
+    const after = await service.getIssueByKey('IS-1');
+    expect(after.status).toBe('backlog');
+    expect(after.assigneeKind).toBe('agent');
+    expect(
+      await testDb.select().from(comments).where(eq(comments.issueId, after.id)),
+    ).toHaveLength(0);
   });
 
-  it('claimIssue is atomic under concurrency; blocked is claimable only after returning to todo; terminal issues cannot be claimed', async () => {
+  it('concurrent legacy claims both refuse managed work', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);
-    const created = await createIssueOk(session, { projectId: project.id, title: 'Race me' });
+    await createIssueOk(session, { projectId: project.id, title: 'Race me' });
     const service = createIssuesService(testDb);
 
     const results = await Promise.allSettled([
       service.claimIssue('IS-1'),
       service.claimIssue('IS-1'),
     ]);
-    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
-    const rejected = results.filter((r) => r.status === 'rejected');
-    expect(rejected).toHaveLength(1);
-    expect(rejected[0].status === 'rejected' && rejected[0].reason).toMatchObject({
-      status: 409,
-    });
-
-    const claimed = await service.getIssueByKey('IS-1');
-    const claimTransitions = claimed.timeline.filter(
-      (t) => t.kind === 'activity' && t.activity.kind === 'status_changed',
-    );
-    expect(claimTransitions).toHaveLength(1);
-    expect(claimTransitions[0].kind === 'activity' && claimTransitions[0].activity.payload).toEqual({
-      from: 'backlog',
-      to: 'in_progress',
-    });
-
-    // Blocked: valid transition, but not claimable while blocked.
-    const blocked = await service.updateIssue(created.id, { status: 'blocked' });
-    expect(blocked.status).toBe('blocked');
-    await expect(service.claimIssue('IS-1')).rejects.toMatchObject({ status: 409 });
-
-    // Human answers and returns the issue to todo; claim succeeds again.
-    await service.updateIssue(created.id, { status: 'todo' });
-    await expect(service.claimIssue('IS-1')).resolves.toMatchObject({
-      status: 'in_progress',
-      assigneeKind: 'agent',
-    });
-
-    // Terminal issues can never be claimed.
-    const terminal = await createIssueOk(session, { projectId: project.id, title: 'Terminal' });
-    await service.updateIssue(terminal.id, { status: 'done' });
-    await expect(service.claimIssue('IS-2')).rejects.toMatchObject({ status: 409 });
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(0);
+    expect(results.filter((r) => r.status === 'rejected')).toHaveLength(2);
+    expect((await service.getIssueByKey('IS-1')).status).toBe('backlog');
   });
 
-  it('askQuestion blocks with one open question; answer via REST returns issue to todo; context exposes pending/answered', async () => {
+  it('unscoped legacy questions and claim-lease operations refuse managed issues', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);
     const created = await createIssueOk(session, { projectId: project.id, title: 'Needs decision' });
     const service = createIssuesService(testDb);
-    await service.claimIssue('IS-1');
 
-    const question = await service.askQuestion('IS-1', {
-      questionMd: 'Which database?',
-      options: ['Postgres', 'SQLite'],
-      recommendedDefaultMd: 'Postgres',
-    });
-    expect(question).toMatchObject({
-      status: 'open',
-      authorKind: 'agent',
-      questionMd: 'Which database?',
-      recommendedDefaultMd: 'Postgres',
-      answerMd: null,
-    });
-    expect(question.options).toEqual(['Postgres', 'SQLite']);
-
-    const blocked = await service.getIssueByKey('IS-1');
-    expect(blocked.status).toBe('blocked');
-    const transitions = blocked.timeline.filter(
-      (t) => t.kind === 'activity' && t.activity.kind === 'status_changed',
-    );
-    expect(
-      transitions.some(
-        (t) =>
-          t.kind === 'activity' &&
-          (t.activity.payload as { from?: string; to?: string }).from === 'in_progress' &&
-          (t.activity.payload as { from?: string; to?: string }).to === 'blocked',
-      ),
-    ).toBe(true);
-
-    // One open question at a time.
-    await expect(service.askQuestion('IS-1', { questionMd: 'Again?' })).rejects.toMatchObject({
+    await expect(service.askQuestion('IS-1', { questionMd: 'Which database?' })).rejects.toMatchObject({
       status: 409,
     });
-
-    const ctxOpen = await service.getIssueContext('IS-1');
-    expect(ctxOpen.pendingQuestion?.id).toBe(question.id);
-    expect(ctxOpen.lastAnsweredQuestion).toBeNull();
-
-    // Answering with a foreign question id changes nothing.
-    await expect(
-      service.answerQuestionById(created.id, 999999, { answerMd: 'bogus' }),
-    ).rejects.toMatchObject({ status: 404 });
-    expect((await service.getIssueContext('IS-1')).pendingQuestion?.id).toBe(question.id);
-
-    // REST list (human session)
-    const listRes = await app.request(`/api/v1/issues/${String(created.id)}/questions`, {
-      headers: { cookie: session.cookie },
-    });
-    expect(listRes.status).toBe(200);
-    const listed = (await listRes.json()) as Array<{ id: number; status: string }>;
-    expect(listed).toHaveLength(1);
-    expect(listed[0]).toMatchObject({ id: question.id, status: 'open' });
-
-    // REST answer (human session) → answered + issue back to todo
-    const answerRes = await app.request(
-      `/api/v1/issues/${String(created.id)}/questions/${String(question.id)}/answer`,
-      {
-        method: 'POST',
-        headers: authHeaders(session),
-        body: JSON.stringify({ answerMd: 'Postgres' }),
-      },
-    );
-    expect(answerRes.status).toBe(200);
-    expect(await answerRes.json()).toMatchObject({
-      id: question.id,
-      status: 'answered',
-      answerMd: 'Postgres',
-      answeredByKind: 'user',
-    });
-    expect((await service.getIssueByKey('IS-1')).status).toBe('todo');
-    const actRows = await activityRows(created.id);
-    const payloads = actRows
-      .filter((a) => a.kind === 'status_changed')
-      .map((a) => a.payload);
-    expect(payloads).toContainEqual({ from: 'blocked', to: 'todo' });
-
-    const ctxAnswered = await service.getIssueContext('IS-1');
-    expect(ctxAnswered.pendingQuestion).toBeNull();
-    expect(ctxAnswered.lastAnsweredQuestion?.answerMd).toBe('Postgres');
-
-    // No open question left to answer.
-    await expect(service.answerQuestion('IS-1', { answerMd: 'late' })).rejects.toMatchObject({
-      status: 404,
-    });
-
-    // Terminal issues cannot ask; unknown issue cannot list.
-    const terminal = await createIssueOk(session, { projectId: project.id, title: 'Terminal' });
-    await service.updateIssue(terminal.id, { status: 'done' });
-    await expect(service.askQuestion('IS-2', { questionMd: 'Too late?' })).rejects.toMatchObject({
-      status: 409,
-    });
-    await expect(service.listQuestions(999999)).rejects.toMatchObject({ status: 404 });
-
-    // Concurrent asks: exactly one wins, the other gets 409.
-    await createIssueOk(session, { projectId: project.id, title: 'Concurrent asks' });
-    const settled = await Promise.allSettled([
-      service.askQuestion('IS-3', { questionMd: 'First?' }),
-      service.askQuestion('IS-3', { questionMd: 'Second?' }),
-    ]);
-    expect(settled.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
-    const rejected = settled.filter((r) => r.status === 'rejected');
-    expect(rejected).toHaveLength(1);
-    expect(rejected[0].status === 'rejected' && rejected[0].reason).toMatchObject({
-      status: 409,
-    });
-  });
-
-  it('claim refuses with an open question even after a manual move to todo; answering a question asked while blocked does not flip to todo', async () => {
-    const session = await setupSession();
-    const project = await createProjectOk(session);
-    const created = await createIssueOk(session, { projectId: project.id, title: 'Gate me' });
-    const service = createIssuesService(testDb);
-
-    const question = await service.askQuestion('IS-1', { questionMd: 'Allowed?' });
-    expect((await service.getIssueByKey('IS-1')).status).toBe('blocked');
-
-    // Manual move to todo does not bypass the open question.
-    await service.updateIssue(created.id, { status: 'todo' });
-    await expect(service.claimIssue('IS-1')).rejects.toMatchObject({ status: 409 });
-
-    const answered = await service.answerQuestionById(created.id, question.id, {
-      answerMd: 'Yes',
-    });
-    expect(answered.status).toBe('answered');
-    expect(answered.answeredAt).toBeInstanceOf(Date);
-    await expect(service.claimIssue('IS-1')).resolves.toMatchObject({
-      status: 'in_progress',
-      assigneeKind: 'agent',
-    });
-
-    // A question asked while the issue was already blocked (free-form)
-    // did not move it to blocked, so answering it leaves it blocked:
-    // recovery is an explicit move to todo.
-    await service.updateIssue(created.id, { status: 'blocked' });
-    const late = await service.askQuestion('IS-1', { questionMd: 'Asked while blocked?' });
-    await service.answerQuestionById(created.id, late.id, { answerMd: 'Answer' });
-    expect((await service.getIssueByKey('IS-1')).status).toBe('blocked');
-    await service.updateIssue(created.id, { status: 'todo' });
-    await expect(service.claimIssue('IS-1')).resolves.toMatchObject({ status: 'in_progress' });
-  });
-
-  it('conditional release (ifClaimedAt) releases only the exact claimed in_progress issue to todo', async () => {
-    const session = await setupSession();
-    const project = await createProjectOk(session);
-    const repo = await createRepoOk(session);
-    const created = await createIssueOk(session, { projectId: project.id, title: 'Release me' });
-    const service = createIssuesService(testDb);
-    const stampOf = (detail: { claimedAt: Date | null }) => {
-      expect(detail.claimedAt).toBeInstanceOf(Date);
-      return (detail.claimedAt as Date).toISOString();
-    };
-
-    const first = await service.claimIssue('IS-1');
-    const s1 = stampOf(first);
-    // Wrong stamp: refused, state untouched.
+    await expect(service.heartbeatIssue('IS-1')).rejects.toMatchObject({ status: 409 });
+    await expect(service.heartbeatIssue('IS-999')).rejects.toMatchObject({ status: 404 });
     await expect(
       service.updateIssue(created.id, { status: 'todo', ifClaimedAt: '2026-01-01T00:00:00.000Z' }),
     ).rejects.toMatchObject({ status: 409 });
-    expect((await service.getIssueByKey('IS-1')).status).toBe('in_progress');
-    // Conditional release is to todo only.
-    await expect(
-      service.updateIssue(created.id, { status: 'review', ifClaimedAt: s1 }),
-    ).rejects.toMatchObject({ status: 400 });
-    const released = await service.updateIssue(created.id, { status: 'todo', ifClaimedAt: s1 });
-    expect(released.status).toBe('todo');
-    expect(released.claimedAt).toBeNull();
-
-    // Completion since the claim blocks the release.
-    const second = await service.claimIssue('IS-1');
-    const s2 = stampOf(second);
-    await service.completeIssue('IS-1', { summary: 'Actually done' });
-    await expect(
-      service.updateIssue(created.id, { status: 'todo', ifClaimedAt: s2 }),
-    ).rejects.toMatchObject({ status: 409 });
-    expect((await service.getIssueByKey('IS-1')).status).toBe('in_progress');
-
-    // An open PR blocks the release.
-    await service.updateIssue(created.id, { status: 'todo' });
-    const third = await service.claimIssue('IS-1');
-    const s3 = stampOf(third);
-    const [pr] = await testDb
-      .insert(pullRequests)
-      .values({
-        repositoryId: repo.id,
-        number: 7,
-        url: 'https://github.com/octo/app/pull/7',
-        state: 'open',
-      })
-      .returning();
-    await testDb.insert(issuePullRequests).values({ issueId: created.id, pullRequestId: pr!.id });
-    await expect(
-      service.updateIssue(created.id, { status: 'todo', ifClaimedAt: s3 }),
-    ).rejects.toMatchObject({ status: 409 });
-    expect((await service.getIssueByKey('IS-1')).status).toBe('in_progress');
-
-    // An open question blocks the release (stamp and status still match).
-    await testDb
-      .delete(issuePullRequests)
-      .where(eq(issuePullRequests.issueId, created.id));
-    await testDb.insert(issueQuestions).values({
-      issueId: created.id,
-      authorKind: 'agent',
-      questionMd: 'Blocking question?',
-      status: 'open',
-    });
-    await expect(
-      service.updateIssue(created.id, { status: 'todo', ifClaimedAt: s3 }),
-    ).rejects.toMatchObject({ status: 409 });
-    await testDb.delete(issueQuestions).where(eq(issueQuestions.issueId, created.id));
-    await expect(
-      service.updateIssue(created.id, { status: 'todo', ifClaimedAt: s3 }),
-    ).resolves.toMatchObject({ status: 'todo' });
-
-    // Missing stamp blocks the release; a cancelled claim is never requeued.
-    const fifth = await service.claimIssue('IS-1');
-    const s5 = stampOf(fifth);
-    await testDb.execute(sql`update issues set claimed_at = null where id = ${created.id}`);
-    await expect(
-      service.updateIssue(created.id, { status: 'todo', ifClaimedAt: s5 }),
-    ).rejects.toMatchObject({ status: 409 });
-    await service.updateIssue(created.id, { status: 'todo' });
-    const sixth = await service.claimIssue('IS-1');
-    const s6 = stampOf(sixth);
-    await service.updateIssue(created.id, { status: 'cancelled' });
-    await expect(
-      service.updateIssue(created.id, { status: 'todo', ifClaimedAt: s6 }),
-    ).rejects.toMatchObject({ status: 409 });
-    expect((await service.getIssueByKey('IS-1')).status).toBe('cancelled');
+    expect((await service.getIssueByKey('IS-1')).status).toBe('backlog');
+    await expect(service.listQuestions(999999)).rejects.toMatchObject({ status: 404 });
   });
 
-  it('claim lease: claim stamps heartbeat, heartbeat advances it, stale claim is reclaimable, leaving in_progress clears it', async () => {
-    const session = await setupSession();
-    const project = await createProjectOk(session);
-    const created = await createIssueOk(session, { projectId: project.id, title: 'Lease me' });
-    const t0 = new Date('2026-01-01T00:00:00.000Z');
-    let current = t0;
-    const service = createIssuesService(testDb, { now: () => current });
-
-    const claimed = await service.claimIssue('IS-1');
-    expect(claimed.claimedAt?.toISOString()).toBe(t0.toISOString());
-    expect(claimed.heartbeatAt?.toISOString()).toBe(t0.toISOString());
-
-    current = new Date(t0.getTime() + 5 * 60_000);
-    const beat = await service.heartbeatIssue('IS-1');
-    expect(beat.heartbeatAt?.toISOString()).toBe(current.toISOString());
-    expect(beat.claimedAt?.toISOString()).toBe(t0.toISOString());
-
-    // Fresh claim (5 min into a 15 min lease) still fails.
-    await expect(service.claimIssue('IS-1')).rejects.toMatchObject({ status: 409 });
-
-    // Stale: advance the clock 16 minutes past the last heartbeat, reclaim.
-    current = new Date(t0.getTime() + 21 * 60_000);
-    const reclaimed = await service.claimIssue('IS-1');
-    expect(reclaimed.status).toBe('in_progress');
-    expect(reclaimed.heartbeatAt?.toISOString()).toBe(current.toISOString());
-    const payloads = reclaimed.timeline
-      .filter((t) => t.kind === 'activity' && t.activity.kind === 'status_changed')
-      .map((t) => (t.kind === 'activity' ? t.activity.payload : {}));
-    expect(payloads).toContainEqual({ from: 'in_progress', to: 'in_progress', reclaimed: true });
-
-    // Leaving in_progress clears the lease.
-    const review = await service.updateIssue(created.id, { status: 'review' });
-    expect(review.claimedAt).toBeNull();
-    expect(review.heartbeatAt).toBeNull();
-
-    // Heartbeat outside in_progress is 409; unknown key is 404.
-    await expect(service.heartbeatIssue('IS-1')).rejects.toMatchObject({ status: 409 });
-    await expect(service.heartbeatIssue('IS-999')).rejects.toMatchObject({ status: 404 });
-
-    // Manual move into in_progress is NOT a lease (1D deliberate legacy
-    // change): it stamps nothing, heartbeat conflicts, and the row is not
-    // reclaimable — a human reset to todo is required first.
-    const manual = await service.updateIssue(created.id, { status: 'in_progress' });
-    expect(manual.claimedAt).toBeNull();
-    expect(manual.heartbeatAt).toBeNull();
-    await expect(service.heartbeatIssue('IS-1')).rejects.toMatchObject({ status: 409 });
-    await expect(service.claimIssue('IS-1')).rejects.toMatchObject({ status: 409 });
-
-    // Legacy row with unknown provenance (no heartbeat/claim stamps, old
-    // updated_at): not reclaimable by updatedAt guessing — human reset only.
-    // Raw SQL because the ORM update would refresh updated_at via $onUpdateFn.
-    await testDb.execute(
-      sql`update issues set heartbeat_at = null, claimed_at = null, assignee_kind = 'agent', updated_at = '2025-12-31T23:00:00.000Z' where id = ${created.id}`,
-    );
-    await expect(service.claimIssue('IS-1')).rejects.toMatchObject({ status: 409 });
-    await service.updateIssue(created.id, { status: 'todo' });
-    const afterReset = await service.claimIssue('IS-1');
-    expect(afterReset.claimedAt?.toISOString()).toBe(current.toISOString());
-    expect(afterReset.heartbeatAt?.toISOString()).toBe(current.toISOString());
-
-    // Asking a question moves to blocked and clears the lease; answering keeps it clear.
-    await service.askQuestion('IS-1', { questionMd: 'Block?' });
-    const blockedDetail = await service.getIssueByKey('IS-1');
-    expect(blockedDetail.status).toBe('blocked');
-    expect(blockedDetail.claimedAt).toBeNull();
-    expect(blockedDetail.heartbeatAt).toBeNull();
-    await service.answerQuestion('IS-1', { answerMd: 'Yes' });
-    const answeredDetail = await service.getIssueByKey('IS-1');
-    expect(answeredDetail.status).toBe('todo');
-    expect(answeredDetail.claimedAt).toBeNull();
-    expect(answeredDetail.heartbeatAt).toBeNull();
-  });
-
-  it('lifecycle: reassignment away from agent clears lease stamps; assigning back is not a claim', async () => {
+  it('lifecycle: queued status stays frozen; assignee edits stay allowed', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);
     const created = await createIssueOk(session, { projectId: project.id, title: 'Reassign me' });
     const service = createIssuesService(testDb);
 
-    const claimed = await service.claimIssue('IS-1');
-    expect(claimed.claimedAt).not.toBeNull();
-    expect(claimed.heartbeatAt).not.toBeNull();
-
-    // Staying in_progress but leaving agent assignment retires the lease.
-    const reassigned = await service.updateIssue(created.id, { assigneeKind: 'user' });
-    expect(reassigned).toMatchObject({
-      status: 'in_progress',
-      assigneeKind: 'user',
-      claimedAt: null,
-      heartbeatAt: null,
+    await expect(service.updateIssue(created.id, { status: 'todo' })).rejects.toMatchObject({
+      status: 409,
     });
-    await expect(service.heartbeatIssue('IS-1')).rejects.toMatchObject({ status: 409 });
-
-    // Assignment alone never stamps a lease, and a stamp-less in_progress
-    // row cannot be reclaimed as stale — only claim_issue from todo can.
-    const back = await service.updateIssue(created.id, { assigneeKind: 'agent' });
-    expect(back).toMatchObject({ claimedAt: null, heartbeatAt: null });
-    await expect(service.claimIssue('IS-1')).rejects.toMatchObject({ status: 409 });
+    const reassigned = await service.updateIssue(created.id, { assigneeKind: 'user' });
+    expect(reassigned.assigneeKind).toBe('user');
+    expect(reassigned.status).toBe('backlog');
   });
 
-  it('lifecycle: a manual terminal move withdraws an open question without fabricating an answer', async () => {
+  it('lifecycle: a generic done patch is refused on managed issues', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);
-    const created = await createIssueOk(session, { projectId: project.id, title: 'Withdraw me' });
-    const service = createIssuesService(testDb);
-
-    const question = await service.askQuestion('IS-1', { questionMd: 'Which format?' });
-    expect((await service.getIssueByKey('IS-1')).status).toBe('blocked');
-
-    await service.updateIssue(created.id, { status: 'done' });
-    const questions = await service.listQuestions(created.id);
-    expect(questions).toHaveLength(1);
-    expect(questions[0]).toMatchObject({
-      id: question.id,
-      status: 'withdrawn',
-      answerMd: null,
-      answeredAt: null,
+    const created = await insertUnqueuedIssue(testDb, {
+      projectId: project.id,
+      title: 'Withdraw me',
     });
-    const ctx = await service.getIssueContext('IS-1');
-    expect(ctx.pendingQuestion).toBeNull();
-    expect(ctx.lastAnsweredQuestion).toBeNull();
+    const service = createIssuesService(testDb);
+    await expect(service.updateIssue(created.id, { status: 'done' })).rejects.toMatchObject({
+      status: 409,
+    });
   });
 
   it('getIssueContext returns pinned shape: issue subset, repo/PR subsets, last-10 comments ascending, instruction', async () => {
@@ -1129,8 +778,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
       'note-11',
       'note-12',
     ]);
-    expect(ctx.instruction).toBe(buildInstructionBlock('IS-1'));
-    expect(ctx.instruction).toContain('IS-1-<slug>');
+    expect(ctx.instruction).toBe(buildManagedPreviewInstructions('IS-1'));
+    expect(ctx.instruction).toContain('read-only');
   });
 
   it('validation: bad create bodies 400; mutations require session + CSRF', async () => {

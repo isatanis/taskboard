@@ -12,6 +12,7 @@ import {
 } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
 import { assertValidParent, insertIssueTx } from './issues.js';
+import { autoQueueIssueTx } from './autoQueue.js';
 import { hasDependencyLink, insertIssueLinkTx } from './issueLinks.js';
 import { lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { bumpContext } from './workContext.js';
@@ -890,6 +891,9 @@ export function createProposalsService(
               kind: 'blocks',
             });
           }
+        }
+        for (const childId of childIds) {
+          await autoQueueIssueTx(tx, childId);
         }
 
         // Terminal writer (pending → applied); see rejectProposal for

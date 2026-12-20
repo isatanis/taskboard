@@ -24,6 +24,7 @@ import { createWorkQueueService } from '../../src/server/services/workQueue.js';
 import { createIssueLinksService } from '../../src/server/services/issueLinks.js';
 import { ApiError } from '../../src/server/lib/errors.js';
 import type { WorkOrderSnapshot } from '../../src/shared/contracts.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 
 const url = process.env.TEST_DATABASE_URL;
 const BASE_MS = Date.parse('2026-01-01T00:00:00.000Z');
@@ -111,7 +112,7 @@ async function approvedIssue(opts: {
 }) {
   const project = opts.project ?? (await seedProject(opts.mode ?? 'managed', opts.keyPrefix ?? 'IS'));
   const issuesSvc = createIssuesService(testDb, { now });
-  const created = await issuesSvc.createIssue({
+  const created = await insertUnqueuedIssue(testDb, {
     projectId: project.id,
     title: opts.title,
     priority: opts.priority ?? 'none',
@@ -154,6 +155,23 @@ describe.skipIf(!url)('work queue acquisition (2C)', () => {
   beforeEach(async () => {
     resetClock();
     await truncateAll(testDb);
+  });
+
+  it('acquires auto-queued backlog work', async () => {
+    const project = await seedProject('managed', 'BQ');
+    const issuesSvc = createIssuesService(testDb, { now });
+    const issue = await issuesSvc.createIssue({
+      projectId: project.id,
+      title: 'Ready from backlog',
+    });
+    expect(issue.status).toBe('backlog');
+    const { agent, owner } = await seedAgent({ projectIds: [project.id] });
+    const queue = createWorkQueueService(testDb, { now });
+    const claimed = await queue.acquire(owner, { agentId: agent.id, requestId: randomUUID() });
+    expect(claimed.work?.issueKey).toBe(issue.key);
+    const [row] = await testDb.select().from(issuesTable).where(eq(issuesTable.id, issue.id));
+    expect(row?.status).toBe('in_progress');
+    expect(row?.assigneeKind).toBe('agent');
   });
 
   it('acquires eligible work atomically: running attempt, projections, receipt, prompt', async () => {
@@ -320,7 +338,7 @@ describe.skipIf(!url)('work queue acquisition (2C)', () => {
   it('named ineligible starts conflict; unknown issue/project keys are 404', async () => {
     const project = await seedProject('managed', 'NM');
     const issuesSvc = createIssuesService(testDb, { now });
-    const unapproved = await issuesSvc.createIssue({ projectId: project.id, title: 'No order' });
+    const unapproved = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'No order' });
     await issuesSvc.updateIssue(unapproved.id, { status: 'todo', assigneeKind: 'agent' });
     const { agent, owner } = await seedAgent({ projectIds: [project.id] });
     const queue = createWorkQueueService(testDb, { now });
@@ -570,9 +588,9 @@ describe.skipIf(!url)('work queue acquisition (2C)', () => {
     const project = await seedProject('managed', 'DP');
     const issuesSvc = createIssuesService(testDb, { now });
     const approver = await seedUser(`approver-dp-${randomUUID()}@example.com`);
-    const pred = await issuesSvc.createIssue({ projectId: project.id, title: 'Predecessor' });
-    const dep = await issuesSvc.createIssue({ projectId: project.id, title: 'Dependent' });
-    const free = await issuesSvc.createIssue({ projectId: project.id, title: 'Free' });
+    const pred = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Predecessor' });
+    const dep = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Dependent' });
+    const free = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Free' });
     // Link before approval: applying the edge bumps the dependent scope.
     await createIssueLinksService(testDb, { now }).createLink(
       pred.id,

@@ -20,6 +20,7 @@ import { createWorkOrdersService } from '../../src/server/services/workOrders.js
 import { createWorkQueueService } from '../../src/server/services/workQueue.js';
 import { ApiError } from '../../src/server/lib/errors.js';
 import type { WorkOrderSnapshot } from '../../src/shared/contracts.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 
 const url = process.env.TEST_DATABASE_URL;
 const BASE_MS = Date.parse('2026-01-01T00:00:00.000Z');
@@ -76,7 +77,7 @@ const RESEARCH_SNAPSHOT: WorkOrderSnapshot = {
 async function acquiredRun(opts: { capacity?: number; keyPrefix?: string } = {}) {
   const project = await seedProject('managed', opts.keyPrefix ?? 'IS');
   const issuesSvc = createIssuesService(testDb, { now });
-  const issue = await issuesSvc.createIssue({ projectId: project.id, title: 'Managed task' });
+  const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Managed task' });
   const user = await seedUser(`approver-${randomUUID()}@example.com`);
   const ordersSvc = createWorkOrdersService(testDb, { now });
   const order = await ordersSvc.approve(
@@ -697,7 +698,7 @@ describe.skipIf(!url)('run-bound structured questions and handoff (2D)', () => {
       projectId: legacyProject.id,
       title: 'Legacy task',
     });
-    await issuesSvc.claimIssue(legacyIssue.key);
+    await expectApiError(issuesSvc.claimIssue(legacyIssue.key), 409);
     const legacyQ = await issuesSvc.askQuestion(legacyIssue.key, {
       questionMd: 'Legacy decision?',
     });

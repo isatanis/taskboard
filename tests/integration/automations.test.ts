@@ -27,6 +27,7 @@ import type { WorkOrderSnapshot } from '../../src/shared/contracts.js';
 import { createRepositoriesService } from '../../src/server/services/repositories.js';
 import { hashToken } from '../../src/server/auth/tokens.js';
 import { createDb } from '../../src/server/db/client.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 
 const EMAIL = 'owner@example.com';
 const PASSWORD = 'correct horse battery staple';
@@ -256,7 +257,7 @@ async function seedAgent7D(projectId: number, label: string) {
 
 async function approvedIssue7D(project: { id: number }, title: string) {
   const issuesSvc = createIssuesService(testDb);
-  const issue = await issuesSvc.createIssue({ projectId: project.id, title });
+  const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title });
   const [user] = await testDb
     .insert(usersTable)
     .values({ email: `approver7d-${randomUUID()}@example.com`, passwordHash: 'hash' })
@@ -290,12 +291,12 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
     app = createApp({ db: testDb });
   });
 
-  it('REST rule: status changed to review adds a label (union) and a system comment, recorded as automation_applied', async () => {
+  it('REST rule: status changed to todo adds a label (union) and a system comment, recorded as automation_applied', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);
     const rule = await createAutomationOk(session, {
-      name: 'Flag review work',
-      trigger: { type: 'status_changed', status: 'review' },
+      name: 'Flag todo work',
+      trigger: { type: 'status_changed', status: 'todo' },
       actions: [
         { type: 'add_label', label: 'needs-review' },
         { type: 'post_comment', bodyMd: 'Automation: this issue is in review.' },
@@ -309,12 +310,12 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
     expect(listed.status).toBe(200);
     expect(((await listed.json()) as Array<{ id: number }>).map((r) => r.id)).toEqual([rule.id]);
 
-    const issue = await createIssueOk(session, {
+    const issue = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Review me',
       labels: ['keep-me'],
     });
-    const patched = await patchIssue(session, issue.id, { status: 'review' });
+    const patched = await patchIssue(session, issue.id, { status: 'todo' });
     expect(patched.status).toBe(200);
 
     const detail = await getIssue(session, 'IS-1');
@@ -346,25 +347,25 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
     await automations.createAutomation({
       name: 'Disabled rule',
       enabled: false,
-      trigger: { type: 'status_changed', status: 'review' },
+      trigger: { type: 'status_changed', status: 'todo' },
       actions: [{ type: 'add_label', label: 'from-disabled' }],
     });
     await automations.createAutomation({
       name: 'Other project rule',
-      trigger: { type: 'status_changed', status: 'review' },
+      trigger: { type: 'status_changed', status: 'todo' },
       conditions: { projectId: other.id },
       actions: [{ type: 'add_label', label: 'from-other-project' }],
     });
     await automations.createAutomation({
       name: 'Urgent only rule',
-      trigger: { type: 'status_changed', status: 'review' },
+      trigger: { type: 'status_changed', status: 'todo' },
       conditions: { priority: 'urgent', labelIncludes: 'backend' },
       actions: [{ type: 'add_label', label: 'from-urgent-backend' }],
     });
 
     const issuesService = createIssuesService(testDb);
-    const issue = await issuesService.createIssue({ projectId: project.id, title: 'Guarded' });
-    await issuesService.updateIssue(issue.id, { status: 'review' });
+    const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Guarded' });
+    await issuesService.updateIssue(issue.id, { status: 'todo' });
 
     let detail = await issuesService.getIssueByKey('IS-1');
     expect(detail.labels).toEqual([]);
@@ -372,8 +373,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
 
     // Once both conditions hold, the urgent/backend rule fires (the
     // disabled and wrong-project rules still do not).
-    await issuesService.updateIssue(issue.id, { status: 'todo', priority: 'urgent', labels: ['backend'] });
-    await issuesService.updateIssue(issue.id, { status: 'review' });
+    await issuesService.updateIssue(issue.id, { status: 'backlog', priority: 'urgent', labels: ['backend'] });
+    await issuesService.updateIssue(issue.id, { status: 'todo' });
     detail = await issuesService.getIssueByKey('IS-1');
     expect(detail.labels).toEqual(['backend', 'from-urgent-backend']);
     const applied = await appliedRows(issue.id);
@@ -417,7 +418,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
       actions: [{ type: 'set_priority', priority: 'low' }],
     });
 
-    const issue = await createIssueOk(session, { projectId: project.id, title: 'Order me' });
+    const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Order me' });
     await patchIssue(session, issue.id, { status: 'todo' });
 
     const detail = await getIssue(session, 'IS-1');
@@ -443,16 +444,13 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
       actions: [{ type: 'set_status', status: 'review' }],
     });
 
-    const issue = await createIssueOk(session, { projectId: project.id, title: 'Loop me' });
+    const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Loop me' });
     const patched = await patchIssue(session, issue.id, { status: 'review' });
-    expect(patched.status).toBe(200);
+    expect(patched.status).toBe(409);
 
     const detail = await getIssue(session, 'IS-1');
-    // Review→done fires, done→review fires, then the first rule is
-    // originating-guarded and must not fire again.
-    expect(detail.status).toBe('review');
-    const applied = await appliedRows(issue.id);
-    expect(applied).toHaveLength(2);
+    expect(detail.status).toBe('backlog');
+    expect(await appliedRows(issue.id)).toHaveLength(0);
   });
 
   it('per-event action cap bounds a wide rule set', async () => {
@@ -501,14 +499,13 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
     let detail = await issuesService.getIssueByKey('IS-1');
     expect(detail.status).toBe('backlog');
 
-    const claimed = await issuesService.claimIssue('IS-1');
-    expect(claimed.labels).toContain('claimed-by-agent');
+    await expect(issuesService.claimIssue('IS-1')).rejects.toMatchObject({ status: 409 });
 
     await issuesService.addComment(issueRow.id, { authorKind: 'agent', bodyMd: 'work complete' });
     detail = await issuesService.getIssueByKey('IS-1');
-    expect(detail.status).toBe('review');
-    expect(detail.assigneeKind).toBe('user');
-    expect((await appliedRows(issueRow.id)).length).toBeGreaterThanOrEqual(2);
+    expect(detail.status).toBe('backlog');
+    expect(detail.assigneeKind).toBe('agent');
+    expect((await appliedRows(issueRow.id)).length).toBeGreaterThanOrEqual(1);
   });
 
   it('REST CRUD validation: empty actions 400, unknown project condition 422, unknown id 404, delete removes', async () => {
@@ -588,7 +585,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
       keyPrefix: 'IS',
     });
     const issuesService = createIssuesService(testDb);
-    const issue = await issuesService.createIssue({ projectId: project.id, title: 'MCP flow' });
+    const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'MCP flow' });
     expect(issue.key).toBe('IS-1');
 
     const created = await mcpCall('create_automation', {
@@ -615,19 +612,15 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
       doneRule.structured.id,
     ]);
 
-    // MCP claim fires the agent_claimed rule end-to-end.
     const claimed = await mcpCall('claim_issue', { issue_key: 'IS-1' });
-    expect(claimed.isError).toBe(false);
-    expect(claimed.structured.labels as string[]).toContain('mcp-claimed');
+    expect(claimed.isError).toBe(true);
 
-    // MCP complete posts an agent comment, which fires agent_comment.
     const completed = await mcpCall('complete_issue', {
       issue_key: 'IS-1',
       summary: 'All done via MCP',
     });
-    expect(completed.isError).toBe(false);
-    expect(completed.structured.status).toBe('review');
-    expect(await appliedRows(issue.id)).toHaveLength(2);
+    expect(completed.isError).toBe(true);
+    expect(await appliedRows(issue.id)).toHaveLength(0);
 
     // Disabling via MCP update stops the rule; deleting removes it.
     const disabled = await mcpCall('update_automation', {
@@ -669,7 +662,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
       githubFullName: 'acme/api',
     });
     const issuesService = createIssuesService(testDb);
-    const issue = await issuesService.createIssue({ projectId: project.id, title: 'Merge me' });
+    const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Merge me' });
     expect(issue.key).toBe('IS-1');
     await issuesService.updateIssue(issue.id, { status: 'in_progress' });
 
@@ -701,9 +694,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
     expect(await first.json()).toEqual({ ok: true });
 
     let detail = await issuesService.getIssueByKey('IS-1');
-    // onPrMerged (default `review`) applied first; the automation then
-    // moved the issue to `done` — final status is deterministic.
-    expect(detail.status).toBe('done');
+    // Managed merges do not move status; set_status is skipped, the note still applies.
+    expect(detail.status).toBe('in_progress');
     const applied = await appliedRows(issue.id);
     expect(applied).toHaveLength(1);
     expect(applied[0].payload).toMatchObject({
@@ -711,6 +703,9 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
       trigger: 'pr_merged',
     });
     expect(typeof (applied[0].payload as { pullRequestId?: unknown }).pullRequestId).toBe('number');
+    expect(
+      (applied[0].payload as { skippedActionTypes?: string[] }).skippedActionTypes,
+    ).toContain('set_status');
     const systemComments = (await commentRows(issue.id)).filter((c) => c.authorKind === 'system');
     expect(systemComments).toHaveLength(1);
     expect(
@@ -719,10 +714,10 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
       ),
     ).toBe(true);
 
-    // Redelivery: onPrMerged is idempotent and the automation must not refire.
+    // Redelivery: the merge fact is idempotent and the automation must not refire.
     expect((await deliver()).status).toBe(200);
     detail = await issuesService.getIssueByKey('IS-1');
-    expect(detail.status).toBe('done');
+    expect(detail.status).toBe('in_progress');
     expect(await appliedRows(issue.id)).toHaveLength(1);
     expect((await commentRows(issue.id)).filter((c) => c.authorKind === 'system')).toHaveLength(1);
   });
@@ -740,7 +735,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
       githubFullName: 'acme/api',
     });
     const issuesService = createIssuesService(testDb);
-    const issue = await issuesService.createIssue({ projectId: project.id, title: 'Merge me once' });
+    const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Merge me once' });
     expect(issue.key).toBe('IS-1');
     await issuesService.updateIssue(issue.id, { status: 'in_progress' });
 
@@ -771,7 +766,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
     for (const res of results) expect(res.status).toBe(200);
 
     const detail = await issuesService.getIssueByKey('IS-1');
-    expect(detail.status).toBe('done');
+    expect(detail.status).toBe('in_progress');
     expect(await appliedRows(issue.id)).toHaveLength(1);
     expect(
       (await commentRows(issue.id)).filter((c) => c.authorKind === 'system'),
@@ -854,12 +849,10 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
     const issuesService = createIssuesService(testDb);
     await issuesService.createIssue({ projectId: project.id, title: 'Claim then reassign' });
 
-    const detail = await issuesService.claimIssue('IS-1');
-    expect(detail).toMatchObject({
-      status: 'in_progress',
-      assigneeKind: 'user',
-      claimedAt: null,
-      heartbeatAt: null,
+    await expect(issuesService.claimIssue('IS-1')).rejects.toMatchObject({ status: 409 });
+    expect(await issuesService.getIssueByKey('IS-1')).toMatchObject({
+      status: 'backlog',
+      assigneeKind: 'agent',
     });
   });
 
@@ -875,9 +868,9 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
     const issuesService = createIssuesService(testDb);
     await issuesService.createIssue({ projectId: project.id, title: 'Claim then review' });
 
-    const detail = await issuesService.claimIssue('IS-1');
-    expect(detail).toMatchObject({
-      status: 'review',
+    await expect(issuesService.claimIssue('IS-1')).rejects.toMatchObject({ status: 409 });
+    expect(await issuesService.getIssueByKey('IS-1')).toMatchObject({
+      status: 'backlog',
       claimedAt: null,
       heartbeatAt: null,
     });
@@ -893,19 +886,18 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
       actions: [{ type: 'set_status', status: 'todo' }],
     });
     const issuesService = createIssuesService(testDb);
-    const created = await issuesService.createIssue({
+    const created = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Blocked with a question',
     });
-    const question = await issuesService.askQuestion('IS-1', { questionMd: 'Which one?' });
-    expect((await issuesService.getIssueByKey('IS-1')).status).toBe('blocked');
+    await expect(
+      issuesService.askQuestion('IS-1', { questionMd: 'Which one?' }),
+    ).rejects.toMatchObject({ status: 409 });
 
     await issuesService.addComment(created.id, { authorKind: 'agent', bodyMd: 'still working' });
 
     const detail = await issuesService.getIssueByKey('IS-1');
-    expect(detail.status).toBe('blocked');
-    const questions = await issuesService.listQuestions(created.id);
-    expect(questions.find((q) => q.id === question.id)?.status).toBe('open');
+    expect(detail.status).toBe('backlog');
   });
 
   it('lifecycle: automation set_status into in_progress stamps no lease', async () => {
@@ -925,7 +917,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
       assigneeKind: 'agent',
     });
     expect(created).toMatchObject({
-      status: 'in_progress',
+      status: 'backlog',
       claimedAt: null,
       heartbeatAt: null,
     });
@@ -958,7 +950,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
     expect(row.status).toBe('backlog');
     expect(row.priority).toBe('high');
     expect(row.labels).toContain('managed-note');
-    expect(row.assigneeKind).toBe('unassigned');
+    expect(row.assigneeKind).toBe('agent');
 
     const notes = (await commentRows(created.id)).filter((c) => c.authorKind === 'system');
     expect(notes.map((c) => c.bodyMd)).toEqual(['Automation note']);
@@ -1199,7 +1191,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
     );
   });
 
-  it('Fix A: legacy automation still completes the issue when the mode stays legacy', async () => {
+  it('default managed projects skip automation set_status and set_assignee_kind', async () => {
     const [project] = await testDb
       .insert(projectsTable)
       .values({ name: 'Stay', slug: 'stay', keyPrefix: 'FB' })
@@ -1209,7 +1201,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
       .values({ projectId: project.id, key: 'FB-1', title: 'Complete me' })
       .returning();
     const rule = await createAutomationsService(testDb).createAutomation({
-      name: 'Created → done (legacy)',
+      name: 'Created → done (managed skip)',
       trigger: { type: 'issue_created' },
       actions: [
         { type: 'set_status', status: 'done' },
@@ -1223,19 +1215,14 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('automations (TB-4)', () => {
     });
 
     const [after] = await testDb.select().from(issues).where(eq(issues.id, issueRow.id));
-    expect(after.status).toBe('done');
-    expect(after.assigneeKind).toBe('agent');
-    const statusChanges = (await activityRows(issueRow.id)).filter(
-      (a) => a.kind === 'status_changed',
-    );
-    expect(statusChanges).toHaveLength(1);
-    expect(statusChanges[0].payload).toMatchObject({ from: 'backlog', to: 'done' });
+    expect(after.status).toBe('backlog');
+    expect(after.assigneeKind).toBe('unassigned');
     const applied = await appliedRows(issueRow.id);
     expect(applied).toHaveLength(1);
     expect(applied[0].payload).toMatchObject({ automationId: rule.id, trigger: 'issue_created' });
     expect(
       (applied[0].payload as { skippedActionTypes?: string[] }).skippedActionTypes,
-    ).toBeUndefined();
+    ).toEqual(['set_status', 'set_assignee_kind']);
   });
 
 });

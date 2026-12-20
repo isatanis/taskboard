@@ -192,9 +192,9 @@ describe('sortIssueResults', () => {
 });
 
 describe('agentPromptForIssue', () => {
-  it('checks capabilities and starts managed work exactly once, with a read-only fallback', () => {
+  it('checks capabilities and starts managed work exactly once', () => {
     expect(agentPromptForIssue({ key: 'TB-12', title: 'Fix login' })).toBe(
-      'Work on Taskboard issue TB-12 ("Fix login") using Taskboard MCP. First call tools/list and get_capabilities: if start_work is available, start this issue exactly once with start_work { issue_key: TB-12, agent_id: <your agent id>, request_id: <fresh UUID> } and stop on any conflict; then work from the returned server prompt, refreshing with get_work_context and renewing with heartbeat_run during long work. If start_work is not available, fall back to the read-only work_on_issue prompt with issue_key TB-12 and the legacy claim flow.',
+      'Work on Taskboard issue TB-12 ("Fix login") using Taskboard MCP. First call tools/list and get_capabilities, then start this issue exactly once with start_work { issue_key: TB-12, agent_id: <your agent id>, request_id: <fresh UUID> } and stop on any conflict; then work from the returned server prompt, refreshing with get_work_context and renewing with heartbeat_run during long work.',
     );
   });
 });

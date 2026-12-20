@@ -31,6 +31,7 @@ import {
   TaskboardToolError,
 } from '../../runner/src/taskboardClient.js';
 import type { RunnerLogger } from '../../runner/src/runner.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 
 const url = process.env.TEST_DATABASE_URL;
 
@@ -196,7 +197,7 @@ describe.skipIf(!url)('managed runner parity over real /mcp transport (4A)', () 
         defaultBranch: 'main',
       })
       .returning();
-    const issue = await createIssuesService(testDb).createIssue({
+    const issue = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Parity task',
     });
@@ -324,7 +325,7 @@ describe.skipIf(!url)('managed runner parity over real /mcp transport (4A)', () 
         executionMode: 'managed',
       })
       .returning();
-    const issue = await createIssuesService(testDb).createIssue({
+    const issue = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Lost ack task',
     });
@@ -425,7 +426,7 @@ describe.skipIf(!url)('managed runner parity over real /mcp transport (4A)', () 
         executionMode: 'managed',
       })
       .returning();
-    const issue = await createIssuesService(testDb).createIssue({
+    const issue = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Stale task',
     });

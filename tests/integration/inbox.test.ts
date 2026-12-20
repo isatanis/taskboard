@@ -188,12 +188,11 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('personal inbox (TB-2)', () => {
     expect(unauthenticated.status).toBe(401);
   });
 
-  it('agent claim, completion report, and agent-created issue derive as distinct kinds', async () => {
+  it('legacy claim and complete refuse; agent-created issues and comments still inbox', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);
     const issuesService = createIssuesService(testDb);
 
-    // The exact service call the MCP `create_issue` tool makes.
     const created = await issuesService.createIssue({
       projectId: project.id,
       title: 'Agent filed this',
@@ -201,8 +200,10 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('personal inbox (TB-2)', () => {
     });
     expect(created.key).toBe('IS-1');
 
-    await issuesService.claimIssue('IS-1');
-    await issuesService.completeIssue('IS-1', { summary: 'Done, tests pass' });
+    await expect(issuesService.claimIssue('IS-1')).rejects.toMatchObject({ status: 409 });
+    await expect(
+      issuesService.completeIssue('IS-1', { summary: 'Done, tests pass' }),
+    ).rejects.toMatchObject({ status: 409 });
     await issuesService.addComment(created.id, {
       authorKind: 'agent',
       bodyMd: 'Plain follow-up note',
@@ -210,22 +211,12 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('personal inbox (TB-2)', () => {
 
     const items = await getInbox(session);
     const byKind = new Map(items.map((item) => [item.kind, item]));
-    expect([...byKind.keys()].sort()).toEqual([
-      'agent_claimed',
-      'agent_comment',
-      'agent_completion',
-      'issue_created',
-    ]);
-    // The completion report is flagged needs-review and must not be
-    // double-reported as a plain agent comment.
-    expect(byKind.get('agent_completion')?.group).toBe('needs_review');
-    expect(byKind.get('agent_completion')?.snippet).toContain('Done, tests pass');
-    expect(byKind.get('agent_claimed')?.toStatus).toBe('in_progress');
+    expect([...byKind.keys()].sort()).toEqual(['agent_comment', 'issue_created']);
     expect(items.filter((item) => item.kind === 'agent_comment')).toHaveLength(1);
-    expect(await getUnreadCount(session)).toBe(4);
+    expect(await getUnreadCount(session)).toBe(2);
   });
 
-  it('webhook-event → inbox: PR linked surfaces on opened; PR merged surfaces needs-review and moves the issue to review', async () => {
+  it('webhook-event → inbox: PR linked surfaces on opened; PR merged surfaces needs-review without moving managed status', async () => {
     const session = await setupSession();
     const project = await createProjectsService(testDb).createProject({
       name: 'Infra',
@@ -263,7 +254,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('personal inbox (TB-2)', () => {
       .select({ status: issuesTable.status })
       .from(issuesTable)
       .where(eq(issuesTable.id, issue.id));
-    expect(row.status).toBe('review');
+    expect(row.status).toBe('backlog');
     expect(await getUnreadCount(session)).toBe(2);
   });
 
@@ -504,7 +495,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('personal inbox (TB-2)', () => {
     expect(unreadFirst[1].read).toBe(true);
   });
 
-  it('lifecycle: automation move after a claim clears the lease and adds no agent inbox item', async () => {
+  it('lifecycle: legacy claim refuses and managed automations skip status moves', async () => {
     const session = await setupSession();
     const project = await createProjectsService(testDb).createProject({
       name: 'Infra',
@@ -519,47 +510,42 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('personal inbox (TB-2)', () => {
     const issuesService = createIssuesService(testDb);
     const issue = await issuesService.createIssue({ projectId: project.id, title: 'Claim me' });
 
-    const detail = await issuesService.claimIssue(issue.key);
-    expect(detail).toMatchObject({ status: 'review', claimedAt: null, heartbeatAt: null });
+    await expect(issuesService.claimIssue(issue.key)).rejects.toMatchObject({ status: 409 });
     const [row] = await testDb
       .select()
       .from(issuesTable)
       .where(eq(issuesTable.id, issue.id));
-    expect(row).toMatchObject({ status: 'review', claimedAt: null, heartbeatAt: null });
+    expect(row).toMatchObject({ status: 'backlog', claimedAt: null, heartbeatAt: null });
 
-    // The claim itself is the only agent inbox event: the automation's
-    // status change keeps its non-agent actor, so no second item appears.
     const items = await getInbox(session);
-    expect(items.map((item) => item.kind)).toEqual(['agent_claimed']);
-    expect(await getUnreadCount(session)).toBe(1);
+    expect(items.map((item) => item.kind)).toEqual([]);
+    expect(await getUnreadCount(session)).toBe(0);
   });
 
-  it('managed claim attempts produce no agent_claimed inbox item; legacy claim still does (2B)', async () => {
+  it('legacy claim attempts produce no agent_claimed inbox item on any project', async () => {
     const session = await setupSession();
-    const legacy = await createProjectsService(testDb).createProject({
+    const leftover = await createProjectsService(testDb).createProject({
       name: 'Legacy',
       slug: 'legacy',
       keyPrefix: 'LG',
     });
+    await testDb.execute(
+      sql`update projects set execution_mode = 'legacy' where id = ${leftover.id}`,
+    );
     const managed = await createProjectsService(testDb).createProject({
       name: 'Managed',
       slug: 'managed',
       keyPrefix: 'MG',
     });
-    await testDb.execute(
-      sql`update projects set execution_mode = 'managed' where id = ${managed.id}`,
-    );
     const issuesService = createIssuesService(testDb);
-    const legacyIssue = await issuesService.createIssue({ projectId: legacy.id, title: 'Legacy claim' });
+    const leftoverIssue = await issuesService.createIssue({ projectId: leftover.id, title: 'Legacy claim' });
     const managedIssue = await issuesService.createIssue({ projectId: managed.id, title: 'Managed claim' });
 
-    await issuesService.claimIssue(legacyIssue.key);
+    await expect(issuesService.claimIssue(leftoverIssue.key)).rejects.toThrow();
     await expect(issuesService.claimIssue(managedIssue.key)).rejects.toThrow();
 
     const items = await getInbox(session);
-    const claimed = items.filter((i) => i.kind === 'agent_claimed');
-    expect(claimed.map((i) => i.issue.key)).toEqual([legacyIssue.key]);
-    expect(items.some((i) => i.issue.key === managedIssue.key)).toBe(false);
+    expect(items.filter((i) => i.kind === 'agent_claimed')).toEqual([]);
   });
 
   it('unread-count exposes attention separately: legacy history unread is not an action (6A)', async () => {

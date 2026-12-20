@@ -346,7 +346,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('sub-issues (TB-3)', () => {
     expect(missingParent.status).toBe(404);
   });
 
-  it('rollup: parent moves to done with one system activity when all subs terminal; idempotent', async () => {
+  it('rollup: managed parents stay open when every sub is terminal', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);
     const service = createIssuesService(testDb);
@@ -362,7 +362,10 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('sub-issues (TB-3)', () => {
       title: 'B',
     });
 
-    await service.updateIssue(subA.id, { status: 'done' });
+    await expect(service.updateIssue(subA.id, { status: 'done' })).rejects.toMatchObject({
+      status: 409,
+    });
+    await testDb.update(issues).set({ status: 'done' }).where(eq(issues.id, subA.id));
     expect((await getDetail(session, 'IS-1')).status).toBe('backlog');
     expect((await getDetail(session, 'IS-1')).subIssueCounts).toEqual({
       total: 2,
@@ -370,25 +373,11 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('sub-issues (TB-3)', () => {
       cancelled: 0,
     });
 
-    await service.updateIssue(subB.id, { status: 'cancelled' });
+    await testDb.update(issues).set({ status: 'cancelled' }).where(eq(issues.id, subB.id));
     const parentAfter = await getDetail(session, 'IS-1');
-    expect(parentAfter.status).toBe('done');
+    expect(parentAfter.status).toBe('backlog');
     expect(parentAfter.subIssueCounts).toEqual({ total: 2, done: 1, cancelled: 1 });
-    const rollups = await rollupActivities(parent.id);
-    expect(rollups).toHaveLength(1);
-    expect(rollups[0].payload).toMatchObject({
-      from: 'backlog',
-      to: 'done',
-      reason: 'sub_issues_completed',
-      system: true,
-    });
-
-    // Idempotent: repeated terminal transitions must not re-fire rollup.
-    await service.updateIssue(subB.id, { status: 'cancelled' });
-    await service.updateIssue(subA.id, { status: 'todo' });
-    await service.updateIssue(subA.id, { status: 'done' });
-    expect(await rollupActivities(parent.id)).toHaveLength(1);
-    expect((await getDetail(session, 'IS-1')).status).toBe('done');
+    expect(await rollupActivities(parent.id)).toHaveLength(0);
   });
 
   it('managed parent: no automatic rollup; explicit acknowledgment completes it (4C)', async () => {
@@ -436,8 +425,10 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('sub-issues (TB-3)', () => {
       title: 'Still open',
     });
 
-    await service.updateIssue(parent.id, { status: 'done' });
-    expect((await getDetail(session, parent.key)).status).toBe('done');
+    await expect(service.updateIssue(parent.id, { status: 'done' })).rejects.toMatchObject({
+      status: 409,
+    });
+    expect((await getDetail(session, parent.key)).status).toBe('backlog');
     const subAfter = await getDetail(session, sub.key);
     expect(subAfter.status).toBe('backlog');
     expect(await rollupActivities(parent.id)).toHaveLength(0);
@@ -458,7 +449,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('sub-issues (TB-3)', () => {
       parentId: parent.id,
       title: 'B',
     });
-    await service.updateIssue(subA.id, { status: 'done' });
+    await testDb.update(issues).set({ status: 'done' }).where(eq(issues.id, subA.id));
 
     const subCtx = await service.getIssueContext(subB.key);
     expect(subCtx.parent).toEqual({ key: 'IS-1', title: 'Parent', status: 'backlog' });
@@ -528,9 +519,9 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('sub-issues (TB-3)', () => {
     await testDb.insert(issuePullRequests).values({ issueId: sub.id, pullRequestId: pr.id });
 
     await createPullRequestsService(testDb).applyPullRequestMerged(pr.id);
-    expect((await getDetail(session, sub.key)).status).toBe('done');
-    expect((await getDetail(session, parent.key)).status).toBe('done');
-    expect(await rollupActivities(parent.id)).toHaveLength(1);
+    expect((await getDetail(session, sub.key)).status).toBe('backlog');
+    expect((await getDetail(session, parent.key)).status).toBe('backlog');
+    expect(await rollupActivities(parent.id)).toHaveLength(0);
   });
 
   it('MCP: create_issue with parent_key (no project_key), update attach/detach, context, nesting isError', async () => {
@@ -563,10 +554,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('sub-issues (TB-3)', () => {
     const standalone = await callTool('create_issue', { project_key: 'IS', title: 'Standalone' });
     expect(standalone.structured.parentId).toBeNull();
 
-    // Claim works unchanged on a sub.
     const claimed = await callTool('claim_issue', { issue_key: 'IS-2' });
-    expect(claimed.isError).toBe(false);
-    expect(claimed.structured).toMatchObject({ status: 'in_progress' });
+    expect(claimed.isError).toBe(true);
 
     // Attach via update_issue parent_key, then detach with null.
     const attached = await callTool('update_issue', {
@@ -595,13 +584,12 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('sub-issues (TB-3)', () => {
     expect(parentCtx.structured.subIssueCounts).toEqual({ total: 1, done: 0, cancelled: 0 });
   });
 
-  it('lifecycle: final-child rollup to done clears the claimed parent lease', async () => {
+  it('lifecycle: parent claim refuses and terminal children do not auto-complete the parent', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);
     const service = createIssuesService(testDb);
     const parent = await createIssueOk(session, { projectId: project.id, title: 'Claimed parent' });
-    const claimed = await service.claimIssue(parent.key);
-    expect(claimed.claimedAt).not.toBeNull();
+    await expect(service.claimIssue(parent.key)).rejects.toMatchObject({ status: 409 });
     const subA = await createIssueOk(session, {
       projectId: project.id,
       parentId: parent.id,
@@ -613,19 +601,19 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('sub-issues (TB-3)', () => {
       title: 'B',
     });
 
-    await service.updateIssue(subA.id, { status: 'done' });
-    await service.updateIssue(subB.id, { status: 'done' });
+    await testDb.update(issues).set({ status: 'done' }).where(eq(issues.id, subA.id));
+    await testDb.update(issues).set({ status: 'done' }).where(eq(issues.id, subB.id));
 
     const parentAfter = await getDetail(session, parent.key);
     expect(parentAfter).toMatchObject({
-      status: 'done',
+      status: 'backlog',
       claimedAt: null,
       heartbeatAt: null,
     });
-    expect(await rollupActivities(parent.id)).toHaveLength(1);
+    expect(await rollupActivities(parent.id)).toHaveLength(0);
   });
 
-  it('lifecycle: concurrent last-child completions roll up exactly once', async () => {
+  it('lifecycle: concurrent last-child done patches refuse and leave the parent open', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);
     const service = createIssuesService(testDb);
@@ -645,8 +633,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('sub-issues (TB-3)', () => {
       service.updateIssue(subA.id, { status: 'done' }),
       service.updateIssue(subB.id, { status: 'done' }),
     ]);
-    expect(settled.filter((r) => r.status === 'fulfilled')).toHaveLength(2);
-    expect((await getDetail(session, parent.key)).status).toBe('done');
-    expect(await rollupActivities(parent.id)).toHaveLength(1);
+    expect(settled.filter((r) => r.status === 'fulfilled')).toHaveLength(0);
+    expect((await getDetail(session, parent.key)).status).toBe('backlog');
+    expect(await rollupActivities(parent.id)).toHaveLength(0);
   });
 });

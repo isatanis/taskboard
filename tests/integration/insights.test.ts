@@ -12,8 +12,8 @@ import {
   repositories,
 } from '../../src/server/db/schema.js';
 import { createInsightsService } from '../../src/server/services/insights.js';
-import { createIssuesService } from '../../src/server/services/issues.js';
 import { createPullRequestsService } from '../../src/server/services/pullRequests.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 
 const EMAIL = 'owner@example.com';
 const PASSWORD = 'correct horse battery staple';
@@ -562,7 +562,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('insights (TB-5)', () => {
     expect(body.agentThroughput.averageClaimToCompletionMs).toBe(DAY_MS);
   });
 
-  it('applyPullRequestMerged records a status_changed {from,to} alongside the unchanged pr_merged payload', async () => {
+  it('applyPullRequestMerged records pr_merged without moving managed issue status', async () => {
     const session = await setupSession();
     const projectRes = await app.request('/api/v1/projects', {
       method: 'POST',
@@ -577,11 +577,10 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('insights (TB-5)', () => {
     });
     const repo = await repoRes.json();
 
-    const issuesService = createIssuesService(testDb);
-    const issue = await issuesService.createIssue({
+    const issue = await insertUnqueuedIssue(testDb, {
       projectId: project.id, title: 'Merge me',
     });
-    await issuesService.updateIssue(issue.id, { status: 'in_progress' });
+    await testDb.update(issues).set({ status: 'in_progress' }).where(eq(issues.id, issue.id));
 
     const prs = createPullRequestsService(testDb);
     const pr = await prs.linkPullRequest(issue.key, {
@@ -602,7 +601,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('insights (TB-5)', () => {
       (a) => a.kind === 'status_changed' && a.payload && typeof a.payload === 'object'
         && (a.payload as { to?: unknown }).to === 'review',
     );
-    expect(changed).toHaveLength(1);
-    expect(changed[0].payload).toEqual({ from: 'in_progress', to: 'review' });
+    expect(changed).toHaveLength(0);
+    const [after] = await testDb.select({ status: issues.status }).from(issues).where(eq(issues.id, issue.id));
+    expect(after.status).toBe('in_progress');
   });
 });

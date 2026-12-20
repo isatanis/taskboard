@@ -526,7 +526,12 @@ export function createIssueLinksService(db: Db, deps?: IssueLinksServiceDeps): I
             }
           }
           const dependentOrder = await findLiveWorkOrderForIssue(tx, target.id);
-          if (dependentOrder) throw supersedeFirstError(target, dependentOrder);
+          if (dependentOrder) {
+            const { liveOrderIsQueuedEditable } = await import('./autoQueue.js');
+            if (!(await liveOrderIsQueuedEditable(tx, target.id))) {
+              throw supersedeFirstError(target, dependentOrder);
+            }
+          }
         }
 
         if (canonical.kind === 'duplicate_of') {
@@ -570,7 +575,12 @@ export function createIssueLinksService(db: Db, deps?: IssueLinksServiceDeps): I
             );
           }
           const dependentOrder = await findLiveWorkOrderForIssue(tx, source.id);
-          if (dependentOrder) throw supersedeFirstError(source, dependentOrder);
+          if (dependentOrder) {
+            const { liveOrderIsQueuedEditable } = await import('./autoQueue.js');
+            if (!(await liveOrderIsQueuedEditable(tx, source.id))) {
+              throw supersedeFirstError(source, dependentOrder);
+            }
+          }
         }
 
         let inserted: IssueLinkRow;
@@ -623,6 +633,9 @@ export function createIssueLinksService(db: Db, deps?: IssueLinksServiceDeps): I
         // readiness without any issue transition.
         if (canonical.kind === 'blocks' || canonical.kind === 'duplicate_of') {
           await bumpQueueRevision(tx, peek.projectId);
+          const dependentId = canonical.kind === 'blocks' ? target.id : source.id;
+          const { requeueIssueTx } = await import('./autoQueue.js');
+          await requeueIssueTx(tx, dependentId);
         }
 
         return {
@@ -699,7 +712,12 @@ export function createIssueLinksService(db: Db, deps?: IssueLinksServiceDeps): I
         if (linkPeek.kind === 'blocks' || linkPeek.kind === 'duplicate_of') {
           const dependent = linkPeek.kind === 'blocks' ? target : source;
           const dependentOrder = await findLiveWorkOrderForIssue(tx, dependent.id);
-          if (dependentOrder) throw supersedeFirstError(dependent, dependentOrder);
+          if (dependentOrder) {
+            const { liveOrderIsQueuedEditable } = await import('./autoQueue.js');
+            if (!(await liveOrderIsQueuedEditable(tx, dependent.id))) {
+              throw supersedeFirstError(dependent, dependentOrder);
+            }
+          }
 
           const unresolved =
             linkPeek.kind === 'blocks'
@@ -744,6 +762,9 @@ export function createIssueLinksService(db: Db, deps?: IssueLinksServiceDeps): I
         // dependent ready again without any issue transition.
         if (linkPeek.kind === 'blocks' || linkPeek.kind === 'duplicate_of') {
           await bumpQueueRevision(tx, projectPeek.projectId);
+          const dependentId = linkPeek.kind === 'blocks' ? target.id : source.id;
+          const { requeueIssueTx } = await import('./autoQueue.js');
+          await requeueIssueTx(tx, dependentId);
         }
         return {
           resultRef: `issue_link:${linkId}`,

@@ -29,6 +29,7 @@ import { createPullRequestsService } from '../../src/server/services/pullRequest
 import { createReviewsService, type ReviewRecord } from '../../src/server/services/reviews.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
 import { createWorkQueueService } from '../../src/server/services/workQueue.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 import type {
   Acquisition,
   AgentModelProfile,
@@ -260,7 +261,7 @@ async function approvedIssue(opts: {
   kind?: WorkOrderKind;
 }) {
   const issuesSvc = createIssuesService(testDb, { now });
-  const issue = await issuesSvc.createIssue({
+  const issue = await insertUnqueuedIssue(testDb, {
     projectId: opts.project.id,
     title: opts.title,
     repositoryIds: opts.repoId !== undefined ? [opts.repoId] : undefined,

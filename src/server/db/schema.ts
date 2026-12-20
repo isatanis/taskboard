@@ -212,10 +212,10 @@ export const projects = pgTable('projects', {
   keyPrefix: text('key_prefix').notNull().unique(),
   issueCounter: integer('issue_counter').notNull().default(0),
   onPrMerged: onPrMergedEnum('on_pr_merged').notNull().default('review'),
-  // Opt-in managed execution; existing projects stay `legacy` (migration
-  // default). No request schema accepts this as a patchable field (2A);
-  // activation stays withheld until 4C.
-  executionMode: executionModeEnum('execution_mode').notNull().default('legacy'),
+  // Managed is the default. The `legacy` enum label remains so Postgres
+  // does not need a type rewrite; live mode switches accept only
+  // managed ↔ paused. No request schema accepts this as a patchable field.
+  executionMode: executionModeEnum('execution_mode').notNull().default('managed'),
   // Monotonic per-project queue revision (7D): bumped inside
   // readiness-changing mutations (the transition writer, approval,
   // human retry, execution-mode switch, scheduling-link changes) so an
