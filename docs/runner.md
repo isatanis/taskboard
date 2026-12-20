@@ -30,7 +30,7 @@ npm run runner -- --once  # a single poll cycle, then exit
 
 A compiled build is also available: `npm run build:runner` emits `dist-runner/`, runnable with `node dist-runner/index.js` from the same directory (it reads `runner.env` the same way).
 
-One runner process per machine in v1. Running two runners against the same Taskboard is safe (the atomic acquisition decides who gets an issue; the loser logs the conflict and moves on), but pointless on one machine.
+One runner process has one `RUNNER_AGENT_ID` and one token. A factory machine runs one process per role: implementer and reviewer need distinct tokens, agent ids, and runner processes. Running two runners against the same Taskboard is safe because acquisition is atomic; mixing factory roles in one process is out of this slice.
 
 ## Agent command template
 

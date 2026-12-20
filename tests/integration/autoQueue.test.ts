@@ -77,7 +77,50 @@ describe.skipIf(!url)('auto-queue eligible backlog leaves', () => {
     const [order] = await testDb.select().from(workOrders).where(eq(workOrders.issueId, issue.id));
     expect(order?.state).toBe('queued');
     expect(order?.snapshot.requiresHumanReview).toBe(false);
+    expect(order?.snapshot.requiresIndependentReview).toBe(false);
     expect(order?.kind).toBe('implement');
+  });
+
+  it('snapshots the factory independent-review flag and default model policy', async () => {
+    const { project } = await seedManagedProjectWithRepo('IR');
+    await testDb.insert(projectFactoryProfiles).values({
+      projectId: project.id,
+      roleSkillIds: { implementer: [], reviewer: [], qa: [] },
+      requiresIndependentReview: true,
+      defaultModelPolicy: {
+        mode: 'exact',
+        profileId: 'grok-4.7',
+        provider: 'grok',
+        model: 'grok-4.7',
+      },
+    });
+    const issue = await createIssuesService(testDb).createIssue({
+      projectId: project.id,
+      title: 'Needs independent review',
+    });
+    const [order] = await liveOrders(issue.id);
+    expect(order?.snapshot.requiresIndependentReview).toBe(true);
+    expect(order?.snapshot.modelPolicy).toEqual({
+      mode: 'exact',
+      profileId: 'grok-4.7',
+      provider: 'grok',
+      model: 'grok-4.7',
+    });
+  });
+
+  it('keeps independent review off when the factory profile disables it', async () => {
+    const { project } = await seedManagedProjectWithRepo('IF');
+    await testDb.insert(projectFactoryProfiles).values({
+      projectId: project.id,
+      roleSkillIds: { implementer: [], reviewer: [], qa: [] },
+      requiresIndependentReview: false,
+    });
+    const issue = await createIssuesService(testDb).createIssue({
+      projectId: project.id,
+      title: 'No independent review',
+    });
+    const [order] = await liveOrders(issue.id);
+    expect(order?.snapshot.requiresIndependentReview).toBe(false);
   });
 
   it('does not queue a parent issue', async () => {

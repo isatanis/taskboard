@@ -27,6 +27,7 @@ import {
 } from './runs.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import { insertWorkEvent } from './workEvents.js';
+import { factoryRoleAllowsKind } from '../lib/factoryRole.js';
 import {
   agentMatchesModelPolicy,
   describeModelPolicyRequirement,
@@ -326,7 +327,8 @@ async function peekCandidates(
         agent.modelProfile,
         r.order.kind,
       );
-      return reposOk && capsOk && profileOk;
+      const roleOk = factoryRoleAllowsKind(agent.factoryRole, r.order.kind);
+      return reposOk && capsOk && profileOk && roleOk;
     })
     .map((r) => ({
       issueId: r.issue.id,
@@ -845,6 +847,11 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                 `Agent ${agent.id} model profile ${agent.modelProfile?.profileId ?? 'none declared'} does not match the strict model policy for ${issue.key} (required: ${describeModelPolicyRequirement(snapshot.modelPolicy)}); a different model profile is never substituted`,
               );
             }
+            if (!factoryRoleAllowsKind(agent.factoryRole, order.kind)) {
+              failCandidate(
+                `Agent ${agent.id} factory role ${agent.factoryRole ?? 'unset'} cannot acquire ${order.kind} work for ${issue.key}`,
+              );
+            }
             // Independence rechecked under lock (7C): the peek is only
             // a hint, and the implementer must never acquire its own
             // review even when its profile matches exactly.
@@ -1170,7 +1177,8 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                   snapshot.modelPolicy,
                   lockedAgent.modelProfile,
                   order.kind,
-                )
+                ) ||
+                !factoryRoleAllowsKind(lockedAgent.factoryRole, order.kind)
               ) {
                 throw stale();
               }

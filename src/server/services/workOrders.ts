@@ -216,9 +216,12 @@ async function hydrateDerivedSnapshot(
   const snapshot: WorkOrderSnapshot = {
     ...derived.snapshot,
     ...(modelPolicy !== undefined ? { modelPolicy } : {}),
-    ...(previous?.requiresIndependentReview !== undefined
-      ? { requiresIndependentReview: previous.requiresIndependentReview }
-      : {}),
+    // Absent on a stored snapshot means the pre-7C/manual default.
+    // Only a first omitted-snapshot approval inherits the factory flag.
+    requiresIndependentReview:
+      previous !== undefined
+        ? (previous.requiresIndependentReview ?? false)
+        : (profile?.requiresIndependentReview ?? false),
   };
   return { kind: derived.kind, snapshot };
 }

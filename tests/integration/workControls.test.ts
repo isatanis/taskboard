@@ -17,6 +17,7 @@ import {
 } from '../../src/server/db/schema.js';
 import { hashToken } from '../../src/server/auth/tokens.js';
 import { createAgentsService } from '../../src/server/services/agents.js';
+import { createFactoryProfilesService } from '../../src/server/services/factoryProfiles.js';
 import { createDeliveriesService } from '../../src/server/services/deliveries.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
@@ -449,6 +450,115 @@ describe.skipIf(!url)('work controls: mode switch, approval, delivery decisions 
     expect(ok.body.snapshot.criteria).toEqual([{ id: 'c1', text: 'Editor saves markdown' }]);
     expect(ok.body.snapshot.requiresIndependentReview).toBe(false);
     expect(ok.body.snapshot.modelPolicy).toBeUndefined();
+  });
+
+  it('copies the factory independent-review flag when approval omits the snapshot', async () => {
+    const project = await seedProject('managed', 'review');
+    const repo = await seedRepo();
+    await testDb.insert(projectRepositories).values({
+      projectId: project.id,
+      repositoryId: repo.id,
+    });
+    await createFactoryProfilesService(testDb).upsert(project.id, {
+      roleSkillIds: { implementer: [], reviewer: [], qa: [] },
+      requiresIndependentReview: true,
+    });
+    const issue = await insertUnqueuedIssue(testDb, {
+      projectId: project.id,
+      title: 'Factory omitted snapshot',
+    });
+    const ok = await req('POST', `/api/v1/work/issues/${issue.id}/approve`, {
+      requestId: randomUUID(),
+      expectedScopeVersion: issue.scopeVersion,
+    });
+    expect(ok.status).toBe(201);
+    expect(ok.body.snapshot.requiresIndependentReview).toBe(true);
+  });
+
+  it('keeps an omitted previous independent-review flag off when revising', async () => {
+    const project = await seedProject('managed', 'review');
+    const repo = await seedRepo();
+    await testDb.insert(projectRepositories).values({
+      projectId: project.id,
+      repositoryId: repo.id,
+    });
+    await createFactoryProfilesService(testDb).upsert(project.id, {
+      roleSkillIds: { implementer: [], reviewer: [], qa: [] },
+      requiresIndependentReview: true,
+    });
+    const issue = await insertUnqueuedIssue(testDb, {
+      projectId: project.id,
+      title: 'Legacy omitted review flag',
+    });
+    const user = await seedUser();
+    const snapshot = implementSnapshot(repo.id);
+    expect(snapshot.requiresIndependentReview).toBeUndefined();
+    const order = await createWorkOrdersService(testDb).approve(
+      issue.id,
+      issue.scopeVersion,
+      snapshot,
+      `user:${user.id}`,
+      randomUUID(),
+    );
+    expect(order.snapshot.requiresIndependentReview).toBeUndefined();
+
+    const [token] = await testDb
+      .insert(apiTokens)
+      .values({ name: 'revise-token', tokenHash: hashToken(`tb_${randomUUID()}`) })
+      .returning();
+    const agent = await createAgentsService(testDb).registerAgent({
+      tokenId: token!.id,
+      displayName: 'Agent',
+      kind: 'interactive',
+      capacity: 1,
+      allowedProjectIds: [project.id],
+      allowedRepositoryIds: [repo.id],
+      capabilityLabels: [],
+    });
+    const [run] = await testDb
+      .insert(agentRuns)
+      .values({
+        orderId: order.id,
+        issueId: issue.id,
+        agentId: agent.id,
+        ownerTokenId: token!.id,
+        attempt: 1,
+        state: 'running',
+        agentDisplayName: 'Agent',
+        expiresAt: new Date(Date.now() + 60 * 60_000),
+      })
+      .returning();
+    await testDb.update(workOrders).set({ state: 'running' }).where(eq(workOrders.id, order.id));
+    await testDb
+      .update(issuesTable)
+      .set({ status: 'in_progress' })
+      .where(eq(issuesTable.id, issue.id));
+    const submitted = await createDeliveriesService(testDb).submit(
+      { tokenId: token!.id, tokenName: token!.name },
+      { runId: run!.id, requestId: randomUUID() },
+      {
+        summary: 'Shipped',
+        checks: [{ criterionId: 'c1', result: 'fail', evidence: 'needs revision' }],
+        artifacts: [
+          {
+            role: 'patch',
+            kind: 'pr',
+            value: 'https://github.com/owner/repo-a/pull/7',
+            repositoryId: repo.id,
+            headSha: HEAD_A,
+          },
+        ],
+      },
+    );
+    const issueNow = await issueRow(issue.id);
+    const revised = await req('POST', `/api/v1/work/orders/${order.id}/revise`, {
+      requestId: randomUUID(),
+      expectedScopeVersion: issueNow.scopeVersion,
+      expectedDeliveryId: submitted.deliveryId,
+      feedbackMd: 'Rebuild from the current issue text.',
+    });
+    expect(revised.status).toBe(201);
+    expect(revised.body.snapshot.requiresIndependentReview).toBe(false);
   });
 
   it('agent registration pairs an existing token, conflicts on duplicates, and refuses revoked tokens', async () => {

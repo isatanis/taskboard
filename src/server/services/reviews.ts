@@ -15,6 +15,7 @@ import {
   workOrders,
 } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
+import { factoryRoleAllowsKind } from '../lib/factoryRole.js';
 import { agentMatchesModelPolicy } from '../lib/modelPolicy.js';
 import { insertIssueTx } from './issues.js';
 import { insertIssueLinkTx } from './issueLinks.js';
@@ -351,8 +352,9 @@ export async function loadReviewGateState(
  * Whether any currently registered, enabled, token-live agent could
  * acquire the review order: different agent and token than the
  * implementer, project/repository allowlists covering the review,
- * and a strict profile match including the `review` allowed kind
- * (read-only review capability). Never lowers policy to answer.
+ * a factory role that can take `review` work, and a strict profile
+ * match including the `review` allowed kind (read-only review
+ * capability). Never lowers policy to answer.
  */
 export async function hasEligibleReviewer(
   executor: Executor,
@@ -377,6 +379,7 @@ export async function hasEligibleReviewer(
     if (!args.allowedRepositoryIds.every((id) => agent.allowedRepositoryIds.includes(id))) {
       return false;
     }
+    if (!factoryRoleAllowsKind(agent.factoryRole, 'review')) return false;
     return agentMatchesModelPolicy(args.modelPolicy, agent.modelProfile, 'review');
   });
 }
