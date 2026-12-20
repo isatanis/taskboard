@@ -27,8 +27,8 @@ and status, and it never executes agent code. The optional runner in
   the managed evidence path.
 - Auth: email/password (argon2) with session cookies, double-submit CSRF
   for the web app, and personal API tokens (`tb_…`, hashed at rest) for
-  MCP access. `/api/v1` is session-authenticated; `/mcp` is token-
-  authenticated.
+  MCP access. Later `/api/v1` routes are session-authenticated; `/mcp`
+  is token-authenticated.
 
 Stack: Node ≥ 22, strict TypeScript (ESM), Hono server, React 19 + Vite SPA,
 PostgreSQL via Drizzle ORM + `pg`, Zod contracts, Octokit (GitHub App).
@@ -233,10 +233,11 @@ Product detail lives in `docs/mcp.md`, `docs/runner.md`, and
 
 - Issue keys are extracted from PR branch names, titles, and bodies by
   `src/server/lib/prLink.ts` (e.g. branch `IS-15-fix-auth`). Linking and
-  merge recording are distinct: `classifyPrIssueKeys` links every matched
-  key, but only the branch key and closing references (`Fixes IS-15`) are
-  eligible for a recorded merge. Reuse these helpers; keep the regex
-  rules covered by `tests/unit/prLink.test.ts`.
+  merge recording are distinct: `classifyPrIssueKeys` classifies every
+  matched key as linked, but only the branch key and closing references
+  (`Fixes IS-15`) are eligible for a recorded merge. The webhook writes
+  the links. Reuse these helpers; keep the regex rules covered by
+  `tests/unit/prLink.test.ts`.
 - Handled webhook actions: `opened`, `reopened`, `synchronize`, `closed`.
   Applying a merge is idempotent per issue + PR. It records `pr_merged`
   and a verified observation of `pull_request.head.sha` (never the merge
