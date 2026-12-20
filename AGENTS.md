@@ -115,7 +115,9 @@ Gotchas:
   (cookies included, CSRF header added on mutations, `ApiError` on non-2xx)
   — do not call raw `fetch` from pages/components. Markdown renders via
   `src/web/components/Markdown.tsx` (react-markdown + remark-gfm); reuse it
-  instead of adding another renderer. Preserve the existing print-inspired,
+  instead of adding another renderer. Markdown fields are edited with
+  `src/web/components/MarkdownEditor.tsx`, which writes Markdown source and
+  previews through `Markdown`. Preserve the existing print-inspired,
   mobile-first visual language in `styles.css`.
 
 ## Security invariants (fail closed)

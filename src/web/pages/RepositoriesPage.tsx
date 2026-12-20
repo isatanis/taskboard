@@ -9,6 +9,7 @@ import type {
 } from '../../shared/contracts.js';
 import { api, ApiError } from '../api/client.js';
 import Markdown from '../components/Markdown.js';
+import MarkdownEditor from '../components/MarkdownEditor.js';
 import { githubInstallationLabel } from '../lib/githubInstallationLabel.js';
 
 function errorMessage(err: unknown): string {
@@ -163,11 +164,11 @@ function RepositoryForm({ repository, onSave, onCancel }: RepositoryFormProps) {
 
       <div className="field">
         <label htmlFor={`${idPrefix}-description`}>Description (Markdown)</label>
-        <textarea
+        <MarkdownEditor
           id={`${idPrefix}-description`}
           rows={4}
           value={descriptionMd}
-          onChange={(event) => setDescriptionMd(event.target.value)}
+          onChange={setDescriptionMd}
         />
       </div>
 

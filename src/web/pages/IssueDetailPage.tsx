@@ -19,6 +19,7 @@ import { api, ApiError } from '../api/client.js';
 import { dispatchInboxChanged } from '../lib/inboxEvents.js';
 import IssueForm from '../components/IssueForm.js';
 import Markdown from '../components/Markdown.js';
+import MarkdownEditor from '../components/MarkdownEditor.js';
 import PrChips from '../components/PrChips.js';
 import RepoChips from '../components/RepoChips.js';
 import { PRIORITIES, priorityLabel } from '../components/PriorityPill.js';
@@ -1004,12 +1005,12 @@ export default function IssueDetailPage() {
               <form className="auth-form" onSubmit={onAnswerQuestion}>
                 <div className="field">
                   <label htmlFor="issue-answer-body">Your answer</label>
-                  <textarea
+                  <MarkdownEditor
                     id="issue-answer-body"
                     rows={3}
                     placeholder="Answer the agent's question…"
                     value={answerBody}
-                    onChange={(event) => setAnswerBody(event.target.value)}
+                    onChange={setAnswerBody}
                     required
                   />
                 </div>
@@ -1199,12 +1200,12 @@ export default function IssueDetailPage() {
         <form className="auth-form comment-composer" onSubmit={onPostComment}>
           <div className="field">
             <label htmlFor="issue-comment-body">Add a comment</label>
-            <textarea
+            <MarkdownEditor
               id="issue-comment-body"
               rows={4}
               placeholder="Write a comment (Markdown supported)…"
               value={commentBody}
-              onChange={(event) => setCommentBody(event.target.value)}
+              onChange={setCommentBody}
               required
             />
           </div>
@@ -1495,12 +1496,12 @@ export default function IssueDetailPage() {
             )}
             <div className="field">
               <label htmlFor="decision-body">Decision</label>
-              <textarea
+              <MarkdownEditor
                 id="decision-body"
                 rows={3}
                 autoFocus
                 value={decisionBody}
-                onChange={(event) => setDecisionBody(event.target.value)}
+                onChange={setDecisionBody}
                 placeholder="The reviewed fact the next run should act on…"
               />
             </div>

@@ -15,6 +15,7 @@ import type {
   WorkOrderKind,
 } from '../../shared/contracts.js';
 import { api, ApiError } from '../api/client.js';
+import MarkdownEditor from '../components/MarkdownEditor.js';
 import { githubInstallationLabel } from '../lib/githubInstallationLabel.js';
 import {
   FACTORY_ROLES,
@@ -1519,12 +1520,12 @@ export default function SettingsPage() {
             </div>
             <div className="field">
               <label htmlFor="automation-act-comment">Then post this comment as System (optional)</label>
-              <textarea
+              <MarkdownEditor
                 id="automation-act-comment"
                 rows={3}
                 value={actComment}
                 disabled={automationBusy}
-                onChange={(event) => setActComment(event.target.value)}
+                onChange={setActComment}
               />
             </div>
             <div className="form-actions">

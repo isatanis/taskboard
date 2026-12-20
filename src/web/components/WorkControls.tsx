@@ -8,6 +8,7 @@ import { api, ApiError } from '../api/client.js';
 import { dispatchInboxChanged } from '../lib/inboxEvents.js';
 import { registeredReviewProfiles, reviewRequestSelection } from '../lib/reviewRequest.js';
 import Markdown from './Markdown.js';
+import MarkdownEditor from './MarkdownEditor.js';
 
 function errorMessage(err: unknown): string {
   return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
@@ -607,11 +608,11 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
           <h3>Revise delivery</h3>
           <div className="field">
             <label htmlFor="work-revise-feedback">Feedback to the agent (required)</label>
-            <textarea
+            <MarkdownEditor
               id="work-revise-feedback"
               rows={3}
               value={feedback}
-              onChange={(e) => setFeedback(e.target.value)}
+              onChange={setFeedback}
               placeholder="What was incomplete, and what must the next attempt prove?"
               required
             />

@@ -17,6 +17,7 @@ function executionModeLabel(mode: ExecutionMode): string {
 }
 import { api, ApiError } from '../api/client.js';
 import Markdown from '../components/Markdown.js';
+import MarkdownEditor from '../components/MarkdownEditor.js';
 import {
   FACTORY_ROLES,
   START_MODES,
@@ -179,11 +180,11 @@ function ProjectForm({ project, repositories, repositoriesError, onSave, onCance
 
       <div className="field">
         <label htmlFor={`${idPrefix}-description`}>Description (Markdown)</label>
-        <textarea
+        <MarkdownEditor
           id={`${idPrefix}-description`}
           rows={4}
           value={descriptionMd}
-          onChange={(event) => setDescriptionMd(event.target.value)}
+          onChange={setDescriptionMd}
         />
       </div>
 
@@ -331,11 +332,11 @@ function ProjectGuidancePanel({ project }: { project: ProjectResponse }) {
       <form className="auth-form" onSubmit={onAppend} noValidate>
         <div className="field">
           <label htmlFor={textareaId}>New guidance revision</label>
-          <textarea
+          <MarkdownEditor
             id={textareaId}
             rows={3}
             value={bodyMd}
-            onChange={(event) => setBodyMd(event.target.value)}
+            onChange={setBodyMd}
             placeholder="Standing project notes every managed run should carry…"
           />
         </div>

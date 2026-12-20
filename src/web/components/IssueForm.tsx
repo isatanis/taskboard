@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type { IssueDetailResponse, UpdateIssueRequest } from '../../shared/contracts.js';
 import { ApiError } from '../api/client.js';
+import MarkdownEditor from './MarkdownEditor.js';
 
 export default function IssueForm({
   issue,
@@ -86,26 +87,26 @@ export default function IssueForm({
 
       <div className="field">
         <label htmlFor="issue-form-description">Description (Markdown)</label>
-        <textarea
+        <MarkdownEditor
           id="issue-form-description"
           rows={6}
           value={descriptionMd}
-          onChange={(event) => {
+          onChange={(next) => {
             setDirty(true);
-            setDescriptionMd(event.target.value);
+            setDescriptionMd(next);
           }}
         />
       </div>
 
       <div className="field">
         <label htmlFor="issue-form-acceptance">Acceptance criteria (Markdown)</label>
-        <textarea
+        <MarkdownEditor
           id="issue-form-acceptance"
           rows={4}
           value={acceptanceCriteriaMd}
-          onChange={(event) => {
+          onChange={(next) => {
             setDirty(true);
-            setAcceptanceCriteriaMd(event.target.value);
+            setAcceptanceCriteriaMd(next);
           }}
         />
         <span className="field-hint">Leave empty to clear.</span>
