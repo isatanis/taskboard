@@ -321,7 +321,7 @@ describe('prepareWorkspace', () => {
     expect(await readdir(outside)).toHaveLength(0);
   });
 
-  it('holds resume when previous work exists only as uncommitted changes in a retained worktree', async () => {
+  it('carries uncommitted retained work even when resume names the previous worktree', async () => {
     const repo = await makeRepo('held');
     const root = await managedRoot();
     const first = await prepareWorkspace(work(57, [repoRef(7, 'app')]), [
@@ -329,18 +329,240 @@ describe('prepareWorkspace', () => {
     ], { root });
     await writeFile(join(first.cwd, 'unsaved.txt'), 'only here\n');
 
-    const err = await prepareWorkspace(work(58, [repoRef(7, 'app')]), [
+    const retry = await prepareWorkspace(work(58, [repoRef(7, 'app')]), [
       { id: 7, path: repo.source, expectedRemote: repo.origin },
     ], {
       root,
       resume: [{ repositoryId: 7, sha: repo.headSha, previousWorktreePath: first.cwd }],
-    }).catch((e: unknown) => e);
+    });
 
-    expect(err).toBeInstanceOf(WorkspaceSetupError);
-    expect((err as WorkspaceSetupError).code).toBe('WORKSPACE_HELD');
-    expect((err as WorkspaceSetupError).retainedPaths).toEqual([first.cwd]);
+    expect(await readFile(join(retry.cwd, 'unsaved.txt'), 'utf8')).toBe('only here\n');
+    expect(retry.continuedFromPrevious).toBe(true);
     const result = await first.cleanup();
     expect(result.retainedPaths).toEqual([first.cwd]);
+    await retry.cleanup();
+  });
+
+  it('carries uncommitted work from a retained previous run into the retry worktree', async () => {
+    const repo = await makeRepo('carry');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(work(71, [repoRef(7, 'app')]), mappings, { root });
+    await writeFile(join(first.cwd, 'file.txt'), 'continued\n');
+    await writeFile(join(first.cwd, 'unsaved.txt'), 'only here\n');
+    const retained = await first.cleanup();
+    expect(retained.retainedPaths).toEqual([first.cwd]);
+
+    const retry = await prepareWorkspace(work(72, [repoRef(7, 'app')]), mappings, { root });
+    expect(retry.cwd).not.toBe(first.cwd);
+    expect(await readFile(join(retry.cwd, 'file.txt'), 'utf8')).toBe('continued\n');
+    expect(await readFile(join(retry.cwd, 'unsaved.txt'), 'utf8')).toBe('only here\n');
+    expect(retry.continuedFromPrevious).toBe(true);
+    expect(await readFile(join(first.cwd, 'unsaved.txt'), 'utf8')).toBe('only here\n');
+    await retry.cleanup();
+  });
+
+  it('carries an unpushed commit from the previous run into the retry worktree', async () => {
+    const repo = await makeRepo('carry-commit');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(work(73, [repoRef(7, 'app')]), mappings, { root });
+    await writeFile(join(first.cwd, 'file.txt'), 'committed locally\n');
+    await git(first.cwd, 'add', 'file.txt');
+    await git(first.cwd, '-c', 'commit.gpgsign=false', 'commit', '-m', 'wip');
+    const localSha = await currentHead(first.cwd);
+    const retained = await first.cleanup();
+    expect(retained.retainedPaths).toEqual([first.cwd]);
+
+    const retry = await prepareWorkspace(work(74, [repoRef(7, 'app')]), mappings, { root });
+    expect(await currentHead(retry.cwd)).toBe(localSha);
+    expect(await readFile(join(retry.cwd, 'file.txt'), 'utf8')).toBe('committed locally\n');
+    expect(retry.revisions[7]).toBe(localSha);
+    expect(retry.continuedFromPrevious).toBe(true);
+    await retry.cleanup();
+  });
+
+  it('does not carry retained work from a different issue key', async () => {
+    const repo = await makeRepo('other-issue');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(work(75, [repoRef(7, 'app')], 'IS-12'), mappings, { root });
+    await writeFile(join(first.cwd, 'unsaved.txt'), 'other issue\n');
+    await first.cleanup();
+
+    const other = await prepareWorkspace(work(76, [repoRef(7, 'app')], 'IS-13'), mappings, { root });
+    await expect(readFile(join(other.cwd, 'unsaved.txt'), 'utf8')).rejects.toThrow();
+    expect(other.continuedFromPrevious).toBe(false);
+    await other.cleanup();
+  });
+
+  it('carries retained project-layout work into the next run directory', async () => {
+    const repo = await makeRepo('project-carry');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(work(77, [repoRef(7, 'app')]), mappings, {
+      root,
+      projectSlug: 'taskboard',
+    });
+    await writeFile(join(first.cwd, 'unsaved.txt'), 'project layout\n');
+    await first.cleanup();
+
+    const retry = await prepareWorkspace(work(78, [repoRef(7, 'app')]), mappings, {
+      root,
+      projectSlug: 'taskboard',
+    });
+    expect(retry.cwd).toContain(join('runs', 'IS-12-r78'));
+    expect(await readFile(join(retry.cwd, 'unsaved.txt'), 'utf8')).toBe('project layout\n');
+    expect(retry.continuedFromPrevious).toBe(true);
+    await retry.cleanup();
+  });
+
+  it('carries nested leftover files from the previous run into the retry worktree', async () => {
+    const repo = await makeRepo('carry-nested');
+    await mkdir(join(repo.source, 'src'));
+    await writeFile(join(repo.source, 'src', 'app.ts'), 'export const n = 1;\n');
+    await git(repo.source, 'add', 'src/app.ts');
+    await git(repo.source, '-c', 'commit.gpgsign=false', 'commit', '-m', 'nested');
+    await git(repo.source, 'push', 'origin', 'main');
+
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(work(90, [repoRef(7, 'app')]), mappings, { root });
+    await writeFile(join(first.cwd, 'src', 'app.ts'), 'export const n = 2;\n');
+    await mkdir(join(first.cwd, 'notes'));
+    await writeFile(join(first.cwd, 'notes', 'file.txt'), 'nested leftover\n');
+    await first.cleanup();
+
+    const retry = await prepareWorkspace(work(91, [repoRef(7, 'app')]), mappings, { root });
+    expect(await readFile(join(retry.cwd, 'src', 'app.ts'), 'utf8')).toBe('export const n = 2;\n');
+    expect(await readFile(join(retry.cwd, 'notes', 'file.txt'), 'utf8')).toBe('nested leftover\n');
+    expect(await readFile(join(retry.cwd, 'file.txt'), 'utf8')).toBe('base\n');
+    expect(retry.continuedFromPrevious).toBe(true);
+    await retry.cleanup();
+  });
+
+  it('carries a nested deletion from the previous run into the retry worktree', async () => {
+    const repo = await makeRepo('carry-nested-del');
+    await mkdir(join(repo.source, 'src'));
+    await writeFile(join(repo.source, 'src', 'app.ts'), 'export const n = 1;\n');
+    await git(repo.source, 'add', 'src/app.ts');
+    await git(repo.source, '-c', 'commit.gpgsign=false', 'commit', '-m', 'nested');
+    await git(repo.source, 'push', 'origin', 'main');
+
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(work(92, [repoRef(7, 'app')]), mappings, { root });
+    await rm(join(first.cwd, 'src', 'app.ts'));
+    await first.cleanup();
+
+    const retry = await prepareWorkspace(work(93, [repoRef(7, 'app')]), mappings, { root });
+    await expect(readFile(join(retry.cwd, 'src', 'app.ts'), 'utf8')).rejects.toThrow();
+    expect(retry.continuedFromPrevious).toBe(true);
+    await retry.cleanup();
+  });
+
+  it('does not let a failed research carry hide the complete previous research directory', async () => {
+    const root = await managedRoot();
+    const first = await prepareWorkspace(work(94, []), [], { root });
+    await writeFile(join(first.cwd, 'notes.md'), 'complete research\n');
+    await symlink(join(first.cwd, 'notes.md'), join(first.cwd, 'link.md'));
+    await first.cleanup();
+
+    const failed = await prepareWorkspace(work(95, []), [], { root }).catch((e: unknown) => e);
+    expect(failed).toBeInstanceOf(WorkspaceSetupError);
+    expect((failed as WorkspaceSetupError).code).toBe('WORKSPACE_HELD');
+
+    const later = await prepareWorkspace(work(96, []), [], { root }).catch((e: unknown) => e);
+    expect(later).toBeInstanceOf(WorkspaceSetupError);
+    expect((later as WorkspaceSetupError).code).toBe('WORKSPACE_HELD');
+    expect(await readFile(join(first.cwd, 'notes.md'), 'utf8')).toBe('complete research\n');
+  });
+
+  it('does not follow a retry-worktree symlink when the previous attempt replaced it with a file', async () => {
+    const repo = await makeRepo('carry-dest-symlink');
+    const outside = await mkdtemp(join(tmpdir(), 'tb-3b-carry-outside-'));
+    cleanups.push(() => rm(outside, { recursive: true, force: true }));
+    const outsideFile = join(outside, 'secret.txt');
+    await writeFile(outsideFile, 'keep-outside\n');
+    await symlink(outsideFile, join(repo.source, 'link.txt'));
+    await git(repo.source, 'add', 'link.txt');
+    await git(repo.source, '-c', 'commit.gpgsign=false', 'commit', '-m', 'symlink');
+    await git(repo.source, 'push', 'origin', 'main');
+
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(work(81, [repoRef(7, 'app')]), mappings, { root });
+    await rm(join(first.cwd, 'link.txt'));
+    await writeFile(join(first.cwd, 'link.txt'), 'from-implementer\n');
+    await first.cleanup();
+
+    const retry = await prepareWorkspace(work(82, [repoRef(7, 'app')]), mappings, { root });
+    expect(await readFile(outsideFile, 'utf8')).toBe('keep-outside\n');
+    expect((await lstat(join(retry.cwd, 'link.txt'))).isSymbolicLink()).toBe(false);
+    expect(await readFile(join(retry.cwd, 'link.txt'), 'utf8')).toBe('from-implementer\n');
+    expect(retry.continuedFromPrevious).toBe(true);
+    await retry.cleanup();
+  });
+
+  it('does not treat a half-copied failed retry as the next attempt source', async () => {
+    const repo = await makeRepo('carry-half');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(work(83, [repoRef(7, 'app')]), mappings, { root });
+    await writeFile(join(first.cwd, 'aaa-complete.txt'), 'complete-a\n');
+    await writeFile(join(first.cwd, 'mmm-also.txt'), 'complete-m\n');
+    await symlink(join(first.cwd, 'aaa-complete.txt'), join(first.cwd, 'zzz-link'));
+    await first.cleanup();
+
+    const failed = await prepareWorkspace(work(84, [repoRef(7, 'app')]), mappings, { root }).catch(
+      (e: unknown) => e,
+    );
+    expect(failed).toBeInstanceOf(WorkspaceSetupError);
+    expect((failed as WorkspaceSetupError).code).toBe('WORKSPACE_HELD');
+
+    const later = await prepareWorkspace(work(85, [repoRef(7, 'app')]), mappings, { root }).catch(
+      (e: unknown) => e,
+    );
+    expect(later).toBeInstanceOf(WorkspaceSetupError);
+    expect((later as WorkspaceSetupError).code).toBe('WORKSPACE_HELD');
+    expect(await readFile(join(first.cwd, 'aaa-complete.txt'), 'utf8')).toBe('complete-a\n');
+    expect(await readFile(join(first.cwd, 'mmm-also.txt'), 'utf8')).toBe('complete-m\n');
+  });
+
+  it('retains a retry worktree that only carried an unpushed commit', async () => {
+    const repo = await makeRepo('carry-retain');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(work(86, [repoRef(7, 'app')]), mappings, { root });
+    await writeFile(join(first.cwd, 'file.txt'), 'committed locally\n');
+    await git(first.cwd, 'add', 'file.txt');
+    await git(first.cwd, '-c', 'commit.gpgsign=false', 'commit', '-m', 'wip');
+    const localSha = await currentHead(first.cwd);
+    await first.cleanup();
+
+    const retry = await prepareWorkspace(work(87, [repoRef(7, 'app')]), mappings, { root });
+    expect(await currentHead(retry.cwd)).toBe(localSha);
+    const cleaned = await retry.cleanup();
+    expect(cleaned.retainedPaths).toEqual([retry.cwd]);
+    expect(cleaned.removedPaths).toEqual([]);
+    expect(await currentHead(retry.cwd)).toBe(localSha);
+  });
+
+  it('does not carry implementer leftovers into a read-only retry', async () => {
+    const repo = await makeRepo('carry-readonly');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(work(88, [repoRef(7, 'app')]), mappings, { root });
+    await writeFile(join(first.cwd, 'unsaved.txt'), 'implementer dirt\n');
+    await first.cleanup();
+
+    const review = await prepareWorkspace(work(89, [repoRef(7, 'app')]), mappings, {
+      root,
+      readOnly: true,
+    });
+    await expect(readFile(join(review.cwd, 'unsaved.txt'), 'utf8')).rejects.toThrow();
+    expect(review.continuedFromPrevious).toBe(false);
+    await review.cleanup();
   });
 
   it('retains (never removes) a worktree destination swapped for a symlink before cleanup', async () => {

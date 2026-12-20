@@ -130,13 +130,23 @@ export interface WorkspaceAppendixEntry {
  * the same workspace always renders byte-identically (sorted ids, fixed
  * wording), so a resumed session sees the same block shape.
  */
-export function buildWorkspaceAppendix(entries: WorkspaceAppendixEntry[]): string {
+export function buildWorkspaceAppendix(
+  entries: WorkspaceAppendixEntry[],
+  options: { continuedFromPrevious?: boolean } = {},
+): string {
   if (entries.length === 0) {
-    return [
+    const lines = [
       '## Local workspaces (runner-provisioned)',
       '',
       'This run has no repositories. Work in the empty directory you were spawned in; do not create files in any other checkout.',
-    ].join('\n');
+    ];
+    if (options.continuedFromPrevious) {
+      lines.push(
+        '',
+        'This retry continues work from the previous attempt. Inspect the files already in these worktrees and keep going from there instead of starting over.',
+      );
+    }
+    return lines.join('\n');
   }
   const lines = [
     '## Local workspaces (runner-provisioned)',
@@ -144,6 +154,12 @@ export function buildWorkspaceAppendix(entries: WorkspaceAppendixEntry[]): strin
     'Work only in these per-run worktrees. They were created from the recorded revisions below; no other checkout on this machine is in scope for this run.',
     '',
   ];
+  if (options.continuedFromPrevious) {
+    lines.push(
+      'This retry continues work from the previous attempt. Inspect the files already in these worktrees and keep going from there instead of starting over.',
+      '',
+    );
+  }
   for (const entry of [...entries].sort((a, b) => a.repositoryId - b.repositoryId)) {
     lines.push(
       `- repository ${entry.repositoryId} (${entry.slug}): ${entry.path} (branch ${entry.branch}, revision ${entry.revision})`,
@@ -157,8 +173,12 @@ export function buildWorkspaceAppendix(entries: WorkspaceAppendixEntry[]): strin
  * itself is passed through byte-identically as the prefix — the runner
  * never edits, re-renders, or reorders server instructions.
  */
-export function withWorkspaceAppendix(prompt: string, entries: WorkspaceAppendixEntry[]): string {
-  return `${prompt}\n\n${buildWorkspaceAppendix(entries)}\n`;
+export function withWorkspaceAppendix(
+  prompt: string,
+  entries: WorkspaceAppendixEntry[],
+  options: { continuedFromPrevious?: boolean } = {},
+): string {
+  return `${prompt}\n\n${buildWorkspaceAppendix(entries, options)}\n`;
 }
 
 export interface SkillIndexAppendix {
