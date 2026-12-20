@@ -1178,7 +1178,9 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         }
       }
 
-      const workspacePrompt = withWorkspaceAppendix(freshWork.prompt, appendixEntries);
+      const workspacePrompt = withWorkspaceAppendix(freshWork.prompt, appendixEntries, {
+        continuedFromPrevious: workspace?.continuedFromPrevious === true,
+      });
       const prompt = `${
         skillAppendixIndex
           ? withSkillAppendix(workspacePrompt, skillAppendixIndex, skillPaths)
