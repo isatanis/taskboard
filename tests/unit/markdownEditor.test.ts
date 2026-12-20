@@ -50,6 +50,11 @@ describe('prefixLines', () => {
   it('numbers ordered lists from the first selected line', () => {
     expect(applyMarkdownAction('one\ntwo', { start: 0, end: 7 }, 'ol').value).toBe('1. one\n2. two');
   });
+
+  it('prefixes the leading empty line when the caret is at the start', () => {
+    expect(applyMarkdownAction('\nhello', { start: 0, end: 0 }, 'heading').value).toBe('## \nhello');
+    expect(applyMarkdownAction('\n', { start: 0, end: 0 }, 'ul').value).toBe('- \n');
+  });
 });
 
 describe('insertLink', () => {

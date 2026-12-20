@@ -71,7 +71,10 @@ export function wrapSelection(
 
 function lineRange(value: string, selection: MarkdownSelection): MarkdownSelection {
   const { start, end } = clampSelection(value, selection);
-  const lineStart = value.lastIndexOf('\n', start - 1) + 1;
+  // lastIndexOf treats a negative fromIndex as 0, so a caret at 0 on a value
+  // that starts with a newline would otherwise skip the first empty line.
+  const previousBreak = start === 0 ? -1 : value.lastIndexOf('\n', start - 1);
+  const lineStart = previousBreak + 1;
   const newlineAfter = value.indexOf('\n', end);
   const lineEnd = newlineAfter === -1 ? value.length : newlineAfter;
   return { start: lineStart, end: lineEnd };
