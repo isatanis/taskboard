@@ -119,4 +119,25 @@ describe('service worker', () => {
 
     expect(await response.text()).toBe('cached-shell');
   });
+
+  it('does not replace the cached shell when a file URL is opened as a navigation', async () => {
+    const fetchImpl = vi.fn(async () => new Response('{"name":"Taskboard"}', {
+      status: 200,
+      headers: { 'content-type': 'application/manifest+json' },
+    }));
+    const { listeners, cacheStore } = loadWorker(fetchImpl);
+    cacheStore.set('/index.html', new Response('cached-shell', {
+      headers: { 'content-type': 'text/html' },
+    }));
+
+    await dispatch(listeners, 'fetch', {
+      request: {
+        method: 'GET',
+        url: 'https://taskboard.test/manifest.webmanifest',
+        mode: 'navigate',
+      },
+    });
+
+    expect(await cacheStore.get('/index.html')!.text()).toBe('cached-shell');
+  });
 });

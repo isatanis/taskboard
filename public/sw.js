@@ -23,6 +23,16 @@ function isNetworkOnly(pathname) {
   );
 }
 
+function isDocumentNavigation(request, pathname) {
+  if (request.mode !== 'navigate') return false;
+  const lastSegment = pathname.split('/').pop() ?? '';
+  return !lastSegment.includes('.');
+}
+
+function isHtmlResponse(response) {
+  return (response.headers.get('content-type') || '').includes('text/html');
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
@@ -45,7 +55,9 @@ async function networkFirstNavigation(request) {
   const cache = await caches.open(CACHE);
   try {
     const response = await fetch(request);
-    if (response.ok) {
+    // Address-bar visits to /sw.js or /manifest.webmanifest are also
+    // navigations; caching those as /index.html would poison the offline shell.
+    if (response.ok && isHtmlResponse(response)) {
       await cache.put('/index.html', response.clone());
     }
     return response;
@@ -75,7 +87,7 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   if (isNetworkOnly(url.pathname)) return;
 
-  if (request.mode === 'navigate') {
+  if (isDocumentNavigation(request, url.pathname)) {
     event.respondWith(networkFirstNavigation(request));
     return;
   }
