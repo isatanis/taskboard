@@ -1,0 +1,122 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import vm from 'node:vm';
+
+const SW_SOURCE = readFileSync(resolve(import.meta.dirname, '../../public/sw.js'), 'utf8');
+
+type Listener = (event: {
+  request: { method: string; url: string; mode?: string };
+  waitUntil?: (value: Promise<unknown>) => void;
+  respondWith?: (value: Promise<unknown>) => void;
+}) => void;
+
+function loadWorker(fetchImpl: typeof fetch) {
+  const listeners = new Map<string, Listener>();
+  const cacheStore = new Map<string, Response>();
+  const cache = {
+    addAll: vi.fn(async (urls: string[]) => {
+      for (const url of urls) cacheStore.set(url, new Response(`precached:${url}`));
+    }),
+    match: vi.fn(async (request: RequestInfo) => {
+      const key = typeof request === 'string' ? request : new URL(request.url).pathname;
+      return cacheStore.get(key);
+    }),
+    put: vi.fn(async (request: RequestInfo, response: Response) => {
+      const key = typeof request === 'string' ? request : new URL((request as Request).url).pathname;
+      cacheStore.set(key, response);
+    }),
+  };
+  const caches = {
+    open: vi.fn(async () => cache),
+    keys: vi.fn(async () => ['taskboard-shell-v1', 'stale-cache']),
+    delete: vi.fn(async () => true),
+    match: vi.fn(async (request: RequestInfo) => cache.match(request)),
+  };
+  const self = {
+    location: { origin: 'https://taskboard.test' },
+    addEventListener: (type: string, listener: Listener) => {
+      listeners.set(type, listener);
+    },
+    skipWaiting: vi.fn(async () => undefined),
+    clients: { claim: vi.fn(async () => undefined) },
+  };
+
+  vm.runInNewContext(SW_SOURCE, {
+    self,
+    caches,
+    fetch: fetchImpl,
+    URL,
+    Response,
+    Promise,
+    Error,
+  });
+
+  return { listeners, cache, caches, cacheStore, self };
+}
+
+async function dispatch(
+  listeners: Map<string, Listener>,
+  type: string,
+  event: Parameters<Listener>[0],
+) {
+  const pending: Promise<unknown>[] = [];
+  listeners.get(type)?.({
+    ...event,
+    waitUntil: (value) => {
+      pending.push(value);
+    },
+    respondWith: (value) => {
+      pending.push(value);
+    },
+  });
+  return Promise.all(pending);
+}
+
+describe('service worker', () => {
+  it('precaches the app shell on install', async () => {
+    const { listeners, cache, self } = loadWorker(vi.fn());
+    await dispatch(listeners, 'install', { request: { method: 'GET', url: 'https://taskboard.test/' } });
+    expect(cache.addAll).toHaveBeenCalledWith(
+      expect.arrayContaining(['/', '/index.html', '/manifest.webmanifest']),
+    );
+    expect(self.skipWaiting).toHaveBeenCalled();
+  });
+
+  it('drops stale caches on activate', async () => {
+    const { listeners, caches, self } = loadWorker(vi.fn());
+    await dispatch(listeners, 'activate', { request: { method: 'GET', url: 'https://taskboard.test/' } });
+    expect(caches.delete).toHaveBeenCalledWith('stale-cache');
+    expect(self.clients.claim).toHaveBeenCalled();
+  });
+
+  it('does not intercept API, MCP, webhook, or health requests', async () => {
+    const fetchImpl = vi.fn();
+    const { listeners } = loadWorker(fetchImpl);
+    for (const path of ['/api/v1/issues', '/mcp', '/webhooks/github', '/healthz']) {
+      const pending = await dispatch(listeners, 'fetch', {
+        request: { method: 'GET', url: `https://taskboard.test${path}` },
+      });
+      expect(pending).toEqual([]);
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the cached shell when a navigation is offline', async () => {
+    const fetchImpl = vi.fn(async () => {
+      throw new Error('offline');
+    });
+    const { listeners, cacheStore } = loadWorker(fetchImpl);
+    cacheStore.set('/index.html', new Response('cached-shell'));
+
+    const [response] = (await dispatch(listeners, 'fetch', {
+      request: {
+        method: 'GET',
+        url: 'https://taskboard.test/issues',
+        mode: 'navigate',
+      },
+    })) as Response[];
+
+    expect(await response.text()).toBe('cached-shell');
+  });
+});

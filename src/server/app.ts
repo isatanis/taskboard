@@ -131,7 +131,15 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
       if (c.req.method !== 'GET' && c.req.method !== 'HEAD') return next();
       if (isNonPagePath(c.req.path) || hasTraversalSegment(c.req.path)) return next();
       const file = await staticMiddleware(c, async () => undefined);
-      if (file) return file;
+      if (file) {
+        // serveStatic finalizes the body before onFound, so Cache-Control has
+        // to be set on the returned Response. A cached worker script would pin
+        // clients to a stale shell after a deploy.
+        if (c.req.path === '/sw.js') {
+          file.headers.set('Cache-Control', 'no-cache');
+        }
+        return file;
+      }
       if (hasFileExtension(c.req.path)) return next();
       const index = await indexMiddleware(c, async () => undefined);
       if (index) return index;

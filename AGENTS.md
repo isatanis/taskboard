@@ -41,7 +41,10 @@ change explicitly calls for one.
   (no Node/DOM APIs): the server tsconfig includes `src/shared` explicitly
   and the web bundle reaches it through imports.
 - `src/web/` — React SPA. `pages/`, `components/`, `api/client.ts`
-  (`api<T>()` fetch wrapper), single `styles.css`.
+  (`api<T>()` fetch wrapper), single `styles.css`. Production registers
+  the service worker from `pwa.ts`.
+- `public/` — PWA manifest, service worker, and icons. Vite copies this
+  directory into `dist/web` as-is.
 - `tests/unit/` — infrastructure-free tests; `tests/integration/` — HTTP /
   service tests against a real Postgres (`tests/setup/testDb.ts`).
 - `migrations/` — Drizzle-generated SQL + meta snapshots. Committed.
@@ -62,6 +65,7 @@ Prerequisite: Node ≥ 22. Local env: `cp .env.example .env` and set
 | Dev API server (watch, port 8787) | `npm run dev:server` |
 | Dev web app (Vite; proxies `/api`, `/mcp`, `/webhooks`, `/healthz` to 8787) | `npm run dev:web` |
 | Build (`dist/web` + `dist/server`) | `npm run build` |
+| PWA assets | `public/` is copied into `dist/web` by `vite build` |
 | Start built server | `npm start` |
 | Typecheck (both tsconfigs) | `npm run typecheck` |
 | Tests | `npm test` |
