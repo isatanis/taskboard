@@ -135,11 +135,18 @@ export function buildWorkspaceAppendix(
   options: { continuedFromPrevious?: boolean } = {},
 ): string {
   if (entries.length === 0) {
-    return [
+    const lines = [
       '## Local workspaces (runner-provisioned)',
       '',
       'This run has no repositories. Work in the empty directory you were spawned in; do not create files in any other checkout.',
-    ].join('\n');
+    ];
+    if (options.continuedFromPrevious) {
+      lines.push(
+        '',
+        'This retry continues work from the previous attempt. Inspect the files already in these worktrees and keep going from there instead of starting over.',
+      );
+    }
+    return lines.join('\n');
   }
   const lines = [
     '## Local workspaces (runner-provisioned)',

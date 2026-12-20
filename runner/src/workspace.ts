@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { copyFile, cp, lstat, mkdir, readdir, realpath, rm, rmdir, stat } from 'node:fs/promises';
+import { copyFile, cp, lstat, mkdir, readdir, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -56,8 +56,9 @@ export interface ResumeRef {
   branch?: string;
   /**
    * Retained worktree of the previous attempt, when its work was never
-   * saved anywhere else. A dirty retained worktree holds provisioning:
-   * the operator must save that work first (see module docs).
+   * saved anywhere else. An unreadable retained worktree holds
+   * provisioning; leftover files are copied into the retry when the
+   * previous run directory is still present.
    */
   previousWorktreePath?: string;
 }
@@ -462,6 +463,8 @@ async function findPreviousRunDir(
     if (!Number.isInteger(id) || id < 1 || id >= work.runId || id <= bestId) continue;
     const candidate = await containedExistingDir(join(parentCanon, name), root);
     if (candidate === null) continue;
+    const incomplete = await lstat(join(candidate, '.carry-incomplete')).catch(() => null);
+    if (incomplete) continue;
     bestId = id;
     bestPath = candidate;
   }
@@ -476,21 +479,88 @@ async function worktreeHasCarryableWork(prevDest: string, newHead: string): Prom
   return prevHead !== null && prevHead !== newHead;
 }
 
+async function prepareDestPath(newDest: string, rel: string): Promise<string> {
+  if (!isSafeRelativePath(rel)) {
+    throw new Error(`refusing to write unsafe path "${rel}" in the retry worktree`);
+  }
+  const destRoot = await realpath(newDest);
+  const parts = rel.split(/[\\/]/).filter((part) => part !== '' && part !== '.');
+  if (parts.length === 0 || parts.includes('..')) {
+    throw new Error(`refusing to write unsafe path "${rel}" in the retry worktree`);
+  }
+  let current = destRoot;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    current = join(current, parts[i]!);
+    const lst = await lstat(current).catch((err: NodeJS.ErrnoException) => {
+      if (err?.code === 'ENOENT') return null;
+      throw err;
+    });
+    if (lst === null) {
+      await mkdir(current);
+      continue;
+    }
+    if (lst.isSymbolicLink() || !lst.isDirectory()) {
+      throw new Error(`retry worktree path "${rel}" crosses a symlink or non-directory; refusing to copy`);
+    }
+    const canon = await realpath(current);
+    if (!isInside(canon, destRoot) || canon === destRoot) {
+      throw new Error(`retry worktree path "${rel}" escapes the retry worktree; refusing to copy`);
+    }
+  }
+  return join(destRoot, ...parts);
+}
+
+async function removeDestPath(to: string): Promise<void> {
+  const lst = await lstat(to).catch(() => null);
+  if (!lst) return;
+  // Unlink a symlink itself; never recurse through it into the target.
+  if (lst.isSymbolicLink() || !lst.isDirectory()) {
+    await rm(to, { force: true });
+    return;
+  }
+  await rm(to, { recursive: true, force: true });
+}
+
+async function assertSourceParents(prevDest: string, rel: string): Promise<string> {
+  const srcRoot = await realpath(prevDest);
+  const parts = rel.split(/[\\/]/).filter((part) => part !== '' && part !== '.');
+  if (parts.length === 0 || parts.includes('..')) {
+    throw new Error(`refusing to copy unsafe path "${rel}" from the previous worktree`);
+  }
+  let current = srcRoot;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    current = join(current, parts[i]!);
+    const lst = await lstat(current).catch((err: NodeJS.ErrnoException) => {
+      if (err?.code === 'ENOENT') return null;
+      throw err;
+    });
+    if (lst === null) break;
+    if (lst.isSymbolicLink() || !lst.isDirectory()) {
+      throw new Error(`previous worktree path "${rel}" crosses a symlink or non-directory; refusing to copy`);
+    }
+    const canon = await realpath(current);
+    if (!isInside(canon, srcRoot) || canon === srcRoot) {
+      throw new Error(`previous worktree path "${rel}" escapes the previous worktree; refusing to copy`);
+    }
+  }
+  return join(srcRoot, ...parts);
+}
+
 async function copyRelativePath(prevDest: string, newDest: string, rel: string): Promise<void> {
   if (!isSafeRelativePath(rel)) {
     throw new Error(`refusing to copy unsafe path "${rel}" from the previous worktree`);
   }
-  const from = join(prevDest, rel);
-  const to = join(newDest, rel);
+  const from = await assertSourceParents(prevDest, rel);
+  const to = await prepareDestPath(newDest, rel);
   const lst = await lstat(from).catch(() => null);
   if (lst === null) {
-    await rm(to, { recursive: true, force: true });
+    await removeDestPath(to);
     return;
   }
   if (lst.isSymbolicLink()) {
     throw new Error(`previous worktree path "${rel}" is a symlink; refusing to copy it`);
   }
-  await mkdir(dirname(to), { recursive: true });
+  await removeDestPath(to);
   if (lst.isDirectory()) {
     await cp(from, to, { recursive: true, dereference: false });
     return;
@@ -507,17 +577,14 @@ async function carryWorkingTree(prevDest: string, newDest: string): Promise<void
       const fromRel = parts[i++] ?? '';
       const toRel = parts[i++] ?? '';
       if (status.startsWith('R') && isSafeRelativePath(fromRel)) {
-        await rm(join(newDest, fromRel), { recursive: true, force: true });
+        await removeDestPath(await prepareDestPath(newDest, fromRel));
       }
       await copyRelativePath(prevDest, newDest, toRel);
       continue;
     }
     const rel = parts[i++] ?? '';
     if (status.startsWith('D')) {
-      if (!isSafeRelativePath(rel)) {
-        throw new Error(`refusing to delete unsafe path "${rel}" in the retry worktree`);
-      }
-      await rm(join(newDest, rel), { recursive: true, force: true });
+      await removeDestPath(await prepareDestPath(newDest, rel));
       continue;
     }
     await copyRelativePath(prevDest, newDest, rel);
@@ -557,8 +624,14 @@ async function carryRepoFromPrevious(
       { code: 'WORKSPACE_HELD', repositoryId: newItem.repositoryId, retainedPaths: [prevCanon] },
     );
   }
-  newItem.revision = await git(newItem.dest, ['rev-parse', 'HEAD']);
   return true;
+}
+
+async function restoreProvisionedWorktree(item: CreatedWorktree): Promise<void> {
+  const lst = await lstat(item.dest).catch(() => null);
+  if (!lst || lst.isSymbolicLink() || !lst.isDirectory()) return;
+  await git(item.dest, ['reset', '--hard', item.revision]);
+  await git(item.dest, ['clean', '-fd']);
 }
 
 async function carryResearchFromPrevious(prevRunDir: string, researchDir: string, root: string): Promise<boolean> {
@@ -566,9 +639,16 @@ async function carryResearchFromPrevious(prevRunDir: string, researchDir: string
   if (prevResearch === null) return false;
   const entries = await readdir(prevResearch);
   if (entries.length === 0) return false;
-  for (const name of entries) {
-    if (!isSafeRelativePath(name)) continue;
-    await copyRelativePath(prevResearch, researchDir, name);
+  try {
+    for (const name of entries) {
+      if (!isSafeRelativePath(name)) continue;
+      await copyRelativePath(prevResearch, researchDir, name);
+    }
+  } catch (err) {
+    throw new WorkspaceSetupError(
+      `previous research work could not be copied from ${prevResearch}: ${err instanceof Error ? err.message : String(err)}`,
+      { code: 'WORKSPACE_HELD', retainedPaths: [prevResearch] },
+    );
   }
   return true;
 }
@@ -1083,7 +1163,17 @@ export async function prepareWorkspace(
           }
         }
       } catch (err) {
-        await cleanupWorktrees(created, runDir);
+        for (const item of created) {
+          await restoreProvisionedWorktree(item).catch(() => undefined);
+        }
+        if (researchDir !== undefined) {
+          await rm(researchDir, { recursive: true, force: true }).catch(() => undefined);
+        }
+        const report = await cleanupWorktrees(created, runDir);
+        const leftover = await lstat(runDir).catch(() => null);
+        if (report.retainedPaths.length > 0 || leftover !== null) {
+          await writeFile(join(runDir, '.carry-incomplete'), '1\n').catch(() => undefined);
+        }
         throw err;
       }
     }
@@ -1093,7 +1183,7 @@ export async function prepareWorkspace(
   const revisions: Record<number, string> = {};
   for (const item of created) {
     pathsByRepositoryId[item.repositoryId] = item.dest;
-    revisions[item.repositoryId] = item.revision;
+    revisions[item.repositoryId] = await git(item.dest, ['rev-parse', 'HEAD']);
   }
   const cwd =
     plans.length === 0
