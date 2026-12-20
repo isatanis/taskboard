@@ -108,6 +108,34 @@ describe('buildUpdateAgentPayload', () => {
     });
   });
 
+  it('defaults a new reviewer profile to the review task kind', () => {
+    const form = agentFactoryFormFromAgent({
+      factoryRole: 'reviewer',
+      capacity: 1,
+      modelProfile: null,
+    });
+    form.profileId = 'grok-4.7';
+    form.provider = 'grok';
+    form.model = 'grok-4.7';
+    const result = buildUpdateAgentPayload(form, { modelProfile: null });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload.modelProfile?.allowedKinds).toEqual(['review']);
+  });
+
+  it('saves edited allowed kinds on an existing profile', () => {
+    const form = agentFactoryFormFromAgent({
+      factoryRole: 'reviewer',
+      capacity: 1,
+      modelProfile: PROFILE,
+    });
+    form.allowedKinds = ['review'];
+    const result = buildUpdateAgentPayload(form, { modelProfile: PROFILE });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload.modelProfile?.allowedKinds).toEqual(['review']);
+  });
+
   it('sends factoryRole null when unset and omits modelProfile when none is declared', () => {
     const form = agentFactoryFormFromAgent({
       factoryRole: null,
@@ -119,6 +147,19 @@ describe('buildUpdateAgentPayload', () => {
     if (!result.ok) return;
     expect(result.payload).toEqual({ factoryRole: null, capacity: 1 });
     expect(result.payload.modelProfile).toBeUndefined();
+  });
+
+  it('refuses an empty allowed-kinds list on a declared model profile', () => {
+    const form = agentFactoryFormFromAgent({
+      factoryRole: 'reviewer',
+      capacity: 1,
+      modelProfile: PROFILE,
+    });
+    form.allowedKinds = [];
+    const result = buildUpdateAgentPayload(form, { modelProfile: PROFILE });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error).toMatch(/allowed task kind/i);
   });
 
   it('refuses capacity outside 1–16', () => {
@@ -197,9 +238,78 @@ describe('buildFactoryProfilePayload', () => {
       defaultStartMode: 'autonomous',
       cycleCap: 5,
       alwaysOnRulePath: null,
+      requiresIndependentReview: true,
+      defaultModelPolicy: null,
     });
     expect(result.payload.autoMerge).toBeUndefined();
     expect(result.payload.updatePackPin).toBeUndefined();
+  });
+
+  it('keeps a stored non-exact default model policy when the exact fields stay empty', () => {
+    const stored = {
+      mode: 'allowed' as const,
+      profileIds: ['grok-4.7'],
+    };
+    const form = factoryWorkspaceFormFromProfile(
+      profile({
+        requiresIndependentReview: false,
+        defaultModelPolicy: stored,
+      }),
+    );
+    expect(form.defaultModelProfileId).toBe('');
+    expect(form.defaultModelProvider).toBe('');
+    expect(form.defaultModel).toBe('');
+    const result = buildFactoryProfilePayload(form, [PACK]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload.requiresIndependentReview).toBe(false);
+    expect(result.payload.defaultModelPolicy).toEqual(stored);
+  });
+
+  it('keeps a stored exact policy reasoning setting on a no-op save', () => {
+    const stored = {
+      mode: 'exact' as const,
+      profileId: 'grok-4.7',
+      provider: 'grok',
+      model: 'grok-4.7',
+      reasoningEffort: 'high',
+      pricingSupported: true,
+    };
+    const form = factoryWorkspaceFormFromProfile(
+      profile({
+        requiresIndependentReview: true,
+        defaultModelPolicy: stored,
+      }),
+    );
+    expect(form.defaultModelReasoningEffort).toBe('high');
+    const result = buildFactoryProfilePayload(form, [PACK]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload.defaultModelPolicy).toEqual(stored);
+  });
+
+  it('sends independent review and an exact default model policy from the form', () => {
+    const form = factoryWorkspaceFormFromProfile(
+      profile({
+        requiresIndependentReview: true,
+        defaultModelPolicy: {
+          mode: 'exact',
+          profileId: 'grok-4.7',
+          provider: 'grok',
+          model: 'grok-4.7',
+        },
+      }),
+    );
+    const result = buildFactoryProfilePayload(form, [PACK]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.payload.requiresIndependentReview).toBe(true);
+    expect(result.payload.defaultModelPolicy).toEqual({
+      mode: 'exact',
+      profileId: 'grok-4.7',
+      provider: 'grok',
+      model: 'grok-4.7',
+    });
   });
 
   it('sends alwaysOnRulePath when the form sets it', () => {
@@ -261,6 +371,8 @@ describe('buildFactoryProfilePayload', () => {
       defaultStartMode: 'autonomous',
       cycleCap: 5,
       alwaysOnRulePath: null,
+      requiresIndependentReview: true,
+      defaultModelPolicy: null,
     });
   });
 });

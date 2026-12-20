@@ -6,11 +6,13 @@ import type {
   StartMode,
   UpdateAgentRequest,
   UpsertProjectFactoryProfileRequest,
+  WorkOrderKind,
 } from '../../shared/contracts.js';
 import { ApiError } from '../api/client.js';
 
 export const FACTORY_ROLES: FactoryRole[] = ['implementer', 'reviewer', 'qa'];
 export const START_MODES: StartMode[] = ['autonomous', 'human_gated'];
+export const PROFILE_KINDS: WorkOrderKind[] = ['implement', 'research', 'refine', 'review'];
 
 const PIN_SHA = /^[0-9a-f]{40}$/;
 
@@ -45,7 +47,12 @@ export type AgentFactoryForm = {
   model: string;
   reasoningEffort: string;
   capacity: string;
+  allowedKinds: WorkOrderKind[];
 };
+
+function defaultAllowedKinds(role: string): WorkOrderKind[] {
+  return role === 'reviewer' ? ['review'] : ['implement', 'research', 'refine'];
+}
 
 export function agentFactoryFormFromAgent(agent: {
   factoryRole: FactoryRole | null;
@@ -59,6 +66,7 @@ export function agentFactoryFormFromAgent(agent: {
     model: agent.modelProfile?.model ?? '',
     reasoningEffort: agent.modelProfile?.reasoningEffort ?? '',
     capacity: String(agent.capacity),
+    allowedKinds: agent.modelProfile?.allowedKinds ?? defaultAllowedKinds(agent.factoryRole ?? ''),
   };
 }
 
@@ -91,8 +99,10 @@ export function buildUpdateAgentPayload(
         error: 'A model profile needs a profile id, the provider, and the exact model/version it runs.',
       };
     }
-    const allowedKinds =
-      existing.modelProfile?.allowedKinds ?? (['implement', 'research'] as AgentModelProfile['allowedKinds']);
+    const allowedKinds = form.allowedKinds.filter((kind) => PROFILE_KINDS.includes(kind));
+    if (allowedKinds.length === 0) {
+      return { ok: false, error: 'Choose at least one allowed task kind.' };
+    }
     modelProfile = {
       profileId,
       provider,
@@ -158,6 +168,12 @@ export type FactoryWorkspaceForm = {
   alwaysOnRulePath: string;
   cycleCap: string;
   defaultStartMode: StartMode;
+  requiresIndependentReview: boolean;
+  defaultModelProfileId: string;
+  defaultModelProvider: string;
+  defaultModel: string;
+  defaultModelReasoningEffort: string;
+  preservedDefaultModelPolicy: ProjectFactoryProfile['defaultModelPolicy'];
 };
 
 export function emptyFactoryWorkspaceForm(): FactoryWorkspaceForm {
@@ -170,6 +186,12 @@ export function emptyFactoryWorkspaceForm(): FactoryWorkspaceForm {
     alwaysOnRulePath: '',
     cycleCap: '5',
     defaultStartMode: 'autonomous',
+    requiresIndependentReview: true,
+    defaultModelProfileId: '',
+    defaultModelProvider: '',
+    defaultModel: '',
+    defaultModelReasoningEffort: '',
+    preservedDefaultModelPolicy: null,
   };
 }
 
@@ -190,6 +212,20 @@ export function factoryWorkspaceFormFromProfile(
     alwaysOnRulePath: profile.alwaysOnRulePath ?? '',
     cycleCap: String(profile.cycleCap),
     defaultStartMode: profile.defaultStartMode,
+    requiresIndependentReview: profile.requiresIndependentReview,
+    defaultModelProfileId:
+      profile.defaultModelPolicy?.mode === 'exact' ? profile.defaultModelPolicy.profileId : '',
+    defaultModelProvider:
+      profile.defaultModelPolicy?.mode === 'exact'
+        ? (profile.defaultModelPolicy.provider ?? '')
+        : '',
+    defaultModel:
+      profile.defaultModelPolicy?.mode === 'exact' ? (profile.defaultModelPolicy.model ?? '') : '',
+    defaultModelReasoningEffort:
+      profile.defaultModelPolicy?.mode === 'exact'
+        ? (profile.defaultModelPolicy.reasoningEffort ?? '')
+        : '',
+    preservedDefaultModelPolicy: profile.defaultModelPolicy,
   };
 }
 
@@ -225,7 +261,49 @@ export function buildFactoryProfilePayload(
     defaultStartMode: form.defaultStartMode,
     cycleCap,
     alwaysOnRulePath: form.alwaysOnRulePath.trim() === '' ? null : form.alwaysOnRulePath.trim(),
+    requiresIndependentReview: form.requiresIndependentReview,
   };
+
+  const defaultProfileId = form.defaultModelProfileId.trim();
+  const defaultProvider = form.defaultModelProvider.trim();
+  const defaultModel = form.defaultModel.trim();
+  const defaultReasoning = form.defaultModelReasoningEffort.trim();
+  if (
+    defaultProfileId === '' &&
+    defaultProvider === '' &&
+    defaultModel === '' &&
+    defaultReasoning === ''
+  ) {
+    payload.defaultModelPolicy =
+      form.preservedDefaultModelPolicy !== null &&
+      form.preservedDefaultModelPolicy.mode !== 'exact'
+        ? form.preservedDefaultModelPolicy
+        : null;
+  } else if (defaultProfileId === '' || defaultProvider === '' || defaultModel === '') {
+    return {
+      ok: false,
+      error: 'A default model policy needs a profile id, the provider, and the exact model/version.',
+    };
+  } else {
+    const stored = form.preservedDefaultModelPolicy;
+    const sameExactIdentity =
+      stored !== null &&
+      stored.mode === 'exact' &&
+      stored.profileId === defaultProfileId &&
+      (stored.provider ?? '') === defaultProvider &&
+      (stored.model ?? '') === defaultModel &&
+      (stored.reasoningEffort ?? '') === defaultReasoning;
+    payload.defaultModelPolicy = {
+      mode: 'exact',
+      profileId: defaultProfileId,
+      provider: defaultProvider,
+      model: defaultModel,
+      ...(defaultReasoning !== '' ? { reasoningEffort: defaultReasoning } : {}),
+      ...(sameExactIdentity && stored.pricingSupported !== undefined
+        ? { pricingSupported: stored.pricingSupported }
+        : {}),
+    };
+  }
 
   if (skillPackId === null) {
     payload.skillPinSha = null;

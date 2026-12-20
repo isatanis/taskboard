@@ -13,6 +13,7 @@ import {
   repositories,
   workOrders,
 } from '../db/schema.js';
+import { factoryRoleAllowsKind } from '../lib/factoryRole.js';
 import {
   agentMatchesModelPolicy,
   requiredProfileIds,
@@ -628,13 +629,13 @@ export function createWorkOverviewService(
     // Enabled registered profiles (7A): the overview's structural
     // half of the profile gate — an order whose policy no enabled
     // agent matches waits with the reason named, like budget holds.
-    const enabledProfiles = agentRows
-      .filter((a) => a.enabled)
-      .map((a) => a.modelProfile);
+    const enabledAgents = agentRows.filter((a) => a.enabled);
     const unavailableFor = (order: OrderRow | null): string[] => {
       if (order === null || !order.snapshot.modelPolicy) return [];
-      const matched = enabledProfiles.some((profile) =>
-        agentMatchesModelPolicy(order.snapshot.modelPolicy, profile, order.kind),
+      const matched = enabledAgents.some(
+        (agent) =>
+          factoryRoleAllowsKind(agent.factoryRole, order.kind) &&
+          agentMatchesModelPolicy(order.snapshot.modelPolicy, agent.modelProfile, order.kind),
       );
       return matched ? [] : requiredProfileIds(order.snapshot.modelPolicy);
     };

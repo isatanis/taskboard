@@ -18,6 +18,7 @@ import { api, ApiError } from '../api/client.js';
 import { githubInstallationLabel } from '../lib/githubInstallationLabel.js';
 import {
   FACTORY_ROLES,
+  PROFILE_KINDS,
   agentFactoryFormFromAgent,
   buildUpdateAgentPayload,
   type AgentFactoryForm,
@@ -42,8 +43,8 @@ function formatDate(iso: string): string {
 
 /**
  * Owner edit controls on a registered agent (factory role, model
- * tuple, capacity). Registration stays on the form above; this PATCH
- * does not replace it.
+ * tuple, allowed kinds, capacity). Registration stays on the form
+ * above; this PATCH does not replace it.
  */
 function AgentFactoryEditForm({
   agent,
@@ -189,6 +190,32 @@ function AgentFactoryEditForm({
           onChange={(event) => patch('reasoningEffort', event.target.value)}
         />
       </div>
+      <fieldset className="check-fieldset">
+        <legend>Profile allowed task kinds</legend>
+        <div className="repo-check-list">
+          {PROFILE_KINDS.map((kind) => (
+            <label key={kind} className="repo-check" htmlFor={`${idPrefix}-kind-${kind}`}>
+              <input
+                id={`${idPrefix}-kind-${kind}`}
+                type="checkbox"
+                checked={form.allowedKinds.includes(kind)}
+                disabled={busy}
+                onChange={(event) => {
+                  const checked = event.target.checked;
+                  setForm((current) => ({
+                    ...current,
+                    allowedKinds: checked
+                      ? [...current.allowedKinds, kind]
+                      : current.allowedKinds.filter((item) => item !== kind),
+                  }));
+                  setSaved(false);
+                }}
+              />
+              <span>{kind}</span>
+            </label>
+          ))}
+        </div>
+      </fieldset>
       <div className="form-actions">
         <button type="submit" className="primary-button" disabled={busy}>
           {busy ? 'Saving…' : 'Save agent settings'}
@@ -335,6 +362,7 @@ export default function SettingsPage() {
   const [agentProfileKinds, setAgentProfileKinds] = useState<WorkOrderKind[]>([
     'implement',
     'research',
+    'refine',
   ]);
   const [agentProfilePricing, setAgentProfilePricing] = useState(false);
   const [agentCapabilities, setAgentCapabilities] = useState('');
@@ -1072,7 +1100,7 @@ export default function SettingsPage() {
             <fieldset className="check-fieldset">
               <legend>Profile allowed task kinds</legend>
               <div className="repo-check-list">
-                {(['implement', 'research'] as WorkOrderKind[]).map((kind) => (
+                {PROFILE_KINDS.map((kind) => (
                   <label key={kind} className="repo-check" htmlFor={`settings-agent-profile-kind-${kind}`}>
                     <input
                       id={`settings-agent-profile-kind-${kind}`}

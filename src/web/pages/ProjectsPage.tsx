@@ -794,6 +794,69 @@ function FactoryWorkspacePanel({
             Optional path inside the pinned pack, copied into every run.
           </span>
         </div>
+        <div className="field">
+          <label className="toggle-label" htmlFor={`${idPrefix}-independent-review`}>
+            <input
+              id={`${idPrefix}-independent-review`}
+              type="checkbox"
+              checked={form.requiresIndependentReview}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('requiresIndependentReview', event.target.checked)}
+            />
+            Require independent review
+          </label>
+        </div>
+        <div className="field-row">
+          <div className="field">
+            <label htmlFor={`${idPrefix}-default-profile`}>Default model profile id</label>
+            <input
+              id={`${idPrefix}-default-profile`}
+              type="text"
+              autoComplete="off"
+              value={form.defaultModelProfileId}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('defaultModelProfileId', event.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-default-provider`}>Default model provider</label>
+            <input
+              id={`${idPrefix}-default-provider`}
+              type="text"
+              autoComplete="off"
+              value={form.defaultModelProvider}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('defaultModelProvider', event.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-default-model`}>Default exact model</label>
+            <input
+              id={`${idPrefix}-default-model`}
+              type="text"
+              autoComplete="off"
+              value={form.defaultModel}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('defaultModel', event.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-default-reasoning`}>Default reasoning setting</label>
+            <input
+              id={`${idPrefix}-default-reasoning`}
+              type="text"
+              autoComplete="off"
+              placeholder="e.g. high"
+              value={form.defaultModelReasoningEffort}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('defaultModelReasoningEffort', event.target.value)}
+            />
+          </div>
+        </div>
+        <p className="field-hint">
+          Independent review needs an exact default model policy. Leave the model fields empty
+          to keep a non-exact stored policy, or to queue work with no default policy.
+        </p>
         <div className="field-row">
           <div className="field">
             <label htmlFor={`${idPrefix}-cycle-cap`}>Cycle cap</label>

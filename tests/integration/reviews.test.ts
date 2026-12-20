@@ -839,6 +839,37 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     void s.reviewer;
   });
 
+  it('an implementer factory role is not an eligible independent reviewer', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    await createAgentsService(testDb).updateAgent(s.implementer.agent.id, {
+      factoryRole: 'implementer',
+    });
+    await createAgentsService(testDb).updateAgent(s.reviewer.agent.id, {
+      factoryRole: 'implementer',
+    });
+    await s.submitWork();
+    const view = await createReconcileDeliveryService(testDb).getIssueWork(s.issue.id);
+    expect(view.independentReview?.state).toBe('pending');
+    expect(view.independentReviewManualRequired).toBe(true);
+
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+    await expectApiError(
+      s.queue.acquire(s.reviewer.owner, {
+        agentId: s.reviewer.agent.id,
+        issueKey: reviewIssue.key,
+        requestId: randomUUID(),
+      }),
+      409,
+    );
+
+    const overview = await createWorkOverviewService(testDb).getOverview();
+    const waiting = overview.sections.needsAttention.items.find(
+      (item) => item.issueId === reviewIssue.id,
+    );
+    expect(waiting?.attentionKind).toBe('model_profile_unavailable');
+  });
+
   it('manual review requirement is reported while no eligible independent reviewer is registered', async () => {
     const s = await setup({ requiresIndependentReview: true });
     await s.submitWork();

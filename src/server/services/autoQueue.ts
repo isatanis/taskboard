@@ -124,6 +124,9 @@ export async function autoQueueIssueTx(tx: Executor, issueId: number): Promise<A
       !(issue.parentId !== null && profile.defaultModelPolicy.mode === 'allowed')
         ? { modelPolicy: profile.defaultModelPolicy }
         : {}),
+      // Factory profiles own the independent-review default. Projects
+      // without a profile keep the managed-queue default of false.
+      requiresIndependentReview: profile?.requiresIndependentReview ?? false,
       onPrMerged: project.onPrMerged,
       exclusions: derived.snapshot.exclusions ?? [],
       projectGuidanceRevision: pinnedGuidance?.revision ?? null,

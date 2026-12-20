@@ -768,4 +768,50 @@ describe.skipIf(!url)('work queue acquisition (2C)', () => {
       pinSha: 'b'.repeat(40),
     });
   });
+
+  it('does not let a reviewer or QA factory role acquire implement work', async () => {
+    const repo = await seedRepo();
+    const { project, issue } = await approvedIssue({
+      title: 'Implement only',
+      repoId: repo.id,
+      keyPrefix: 'FR',
+    });
+    const reviewer = await seedAgent({
+      projectIds: [project.id],
+      repoIds: [repo.id],
+      tokenName: 'reviewer-token',
+    });
+    await createAgentsService(testDb).updateAgent(reviewer.agent.id, { factoryRole: 'reviewer' });
+    const reviewerClaim = await createWorkQueueService(testDb, { now }).acquire(reviewer.owner, {
+      agentId: reviewer.agent.id,
+      requestId: randomUUID(),
+    });
+    expect(reviewerClaim.work).toBeNull();
+
+    const qa = await seedAgent({
+      projectIds: [project.id],
+      repoIds: [repo.id],
+      tokenName: 'qa-token',
+    });
+    await createAgentsService(testDb).updateAgent(qa.agent.id, { factoryRole: 'qa' });
+    const qaClaim = await createWorkQueueService(testDb, { now }).acquire(qa.owner, {
+      agentId: qa.agent.id,
+      requestId: randomUUID(),
+    });
+    expect(qaClaim.work).toBeNull();
+
+    const implementer = await seedAgent({
+      projectIds: [project.id],
+      repoIds: [repo.id],
+      tokenName: 'implementer-token',
+    });
+    await createAgentsService(testDb).updateAgent(implementer.agent.id, {
+      factoryRole: 'implementer',
+    });
+    const implementerClaim = await createWorkQueueService(testDb, { now }).acquire(
+      implementer.owner,
+      { agentId: implementer.agent.id, issueKey: issue.key, requestId: randomUUID() },
+    );
+    expect(implementerClaim.work?.issueKey).toBe(issue.key);
+  });
 });
