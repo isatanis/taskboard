@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { lstat, mkdir, readdir, realpath, rmdir, stat } from 'node:fs/promises';
+import { copyFile, cp, lstat, mkdir, readdir, realpath, rm, rmdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -96,6 +96,8 @@ export interface PreparedWorkspace {
   pathsByRepositoryId: Record<number, string>;
   /** Recorded immutable revision per repository id. */
   revisions: Record<number, string>;
+  /** True when this run inherited files or commits from a retained previous attempt. */
+  continuedFromPrevious?: boolean;
   cleanup(): Promise<CleanupResult>;
 }
 
@@ -422,6 +424,155 @@ async function cleanupWorktrees(
   return { removedPaths, retainedPaths };
 }
 
+function isSafeRelativePath(rel: string): boolean {
+  if (rel === '' || isAbsolute(rel)) return false;
+  return !rel.split(/[\\/]/).includes('..');
+}
+
+async function containedExistingDir(path: string, root: string): Promise<string | null> {
+  const lst = await lstat(path).catch(() => null);
+  if (!lst || lst.isSymbolicLink() || !lst.isDirectory()) return null;
+  const canon = await realpath(path).catch(() => null);
+  if (!canon || canon === root || !isInside(canon, root)) return null;
+  return canon;
+}
+
+async function findPreviousRunDir(
+  work: ManagedWork,
+  root: string,
+  runDir: string,
+  projectSlug: string | undefined,
+): Promise<string | null> {
+  const parent = dirname(runDir);
+  const parentLst = await lstat(parent).catch(() => null);
+  if (!parentLst || parentLst.isSymbolicLink() || !parentLst.isDirectory()) return null;
+  const parentCanon = await realpath(parent).catch(() => null);
+  if (parentCanon === null || (parentCanon !== root && !isInside(parentCanon, root))) return null;
+  const entries = await readdir(parentCanon).catch(() => null);
+  if (entries === null) return null;
+  const pattern = projectSlug
+    ? new RegExp(`^${work.issueKey}-r(\\d+)$`)
+    : new RegExp(`^run-(\\d+)-${work.issueKey}$`);
+  let bestId = 0;
+  let bestPath: string | null = null;
+  for (const name of entries) {
+    const match = pattern.exec(name);
+    if (!match) continue;
+    const id = Number(match[1]);
+    if (!Number.isInteger(id) || id < 1 || id >= work.runId || id <= bestId) continue;
+    const candidate = await containedExistingDir(join(parentCanon, name), root);
+    if (candidate === null) continue;
+    bestId = id;
+    bestPath = candidate;
+  }
+  return bestPath;
+}
+
+async function worktreeHasCarryableWork(prevDest: string, newHead: string): Promise<boolean> {
+  const status = await gitMaybe(prevDest, ['status', '--porcelain']);
+  if (status === null) return true;
+  if (status !== '') return true;
+  const prevHead = await gitMaybe(prevDest, ['rev-parse', 'HEAD']);
+  return prevHead !== null && prevHead !== newHead;
+}
+
+async function copyRelativePath(prevDest: string, newDest: string, rel: string): Promise<void> {
+  if (!isSafeRelativePath(rel)) {
+    throw new Error(`refusing to copy unsafe path "${rel}" from the previous worktree`);
+  }
+  const from = join(prevDest, rel);
+  const to = join(newDest, rel);
+  const lst = await lstat(from).catch(() => null);
+  if (lst === null) {
+    await rm(to, { recursive: true, force: true });
+    return;
+  }
+  if (lst.isSymbolicLink()) {
+    throw new Error(`previous worktree path "${rel}" is a symlink; refusing to copy it`);
+  }
+  await mkdir(dirname(to), { recursive: true });
+  if (lst.isDirectory()) {
+    await cp(from, to, { recursive: true, dereference: false });
+    return;
+  }
+  await copyFile(from, to);
+}
+
+async function carryWorkingTree(prevDest: string, newDest: string): Promise<void> {
+  const diff = await git(prevDest, ['diff', '--name-status', '-z', 'HEAD']);
+  const parts = diff === '' ? [] : diff.split('\0').filter((part) => part !== '');
+  for (let i = 0; i < parts.length; ) {
+    const status = parts[i++] ?? '';
+    if (status.startsWith('R') || status.startsWith('C')) {
+      const fromRel = parts[i++] ?? '';
+      const toRel = parts[i++] ?? '';
+      if (status.startsWith('R') && isSafeRelativePath(fromRel)) {
+        await rm(join(newDest, fromRel), { recursive: true, force: true });
+      }
+      await copyRelativePath(prevDest, newDest, toRel);
+      continue;
+    }
+    const rel = parts[i++] ?? '';
+    if (status.startsWith('D')) {
+      if (!isSafeRelativePath(rel)) {
+        throw new Error(`refusing to delete unsafe path "${rel}" in the retry worktree`);
+      }
+      await rm(join(newDest, rel), { recursive: true, force: true });
+      continue;
+    }
+    await copyRelativePath(prevDest, newDest, rel);
+  }
+  const untracked = await git(prevDest, ['ls-files', '--others', '--exclude-standard', '-z']);
+  for (const rel of untracked === '' ? [] : untracked.split('\0').filter((part) => part !== '')) {
+    await copyRelativePath(prevDest, newDest, rel);
+  }
+}
+
+async function carryRepoFromPrevious(
+  prevDest: string,
+  newItem: CreatedWorktree,
+  root: string,
+): Promise<boolean> {
+  const prevCanon = await containedExistingDir(prevDest, root);
+  if (prevCanon === null) return false;
+  const newHead = await git(newItem.dest, ['rev-parse', 'HEAD']);
+  if (!(await worktreeHasCarryableWork(prevCanon, newHead))) return false;
+  const prevHead = await gitMaybe(prevCanon, ['rev-parse', 'HEAD']);
+  if (prevHead === null) {
+    throw new WorkspaceSetupError(
+      `previous work for repository ${newItem.repositoryId} is unreadable in the retained worktree at ${prevCanon}`,
+      { code: 'WORKSPACE_HELD', repositoryId: newItem.repositoryId, retainedPaths: [prevCanon] },
+    );
+  }
+  try {
+    if (prevHead !== newHead) {
+      await git(newItem.dest, ['fetch', '--no-tags', prevCanon, 'HEAD']);
+      await git(newItem.dest, ['reset', '--hard', 'FETCH_HEAD']);
+    }
+    await carryWorkingTree(prevCanon, newItem.dest);
+  } catch (err) {
+    if (err instanceof WorkspaceSetupError) throw err;
+    throw new WorkspaceSetupError(
+      `previous work for repository ${newItem.repositoryId} could not be copied from ${prevCanon}: ${err instanceof Error ? err.message : String(err)}`,
+      { code: 'WORKSPACE_HELD', repositoryId: newItem.repositoryId, retainedPaths: [prevCanon] },
+    );
+  }
+  newItem.revision = await git(newItem.dest, ['rev-parse', 'HEAD']);
+  return true;
+}
+
+async function carryResearchFromPrevious(prevRunDir: string, researchDir: string, root: string): Promise<boolean> {
+  const prevResearch = await containedExistingDir(join(prevRunDir, 'research'), root);
+  if (prevResearch === null) return false;
+  const entries = await readdir(prevResearch);
+  if (entries.length === 0) return false;
+  for (const name of entries) {
+    if (!isSafeRelativePath(name)) continue;
+    await copyRelativePath(prevResearch, researchDir, name);
+  }
+  return true;
+}
+
 export async function prepareWorkspace(
   work: ManagedWork,
   mappings: RunnerRepositoryMapping[],
@@ -621,9 +772,9 @@ export async function prepareWorkspace(
       if (resume.previousWorktreePath) {
         const prev = resume.previousWorktreePath;
         const prevStatus = await gitMaybe(prev, ['status', '--porcelain']);
-        if (prevStatus === null || prevStatus !== '') {
+        if (prevStatus === null) {
           throw new WorkspaceSetupError(
-            `previous work for repository ${repo.id} still exists only as uncommitted changes in the retained worktree at ${prev}; save it (commit or push) before resuming — a fresh checkout never contains uncommitted changes`,
+            `previous work for repository ${repo.id} is unreadable in the retained worktree at ${prev}`,
             { code: 'WORKSPACE_HELD', repositoryId: repo.id, retainedPaths: [prev] },
           );
         }
@@ -912,6 +1063,32 @@ export async function prepareWorkspace(
     for (const release of releases.reverse()) release();
   }
 
+  let continuedFromPrevious = false;
+  if (!options.readOnly) {
+    const previousRunDir = await findPreviousRunDir(work, root, runDir, projectSlug);
+    if (previousRunDir !== null) {
+      try {
+        if (plans.length === 0 && researchDir !== undefined) {
+          continuedFromPrevious = await carryResearchFromPrevious(previousRunDir, researchDir, root);
+        } else {
+          for (const item of created) {
+            const repo = plans.find((plan) => plan.repo.id === item.repositoryId)?.repo;
+            const slugPart = repo ? slugifyRepoName(repo.slug) || `repo-${repo.id}` : `repo-${item.repositoryId}`;
+            const carried = await carryRepoFromPrevious(
+              join(previousRunDir, `${item.repositoryId}-${slugPart}`),
+              item,
+              root,
+            );
+            continuedFromPrevious = continuedFromPrevious || carried;
+          }
+        }
+      } catch (err) {
+        await cleanupWorktrees(created, runDir);
+        throw err;
+      }
+    }
+  }
+
   const pathsByRepositoryId: Record<number, string> = {};
   const revisions: Record<number, string> = {};
   for (const item of created) {
@@ -930,6 +1107,7 @@ export async function prepareWorkspace(
     cwd,
     pathsByRepositoryId,
     revisions,
+    continuedFromPrevious,
     async cleanup(): Promise<CleanupResult> {
       if (cleanedUp) return { removedPaths: [], retainedPaths: [] };
       cleanedUp = true;
