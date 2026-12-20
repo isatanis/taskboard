@@ -20,6 +20,7 @@ import { createAgentsService } from '../../src/server/services/agents.js';
 import { createDeliveriesService } from '../../src/server/services/deliveries.js';
 import { createInsightsService } from '../../src/server/services/insights.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 import { createReconcileDeliveryService } from '../../src/server/services/reconcileDelivery.js';
 import { createRunsService } from '../../src/server/services/runs.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
@@ -108,7 +109,7 @@ async function seedAgent(projectId: number, repoIds: number[] = [], label = 'a')
 }
 
 async function makeIssue(projectId: number, title = 'Managed task') {
-  const issue = await createIssuesService(testDb, { now }).createIssue({
+  const issue = await insertUnqueuedIssue(testDb, {
     projectId,
     title,
   });

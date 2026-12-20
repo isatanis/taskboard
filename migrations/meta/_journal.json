@@ -141,6 +141,13 @@
       "when": 1797686330254,
       "tag": "0019_regular_lorna_dane",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1797765494574,
+      "tag": "0020_illegal_tyrannus",
+      "breakpoints": true
     }
   ]
 }

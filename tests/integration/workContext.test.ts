@@ -34,6 +34,7 @@ import { createWorkOrdersService } from '../../src/server/services/workOrders.js
 import { createWorkQueueService } from '../../src/server/services/workQueue.js';
 import { createWorkOverviewService } from '../../src/server/services/workOverview.js';
 import { ApiError } from '../../src/server/lib/errors.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 import type {
   AgentModelProfile,
   IssueStatus,
@@ -177,7 +178,7 @@ async function approvedIssue(opts: {
 } = {}) {
   const project = await seedProject('managed', opts.keyPrefix ?? 'IS');
   const issuesSvc = createIssuesService(testDb, { now });
-  const created = await issuesSvc.createIssue({
+  const created = await insertUnqueuedIssue(testDb, {
     projectId: project.id,
     title: opts.title ?? 'Managed task',
     descriptionMd: opts.descriptionMd ?? 'Issue body',
@@ -247,13 +248,13 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
 
     // Parent + sibling fixtures (family facts ride along in the context).
     const project = await seedProject('managed');
-    const parent = await issuesSvc.createIssue({ projectId: project.id, title: 'Parent plan' });
-    const sibling = await issuesSvc.createIssue({
+    const parent = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Parent plan' });
+    const sibling = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Sibling task',
       parentId: parent.id,
     });
-    const target = await issuesSvc.createIssue({
+    const target = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Target task',
       descriptionMd: 'Target body',
@@ -460,7 +461,7 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
   it('approval rejects an oversized required snapshot with field-specific guidance', async () => {
     const project = await seedProject('managed');
     const issuesSvc = createIssuesService(testDb, { now });
-    const issue = await issuesSvc.createIssue({ projectId: project.id, title: 'Big scope' });
+    const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Big scope' });
     const user = await seedUser(`approver-${randomUUID()}@example.com`);
     const ordersSvc = createWorkOrdersService(testDb, { now });
 
@@ -517,7 +518,7 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
       const rev1 = await projectsSvc.appendGuidance(p.id, `user:${u.id}`, randomUUID(), 'GUIDANCE-ONE');
       expect(rev1.revision).toBe(1);
       const issuesSvc = createIssuesService(testDb, { now });
-      const created = await issuesSvc.createIssue({ projectId: p.id, title: 'Guided task' });
+      const created = await insertUnqueuedIssue(testDb, { projectId: p.id, title: 'Guided task' });
       const ord = await createWorkOrdersService(testDb, { now }).approve(
         created.id,
         1,
@@ -687,12 +688,12 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
     const user = await seedUser(`approver-${randomUUID()}@example.com`);
     const issuesSvc = createIssuesService(testDb, { now });
     const ordersSvc = createWorkOrdersService(testDb, { now });
-    const urgent = await issuesSvc.createIssue({
+    const urgent = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Overflowing urgent',
       priority: 'urgent',
     });
-    const healthy = await issuesSvc.createIssue({
+    const healthy = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Healthy second',
       priority: 'none',
@@ -803,7 +804,7 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
     const decisionsSvc = createWorkContextService(testDb, { now });
     const overflowing: Array<{ id: number }> = [];
     for (let i = 0; i < QUARANTINE_CAP + 2; i += 1) {
-      const issue = await issuesSvc.createIssue({
+      const issue = await insertUnqueuedIssue(testDb, {
         projectId: project.id,
         title: `Overflowing ${i}`,
         priority: 'urgent',
@@ -823,7 +824,7 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
       }
       overflowing.push(order);
     }
-    const healthy = await issuesSvc.createIssue({
+    const healthy = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Healthy last',
       priority: 'none',
@@ -872,12 +873,12 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
     const user = await seedUser(`approver-${randomUUID()}@example.com`);
     const issuesSvc = createIssuesService(testDb, { now });
     const ordersSvc = createWorkOrdersService(testDb, { now });
-    const boundary = await issuesSvc.createIssue({
+    const boundary = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Boundary head',
       priority: 'urgent',
     });
-    const healthy = await issuesSvc.createIssue({
+    const healthy = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Healthy second',
       priority: 'none',
@@ -1219,12 +1220,12 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
   it('review fix 3: family adjacency bumps parent and siblings exactly once per child writer', async () => {
     const project = await seedProject('managed');
     const issuesSvc = createIssuesService(testDb, { now });
-    const parent = await issuesSvc.createIssue({ projectId: project.id, title: 'Parent P' });
-    const parent2 = await issuesSvc.createIssue({ projectId: project.id, title: 'Parent P2' });
-    const a = await issuesSvc.createIssue({ projectId: project.id, title: 'Child A', parentId: parent.id });
-    const b = await issuesSvc.createIssue({ projectId: project.id, title: 'Child B', parentId: parent.id });
-    const c = await issuesSvc.createIssue({ projectId: project.id, title: 'Child C', parentId: parent.id });
-    const e = await issuesSvc.createIssue({ projectId: project.id, title: 'Child E', parentId: parent2.id });
+    const parent = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Parent P' });
+    const parent2 = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Parent P2' });
+    const a = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Child A', parentId: parent.id });
+    const b = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Child B', parentId: parent.id });
+    const c = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Child C', parentId: parent.id });
+    const e = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Child E', parentId: parent2.id });
     const user = await seedUser(`approver-${randomUUID()}@example.com`);
     await createWorkOrdersService(testDb, { now }).approve(
       a.id,
@@ -1264,7 +1265,7 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
 
     // Sub-create under the same parent: parent + existing siblings +1.
     before = { ...before, p: await versionOf(parent.id), a: await versionOf(a.id), b: await versionOf(b.id), c: await versionOf(c.id) };
-    const d = await issuesSvc.createIssue({
+    const d = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Child D',
       parentId: parent.id,
@@ -1312,8 +1313,8 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
 
     // Legacy family counters stay inert through the same writers.
     const legacyProject = await seedProject('legacy', 'ZZ');
-    const legacyParent = await issuesSvc.createIssue({ projectId: legacyProject.id, title: 'Legacy P' });
-    const legacyChild = await issuesSvc.createIssue({
+    const legacyParent = await insertUnqueuedIssue(testDb, { projectId: legacyProject.id, title: 'Legacy P' });
+    const legacyChild = await insertUnqueuedIssue(testDb, {
       projectId: legacyProject.id,
       title: 'Legacy child',
       parentId: legacyParent.id,
@@ -1402,12 +1403,12 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
   it('(5C-b/d) parent title/status edits bump children exactly once; combined child and move patches stay exactly-once', async () => {
     const project = await seedProject('managed');
     const issuesSvc = createIssuesService(testDb, { now });
-    const parent = await issuesSvc.createIssue({ projectId: project.id, title: 'Parent P' });
-    const parent2 = await issuesSvc.createIssue({ projectId: project.id, title: 'Parent P2' });
-    const a = await issuesSvc.createIssue({ projectId: project.id, title: 'Child A', parentId: parent.id });
-    const b = await issuesSvc.createIssue({ projectId: project.id, title: 'Child B', parentId: parent.id });
-    const c = await issuesSvc.createIssue({ projectId: project.id, title: 'Child C', parentId: parent.id });
-    const e = await issuesSvc.createIssue({ projectId: project.id, title: 'Child E', parentId: parent2.id });
+    const parent = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Parent P' });
+    const parent2 = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Parent P2' });
+    const a = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Child A', parentId: parent.id });
+    const b = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Child B', parentId: parent.id });
+    const c = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Child C', parentId: parent.id });
+    const e = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Child E', parentId: parent2.id });
     const user = await seedUser(`approver-${randomUUID()}@example.com`);
     await createWorkOrdersService(testDb, { now }).approve(
       a.id,
@@ -1497,7 +1498,7 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
       const issuesSvc = createIssuesService(testDb, { now });
       // Explicitly unlinked: only the future approved snapshot names
       // the repository, so a pre-lock scan alone would miss this issue.
-      const issue = await issuesSvc.createIssue({
+      const issue = await insertUnqueuedIssue(testDb, {
         projectId: project.id,
         title: `Racing ${prefix}`,
         repositoryIds: [],
@@ -1716,8 +1717,8 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
   it('(gate I-2) neighbor status edit bumps the other endpoint via the transition writer', async () => {
     const project = await seedProject('managed');
     const issuesSvc = createIssuesService(testDb, { now });
-    const x = await issuesSvc.createIssue({ projectId: project.id, title: 'Issue X' });
-    const y = await issuesSvc.createIssue({ projectId: project.id, title: 'Issue Y' });
+    const x = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Issue X' });
+    const y = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Issue Y' });
     const user = await seedUser(`approver-${randomUUID()}@example.com`);
     await createWorkOrdersService(testDb, { now }).approve(
       x.id,

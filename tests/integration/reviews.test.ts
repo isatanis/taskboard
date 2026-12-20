@@ -35,6 +35,7 @@ import { createWorkQueueService } from '../../src/server/services/workQueue.js';
 import { ApiError } from '../../src/server/lib/errors.js';
 import { buildOutcomeInstructions } from '../../runner/src/outcome.js';
 import { hashToken } from '../../src/server/auth/tokens.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 import type {
   AgentModelProfile,
   ReviewVerdict,
@@ -248,7 +249,7 @@ async function setup(opts: SetupOptions = {}) {
   }
 
   const issuesSvc = createIssuesService(testDb);
-  const issue = await issuesSvc.createIssue({ projectId: project!.id, title: 'Managed task' });
+  const issue = await insertUnqueuedIssue(testDb, { projectId: project!.id, title: 'Managed task' });
 
   const snapshot: WorkOrderSnapshot = {
     objective: 'Ship the fix',
@@ -1399,7 +1400,7 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
       .values({ name: 'R', slug: 'research', keyPrefix: 'RS', executionMode: 'managed' })
       .returning();
     const issuesSvc = createIssuesService(testDb);
-    const issue = await issuesSvc.createIssue({ projectId: project!.id, title: 'Research question' });
+    const issue = await insertUnqueuedIssue(testDb, { projectId: project!.id, title: 'Research question' });
     const snapshot: WorkOrderSnapshot = {
       objective: 'Answer the question',
       description: '',

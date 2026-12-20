@@ -17,6 +17,7 @@ import type {
   GitHubPullRequestInfo,
 } from '../../src/server/github/client.js';
 import type { IssueStatus, OnPrMerged } from '../../src/shared/contracts.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 
 const EMAIL = 'owner@example.com';
 const PASSWORD = 'correct horse battery staple';
@@ -97,6 +98,22 @@ async function createIssueOk(session: Session, body: Record<string, unknown>) {
   });
   expect(res.status).toBe(201);
   return res.json();
+}
+
+async function createUnqueuedIssue(body: {
+  projectId: number;
+  title: string;
+}): Promise<{ id: number; key: string }> {
+  const issue = await insertUnqueuedIssue(testDb, body);
+  return { id: issue.id, key: issue.key };
+}
+
+async function setIssueStatus(issueId: number, status: IssueStatus): Promise<void> {
+  if (status === 'done' || status === 'review') {
+    await testDb.update(issues).set({ status }).where(eq(issues.id, issueId));
+    return;
+  }
+  await createIssuesService(testDb).updateIssue(issueId, { status });
 }
 
 async function activityRows(issueId: number) {
@@ -432,12 +449,12 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
       { setting: 'none', prefix: 'MN', status: 'in_progress', expectedStatus: 'in_progress', expectedMergedActivities: 1 },
       { setting: 'none', prefix: 'MN', status: 'done', expectedStatus: 'done', expectedMergedActivities: 0 },
       { setting: 'none', prefix: 'MN', status: 'cancelled', expectedStatus: 'cancelled', expectedMergedActivities: 0 },
-      { setting: 'review', prefix: 'MR', status: 'in_progress', expectedStatus: 'review', expectedMergedActivities: 1 },
+      { setting: 'review', prefix: 'MR', status: 'in_progress', expectedStatus: 'in_progress', expectedMergedActivities: 1 },
       { setting: 'review', prefix: 'MR', status: 'review', expectedStatus: 'review', expectedMergedActivities: 1 },
       { setting: 'review', prefix: 'MR', status: 'done', expectedStatus: 'done', expectedMergedActivities: 0 },
       { setting: 'review', prefix: 'MR', status: 'cancelled', expectedStatus: 'cancelled', expectedMergedActivities: 0 },
-      { setting: 'done', prefix: 'MD', status: 'in_progress', expectedStatus: 'done', expectedMergedActivities: 1 },
-      { setting: 'done', prefix: 'MD', status: 'review', expectedStatus: 'done', expectedMergedActivities: 1 },
+      { setting: 'done', prefix: 'MD', status: 'in_progress', expectedStatus: 'in_progress', expectedMergedActivities: 1 },
+      { setting: 'done', prefix: 'MD', status: 'review', expectedStatus: 'review', expectedMergedActivities: 1 },
       { setting: 'done', prefix: 'MD', status: 'done', expectedStatus: 'done', expectedMergedActivities: 0 },
       { setting: 'done', prefix: 'MD', status: 'cancelled', expectedStatus: 'cancelled', expectedMergedActivities: 0 },
     ];
@@ -457,11 +474,11 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
     for (const cell of cells) {
       cellIndex += 1;
       const project = projectsBySetting.get(cell.setting)!;
-      const issue = await createIssueOk(session, {
+      const issue = await createUnqueuedIssue({
         projectId: project.id,
         title: `Cell ${cellIndex} ${cell.setting}/${cell.status}`,
       });
-      await issuesService.updateIssue(issue.id, { status: cell.status });
+      await setIssueStatus(issue.id, cell.status);
 
       const pr = await prs.linkPullRequest(issue.key, {
         repositoryId: repo.id,
@@ -491,8 +508,9 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
     const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
     const issuesService = createIssuesService(testDb);
     const prs = createPullRequestsService(testDb);
-    const issue = await createIssueOk(session, { projectId: (await createProjectOk(session)).id, title: 'Idem' });
-    await issuesService.updateIssue(issue.id, { status: 'in_progress' });
+    const project = await createProjectOk(session);
+    const issue = await createUnqueuedIssue({ projectId: project.id, title: 'Idem' });
+    await setIssueStatus(issue.id, 'in_progress');
 
     const pr = await prs.linkPullRequest(issue.key, {
       repositoryId: repo.id,
@@ -506,7 +524,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
     await prs.applyPullRequestMerged(pr.id);
 
     const [row] = await testDb.select().from(issues).where(eq(issues.id, issue.id));
-    expect(row.status).toBe('review');
+    expect(row.status).toBe('in_progress');
     const merged = await prMergedRows(issue.id);
     expect(merged).toHaveLength(1);
     expect(merged[0].payload).toEqual({ pullRequestId: pr.id, url: pr.url });
@@ -518,8 +536,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
     const issuesService = createIssuesService(testDb);
     const prs = createPullRequestsService(testDb);
     const project = await createProjectOk(session, { onPrMerged: 'none' });
-    const issue = await createIssueOk(session, { projectId: project.id, title: 'None rule merge' });
-    await issuesService.updateIssue(issue.id, { status: 'in_progress' });
+    const issue = await createUnqueuedIssue({ projectId: project.id, title: 'None rule merge' });
+    await setIssueStatus(issue.id, 'in_progress');
 
     const pr = await prs.linkPullRequest(issue.key, {
       repositoryId: repo.id,
@@ -546,10 +564,10 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
     const issuesService = createIssuesService(testDb);
     const prs = createPullRequestsService(testDb);
     const project = await createProjectOk(session, { onPrMerged: 'none' });
-    const branchIssue = await createIssueOk(session, { projectId: project.id, title: 'Branch issue' });
-    const mentioned = await createIssueOk(session, { projectId: project.id, title: 'Body-only mention' });
-    await issuesService.updateIssue(branchIssue.id, { status: 'in_progress' });
-    await issuesService.updateIssue(mentioned.id, { status: 'in_progress' });
+    const branchIssue = await createUnqueuedIssue({ projectId: project.id, title: 'Branch issue' });
+    const mentioned = await createUnqueuedIssue({ projectId: project.id, title: 'Body-only mention' });
+    await setIssueStatus(branchIssue.id, 'in_progress');
+    await setIssueStatus(mentioned.id, 'in_progress');
 
     const pr = await prs.linkPullRequest(branchIssue.key, {
       repositoryId: repo.id,
@@ -589,10 +607,10 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
     const issuesService = createIssuesService(testDb);
     const prs = createPullRequestsService(testDb);
     const project = await createProjectOk(session);
-    const branchIssue = await createIssueOk(session, { projectId: project.id, title: 'Branch issue' });
-    const mentioned = await createIssueOk(session, { projectId: project.id, title: 'Body-only mention' });
-    await issuesService.updateIssue(branchIssue.id, { status: 'in_progress' });
-    await issuesService.updateIssue(mentioned.id, { status: 'in_progress' });
+    const branchIssue = await createUnqueuedIssue({ projectId: project.id, title: 'Branch issue' });
+    const mentioned = await createUnqueuedIssue({ projectId: project.id, title: 'Body-only mention' });
+    await setIssueStatus(branchIssue.id, 'in_progress');
+    await setIssueStatus(mentioned.id, 'in_progress');
 
     const pr = await prs.linkPullRequest(branchIssue.key, {
       repositoryId: repo.id,
@@ -615,7 +633,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
 
     const [branchRow] = await testDb.select().from(issues).where(eq(issues.id, branchIssue.id));
     const [mentionedRow] = await testDb.select().from(issues).where(eq(issues.id, mentioned.id));
-    expect(branchRow.status).toBe('review');
+    expect(branchRow.status).toBe('in_progress');
     expect(await prMergedRows(branchIssue.id)).toHaveLength(1);
     expect(mentionedRow.status).toBe('in_progress');
     expect(await prMergedRows(mentioned.id)).toHaveLength(0);
@@ -627,7 +645,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
       .select()
       .from(issues)
       .where(eq(issues.id, mentioned.id));
-    expect(mentionedAfter.status).toBe('review');
+    expect(mentionedAfter.status).toBe('in_progress');
     expect(await prMergedRows(mentioned.id)).toHaveLength(1);
     expect(await prMergedRows(branchIssue.id)).toHaveLength(1);
   });
@@ -637,11 +655,9 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
     const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
     const issuesService = createIssuesService(testDb);
     const prs = createPullRequestsService(testDb);
-    const issue = await createIssueOk(session, {
-      projectId: (await createProjectOk(session)).id,
-      title: 'Not merged yet',
-    });
-    await issuesService.updateIssue(issue.id, { status: 'in_progress' });
+    const project = await createProjectOk(session);
+    const issue = await createUnqueuedIssue({ projectId: project.id, title: 'Not merged yet' });
+    await setIssueStatus(issue.id, 'in_progress');
 
     const openPr = await prs.linkPullRequest(issue.key, {
       repositoryId: repo.id,
@@ -675,11 +691,9 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
     const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
     const issuesService = createIssuesService(testDb);
     const prs = createPullRequestsService(testDb);
-    const issue = await createIssueOk(session, {
-      projectId: (await createProjectOk(session)).id,
-      title: 'Sticky merged',
-    });
-    await issuesService.updateIssue(issue.id, { status: 'in_progress' });
+    const project = await createProjectOk(session);
+    const issue = await createUnqueuedIssue({ projectId: project.id, title: 'Sticky merged' });
+    await setIssueStatus(issue.id, 'in_progress');
 
     const merged = await prs.upsertGithubPullRequest({
       repositoryId: repo.id,
@@ -720,7 +734,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
     await prs.applyPullRequestMerged(merged.id, ['IS-1']);
     await prs.applyPullRequestMerged(merged.id, ['IS-1']);
     const [row] = await testDb.select().from(issues).where(eq(issues.id, issue.id));
-    expect(row.status).toBe('review');
+    expect(row.status).toBe('in_progress');
     expect(await prMergedRows(issue.id)).toHaveLength(1);
   });
 
@@ -729,11 +743,9 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
     const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
     const issuesService = createIssuesService(testDb);
     const prs = createPullRequestsService(testDb);
-    const issue = await createIssueOk(session, {
-      projectId: (await createProjectOk(session)).id,
-      title: 'Two PRs',
-    });
-    await issuesService.updateIssue(issue.id, { status: 'in_progress' });
+    const project = await createProjectOk(session);
+    const issue = await createUnqueuedIssue({ projectId: project.id, title: 'Two PRs' });
+    await setIssueStatus(issue.id, 'in_progress');
 
     const first = await prs.linkPullRequest(issue.key, {
       repositoryId: repo.id,
@@ -766,11 +778,9 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
     const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
     const issuesService = createIssuesService(testDb);
     const prs = createPullRequestsService(testDb);
-    const issue = await createIssueOk(session, {
-      projectId: (await createProjectOk(session)).id,
-      title: 'Concurrent apply',
-    });
-    await issuesService.updateIssue(issue.id, { status: 'in_progress' });
+    const project = await createProjectOk(session);
+    const issue = await createUnqueuedIssue({ projectId: project.id, title: 'Concurrent apply' });
+    await setIssueStatus(issue.id, 'in_progress');
     const pr = await prs.linkPullRequest(issue.key, {
       repositoryId: repo.id,
       number: 930,
@@ -786,66 +796,46 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
     ]);
 
     const [row] = await testDb.select().from(issues).where(eq(issues.id, issue.id));
-    expect(row.status).toBe('review');
+    expect(row.status).toBe('in_progress');
     expect(await prMergedRows(issue.id)).toHaveLength(1);
   });
 
-  it('completeIssue with a GitHub URL links first, then writes the summary comment exactly once', async () => {
+  it('completeIssue refuses managed work and writes no comment or PR link', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);
-    const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
+    await createRepoOk(session, { githubFullName: 'acme/api' });
     const issue = await createIssueOk(session, { projectId: project.id, title: 'Completable' });
-    expect(repo.id).toEqual(expect.any(Number));
 
     const issuesService = createIssuesService(testDb);
-    const completed = await issuesService.completeIssue('IS-1', {
-      summary: 'Shipped it',
-      pullRequestUrls: ['https://github.com/acme/api/pull/7'],
-    });
-    expect(completed.pullRequests).toHaveLength(1);
-    expect(completed.pullRequests[0].number).toBe(7);
-    expect(completed.pullRequests[0].repositoryId).toBe(repo.id);
-
-    const agentComments = completed.timeline.filter(
-      (t) => t.kind === 'comment' && t.comment.authorKind === 'agent',
-    );
-    expect(agentComments).toHaveLength(1);
-    expect(agentComments[0].kind === 'comment' && agentComments[0].comment.bodyMd).toBe('Shipped it');
-    expect(await prLinkedRows(issue.id)).toHaveLength(1);
+    await expect(
+      issuesService.completeIssue('IS-1', {
+        summary: 'Shipped it',
+        pullRequestUrls: ['https://github.com/acme/api/pull/7'],
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(await prLinkedRows(issue.id)).toHaveLength(0);
     expect(
       await testDb.select().from(comments).where(eq(comments.issueId, issue.id)),
-    ).toHaveLength(1);
+    ).toHaveLength(0);
   });
 
-  it('failed link in completeIssue leaves no summary comment; retry after registering the repo succeeds once', async () => {
+  it('completeIssue refuses even when the GitHub repo is missing', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);
     const issue = await createIssueOk(session, { projectId: project.id, title: 'Retryable' });
 
     const issuesService = createIssuesService(testDb);
-    const attempt = issuesService.completeIssue('IS-1', {
-      summary: 'Shipped it',
-      pullRequestUrls: ['https://github.com/acme/api/pull/7'],
-    });
-    await expect(attempt).rejects.toMatchObject({ status: 422 });
-
+    await expect(
+      issuesService.completeIssue('IS-1', {
+        summary: 'Shipped it',
+        pullRequestUrls: ['https://github.com/acme/api/pull/7'],
+      }),
+    ).rejects.toMatchObject({ status: 409 });
     expect(
       await testDb.select().from(comments).where(eq(comments.issueId, issue.id)),
     ).toHaveLength(0);
     expect(await testDb.select().from(pullRequests)).toHaveLength(0);
     expect(await prLinkedRows(issue.id)).toHaveLength(0);
-
-    const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
-    const completed = await issuesService.completeIssue('IS-1', {
-      summary: 'Shipped it',
-      pullRequestUrls: ['https://github.com/acme/api/pull/7'],
-    });
-    expect(completed.pullRequests).toHaveLength(1);
-    expect(completed.pullRequests[0].repositoryId).toBe(repo.id);
-    expect(
-      await testDb.select().from(comments).where(eq(comments.issueId, issue.id)),
-    ).toHaveLength(1);
-    expect(await prLinkedRows(issue.id)).toHaveLength(1);
   });
 
   it('manual link with linked repo enriches from GitHub API (title/state/branch/author)', async () => {
@@ -950,8 +940,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
     const session = await setupSession();
     const project = await createProjectOk(session);
     const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
-    const issue = await createIssueOk(session, { projectId: project.id, title: 'Already merged' });
-    await createIssuesService(testDb).updateIssue(issue.id, { status: 'in_progress' });
+    const issue = await createUnqueuedIssue({ projectId: project.id, title: 'Already merged' });
+    await setIssueStatus(issue.id, 'in_progress');
 
     const seeded = await createPullRequestsService(testDb).upsertGithubPullRequest({
       repositoryId: repo.id,
@@ -1046,7 +1036,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
     expect(await prLinkedRows(issue.id)).toHaveLength(1);
   });
 
-  it('completeIssue enriches the linked PR via the injected githubClient', async () => {
+  it('completeIssue refuses managed work before GitHub enrichment', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);
     await createRepoOk(session, { githubFullName: 'acme/api' });
@@ -1054,19 +1044,13 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
 
     const fake = makeFakeGithubClient();
     const issuesService = createIssuesService(testDb, { githubClient: fake.client });
-    const completed = await issuesService.completeIssue('IS-1', {
-      summary: 'Shipped it',
-      pullRequestUrls: ['https://github.com/acme/api/pull/7'],
-    });
-
-    expect(fake.calls).toEqual([{ fullName: 'acme/api', number: 7 }]);
-    expect(completed.pullRequests).toHaveLength(1);
-    expect(completed.pullRequests[0]).toMatchObject({
-      number: 7,
-      title: 'Real PR title',
-      branch: 'IS-1-real-branch',
-      authorLogin: 'dev',
-    });
-    expect(await prLinkedRows(issue.id)).toHaveLength(1);
+    await expect(
+      issuesService.completeIssue('IS-1', {
+        summary: 'Shipped it',
+        pullRequestUrls: ['https://github.com/acme/api/pull/7'],
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(fake.calls).toEqual([]);
+    expect(await prLinkedRows(issue.id)).toHaveLength(0);
   });
 });

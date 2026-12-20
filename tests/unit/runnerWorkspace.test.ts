@@ -451,7 +451,9 @@ describe('prepareWorkspace', () => {
       projectSlug: 'taskboard',
     });
 
-    expect(prepared.cwd.startsWith(join(root, 'projects', 'taskboard', 'runs'))).toBe(true);
+    expect(prepared.cwd.startsWith(join(await realpath(root), 'projects', 'taskboard', 'runs'))).toBe(
+      true,
+    );
     expect(prepared.cwd).toContain(join('runs', 'IS-12-r81'));
     expect(await currentHead(repo.source)).toBe(before);
     expect(await git(repo.source, 'branch', '--show-current')).toBe('main');

@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { cp, lstat, mkdir, mkdtemp, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 
 /**
@@ -199,15 +199,36 @@ async function ensureDestComponent(destRoot: string, target: string, label: stri
   }
 }
 
+/** Canonicalize `path`, including when the leaf does not exist yet. */
+async function canonicalPathAllowMissing(path: string): Promise<string> {
+  const abs = resolve(path);
+  const missing: string[] = [];
+  let current = abs;
+  for (;;) {
+    try {
+      const canon = await realpath(current);
+      return missing.length === 0 ? canon : join(canon, ...missing.reverse());
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      const parent = dirname(current);
+      if (parent === current) return abs;
+      missing.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
 async function proveDestInsideRoot(destDir: string, containmentRoot: string): Promise<void> {
   const rootCanon = await realpath(containmentRoot);
-  const destAbs = resolve(destDir);
-  if (destAbs !== rootCanon && !isInside(destAbs, rootCanon)) {
+  // destDir may still be the unresolved temp path (`/var` vs `/private/var`
+  // on macOS). Compare canonical forms so a contained dest is not refused.
+  const destCanon = await canonicalPathAllowMissing(destDir);
+  if (destCanon !== rootCanon && !isInside(destCanon, rootCanon)) {
     throw new Error(
       `skill destination ${destDir} escapes the managed root ${containmentRoot}`,
     );
   }
-  await assertNoSymlinkComponents(rootCanon, destAbs, 'skill destination');
+  await assertNoSymlinkComponents(rootCanon, destCanon, 'skill destination');
 }
 
 async function gitHead(cwd: string): Promise<string | null> {

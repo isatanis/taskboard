@@ -1,13 +1,13 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { setupTestDb, truncateAll, testDb, closeTestDb } from '../setup/testDb.js';
 import { createApp } from '../../src/server/app.js';
-import { apiTokens } from '../../src/server/db/schema.js';
+import { apiTokens, issueQuestions } from '../../src/server/db/schema.js';
 import { hashToken } from '../../src/server/auth/tokens.js';
 import { createProjectsService } from '../../src/server/services/projects.js';
 import { createRepositoriesService } from '../../src/server/services/repositories.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
 import { createFactoryProfilesService } from '../../src/server/services/factoryProfiles.js';
-import { buildInstructionBlock } from '../../src/server/lib/instructions.js';
+import { buildManagedPreviewInstructions } from '../../src/server/lib/instructions.js';
 
 const RAW_TOKEN = 'tb_mcp-tools-test-token';
 const TOKEN_HASH = hashToken(RAW_TOKEN);
@@ -222,53 +222,19 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
       (fetched.structured.repositories as Array<{ slug: string }>).map((r) => r.slug),
     ).toEqual(expect.arrayContaining(['app', 'app-gh']));
 
-    // claim_issue flips status + assignee
     const claimed = await callTool('claim_issue', { issue_key: 'IS-1' });
-    expect(claimed.isError).toBe(false);
-    expect(claimed.structured).toMatchObject({ status: 'in_progress', assigneeKind: 'agent' });
+    expect(claimed.isError).toBe(true);
 
-    // atomic claim: a second claim on the same issue is an error, not a re-claim
-    const claimedAgain = await callTool('claim_issue', { issue_key: 'IS-1' });
-    expect(claimedAgain.isError).toBe(true);
-    expect(claimedAgain.text).toContain('cannot be claimed');
-
-    // heartbeat_issue extends the claim lease while in_progress
     const heartbeat = await callTool('heartbeat_issue', { issue_key: 'IS-1' });
-    expect(heartbeat.isError).toBe(false);
-    expect(heartbeat.structured).toMatchObject({
-      status: 'in_progress',
-      assigneeKind: 'agent',
-    });
-    expect(typeof heartbeat.structured.heartbeatAt).toBe('string');
-    expect(typeof heartbeat.structured.claimedAt).toBe('string');
+    expect(heartbeat.isError).toBe(true);
 
-    // ask_question records an open question and blocks the issue; a second
-    // ask while one is open fails.
     const asked = await callTool('ask_question', {
       issue_key: 'IS-1',
       question_md: 'Ship it?',
       options: ['Yes', 'No'],
       recommended_default_md: 'Yes',
     });
-    expect(asked.isError).toBe(false);
-    expect(asked.structured).toMatchObject({
-      status: 'open',
-      authorKind: 'agent',
-      questionMd: 'Ship it?',
-    });
-    const askedAgain = await callTool('ask_question', {
-      issue_key: 'IS-1',
-      question_md: 'Again?',
-    });
-    expect(askedAgain.isError).toBe(true);
-    expect(askedAgain.text).toContain('already has an open question');
-    const blockedCtx = await callTool('get_issue_context', { issue_key: 'IS-1' });
-    expect(blockedCtx.isError).toBe(false);
-    expect(blockedCtx.structured.pendingQuestion).toMatchObject({
-      questionMd: 'Ship it?',
-      status: 'open',
-    });
-    expect(blockedCtx.structured.issue).toMatchObject({ status: 'blocked' });
+    expect(asked.isError).toBe(true);
 
     // add_comment (authorKind is always 'agent' over MCP)
     const comment = await callTool('add_comment', {
@@ -286,12 +252,12 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
       context.structured.repositories as Array<{ folderHint: string | null }>
     ).map((r) => r.folderHint);
     expect(contextFolderHints).toContain('app-workspace');
-    expect(context.structured.instruction as string).toContain('IS-1-<slug>');
+    expect(context.structured.instruction as string).toBe(buildManagedPreviewInstructions('IS-1'));
     // The structured output carries the one server-rendered prompt, and
     // repositories now expose id + slug alongside name/hint/branch.
     expect(typeof context.structured.prompt).toBe('string');
     expect(context.structured.prompt as string).toContain('Starting work');
-    expect(context.structured.prompt as string).toContain('IS-1-<slug>');
+    expect(context.structured.prompt as string).toContain(buildManagedPreviewInstructions('IS-1'));
     expect(context.structured.repositories).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ id: repoId, slug: 'app', name: 'App', folderHint: 'app-workspace' }),
@@ -306,10 +272,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
     expect(updated.isError).toBe(false);
     expect(updated.structured).toMatchObject({ priority: 'high' });
 
-    // update_issue blocked (agent waiting for a human answer)
     const blocked = await callTool('update_issue', { issue_key: 'IS-1', status: 'blocked' });
-    expect(blocked.isError).toBe(false);
-    expect(blocked.structured).toMatchObject({ status: 'blocked' });
+    expect(blocked.isError).toBe(true);
 
     // link_pull_request with a GitHub URL resolved by github_full_name
     const pr = await callTool('link_pull_request', {
@@ -323,27 +287,15 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
       repositoryId: ghRepo.id,
     });
 
-    // complete_issue with summary + PR URL links the PR and comments
     const completed = await callTool('complete_issue', {
       issue_key: 'IS-1',
       summary: 'Done, PR opened',
       pull_request_urls: ['https://github.com/octo/app/pull/43'],
     });
-    expect(completed.isError).toBe(false);
-    const prNumbers = (completed.structured.pullRequests as Array<{ number: number }>).map(
-      (p) => p.number,
-    );
-    expect(prNumbers).toEqual(expect.arrayContaining([42, 43]));
-    const timeline = completed.structured.timeline as Array<Record<string, any>>;
-    const summaryComments = timeline
-      .filter((t) => t.kind === 'comment')
-      .map((t) => t.comment as { bodyMd: string; authorKind: string })
-      .filter((c) => c.bodyMd === 'Done, PR opened');
-    expect(summaryComments).toHaveLength(1);
-    expect(summaryComments[0].authorKind).toBe('agent');
+    expect(completed.isError).toBe(true);
   });
 
-  it('create_issue accepts assignee_kind=agent at creation (TB-7); omitting it stays unassigned', async () => {
+  it('create_issue auto-queues eligible backlog work as agent-assigned', async () => {
     const project = await callTool('create_project', {
       name: 'Infra',
       slug: 'infra',
@@ -371,7 +323,6 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
       (agentList.structured.issues as Array<{ key: string }>).map((i) => i.key),
     ).toContain('IS-1');
 
-    // Omitting assignee_kind keeps the current default.
     const plainIssue = await callTool('create_issue', {
       project_key: 'IS',
       title: 'Unassigned work',
@@ -379,14 +330,14 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
     expect(plainIssue.isError).toBe(false);
     expect(plainIssue.structured).toMatchObject({
       key: 'IS-2',
-      assigneeKind: 'unassigned',
+      assigneeKind: 'agent',
+      status: 'backlog',
     });
 
-    // ...and the agent filter does not pick it up.
     const agentListAfter = await callTool('list_issues', { assignee_kind: 'agent' });
     expect(
       (agentListAfter.structured.issues as Array<{ key: string }>).map((i) => i.key),
-    ).not.toContain('IS-2');
+    ).toContain('IS-2');
   });
 
   it('create_issue repository precedence: omitted inherits project defaults, [] wins, duplicates dedupe, child inherits parent, unknown isError keeps counter', async () => {
@@ -552,7 +503,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
     expect(messages[0].role).toBe('user');
     expect(messages[0].content.type).toBe('text');
     const text = messages[0].content.text ?? '';
-    expect(text).toContain(buildInstructionBlock('IS-1'));
+    expect(text).toContain(buildManagedPreviewInstructions('IS-1'));
     expect(text).toContain('Fix login');
     expect(text).toContain('app-folder');
   });
@@ -589,26 +540,16 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
       assigneeKind: 'agent',
     });
     const claimed = await callTool('claim_issue', { issue_key: 'IS-1' });
-    expect(claimed.isError).toBe(false);
-    const stamp = claimed.structured.claimedAt as string;
-    expect(typeof stamp).toBe('string');
-
-    const wrong = await callTool('update_issue', {
-      issue_key: 'IS-1',
-      status: 'todo',
-      if_claimed_at: '2026-01-01T00:00:00.000Z',
-    });
-    expect(wrong.isError).toBe(true);
-    const still = await callTool('get_issue', { issue_key: 'IS-1' });
-    expect(still.structured.status).toBe('in_progress');
+    expect(claimed.isError).toBe(true);
 
     const released = await callTool('update_issue', {
       issue_key: 'IS-1',
       status: 'todo',
-      if_claimed_at: stamp,
+      if_claimed_at: '2026-01-01T00:00:00.000Z',
     });
-    expect(released.isError).toBe(false);
-    expect(released.structured).toMatchObject({ status: 'todo', claimedAt: null });
+    expect(released.isError).toBe(true);
+    const still = await callTool('get_issue', { issue_key: 'IS-1' });
+    expect(still.structured.status).toBe('backlog');
   });
 
   it('prompt, get_issue_context.prompt and structured fields agree (parent/sibling/answered question)', async () => {
@@ -637,12 +578,17 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
       parentId: parent.id,
       title: 'Sibling task',
     });
-    await issues.askQuestion(target.key, {
+    await testDb.insert(issueQuestions).values({
+      issueId: target.id,
+      authorKind: 'agent',
       questionMd: 'Which output format should the export use?',
       options: ['OUTPUT_CSV_ONLY', 'OUTPUT_JSON'],
       recommendedDefaultMd: 'OUTPUT_CSV_ONLY',
+      answerMd: 'OUTPUT_CSV_ONLY',
+      answeredByKind: 'user',
+      answeredAt: new Date(),
+      status: 'answered',
     });
-    await issues.answerQuestion(target.key, { answerMd: 'OUTPUT_CSV_ONLY' });
     await issues.addComment(target.id, {
       authorKind: 'user',
       bodyMd: 'Recent marker: keep the CSV columns stable',
@@ -706,10 +652,13 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
         bodyMd: `comment-marker-${String(i).padStart(2, '0')}`,
       });
     }
-    await issues.askQuestion(standalone.key, {
+    await testDb.insert(issueQuestions).values({
+      issueId: standalone.id,
+      authorKind: 'agent',
       questionMd: 'Ship behind a flag?',
       options: ['FLAG_ON', 'FLAG_OFF'],
       recommendedDefaultMd: 'FLAG_ON',
+      status: 'open',
     });
 
     const ctx = await callTool('get_issue_context', { issue_key: standalone.key });

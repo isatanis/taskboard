@@ -402,6 +402,11 @@ export async function transitionIssue(
     await bumpQueueRevision(executor, before.projectId);
   }
 
+  if (statusChanged && toStatus === 'done') {
+    const { autoQueueDependentsTx } = await import('./autoQueue.js');
+    await autoQueueDependentsTx(executor, before.id);
+  }
+
   return {
     before,
     after,

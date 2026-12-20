@@ -16,6 +16,7 @@ import { createIssuesService } from '../../src/server/services/issues.js';
 import { createProjectsService } from '../../src/server/services/projects.js';
 import { createRepositoriesService } from '../../src/server/services/repositories.js';
 import type { IssueStatus, OnPrMerged } from '../../src/shared/contracts.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 
 const SECRET = 'test-webhook-secret';
 const GITHUB_REPO_ID = 424242;
@@ -91,7 +92,7 @@ async function seedIssue15(
   const issuesService = createIssuesService(testDb);
   let last: { id: number; key: string } | undefined;
   for (let i = 1; i <= 15; i += 1) {
-    const issue = await issuesService.createIssue({
+    const issue = await insertUnqueuedIssue(testDb, {
       projectId,
       title: `Issue ${i}`,
     });
@@ -105,7 +106,7 @@ async function seedIssue15(
 
 /** Seeded after seedIssue15, so the project counter yields IS-16. */
 async function seedIssue16(projectId: number): Promise<{ id: number; key: string }> {
-  const issue = await createIssuesService(testDb).createIssue({
+  const issue = await insertUnqueuedIssue(testDb, {
     projectId,
     title: 'Issue 16',
   });
@@ -237,7 +238,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('POST /webhooks/github (pull_req
     expect(await rowsOfKind(issue.id, 'pr_linked')).toHaveLength(0);
   });
 
-  it('merged (default project) → PR merged, in_progress issue → review, one pr_merged', async () => {
+  it('merged (default project) → PR merged, status unchanged, one pr_merged', async () => {
     const { project } = await seedProjectAndRepo();
     const issue = await seedIssue15(project.id, 'in_progress');
 
@@ -250,7 +251,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('POST /webhooks/github (pull_req
 
     const [pr] = await testDb.select().from(pullRequests);
     expect(pr.state).toBe('merged');
-    expect(await issueStatus(issue.id)).toBe('review');
+    expect(await issueStatus(issue.id)).toBe('in_progress');
 
     const merged = await rowsOfKind(issue.id, 'pr_merged');
     expect(merged).toHaveLength(1);
@@ -258,7 +259,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('POST /webhooks/github (pull_req
     expect(await rowsOfKind(issue.id, 'pr_linked')).toHaveLength(1);
   });
 
-  it("merged with project on_pr_merged='done' → issue done", async () => {
+  it("merged with project on_pr_merged='done' → managed status unchanged", async () => {
     const { project } = await seedProjectAndRepo('done');
     const issue = await seedIssue15(project.id, 'in_progress');
 
@@ -267,7 +268,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('POST /webhooks/github (pull_req
 
     const [pr] = await testDb.select().from(pullRequests);
     expect(pr.state).toBe('merged');
-    expect(await issueStatus(issue.id)).toBe('done');
+    expect(await issueStatus(issue.id)).toBe('in_progress');
     expect(await rowsOfKind(issue.id, 'pr_merged')).toHaveLength(1);
   });
 
@@ -284,7 +285,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('POST /webhooks/github (pull_req
     expect(await rowsOfKind(issue.id, 'pr_merged')).toHaveLength(0);
   });
 
-  it('lifecycle: merged → review clears claimedAt/heartbeatAt (regression from 35f0b89)', async () => {
+  it('lifecycle: managed merge leaves leftover claim stamps in place', async () => {
     const { project } = await seedProjectAndRepo();
     const issue = await seedIssue15(project.id, 'in_progress');
     const stamp = new Date('2026-01-01T00:00:00.000Z');
@@ -297,7 +298,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('POST /webhooks/github (pull_req
     expect((await postWebhook(PR_MERGED_RAW)).status).toBe(200);
 
     const [row] = await testDb.select().from(issues).where(eq(issues.id, issue.id));
-    expect(row).toMatchObject({ status: 'review', claimedAt: null, heartbeatAt: null });
+    expect(row).toMatchObject({ status: 'in_progress', claimedAt: stamp, heartbeatAt: stamp });
   });
 
   it('lifecycle: merged while blocked withdraws the open question (no fabricated answer)', async () => {
@@ -312,14 +313,14 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('POST /webhooks/github (pull_req
     expect((await postWebhook(PR_MERGED_RAW)).status).toBe(200);
 
     const [row] = await testDb.select().from(issues).where(eq(issues.id, issue.id));
-    expect(row.status).toBe('review');
+    expect(row.status).toBe('blocked');
     const [after] = await testDb
       .select()
       .from(issueQuestions)
       .where(eq(issueQuestions.id, question.id));
-    expect(after).toMatchObject({ status: 'withdrawn', answerMd: null, answeredAt: null });
+    expect(after).toMatchObject({ status: 'open', answerMd: null, answeredAt: null });
     const ctx = await createIssuesService(testDb).getIssueContext('IS-15');
-    expect(ctx.pendingQuestion).toBeNull();
+    expect(ctx.pendingQuestion?.id).toBe(question.id);
     expect(ctx.lastAnsweredQuestion).toBeNull();
   });
 
@@ -334,7 +335,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('POST /webhooks/github (pull_req
     expect(await testDb.select().from(issuePullRequests)).toEqual([
       { issueId: issue.id, pullRequestId: pr.id },
     ]);
-    expect(await issueStatus(issue.id)).toBe('review');
+    expect(await issueStatus(issue.id)).toBe('in_progress');
     expect(await rowsOfKind(issue.id, 'pr_linked')).toHaveLength(1);
     expect(await rowsOfKind(issue.id, 'pr_merged')).toHaveLength(1);
   });
@@ -348,7 +349,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('POST /webhooks/github (pull_req
     expect((await postWebhook(PR_MERGED_RAW)).status).toBe(200);
 
     expect(await testDb.select().from(pullRequests)).toHaveLength(1);
-    expect(await issueStatus(issue.id)).toBe('review');
+    expect(await issueStatus(issue.id)).toBe('in_progress');
     expect(await rowsOfKind(issue.id, 'pr_merged')).toHaveLength(1);
     expect(await rowsOfKind(issue.id, 'pr_linked')).toHaveLength(1);
   });
@@ -424,8 +425,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('POST /webhooks/github (pull_req
 
     const [pr] = await testDb.select().from(pullRequests);
     expect(pr.state).toBe('merged');
-    // Branch-named IS-15 follows the default onPrMerged=review rule...
-    expect(await issueStatus(issue15.id)).toBe('review');
+    // Branch-named IS-15 records the merge; managed completion is delivery acceptance.
+    expect(await issueStatus(issue15.id)).toBe('in_progress');
     expect(await rowsOfKind(issue15.id, 'pr_merged')).toHaveLength(1);
     // ...while the body-only follow-up mention IS-16 stays linked but put.
     expect(await issueStatus(issue16.id)).toBe('backlog');
@@ -518,8 +519,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('POST /webhooks/github (pull_req
     expect(await rowsOfKind(issue15.id, 'pr_linked')).toHaveLength(1);
     expect(await rowsOfKind(issue16.id, 'pr_linked')).toHaveLength(1);
 
-    // Only the closing reference transitions; the plain title mention does not.
-    expect(await issueStatus(issue16.id)).toBe('review');
+    // Only the closing reference records pr_merged; the plain title mention does not.
+    expect(await issueStatus(issue16.id)).toBe('in_progress');
     expect(await rowsOfKind(issue16.id, 'pr_merged')).toHaveLength(1);
     expect(await issueStatus(issue15.id)).toBe('in_progress');
     expect(await rowsOfKind(issue15.id, 'pr_merged')).toHaveLength(0);
@@ -559,7 +560,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('POST /webhooks/github (pull_req
 
     expect((await postWebhook(applyPayload(PR_MERGED_RAW))).status).toBe(200);
 
-    expect(await issueStatus(issue15.id)).toBe('review');
+    expect(await issueStatus(issue15.id)).toBe('in_progress');
     expect(await rowsOfKind(issue15.id, 'pr_merged')).toHaveLength(1);
     // IS-16 is linked for visibility but is not a closing reference.
     expect(await issueStatus(issue16.id)).toBe('in_progress');
@@ -574,7 +575,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('POST /webhooks/github (pull_req
 
     expect((await postWebhook(PR_OPENED_RAW)).status).toBe(200);
     expect((await postWebhook(PR_MERGED_RAW)).status).toBe(200);
-    expect(await issueStatus(issue15.id)).toBe('review');
+    expect(await issueStatus(issue15.id)).toBe('in_progress');
 
     const staleSync = variant(PR_OPENED_RAW, (p) => {
       p.action = 'synchronize';
@@ -589,7 +590,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('POST /webhooks/github (pull_req
     expect(rows).toHaveLength(1);
     expect(rows[0].state).toBe('merged');
     expect(rows[0].title).toBe('Fix auth (IS-15)');
-    expect(await issueStatus(issue15.id)).toBe('review');
+    expect(await issueStatus(issue15.id)).toBe('in_progress');
     expect(await rowsOfKind(issue15.id, 'pr_merged')).toHaveLength(1);
     expect(await rowsOfKind(issue15.id, 'pr_linked')).toHaveLength(1);
     // The stale payload's new mention must not create a link either.
@@ -612,7 +613,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('POST /webhooks/github (pull_req
 
     expect(await testDb.select().from(pullRequests)).toHaveLength(1);
     expect(await testDb.select().from(issuePullRequests)).toHaveLength(1);
-    expect(await issueStatus(issue.id)).toBe('review');
+    expect(await issueStatus(issue.id)).toBe('in_progress');
     expect(await rowsOfKind(issue.id, 'pr_merged')).toHaveLength(1);
     expect(await rowsOfKind(issue.id, 'pr_linked')).toHaveLength(1);
   });

@@ -105,9 +105,9 @@ describe.skipIf(!url)('managed work schema', () => {
     await truncateAll(testDb);
   });
 
-  it('defaults project executionMode to legacy and issue versions to 1', async () => {
+  it('defaults project executionMode to managed and issue versions to 1', async () => {
     const { project, issue } = await seedIssue();
-    expect(project.executionMode).toBe('legacy');
+    expect(project.executionMode).toBe('managed');
     expect(issue.scopeVersion).toBe(1);
     expect(issue.contextVersion).toBe(1);
   });

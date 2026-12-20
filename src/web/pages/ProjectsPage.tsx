@@ -13,7 +13,7 @@ import type {
 } from '../../shared/contracts.js';
 
 function executionModeLabel(mode: ExecutionMode): string {
-  return mode === 'managed' ? 'Managed' : mode === 'paused' ? 'Managed (paused)' : 'Legacy';
+  return mode === 'paused' ? 'Paused' : 'Managed';
 }
 import { api, ApiError } from '../api/client.js';
 import Markdown from '../components/Markdown.js';
@@ -910,19 +910,14 @@ export default function ProjectsPage() {
   }
 
   /**
-   * Execution-mode switch (4C): explicit confirmation dialog, then the
-   * owner-only work endpoint. Server blockers (nonempty legacy queue,
-   * no return to legacy) come back as the error text and the list is
-   * refetched — never retried silently.
+   * Pause / resume: explicit confirmation, then the owner-only work
+   * endpoint. Server blockers come back as the error text and the list
+   * is refetched — never retried silently.
    */
   async function switchMode(project: ProjectResponse, mode: ExecutionMode) {
     const prompts: Record<string, string> = {
-      managed:
-        project.executionMode === 'legacy'
-          ? `Switch ${project.keyPrefix} to managed execution? Stop legacy polling for this project first. The switch is refused while any legacy work is in flight (in-progress, blocked, open questions, queued agent work).`
-          : `Resume managed work in ${project.keyPrefix}? Approved queued work becomes claimable again.`,
-      paused: `Pause managed work in ${project.keyPrefix}? No new managed work will be claimed; running attempts are not force-killed — stop, cancel or reconcile them explicitly.`,
-      legacy: '',
+      managed: `Resume work in ${project.keyPrefix}? Eligible backlog issues are queued for agents again.`,
+      paused: `Pause work in ${project.keyPrefix}? No new work will be claimed; running attempts are not force-killed — stop, cancel or reconcile them explicitly.`,
     };
     if (!window.confirm(prompts[mode] ?? `Switch ${project.keyPrefix} to ${mode}?`)) return;
     setModeBusyId(project.id);
@@ -963,13 +958,15 @@ export default function ProjectsPage() {
         />
       </section>
 
-      <RegisteredProfilesPanel />
-
-      <SkillPacksPanel
-        packs={skillPacks}
-        error={skillPacksError}
-        onChange={loadSkillPacks}
-      />
+      <details className="factory-advanced">
+        <summary>Advanced factory settings</summary>
+        <RegisteredProfilesPanel />
+        <SkillPacksPanel
+          packs={skillPacks}
+          error={skillPacksError}
+          onChange={loadSkillPacks}
+        />
+      </details>
 
       <section aria-labelledby="project-list-title">
         <h2 id="project-list-title" className="section-heading">
@@ -1066,17 +1063,7 @@ export default function ProjectsPage() {
                     >
                       Edit
                     </button>
-                    {project.executionMode === 'legacy' && (
-                      <button
-                        type="button"
-                        className="secondary-button"
-                        disabled={modeBusyId !== null}
-                        onClick={() => void switchMode(project, 'managed')}
-                      >
-                        {modeBusyId === project.id ? 'Switching…' : 'Switch to managed…'}
-                      </button>
-                    )}
-                    {project.executionMode === 'managed' && (
+                    {project.executionMode !== 'paused' && (
                       <button
                         type="button"
                         className="secondary-button"
@@ -1098,20 +1085,18 @@ export default function ProjectsPage() {
                     )}
                   </div>
                 )}
-                {project.executionMode !== 'legacy' && (
-                  <p className="field-hint">
-                    Managed projects stay managed or paused — there is no automatic return to legacy.
-                    Pause, drain or cancel active work and fix forward instead.
-                  </p>
-                )}
-                {project.executionMode !== 'legacy' && <ProjectGuidancePanel project={project} />}
-                {project.executionMode !== 'legacy' && (
+                <p className="field-hint">
+                  Pause stops new agent claims. Resume queues eligible backlog issues again.
+                </p>
+                <ProjectGuidancePanel project={project} />
+                <details className="factory-advanced">
+                  <summary>Advanced factory settings</summary>
                   <FactoryWorkspacePanel
                     project={project}
                     packs={skillPacks}
                     onPacksChanged={loadSkillPacks}
                   />
-                )}
+                </details>
               </article>
             );
           })}

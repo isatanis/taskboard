@@ -19,6 +19,7 @@ import { createIssuesService } from '../../src/server/services/issues.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
 import { ApiError } from '../../src/server/lib/errors.js';
 import { issueResponseSchema, type WorkOrderSnapshot } from '../../src/shared/contracts.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 
 const url = process.env.TEST_DATABASE_URL;
 const EMAIL = 'owner@example.com';
@@ -672,7 +673,7 @@ describe.skipIf(!url)('factory settings: owner agent updates', () => {
     const ownerKey = `user:${owner!.id}`;
     const baseSnapshot = implementSnapshot(repo.id);
 
-    const issue = await issues.createIssue({
+    const issue = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Factory start',
       assigneeKind: 'agent',
@@ -693,7 +694,7 @@ describe.skipIf(!url)('factory settings: owner agent updates', () => {
     expect(rest.status).toBe(201);
     expect(issueResponseSchema.parse(rest.body).startMode).toBe('autonomous');
 
-    const gated = await issues.createIssue({
+    const gated = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Human gated',
       startMode: 'human_gated',
@@ -775,7 +776,7 @@ describe.skipIf(!url)('factory settings: owner agent updates', () => {
       cycleCap: 5,
     });
 
-    const gated = await issues.createIssue({
+    const gated = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Pinned factory work',
       startMode: 'human_gated',

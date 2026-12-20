@@ -17,6 +17,7 @@ import { hashToken } from '../../src/server/auth/tokens.js';
 import { createAgentsService } from '../../src/server/services/agents.js';
 import { createDeliveriesService } from '../../src/server/services/deliveries.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 import { createIssueLinksService } from '../../src/server/services/issueLinks.js';
 import { createReconcileDeliveryService } from '../../src/server/services/reconcileDelivery.js';
 import { createRunsService } from '../../src/server/services/runs.js';
@@ -285,7 +286,7 @@ describe.skipIf(!url)('work overview (6A)', () => {
     const runsSvc = createRunsService(testDb);
 
     // 1. Unresolved managed question (acquired, then asked).
-    const qIssue = await issuesSvc.createIssue({ projectId: project.id, title: 'Question' });
+    const qIssue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Question' });
     const qOrder = await approve(qIssue.id, user.id, researchSnapshot());
     const acq = await queue.acquire(agentRec.owner, {
       agentId: agentRec.agent.id,
@@ -300,36 +301,36 @@ describe.skipIf(!url)('work overview (6A)', () => {
     );
 
     // 2. Held order (human stop).
-    const heldIssue = await issuesSvc.createIssue({ projectId: project.id, title: 'Held' });
+    const heldIssue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Held' });
     const heldOrder = await approve(heldIssue.id, user.id, researchSnapshot());
     await createWorkOrdersService(testDb).stop(heldOrder.id, `user:${user.id}`, randomUUID());
 
     // 3. Failed-check submission → failed evidence needs the owner.
-    const failedIssue = await issuesSvc.createIssue({ projectId: project.id, title: 'Failed checks' });
+    const failedIssue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Failed checks' });
     const failedOrder = await approve(failedIssue.id, user.id, implementSnapshot(repo.id));
     await submitImplement(failedOrder.id, failedIssue.id, agentRec, repo.id, 'fail');
 
     // 3b. Passing research submission → owner review.
-    const reviewIssue = await issuesSvc.createIssue({ projectId: project.id, title: 'Owner review' });
+    const reviewIssue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Owner review' });
     const reviewOrder = await approve(reviewIssue.id, user.id, researchSnapshot());
     const reviewSubmission = await submitResearch(reviewOrder.id, reviewIssue.id, agentRec);
 
     // 3c. Passing PR submission without a verified merge → delivered, waiting on merge.
-    const deliveredIssue = await issuesSvc.createIssue({ projectId: project.id, title: 'Waiting merge' });
+    const deliveredIssue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Waiting merge' });
     const deliveredOrder = await approve(deliveredIssue.id, user.id, implementSnapshot(repo.id));
     await submitImplement(deliveredOrder.id, deliveredIssue.id, agentRec, repo.id, 'pass');
 
     // 4. Ready: approved, queued, dependency-free.
-    const readyIssue = await issuesSvc.createIssue({ projectId: project.id, title: 'Ready' });
+    const readyIssue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Ready' });
     await approve(readyIssue.id, user.id, researchSnapshot());
 
     // 5. Dependency waiting: linked before approval, predecessor not done.
-    const predIssue = await issuesSvc.createIssue({
+    const predIssue = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Predecessor',
       startMode: 'human_gated',
     });
-    const depIssue = await issuesSvc.createIssue({ projectId: project.id, title: 'Dependent' });
+    const depIssue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Dependent' });
     await createIssueLinksService(testDb).createLink(predIssue.id, `user:${user.id}`, randomUUID(), {
       otherIssueId: depIssue.id,
       relation: 'blocks',
@@ -341,7 +342,7 @@ describe.skipIf(!url)('work overview (6A)', () => {
     await approve(depIssue.id, user.id, researchSnapshot(), depRow!.scopeVersion);
 
     // 6. Active: acquired named run still live.
-    const activeIssue = await issuesSvc.createIssue({ projectId: project.id, title: 'Active' });
+    const activeIssue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Active' });
     await approve(activeIssue.id, user.id, researchSnapshot());
     const activeAcq = await queue.acquire(agentRec.owner, {
       agentId: agentRec.agent.id,
@@ -351,7 +352,7 @@ describe.skipIf(!url)('work overview (6A)', () => {
     expect(activeAcq.work).not.toBeNull();
 
     // 6b. Expired-by-clock live run → attention, never running.
-    const expiredIssue = await issuesSvc.createIssue({ projectId: project.id, title: 'Expired' });
+    const expiredIssue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Expired' });
     const expiredOrder = await approve(expiredIssue.id, user.id, researchSnapshot());
     const expiredRun = await seedRunning(expiredOrder.id, expiredIssue.id, agentRec.agent, agentRec.token.id);
     await testDb
@@ -360,7 +361,7 @@ describe.skipIf(!url)('work overview (6A)', () => {
       .where(eq(agentRuns.id, expiredRun.id));
 
     // 7. Accepted delivery → recentlyAccepted.
-    const acceptedIssue = await issuesSvc.createIssue({ projectId: project.id, title: 'Accepted' });
+    const acceptedIssue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Accepted' });
     const acceptedOrder = await approve(acceptedIssue.id, user.id, researchSnapshot());
     const acceptedSubmission = await submitResearch(acceptedOrder.id, acceptedIssue.id, agentRec);
     await createReconcileDeliveryService(testDb).acceptDelivery({
@@ -416,7 +417,7 @@ describe.skipIf(!url)('work overview (6A)', () => {
     const user = await seedUser();
     const agentRec = await seedAgent(project.id);
     const issuesSvc = createIssuesService(testDb);
-    const qIssue = await issuesSvc.createIssue({ projectId: project.id, title: 'Question' });
+    const qIssue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Question' });
     await approve(qIssue.id, user.id, researchSnapshot());
     const acq = await createWorkQueueService(testDb).acquire(agentRec.owner, {
       agentId: agentRec.agent.id,
@@ -476,7 +477,7 @@ describe.skipIf(!url)('work overview (6A)', () => {
     const issuesSvc = createIssuesService(testDb);
     const keys: string[] = [];
     for (let i = 0; i < 26; i += 1) {
-      const issue = await issuesSvc.createIssue({ projectId: project.id, title: `Ready ${i}` });
+      const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: `Ready ${i}` });
       await approve(issue.id, user.id, researchSnapshot());
       keys.push(issue.key);
     }
@@ -514,7 +515,7 @@ describe.skipIf(!url)('work overview (6A)', () => {
     const user = await seedUser();
     const agentRec = await seedAgent(project.id);
     const issuesSvc = createIssuesService(testDb);
-    const issue = await issuesSvc.createIssue({ projectId: project.id, title: 'Huge decisions' });
+    const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Huge decisions' });
     const order = await approve(issue.id, user.id, researchSnapshot());
 
     // Approved while small, then grown past the 24 KiB mandatory budget
@@ -559,7 +560,7 @@ describe.skipIf(!url)('work overview (6A)', () => {
     ).toHaveLength(0);
   });
 
-  it('surfaces autonomous issues that have no factory profile as missing_factory_profile', async () => {
+  it('does not surface an unapproved autonomous issue as missing a factory profile', async () => {
     const project = await seedProject();
     const issuesSvc = createIssuesService(testDb);
     const issue = await issuesSvc.createIssue({
@@ -570,7 +571,6 @@ describe.skipIf(!url)('work overview (6A)', () => {
     expect(issue.status).toBe('backlog');
     const overview = await getOverview();
     const found = sectionOf(overview, issue.key);
-    expect(found?.section).toBe('needsAttention');
-    expect(found?.item.blocker).toBe('missing_factory_profile');
+    expect(found?.section).toBe('ready');
   });
 });

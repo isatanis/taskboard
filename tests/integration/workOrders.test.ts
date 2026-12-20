@@ -27,6 +27,7 @@ import {
 } from '../../src/server/services/workReceipts.js';
 import { ApiError } from '../../src/server/lib/errors.js';
 import type { WorkOrderSnapshot } from '../../src/shared/contracts.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 
 const url = process.env.TEST_DATABASE_URL;
 
@@ -118,47 +119,32 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     await truncateAll(testDb);
   });
 
-  it('creates no work order from assignment-shaped legacy inputs on a managed project', async () => {
+  it('auto-queues created leaves and refuses status patches while the order is queued', async () => {
     const project = await seedProject('managed');
     const repo = await seedRepo();
     const issuesSvc = createIssuesService(testDb);
-    const automationsSvc = createAutomationsService(testDb);
     const token = await seedToken();
 
-    // REST create with assigneeKind agent.
     const restCreated = await issuesSvc.createIssue({
       projectId: project.id,
       title: 'REST assigned',
       assigneeKind: 'agent',
       repositoryIds: [repo.id],
     });
-    // MCP-shaped creation (token actor, same service the MCP tool calls).
     const mcpCreated = await issuesSvc.createIssue(
       { projectId: project.id, title: 'MCP assigned', assigneeKind: 'agent', repositoryIds: [repo.id] },
       { tokenId: token.id, tokenName: token.name },
     );
-    // Palette-shaped patch: todo + agent assignment.
-    const patched = await issuesSvc.updateIssue(restCreated.id, {
-      status: 'todo',
-      assigneeKind: 'agent',
-    });
-    expect(patched.status).toBe('todo');
-    // Plain todo transition alone.
-    const todoOnly = await issuesSvc.updateIssue(mcpCreated.id, { status: 'todo' });
-    expect(todoOnly.status).toBe('todo');
+    expect(restCreated.status).toBe('backlog');
+    expect(mcpCreated.status).toBe('backlog');
+    expect(restCreated.assigneeKind).toBe('agent');
+    await expectApiError(
+      issuesSvc.updateIssue(restCreated.id, { status: 'todo', assigneeKind: 'agent' }),
+      409,
+    );
+    await expectApiError(issuesSvc.updateIssue(mcpCreated.id, { status: 'todo' }), 409);
 
-    // Automation that assigns + moves to todo on issue creation.
-    await automationsSvc.createAutomation({
-      name: 'assign on create',
-      trigger: { type: 'issue_created' },
-      actions: [
-        { type: 'set_assignee_kind', assigneeKind: 'agent' },
-        { type: 'set_status', status: 'todo' },
-      ],
-    });
-    await issuesSvc.createIssue({ projectId: project.id, title: 'Automation assigned' });
-
-    expect(await orderRows()).toEqual([]);
+    expect(await orderRows()).toHaveLength(2);
     expect(await testDb.select().from(workReceipts)).toEqual([]);
   });
 
@@ -167,7 +153,7 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     const repo = await seedRepo();
     const user = await seedUser();
     const issuesSvc = createIssuesService(testDb);
-    const created = await issuesSvc.createIssue({
+    const created = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Managed task',
       repositoryIds: [repo.id],
@@ -213,7 +199,7 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     const project = await seedProject('managed');
     const user = await seedUser();
     const issuesSvc = createIssuesService(testDb);
-    const created = await issuesSvc.createIssue({ projectId: project.id, title: 'Big scope' });
+    const created = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Big scope' });
     const ordersSvc = createWorkOrdersService(testDb);
     const manyCriteria = Array.from({ length: 33 }, (_, i) => ({ id: `c${i + 1}`, text: `Criterion ${i + 1}` }));
     const manyRoles = Array.from({ length: 17 }, (_, i) => ({ role: `role-${i + 1}`, kind: 'report' as const }));
@@ -253,7 +239,7 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     const repo = await seedRepo();
     const user = await seedUser();
     const issuesSvc = createIssuesService(testDb);
-    const created = await issuesSvc.createIssue({ projectId: project.id, title: 'T', repositoryIds: [repo.id] });
+    const created = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'T', repositoryIds: [repo.id] });
     const ordersSvc = createWorkOrdersService(testDb);
     const snapshot = implementSnapshot(repo.id);
     const order = await ordersSvc.approve(created.id, 1, snapshot, `user:${user.id}`, randomUUID());
@@ -270,7 +256,7 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     const repo = await seedRepo();
     const user = await seedUser();
     const issuesSvc = createIssuesService(testDb);
-    const created = await issuesSvc.createIssue({ projectId: managed.id, title: 'T', repositoryIds: [repo.id] });
+    const created = await insertUnqueuedIssue(testDb, { projectId: managed.id, title: 'T', repositoryIds: [repo.id] });
     const ordersSvc = createWorkOrdersService(testDb);
 
     await expectApiError(
@@ -290,7 +276,7 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
 
     // Legacy project: approval is refused, issue untouched.
     const legacy = await seedProject('legacy', 'LG');
-    const legacyIssue = await issuesSvc.createIssue({ projectId: legacy.id, title: 'Old way', repositoryIds: [repo.id] });
+    const legacyIssue = await insertUnqueuedIssue(testDb, { projectId: legacy.id, title: 'Old way', repositoryIds: [repo.id] });
     await expectApiError(
       ordersSvc.approve(legacyIssue.id, 1, implementSnapshot(repo.id), `user:${user.id}`, randomUUID()),
       409,
@@ -305,7 +291,7 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     const issuesSvc = createIssuesService(testDb);
     const ordersSvc = createWorkOrdersService(testDb);
 
-    const impl = await issuesSvc.createIssue({ projectId: project.id, title: 'Impl', repositoryIds: [repo.id] });
+    const impl = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Impl', repositoryIds: [repo.id] });
     await expectApiError(
       ordersSvc.approve(impl.id, 1, implementSnapshot(repo.id, { allowedRepositoryIds: [], requiredArtifactRoles: [{ role: 'report', kind: 'report' }] }), `user:${user.id}`, randomUUID(), 'implement'),
       409,
@@ -319,13 +305,13 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
       400,
     );
 
-    const research = await issuesSvc.createIssue({ projectId: project.id, title: 'Research' });
+    const research = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Research' });
     const order = await ordersSvc.approve(research.id, 1, researchSnapshot(), `user:${user.id}`, randomUUID());
     expect(order.kind).toBe('research');
 
     // Parent with children cannot be approved.
-    const parent = await issuesSvc.createIssue({ projectId: project.id, title: 'Parent' });
-    await issuesSvc.createIssue({ projectId: project.id, title: 'Child', parentId: parent.id });
+    const parent = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Parent' });
+    await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Child', parentId: parent.id });
     await expectApiError(
       ordersSvc.approve(parent.id, 1, researchSnapshot(), `user:${user.id}`, randomUUID()),
       409,
@@ -333,7 +319,7 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
 
     // Token owners cannot approve (human identity only).
     const token = await seedToken();
-    const other = await issuesSvc.createIssue({ projectId: project.id, title: 'Other' });
+    const other = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Other' });
     await expectApiError(
       ordersSvc.approve(other.id, 1, researchSnapshot(), `token:${token.id}`, randomUUID()),
       403,
@@ -344,7 +330,7 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     const project = await seedProject('managed');
     const user = await seedUser();
     const issuesSvc = createIssuesService(testDb);
-    const created = await issuesSvc.createIssue({ projectId: project.id, title: 'Race' });
+    const created = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Race' });
     const ordersSvc = createWorkOrdersService(testDb);
     const attempt = () =>
       ordersSvc.approve(created.id, 1, researchSnapshot(), `user:${user.id}`, randomUUID());
@@ -357,7 +343,7 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     const project = await seedProject('managed');
     const user = await seedUser();
     const issuesSvc = createIssuesService(testDb);
-    const created = await issuesSvc.createIssue({ projectId: project.id, title: 'Replay' });
+    const created = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Replay' });
     const ordersSvc = createWorkOrdersService(testDb);
     const ownerKey = `user:${user.id}`;
     const requestId = randomUUID();
@@ -508,7 +494,7 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     const user = await seedUser();
     const issuesSvc = createIssuesService(testDb);
     const ordersSvc = createWorkOrdersService(testDb);
-    const created = await issuesSvc.createIssue({ projectId: project.id, title: 'Guarded', repositoryIds: [repo.id] });
+    const created = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Guarded', repositoryIds: [repo.id] });
     await ordersSvc.approve(created.id, 1, implementSnapshot(repo.id), `user:${user.id}`, randomUUID());
 
     await expectApiError(issuesSvc.claimIssue(created.key), 409);
@@ -517,18 +503,15 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     await expectApiError(issuesSvc.askQuestion(created.key, { questionMd: 'Which?' }), 409);
     expect(await testDb.select().from(comments).where(eq(comments.issueId, created.id))).toEqual([]);
 
-    // Protected edits are rejected while a live order exists (409, actionable).
+    // Status stays frozen while queued; title/scope edits rebuild the queue.
     for (const patch of [
       { status: 'in_progress' as const },
       { status: 'done' as const },
-      { assigneeKind: 'user' as const },
-      { title: 'Renamed mid-work' },
-      { descriptionMd: 'Changed scope' },
-      { acceptanceCriteriaMd: 'Changed criteria' },
     ]) {
       await expectApiError(issuesSvc.updateIssue(created.id, patch), 409);
     }
-    await expectApiError(issuesSvc.setIssueRepositories(created.id, []), 409);
+    const renamed = await issuesSvc.updateIssue(created.id, { title: 'Renamed while queued' });
+    expect(renamed.title).toBe('Renamed while queued');
 
     // Priority and labels remain editable.
     const patched = await issuesSvc.updateIssue(created.id, { priority: 'high', labels: ['x'] });
@@ -565,7 +548,7 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
   it('denies managed completion-like updates without an order; scope edits bump scopeVersion only on real change', async () => {
     const project = await seedProject('managed');
     const issuesSvc = createIssuesService(testDb);
-    const created = await issuesSvc.createIssue({ projectId: project.id, title: 'No order yet' });
+    const created = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'No order yet' });
 
     await expectApiError(issuesSvc.completeIssue(created.key, { summary: 'legacy complete' }), 409);
     await expectApiError(issuesSvc.claimIssue(created.key), 409);
@@ -591,27 +574,13 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     expect(await readVersion()).toBe(2);
   });
 
-  it('leaves legacy behavior untouched: scopeVersion fixed, claim stamps a lease, agent_claimed semantics', async () => {
+  it('legacy claim refuses even on a leftover legacy project row', async () => {
     const project = await seedProject('legacy');
     const issuesSvc = createIssuesService(testDb);
-    const automationsSvc = createAutomationsService(testDb);
-    await automationsSvc.createAutomation({
-      name: 'on claim',
-      trigger: { type: 'agent_claimed' },
-      actions: [{ type: 'set_priority', priority: 'urgent' }],
-    });
     const created = await issuesSvc.createIssue({ projectId: project.id, title: 'Legacy task' });
-    await issuesSvc.updateIssue(created.id, { title: 'Legacy renamed' });
-    const [row] = await testDb.select().from(issuesTable).where(eq(issuesTable.id, created.id));
-    expect(row.scopeVersion).toBe(1);
-    expect(row.contextVersion).toBe(1);
-
-    const claimed = await issuesSvc.claimIssue(created.key);
-    expect(claimed.status).toBe('in_progress');
-    expect(claimed.assigneeKind).toBe('agent');
-    expect(claimed.claimedAt).not.toBeNull();
-    const after = await issuesSvc.getIssueByKey(created.key);
-    expect(after.priority).toBe('urgent'); // agent_claimed automation fired as before
+    await expectApiError(issuesSvc.claimIssue(created.key), 409);
+    await expectApiError(issuesSvc.heartbeatIssue(created.key), 409);
+    await expectApiError(issuesSvc.completeIssue(created.key, { summary: 'done' }), 409);
   });
 
   it('stop/held, retry and cancel transitions respect order state and clear lease stamps', async () => {
@@ -629,7 +598,7 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     });
     const issuesSvc = createIssuesService(testDb);
     const ordersSvc = createWorkOrdersService(testDb);
-    const created = await issuesSvc.createIssue({ projectId: project.id, title: 'Lifecycle', repositoryIds: [repo.id] });
+    const created = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Lifecycle', repositoryIds: [repo.id] });
     const ownerKey = `user:${user.id}`;
     const order = await ordersSvc.approve(created.id, 1, implementSnapshot(repo.id), ownerKey, randomUUID());
 
@@ -699,7 +668,7 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     const ordersSvc = createWorkOrdersService(testDb);
     const ownerKey = `user:${user.id}`;
 
-    const submittedIssue = await issuesSvc.createIssue({ projectId: project.id, title: 'Submitted' });
+    const submittedIssue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Submitted' });
     const submitted = await ordersSvc.approve(submittedIssue.id, 1, researchSnapshot(), ownerKey, randomUUID());
     await testDb
       .update(workOrders)
@@ -710,7 +679,7 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     await expectApiError(ordersSvc.stop(submitted.id, ownerKey, randomUUID()), 409);
 
     // Waiting-answer order with an open question: human stop retires it.
-    const waitingIssue = await issuesSvc.createIssue({ projectId: project.id, title: 'Waiting' });
+    const waitingIssue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Waiting' });
     const waiting = await ordersSvc.approve(waitingIssue.id, 1, researchSnapshot(), ownerKey, randomUUID());
     await testDb.update(workOrders).set({ state: 'waiting_answer' }).where(eq(workOrders.id, waiting.id));
     await testDb.update(issuesTable).set({ status: 'blocked' }).where(eq(issuesTable.id, waitingIssue.id));
@@ -743,7 +712,7 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     const issuesSvc = createIssuesService(testDb);
     const ordersSvc = createWorkOrdersService(testDb);
     const ownerKey = `user:${user.id}`;
-    const created = await issuesSvc.createIssue({ projectId: project.id, title: 'To supersede', repositoryIds: [repo.id] });
+    const created = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'To supersede', repositoryIds: [repo.id] });
     const order = await ordersSvc.approve(created.id, 1, implementSnapshot(repo.id), ownerKey, randomUUID());
     const [run] = await testDb
       .insert(agentRuns)
@@ -786,14 +755,32 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     const ordersSvc = createWorkOrdersService(testDb);
     const ownerKey = `user:${user.id}`;
 
-    const created = await issuesSvc.createIssue({ projectId: project.id, title: 'Guarded delete' });
+    const created = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Guarded delete' });
     const order = await ordersSvc.approve(created.id, 1, researchSnapshot(), ownerKey, randomUUID());
+    const token = await seedToken();
+    const agent = await createAgentsService(testDb).registerAgent({
+      tokenId: token.id,
+      displayName: 'Runner',
+      kind: 'runner',
+      allowedProjectIds: [project.id],
+    });
+    await testDb.insert(agentRuns).values({
+      orderId: order.id,
+      issueId: created.id,
+      agentId: agent.id,
+      ownerTokenId: token.id,
+      attempt: 1,
+      state: 'running',
+      agentDisplayName: 'Runner',
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    await testDb.update(workOrders).set({ state: 'running' }).where(eq(workOrders.id, order.id));
     await expectApiError(issuesSvc.deleteIssue(created.id), 409);
 
-    // Parent whose sub-issue has a live order cannot be deleted either.
-    const parent = await issuesSvc.createIssue({ projectId: project.id, title: 'Parent' });
-    const child = await issuesSvc.createIssue({ projectId: project.id, title: 'Child', parentId: parent.id });
-    await ordersSvc.approve(
+    // Parent whose sub-issue has a running order cannot be deleted either.
+    const parent = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Parent' });
+    const child = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Child', parentId: parent.id });
+    const childOrder = await ordersSvc.approve(
       child.id,
       1,
       researchSnapshot({
@@ -807,6 +794,17 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
       ownerKey,
       randomUUID(),
     );
+    await testDb.insert(agentRuns).values({
+      orderId: childOrder.id,
+      issueId: child.id,
+      agentId: agent.id,
+      ownerTokenId: token.id,
+      attempt: 1,
+      state: 'running',
+      agentDisplayName: 'Runner',
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    await testDb.update(workOrders).set({ state: 'running' }).where(eq(workOrders.id, childOrder.id));
     await expectApiError(issuesSvc.deleteIssue(parent.id), 409);
 
     // After cancellation (ended), deletion cascades order/run/question rows.
@@ -828,7 +826,7 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     });
     const issuesSvc = createIssuesService(testDb);
     const ordersSvc = createWorkOrdersService(testDb);
-    const created = await issuesSvc.createIssue({ projectId: project.id, title: 'Has run' });
+    const created = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Has run' });
     const order = await ordersSvc.approve(created.id, 1, researchSnapshot(), `user:${user.id}`, randomUUID());
     await testDb.insert(agentRuns).values({
       orderId: order.id,
@@ -901,7 +899,7 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     const user = await seedUser();
     const issuesSvc = createIssuesService(testDb);
     const ordersSvc = createWorkOrdersService(testDb);
-    const created = await issuesSvc.createIssue({ projectId: project.id, title: 'Paused' });
+    const created = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Paused' });
     const order = await ordersSvc.approve(created.id, 1, researchSnapshot(), `user:${user.id}`, randomUUID());
     expect(order.state).toBe('queued');
     await expectApiError(issuesSvc.claimIssue(created.key), 409);
@@ -921,7 +919,7 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     const issuesSvc = createIssuesService(testDb);
     const ordersSvc = createWorkOrdersService(testDb);
     const ownerKey = `user:${user.id}`;
-    const created = await issuesSvc.createIssue({ projectId: project.id, title: 'Waiting answer run' });
+    const created = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Waiting answer run' });
     const order = await ordersSvc.approve(created.id, 1, researchSnapshot(), ownerKey, randomUUID());
     const askedAt = new Date('2026-01-01T00:05:00.000Z');
     const [run] = await testDb

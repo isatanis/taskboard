@@ -2365,7 +2365,10 @@ export const approveWorkOrderRequestSchema = z.object({
   requestId: z.uuid(),
   expectedScopeVersion: positiveIntSchema('Expected scope version'),
   kind: workOrderKindSchema.optional(),
-  snapshot: workOrderSnapshotSchema,
+  // Omitted snapshot: the server derives scope from the issue and the
+  // project's repositories. Explicit snapshots stay valid for clients
+  // that still send a fully specified order.
+  snapshot: workOrderSnapshotSchema.optional(),
 });
 
 export const workOrderActionRequestSchema = z.object({
@@ -2389,7 +2392,7 @@ export const reviseDeliveryRequestSchema = z.object({
     .min(1, 'Revision feedback is required')
     .max(8000, 'Revision feedback is too long'),
   kind: workOrderKindSchema.optional(),
-  snapshot: workOrderSnapshotSchema,
+  snapshot: workOrderSnapshotSchema.optional(),
 });
 
 export const acknowledgeChildrenRequestSchema = z.object({

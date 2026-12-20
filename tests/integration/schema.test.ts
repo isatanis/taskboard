@@ -18,8 +18,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('schema', () => {
     const [p] = await testDb.insert(projects).values({ name: 'Infra', slug: 'infra', keyPrefix: 'IS' }).returning();
     expect(p.onPrMerged).toBe('review');
     expect(p.issueCounter).toBe(0);
-    // Managed execution is opt-in: pre-existing shapes stay legacy/v1.
-    expect(p.executionMode).toBe('legacy');
+    expect(p.executionMode).toBe('managed');
     const [issue] = await testDb
       .insert(issues)
       .values({ projectId: p.id, key: 'IS-1', title: 'Task' })

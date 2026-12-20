@@ -10,6 +10,7 @@ import type {
   IssueListItemResponse,
   IssueStatus,
   Priority,
+  ProjectResponse,
   PullRequestResponse,
   RepositoryResponse,
   UpdateIssueRequest,
@@ -48,6 +49,7 @@ export default function IssueDetailPage() {
 
   const [repositories, setRepositories] = useState<RepositoryResponse[]>([]);
   const [repositoriesError, setRepositoriesError] = useState<string | null>(null);
+  const [projectDefaultRepositoryIds, setProjectDefaultRepositoryIds] = useState<number[]>([]);
 
   const [statusBusy, setStatusBusy] = useState<IssueStatus | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -208,6 +210,23 @@ export default function IssueDetailPage() {
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => {
+    if (issue === null) return;
+    let cancelled = false;
+    api<ProjectResponse[]>('/api/v1/projects')
+      .then((rows) => {
+        if (cancelled) return;
+        const project = rows.find((row) => row.id === issue.projectId);
+        setProjectDefaultRepositoryIds(project?.defaultRepositoryIds ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setProjectDefaultRepositoryIds([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [issue?.projectId]);
 
   const issueId = issue?.id;
   useEffect(() => {
@@ -657,7 +676,11 @@ export default function IssueDetailPage() {
   const hasDescription = issue.descriptionMd.trim() !== '';
   const hasAcceptance =
     issue.acceptanceCriteriaMd !== null && issue.acceptanceCriteriaMd.trim() !== '';
-
+  const linkedRepositoryIds = new Set(issue.repositories.map((repository) => repository.id));
+  const visibleRepositories = repositories.filter(
+    (repository) =>
+      projectDefaultRepositoryIds.includes(repository.id) || linkedRepositoryIds.has(repository.id),
+  );
   return (
     <main className="page">
       <Link className="back-link" to="/issues">
@@ -724,10 +747,6 @@ export default function IssueDetailPage() {
                 </option>
               ))}
             </select>
-          </div>
-          <div className="field">
-            <span className="property-label">Start mode</span>
-            <span>{issue.startMode === 'human_gated' ? 'Human gated' : 'Autonomous'}</span>
           </div>
           <div className="field">
             <label htmlFor="issue-property-assignee">Assignee</label>
@@ -823,22 +842,18 @@ export default function IssueDetailPage() {
         onChanged={() => void refetch().catch(() => undefined)}
       />
 
-      {issue.executionMode !== 'legacy' && (
-        <ProposalReview
-          issueId={issue.id}
-          onChanged={() => void refetch().catch(() => undefined)}
-        />
-      )}
+      <ProposalReview
+        issueId={issue.id}
+        onChanged={() => void refetch().catch(() => undefined)}
+      />
 
       <section className="detail-section" aria-labelledby="issue-links-title">
         <h2 id="issue-links-title">Dependencies</h2>
         <p className="state-message">
           Dependencies schedule managed work — separately from sub-issues (which group work under a
           planning parent) and from agent questions (which wait for your decision). An issue
-          queued behind an unmet predecessor stays <code>todo</code> and names it here; a cancelled
+          queued behind an unmet predecessor stays <code>backlog</code> and names it here; a cancelled
           predecessor does not unblock it.
-          {issue.executionMode === 'legacy' &&
-            ' This project is legacy: legacy claims ignore dependency links.'}
         </p>
         {linkCandidates.length > 0 && (
           <div className="list-actions">
@@ -881,7 +896,7 @@ export default function IssueDetailPage() {
                         ? `is the canonical issue — this issue is marked a duplicate of it, so automatic selection of this issue is disabled until this link is resolved (${otherStatus}).`
                         : `is a duplicate of this issue (${otherStatus}) — automatic selection of that duplicate is disabled until this link is resolved.`)}
                     {unmet &&
-                      ' Unmet predecessor: this issue stays todo until the predecessor is done.'}
+                      ' Unmet predecessor: this issue stays backlog until the predecessor is done.'}
                   </span>
                   <button
                     type="button"
@@ -909,8 +924,6 @@ export default function IssueDetailPage() {
           Reviewed decisions are concise facts carried into managed run context, so the next session
           starts from your ruling instead of re-reading the whole timeline. Correct a decision by
           superseding it — the earlier text stays visible as labelled history.
-          {issue.executionMode === 'legacy' &&
-            ' This project is legacy: decisions are recorded but legacy claims ignore them.'}
         </p>
         <div className="list-actions">
           <button type="button" className="secondary-button" onClick={() => setSlip('decision')}>
@@ -1247,9 +1260,9 @@ export default function IssueDetailPage() {
                 />
               </div>
             </div>
-            {repositories.length > 0 && (
+            {visibleRepositories.length > 0 && (
               <div className="repo-check-list" aria-label="Sub-issue repositories">
-                {repositories.map((repository) => (
+                {visibleRepositories.map((repository) => (
                   <label
                     key={repository.id}
                     className="repo-check"
@@ -1353,7 +1366,7 @@ export default function IssueDetailPage() {
                 onChange={(event) => setPrRepositoryId(event.target.value)}
               >
                 <option value="">Auto-detect from URL</option>
-                {repositories.map((repository) => (
+                {visibleRepositories.map((repository) => (
                   <option key={repository.id} value={repository.id}>
                     {repository.name}
                   </option>
@@ -1383,12 +1396,12 @@ export default function IssueDetailPage() {
             <p className="inline-error" role="alert">
               {repositoriesError}
             </p>
-          ) : repositories.length === 0 ? (
+          ) : visibleRepositories.length === 0 ? (
             <p className="state-message">No repositories registered yet.</p>
           ) : (
             <form className="auth-form" onSubmit={onSaveRepositories}>
               <div className="repo-check-list">
-                {repositories.map((repository) => (
+                {visibleRepositories.map((repository) => (
                   <label key={repository.id} className="repo-check" htmlFor={`repo-${String(repository.id)}`}>
                     <input
                       id={`repo-${String(repository.id)}`}

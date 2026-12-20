@@ -392,23 +392,6 @@ export function classifyWorkOverviewItem(
     return null;
   }
 
-  if (
-    order === null &&
-    project.executionMode === 'managed' &&
-    facts.issue.startMode === 'autonomous' &&
-    facts.hasFactoryProfile === false &&
-    issue.status !== 'done' &&
-    issue.status !== 'cancelled'
-  ) {
-    return {
-      section: 'needsAttention',
-      attentionKind: 'missing_factory_profile',
-      summary:
-        'Autonomous issue is waiting for a factory profile; this slice does not auto-approve',
-      blocker: 'missing_factory_profile',
-    };
-  }
-
   if (order === null || (order.state !== 'queued' && order.state !== 'retry_wait')) {
     return null;
   }
@@ -417,7 +400,10 @@ export function classifyWorkOverviewItem(
     // is dormant, neither ready nor an attention item.
     return null;
   }
-  if (issue.status !== 'todo' || issue.assigneeKind !== 'agent') {
+  if (
+    issue.status !== 'backlog' &&
+    !(issue.status === 'todo' && issue.assigneeKind === 'agent')
+  ) {
     return null;
   }
   if (order.scopeVersion !== issue.scopeVersion) {

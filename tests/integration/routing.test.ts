@@ -19,6 +19,7 @@ import { createWorkQueueService } from '../../src/server/services/workQueue.js';
 import { createWorkOverviewService } from '../../src/server/services/workOverview.js';
 import { createDeliveriesService } from '../../src/server/services/deliveries.js';
 import { ApiError } from '../../src/server/lib/errors.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 import type {
   AgentModelProfile,
   WorkOrderSnapshot,
@@ -121,7 +122,7 @@ async function approveIssue(opts: {
   kind?: 'implement' | 'research';
 }) {
   const issuesSvc = createIssuesService(testDb, { now });
-  const created = await issuesSvc.createIssue({
+  const created = await insertUnqueuedIssue(testDb, {
     projectId: opts.project.id,
     title: opts.title,
     ...(opts.priority !== undefined ? { priority: opts.priority } : {}),
@@ -173,8 +174,7 @@ describe.skipIf(!url)('strict model profile routing (7A)', () => {
 
   it('an important child order requiring exact inheritance never reaches a different profile', async () => {
     const project = await seedProject();
-    const parentSvc = createIssuesService(testDb, { now });
-    const parent = await parentSvc.createIssue({ projectId: project.id, title: 'Parent' });
+    const parent = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Parent' });
     // Child work at NORMAL priority still requires a strict policy (controller ruling):
     // inherit the controller's profile-A tuple exactly.
     const { issue, order } = await approveIssue({
@@ -250,12 +250,12 @@ describe.skipIf(!url)('strict model profile routing (7A)', () => {
   it('child approval requires inherit-with-parent or exact — never absent or allowed', async () => {
     const project = await seedProject();
     const parentSvc = createIssuesService(testDb, { now });
-    const parent = await parentSvc.createIssue({ projectId: project.id, title: 'Parent' });
+    const parent = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Parent' });
     const user = await seedUser();
     const ordersSvc = createWorkOrdersService(testDb, { now });
     const issuesSvc = createIssuesService(testDb, { now });
 
-    const childAbsent = await issuesSvc.createIssue({
+    const childAbsent = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Child absent policy',
       priority: 'none',
@@ -266,7 +266,7 @@ describe.skipIf(!url)('strict model profile routing (7A)', () => {
       409,
     );
 
-    const childAllowed = await issuesSvc.createIssue({
+    const childAllowed = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Child allowed policy',
       priority: 'none',
@@ -284,7 +284,7 @@ describe.skipIf(!url)('strict model profile routing (7A)', () => {
     );
 
     // No parent identity named: an explicit exact profile is the fallback.
-    const childExact = await issuesSvc.createIssue({
+    const childExact = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Child exact policy',
       priority: 'none',
@@ -422,7 +422,7 @@ describe.skipIf(!url)('strict model profile routing (7A)', () => {
     const ceiling = { maxCostMicros: 500_000, currency: 'USD' } as const;
 
     async function tryApprove(title: string, snapshot: WorkOrderSnapshot) {
-      const issue = await issuesSvc.createIssue({ projectId: project.id, title });
+      const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title });
       return ordersSvc.approve(issue.id, 1, snapshot, `user:${user.id}`, randomUUID());
     }
 

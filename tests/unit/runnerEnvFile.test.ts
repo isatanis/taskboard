@@ -14,7 +14,8 @@ const FILES = {
     "RUNNER_AGENT_COMMAND='claude -p \"{prompt}\"'",
     'RUNNER_BASE_URL=http://localhost:8787',
     'RUNNER_REPOSITORIES=[{"id":7,"path":"/work/repo","expectedRemote":"https://github.com/owner/repo.git"}]',
-    'RUNNER_MODE=legacy',
+    'RUNNER_MODE=managed',
+    'RUNNER_AGENT_ID=4',
   ].join('\n'),
   'runner.env.local': [
     'RUNNER_API_TOKEN=tb_from_local',
@@ -122,13 +123,15 @@ describe('loadRunnerEnv', () => {
 
   it('accepts runner.env.example once the token line is filled', () => {
     const example = readFileSync(new URL('../../runner.env.example', import.meta.url), 'utf8');
-    const filled = example.replace('RUNNER_API_TOKEN=', 'RUNNER_API_TOKEN=tb_example');
+    const filled = example
+      .replace('RUNNER_API_TOKEN=', 'RUNNER_API_TOKEN=tb_example')
+      .replace('RUNNER_AGENT_ID=', 'RUNNER_AGENT_ID=1');
     const config = parseRunnerConfig(
       loadRunnerEnv({}, { readFile: (name) => (name === 'runner.env' ? filled : undefined) }),
     );
     expect(config.apiToken).toBe('tb_example');
     expect(config.agentCommand).toBe('claude -p "{prompt}"');
-    expect(config.mode).toBe('legacy');
+    expect(config.mode).toBe('managed');
   });
 
   it('is enough for parseRunnerConfig when the shell has no runner variables', () => {

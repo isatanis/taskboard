@@ -74,7 +74,7 @@ Develop the UI with Vite on port 5173. `npm run dev:server` and `npm start` both
 
 `GET /api/v1/auth/setup-state` returns `{"needsSetup":true}` until a user exists. The SPA then routes to `/setup`.
 
-`/setup` creates the first account (email and password). Setup is serialized so two concurrent requests cannot create two users. After one user exists, further setup attempts do not create another account. Sign in at `/login`.
+`/setup` creates the first account (email and password). Setup is serialized so two concurrent requests cannot create two users. After one user exists, further setup attempts do not create another account. Sign in at `/login`. New projects are managed: eligible backlog issues queue automatically, and a runner with `RUNNER_MODE=managed` (the default) takes that work. See [MCP](mcp.md) and [Agent runner](runner.md).
 
 Session and CSRF cookies are set with `Secure`. Non-browser clients talking to plain `http://localhost` must read `Set-Cookie` and send those cookies themselves. See [Deployment](deployment.md#verify-after-deploy).
 

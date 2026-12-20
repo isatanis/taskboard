@@ -267,12 +267,10 @@ export function hasManagedWorkTools(toolNames: readonly string[] | null | undefi
  * Prompt snippet copied for an agent handoff from the palette. The
  * server's prompts stay the one authoritative rendering of issue
  * context, so the palette carries only the acquisition discipline:
- * check capabilities first, start managed work exactly once when the
- * server offers it, and fall back to the read-only `work_on_issue`
- * prompt (never a claim) on servers without it.
+ * check capabilities first, then take queued work with start_work.
  */
 export function agentPromptForIssue(issue: { key: string; title: string }): string {
-  return `Work on Taskboard issue ${issue.key} ("${issue.title}") using Taskboard MCP. First call tools/list and get_capabilities: if start_work is available, start this issue exactly once with start_work { issue_key: ${issue.key}, agent_id: <your agent id>, request_id: <fresh UUID> } and stop on any conflict; then work from the returned server prompt, refreshing with get_work_context and renewing with heartbeat_run during long work. If start_work is not available, fall back to the read-only work_on_issue prompt with issue_key ${issue.key} and the legacy claim flow.`;
+  return `Work on Taskboard issue ${issue.key} ("${issue.title}") using Taskboard MCP. First call tools/list and get_capabilities, then start this issue exactly once with start_work { issue_key: ${issue.key}, agent_id: <your agent id>, request_id: <fresh UUID> } and stop on any conflict; then work from the returned server prompt, refreshing with get_work_context and renewing with heartbeat_run during long work.`;
 }
 
 /**

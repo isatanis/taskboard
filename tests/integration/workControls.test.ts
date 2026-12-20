@@ -9,6 +9,7 @@ import {
   apiTokens,
   comments,
   issues as issuesTable,
+  projectRepositories,
   projects,
   repositories,
   users,
@@ -23,6 +24,7 @@ import { createWorkQueueService } from '../../src/server/services/workQueue.js';
 import { withReceipt } from '../../src/server/services/workReceipts.js';
 import { ApiError } from '../../src/server/lib/errors.js';
 import type { WorkOrderSnapshot } from '../../src/shared/contracts.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 
 const url = process.env.TEST_DATABASE_URL;
 const SECRET = 'test-webhook-secret';
@@ -187,7 +189,7 @@ async function mergeRepoA(repo: typeof repositories.$inferSelect, issueKey: stri
 interface SubmittedSetup {
   project: typeof projects.$inferSelect;
   repo: typeof repositories.$inferSelect;
-  issue: Awaited<ReturnType<ReturnType<typeof createIssuesService>['createIssue']>>;
+  issue: typeof issuesTable.$inferSelect;
   order: Awaited<ReturnType<ReturnType<typeof createWorkOrdersService>['approve']>>;
   deliveryId: number;
 }
@@ -200,7 +202,7 @@ async function seedSubmitted(opts: {
   const project = await seedProject('managed', 'done');
   const repo = await seedRepo();
   const issuesSvc = createIssuesService(testDb);
-  const issue = await issuesSvc.createIssue({ projectId: project.id, title: 'Managed task' });
+  const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Managed task' });
   const user = await seedUser();
   const order = await createWorkOrdersService(testDb).approve(
     issue.id,
@@ -386,7 +388,7 @@ describe.skipIf(!url)('work controls: mode switch, approval, delivery decisions 
   it('approval via REST conflicts on stale scope and stamps onPrMerged from the project', async () => {
     const project = await seedProject('managed', 'review');
     const repo = await seedRepo();
-    const issue = await createIssuesService(testDb).createIssue({
+    const issue = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Approve me',
     });
@@ -417,6 +419,36 @@ describe.skipIf(!url)('work controls: mode switch, approval, delivery decisions 
       expect.arrayContaining(['stop', 'cancel', 'supersede']),
     );
     expect(view.body.availableActions).not.toContain('approve');
+  });
+
+  it('approves from the issue when snapshot is omitted', async () => {
+    const project = await seedProject('managed', 'review');
+    const repo = await seedRepo();
+    await testDb.insert(projectRepositories).values({
+      projectId: project.id,
+      repositoryId: repo.id,
+    });
+    const issue = await insertUnqueuedIssue(testDb, {
+      projectId: project.id,
+      title: 'Add markdown editor',
+      descriptionMd: 'Need a real editor.',
+      acceptanceCriteriaMd: 'Editor saves markdown',
+    });
+    const ok = await req('POST', `/api/v1/work/issues/${issue.id}/approve`, {
+      requestId: randomUUID(),
+      expectedScopeVersion: issue.scopeVersion,
+    });
+    expect(ok.status).toBe(201);
+    expect(ok.body.kind).toBe('implement');
+    expect(ok.body.snapshot.objective).toBe('Add markdown editor');
+    expect(ok.body.snapshot.description).toBe('Need a real editor.');
+    expect(ok.body.snapshot.allowedRepositoryIds).toEqual([repo.id]);
+    expect(ok.body.snapshot.requiredArtifactRoles).toEqual([
+      { role: 'pr', kind: 'pr', repositoryId: repo.id },
+    ]);
+    expect(ok.body.snapshot.criteria).toEqual([{ id: 'c1', text: 'Editor saves markdown' }]);
+    expect(ok.body.snapshot.requiresIndependentReview).toBe(false);
+    expect(ok.body.snapshot.modelPolicy).toBeUndefined();
   });
 
   it('agent registration pairs an existing token, conflicts on duplicates, and refuses revoked tokens', async () => {
@@ -522,7 +554,7 @@ describe.skipIf(!url)('work controls: mode switch, approval, delivery decisions 
 
   it('manual accept completes a non-PR research delivery without GitHub', async () => {
     const project = await seedProject('managed', 'none');
-    const issue = await createIssuesService(testDb).createIssue({
+    const issue = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Research',
     });
@@ -607,10 +639,29 @@ describe.skipIf(!url)('work controls: mode switch, approval, delivery decisions 
     expect(feedback.some((c) => c.bodyMd.includes('rerun the failing test'))).toBe(true);
   });
 
+  it('revises from the current issue when snapshot is omitted', async () => {
+    const s = await seedSubmitted({ checkResult: 'fail' });
+    await testDb.insert(projectRepositories).values({
+      projectId: s.issue.projectId,
+      repositoryId: s.repo.id,
+    });
+    const issueNow = await issueRow(s.issue.id);
+    const revised = await req('POST', `/api/v1/work/orders/${s.order.id}/revise`, {
+      requestId: randomUUID(),
+      expectedScopeVersion: issueNow.scopeVersion,
+      expectedDeliveryId: s.deliveryId,
+      feedbackMd: 'Please rebuild from the current issue text.',
+    });
+    expect(revised.status).toBe(201);
+    expect(revised.body.kind).toBe('implement');
+    expect(revised.body.snapshot.objective).toBe(s.issue.title);
+    expect(revised.body.snapshot.allowedRepositoryIds).toEqual([s.repo.id]);
+  });
+
   it('stop, retry, supersede and cancel act through the REST order endpoints', async () => {
     const project = await seedProject('managed');
     const repo = await seedRepo();
-    const issue = await createIssuesService(testDb).createIssue({
+    const issue = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Lifecycle',
     });
@@ -750,7 +801,7 @@ describe.skipIf(!url)('work controls: mode switch, approval, delivery decisions 
   it('project reconcile expires due runs without launching work', async () => {
     const project = await seedProject('managed');
     const repo = await seedRepo();
-    const issue = await createIssuesService(testDb).createIssue({
+    const issue = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Expiring',
     });
@@ -817,15 +868,14 @@ describe.skipIf(!url)('work controls: mode switch, approval, delivery decisions 
     expect(bad.status).toBe(400);
   });
 
-  it('list responses carry explicit executionMode and defaults stay legacy', async () => {
+  it('list responses carry explicit executionMode and defaults stay managed', async () => {
     const created = await req('POST', '/api/v1/projects', {
       name: 'Fresh',
       slug: 'fresh',
       keyPrefix: 'FR',
     });
     expect(created.status).toBe(201);
-    expect(created.body.executionMode).toBe('legacy');
-    await testDb.update(projects).set({ executionMode: 'managed' }).where(eq(projects.id, created.body.id));
+    expect(created.body.executionMode).toBe('managed');
     const issue = await createIssuesService(testDb).createIssue({
       projectId: created.body.id,
       title: 'Listed',
@@ -837,27 +887,34 @@ describe.skipIf(!url)('work controls: mode switch, approval, delivery decisions 
     expect(list.body[0].executionMode).toBe('managed');
   });
 
-  it('legacy heartbeat works on legacy projects and is still refused on managed projects', async () => {
-    const legacy = await seedProject('legacy', 'review', 'LG');
-    const managed = await seedProject('managed', 'review', 'MG');
-    const issuesSvc = createIssuesService(testDb);
-    const legacyIssue = await issuesSvc.createIssue({
-      projectId: legacy.id,
-      title: 'Legacy claim',
-      assigneeKind: 'agent',
+  it('refuses a switch back to legacy', async () => {
+    const project = await seedProject('managed');
+    const res = await req('POST', `/api/v1/work/projects/${project.id}/mode`, {
+      mode: 'legacy',
+      confirm: true,
+      requestId: randomUUID(),
     });
-    await issuesSvc.claimIssue(legacyIssue.key);
-    const beat = await issuesSvc.heartbeatIssue(legacyIssue.key);
-    expect(beat.status).toBe('in_progress');
+    expect(res.status).toBe(409);
+  });
 
-    const managedIssue = await issuesSvc.createIssue({
-      projectId: managed.id,
-      title: 'Managed claim attempt',
-      assigneeKind: 'agent',
+  it('legacy claim, heartbeat, and complete refuse every project', async () => {
+    const created = await req('POST', '/api/v1/projects', {
+      name: 'Managed default',
+      slug: 'managed-default',
+      keyPrefix: 'MD',
     });
-    const err = await issuesSvc.heartbeatIssue(managedIssue.key).catch((e) => e);
-    expect(err).toBeInstanceOf(ApiError);
-    expect((err as ApiError).status).toBe(409);
+    expect(created.status).toBe(201);
+    const issuesSvc = createIssuesService(testDb);
+    const issue = await issuesSvc.createIssue({
+      projectId: created.body.id,
+      title: 'No legacy claim',
+    });
+    const claimErr = await issuesSvc.claimIssue(issue.key).catch((e) => e);
+    expect(claimErr).toBeInstanceOf(ApiError);
+    expect((claimErr as ApiError).status).toBe(409);
+    const beatErr = await issuesSvc.heartbeatIssue(issue.key).catch((e) => e);
+    expect(beatErr).toBeInstanceOf(ApiError);
+    expect((beatErr as ApiError).status).toBe(409);
   });
 
   it('registerAgent refuses a revoked token and acquisition rechecks revocation', async () => {

@@ -221,6 +221,7 @@ describe('runner local profile configuration (7A)', () => {
   const baseEnv = {
     RUNNER_API_TOKEN: 'tb_runner_secret',
     RUNNER_AGENT_COMMAND: 'fake-agent {prompt}',
+    RUNNER_AGENT_ID: '1',
   };
 
   it('parses a full local model profile from RUNNER_MODEL_* variables', () => {

@@ -27,11 +27,9 @@ export interface RunnerModelProfile {
 
 export interface RunnerConfig {
   /**
-   * Which supervisor this process runs (4C): `legacy` polls legacy
-   * projects only (the default, unchanged for existing setups);
-   * `managed` runs the managed supervisor, which claims only
-   * owner-approved work in managed projects. Unset in hand-built
-   * configs means `legacy`.
+   * Which supervisor this process runs: `managed` claims queued backlog
+   * work. Unset in hand-built configs means `managed`. `legacy` is
+   * refused at parse time.
    */
   mode?: RunnerMode;
   /** Taskboard origin, e.g. `http://localhost:8787` (no trailing slash). */
@@ -53,8 +51,8 @@ export interface RunnerConfig {
   /**
    * Local repository allowlist for managed runs (`RUNNER_REPOSITORIES`):
    * server repository id → operator checkout path + expected `origin`.
-   * Empty in legacy-only setups; managed provisioning refuses a work
-   * repository with no mapping (typed setup block) instead of guessing.
+   * Managed provisioning refuses a work repository with no mapping
+   * (typed setup block) instead of guessing.
    */
   repositories: RunnerRepositoryMapping[];
   /** Consecutive failed attempts tolerated before the runner stops retrying. */
@@ -65,9 +63,7 @@ export interface RunnerConfig {
   killGraceMs: number;
   /**
    * Managed supervisor: server agent profile id sent on
-   * `claim_next_issue`. Optional in legacy mode so legacy setups parse
-   * unchanged; required when `RUNNER_MODE=managed` (config parsing
-   * refuses managed mode without it).
+   * `claim_next_issue`. Required; config parsing refuses a missing id.
    */
   managedAgentId?: number;
   /** Managed supervisor: optional project-key scope for claims. */
@@ -289,11 +285,16 @@ export function parseRunnerConfig(
   }
 
   const rawMode = clean(env.RUNNER_MODE);
-  let mode: RunnerMode = 'legacy';
+  let mode: RunnerMode = 'managed';
   if (rawMode !== undefined) {
-    if (rawMode !== 'legacy' && rawMode !== 'managed') {
+    if (rawMode === 'legacy') {
       throw new RunnerConfigError(
-        `RUNNER_MODE must be "legacy" or "managed" (got "${rawMode}")`,
+        'RUNNER_MODE=legacy is no longer supported; set RUNNER_MODE=managed and RUNNER_AGENT_ID',
+      );
+    }
+    if (rawMode !== 'managed') {
+      throw new RunnerConfigError(
+        `RUNNER_MODE must be "managed" (got "${rawMode}")`,
       );
     }
     mode = rawMode;

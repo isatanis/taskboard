@@ -24,6 +24,7 @@ import { createWorkOrdersService } from '../../src/server/services/workOrders.js
 import { createWorkQueueService } from '../../src/server/services/workQueue.js';
 import { ApiError } from '../../src/server/lib/errors.js';
 import type { WorkOrderSnapshot } from '../../src/shared/contracts.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 
 const url = process.env.TEST_DATABASE_URL;
 const BASE_MS = Date.parse('2026-01-01T00:00:00.000Z');
@@ -107,7 +108,7 @@ async function liveRun(clock: () => Date = now) {
   const repo2 = await seedRepo('repo-two');
   const repo3 = await seedRepo('repo-three');
   const issuesSvc = createIssuesService(testDb, { now: clock });
-  const issue = await issuesSvc.createIssue({
+  const issue = await insertUnqueuedIssue(testDb, {
     projectId: project.id,
     title: 'Source task',
     descriptionMd: 'Body',
@@ -175,7 +176,7 @@ describe.skipIf(!url)('follow-ups (5C)', () => {
     );
 
     const followup = await issueRow(created.issueId);
-    expect(followup.assigneeKind).toBe('unassigned');
+    expect(followup.assigneeKind).toBe('agent');
     expect(followup.parentId).toBeNull();
     expect(followup.title).toBe('Fix unrelated defect');
     expect(followup.descriptionMd).toBe('Found while shipping the source task');
@@ -185,23 +186,22 @@ describe.skipIf(!url)('follow-ups (5C)', () => {
     expect(links[0]!.kind).toBe('related_to');
     expect(created.linkId).toBe(links[0]!.id);
 
-    // No change to the source approval or the queue: snapshot + scope
-    // version untouched, order still running, follow-up has no order
-    // of its own and the next claim finds nothing.
+    // No change to the source approval: snapshot + scope version
+    // untouched and the source order still running. The follow-up is
+    // auto-queued as its own backlog work.
     const orderAfter = await orderRow(order.id);
     expect(orderAfter.snapshot).toEqual(orderBefore.snapshot);
     expect(orderAfter.state).toBe('running');
     expect((await issueRow(source.id)).scopeVersion).toBe(sourceBefore.scopeVersion);
     // The source context advanced exactly once for the new related fact.
     expect((await issueRow(source.id)).contextVersion).toBe(sourceBefore.contextVersion + 1);
-    expect(
-      await testDb.select().from(workOrders).where(eq(workOrders.issueId, created.issueId)),
-    ).toEqual([]);
-    const next = await createWorkQueueService(testDb, { now }).acquire(owner, {
-      agentId: agent.id,
-      requestId: randomUUID(),
-    });
-    expect(next.work).toBeNull();
+    const followupOrders = await testDb
+      .select()
+      .from(workOrders)
+      .where(eq(workOrders.issueId, created.issueId));
+    expect(followupOrders).toHaveLength(1);
+    expect(followupOrders[0]!.state).toBe('queued');
+    expect(followupOrders[0]!.state).toBe('queued');
 
     // Actor metadata rides on the created activity, and the standard
     // issue_created hook fired exactly once.

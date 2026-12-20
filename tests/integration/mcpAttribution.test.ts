@@ -1,8 +1,10 @@
+import { randomUUID } from 'node:crypto';
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { setupTestDb, truncateAll, testDb, closeTestDb } from '../setup/testDb.js';
 import { createApp } from '../../src/server/app.js';
 import { activities, apiTokens, sessions, users } from '../../src/server/db/schema.js';
 import { hashToken } from '../../src/server/auth/tokens.js';
+import { createAgentsService } from '../../src/server/services/agents.js';
 import { createProjectsService } from '../../src/server/services/projects.js';
 import { createRepositoriesService } from '../../src/server/services/repositories.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
@@ -139,7 +141,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP token attribution (TB-9)', 
     expect(tokenAId).not.toBe(tokenBId);
   });
 
-  it('claim/complete/create activities carry the calling token; two tokens are distinguishable', async () => {
+  it('start/create activities carry the calling token; two tokens are distinguishable', async () => {
     const project = await createProjectsService(testDb).createProject({
       name: 'Infra',
       slug: 'infra',
@@ -151,8 +153,21 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP token attribution (TB-9)', 
       slug: 'app-gh',
       githubFullName: 'octo/app',
     });
+    const agentA = await createAgentsService(testDb).registerAgent({
+      tokenId: tokenAId,
+      displayName: 'Agent A',
+      kind: 'interactive',
+      allowedProjectIds: [project.id],
+      allowedRepositoryIds: [],
+    });
+    const agentB = await createAgentsService(testDb).registerAgent({
+      tokenId: tokenBId,
+      displayName: 'Agent B',
+      kind: 'interactive',
+      allowedProjectIds: [project.id],
+      allowedRepositoryIds: [],
+    });
 
-    // create_issue attributes the `created` activity to the calling token.
     const createdA = await observedCallTool(
       'create_issue',
       { project_key: 'IS', title: 'Issue A' },
@@ -175,51 +190,33 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP token attribution (TB-9)', 
       agentTokenName: 'agent-b',
     });
 
-    // claim_issue attributes the `status_changed` activity; a different
-    // token claiming a different issue is distinguishable from the first.
-    const claimedA = await observedCallTool(
-      'claim_issue',
-      { issue_key: 'IS-1' },
+    const startedA = await observedCallTool(
+      'start_work',
+      { issue_key: 'IS-1', agent_id: agentA.id, request_id: randomUUID() },
       RAW_TOKEN_A,
     );
-    expect(claimedA.structured).toMatchObject({ status: 'in_progress', assigneeKind: 'agent' });
-    expect(activityPayload(claimedA.structured, 'status_changed')).toMatchObject({
+    expect(startedA.structured.work.issueKey).toBe('IS-1');
+    const detailA = await observedCallTool('get_issue', { issue_key: 'IS-1' }, RAW_TOKEN_A);
+    expect(detailA.structured).toMatchObject({ status: 'in_progress', assigneeKind: 'agent' });
+    expect(activityPayload(detailA.structured, 'status_changed')).toMatchObject({
       from: 'backlog',
       to: 'in_progress',
       agentTokenId: tokenAId,
       agentTokenName: 'agent-a',
     });
 
-    const claimedB = await observedCallTool(
-      'claim_issue',
-      { issue_key: 'IS-2' },
+    const startedB = await observedCallTool(
+      'start_work',
+      { issue_key: 'IS-2', agent_id: agentB.id, request_id: randomUUID() },
       RAW_TOKEN_B,
     );
-    expect(activityPayload(claimedB.structured, 'status_changed')).toMatchObject({
+    expect(startedB.structured.work.issueKey).toBe('IS-2');
+    const detailB = await observedCallTool('get_issue', { issue_key: 'IS-2' }, RAW_TOKEN_B);
+    expect(activityPayload(detailB.structured, 'status_changed')).toMatchObject({
       agentTokenId: tokenBId,
       agentTokenName: 'agent-b',
     });
 
-    // update_issue status transitions carry the calling token too.
-    const blocked = await observedCallTool(
-      'update_issue',
-      { issue_key: 'IS-1', status: 'blocked' },
-      RAW_TOKEN_A,
-    );
-    const statusChanges = (blocked.structured.timeline as Array<Record<string, any>>)
-      .filter((t) => t.kind === 'activity' && t.activity.kind === 'status_changed')
-      .map((t) => t.activity.payload as Record<string, any>);
-    expect(statusChanges).toContainEqual(
-      expect.objectContaining({
-        from: 'in_progress',
-        to: 'blocked',
-        agentTokenId: tokenAId,
-        agentTokenName: 'agent-a',
-      }),
-    );
-
-    // v1 comment contract: `authorKind=agent` only — the comments table has
-    // no metadata column for the token name (see issues service comment).
     const comment = await observedCallTool(
       'add_comment',
       { issue_key: 'IS-1', body_md: 'Working on it' },
@@ -227,33 +224,29 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP token attribution (TB-9)', 
     );
     expect(comment.structured).toMatchObject({ authorKind: 'agent', bodyMd: 'Working on it' });
 
-    // complete_issue: linked-PR activity carries the completing token; the
-    // summary lands as an agent comment.
-    const completed = await observedCallTool(
-      'complete_issue',
-      {
-        issue_key: 'IS-2',
-        summary: 'Done via B',
-        pull_request_urls: ['https://github.com/octo/app/pull/7'],
-      },
+    const linked = await observedCallTool(
+      'link_pull_request',
+      { issue_key: 'IS-2', url: 'https://github.com/octo/app/pull/7' },
       RAW_TOKEN_B,
     );
-    expect(activityPayload(completed.structured, 'pr_linked')).toMatchObject({
+    expect(linked.structured).toMatchObject({ number: 7, repositoryId: ghRepo.id });
+    const afterLink = await observedCallTool('get_issue', { issue_key: 'IS-2' }, RAW_TOKEN_B);
+    expect(activityPayload(afterLink.structured, 'pr_linked')).toMatchObject({
       url: 'https://github.com/octo/app/pull/7',
       agentTokenId: tokenBId,
       agentTokenName: 'agent-b',
     });
-    const timeline = completed.structured.timeline as Array<Record<string, any>>;
-    const summary = timeline
-      .filter((t) => t.kind === 'comment')
-      .map((t) => t.comment as { bodyMd: string; authorKind: string })
-      .find((c) => c.bodyMd === 'Done via B');
-    expect(summary?.authorKind).toBe('agent');
-    expect(completed.structured.pullRequests).toContainEqual(
+    expect(afterLink.structured.pullRequests).toContainEqual(
       expect.objectContaining({ number: 7, repositoryId: ghRepo.id }),
     );
 
-    // Persisted payloads themselves carry ids/names only — never secrets.
+    const refused = await callTool(
+      'complete_issue',
+      { issue_key: 'IS-2', summary: 'Done via B' },
+      RAW_TOKEN_B,
+    );
+    expect(refused.isError).toBe(true);
+
     const rows = await testDb.select().from(activities);
     expectNoSecrets(JSON.stringify(rows.map((r) => r.payload)));
     const attributed = rows
@@ -308,11 +301,18 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP token attribution (TB-9)', 
     }
   });
 
-  it('lifecycle: MCP manual in_progress carries token attribution but stamps no lease; reassignment away clears a real claim', async () => {
-    await createProjectsService(testDb).createProject({
+  it('lifecycle: queued status stays frozen; start_work attributes the acquire and stamps no legacy lease', async () => {
+    const project = await createProjectsService(testDb).createProject({
       name: 'Infra',
       slug: 'infra',
       keyPrefix: 'IS',
+    });
+    const agentA = await createAgentsService(testDb).registerAgent({
+      tokenId: tokenAId,
+      displayName: 'Agent A',
+      kind: 'interactive',
+      allowedProjectIds: [project.id],
+      allowedRepositoryIds: [],
     });
     const created = await observedCallTool(
       'create_issue',
@@ -320,40 +320,30 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP token attribution (TB-9)', 
       RAW_TOKEN_A,
     );
 
-    // A manual move to in_progress over MCP (not claim_issue) must not be
-    // read as an agent lease, but the status change is still attributed.
-    const manual = await observedCallTool(
+    const manual = await callTool(
       'update_issue',
       { issue_key: 'IS-1', status: 'in_progress' },
       RAW_TOKEN_A,
     );
-    expect(manual.structured).toMatchObject({
+    expect(manual.isError).toBe(true);
+
+    const started = await observedCallTool(
+      'start_work',
+      { issue_key: 'IS-1', agent_id: agentA.id, request_id: randomUUID() },
+      RAW_TOKEN_A,
+    );
+    expect(started.structured.work.issueKey).toBe('IS-1');
+    const detail = await observedCallTool('get_issue', { issue_key: 'IS-1' }, RAW_TOKEN_A);
+    expect(detail.structured).toMatchObject({
       status: 'in_progress',
       claimedAt: null,
       heartbeatAt: null,
     });
-    expect(activityPayload(manual.structured, 'status_changed')).toMatchObject({
+    expect(activityPayload(detail.structured, 'status_changed')).toMatchObject({
       from: 'backlog',
       to: 'in_progress',
       agentTokenId: tokenAId,
       agentTokenName: 'agent-a',
-    });
-
-    // Reset, take a real claim, then reassign away over MCP: lease clears.
-    await observedCallTool('update_issue', { issue_key: 'IS-1', status: 'todo' }, RAW_TOKEN_A);
-    const claimed = await observedCallTool('claim_issue', { issue_key: 'IS-1' }, RAW_TOKEN_B);
-    expect(claimed.structured.claimedAt).not.toBeNull();
-    expect(claimed.structured.heartbeatAt).not.toBeNull();
-    const reassigned = await observedCallTool(
-      'update_issue',
-      { issue_key: 'IS-1', assignee_kind: 'user' },
-      RAW_TOKEN_B,
-    );
-    expect(reassigned.structured).toMatchObject({
-      status: 'in_progress',
-      assigneeKind: 'user',
-      claimedAt: null,
-      heartbeatAt: null,
     });
     expect(created.structured.key).toBe('IS-1');
   });

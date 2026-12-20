@@ -33,6 +33,7 @@ import { createProjectsService } from '../../src/server/services/projects.js';
 import { createPullRequestsService } from '../../src/server/services/pullRequests.js';
 import { createReconcileDeliveryService } from '../../src/server/services/reconcileDelivery.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 import type {
   DeliverySubmission,
   OnPrMerged,
@@ -150,7 +151,7 @@ async function setup(opts: SetupOptions = {}) {
     .returning();
 
   const issuesSvc = createIssuesService(testDb);
-  const issue = await issuesSvc.createIssue({ projectId: project.id, title: 'Managed task' });
+  const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Managed task' });
   const [user] = await testDb
     .insert(users)
     .values({ email: `approver-${randomUUID()}@example.com`, passwordHash: 'hash' })
@@ -642,25 +643,23 @@ describe.skipIf(!url)('delivery merge reconciliation (4B)', () => {
     expect(outcome.blockedReasons).toContain('human_review_required');
   });
 
-  it('gate: onPrMerged none and review never auto-accept', async () => {
+  it('gate: complete evidence auto-accepts even when onPrMerged is none or review', async () => {
     for (const onPrMerged of ['none', 'review'] as const) {
       await truncateAll(testDb);
       app = createApp({ db: testDb, githubWebhookSecret: SECRET });
       const s = await setup({ onlyA: true, onPrMerged });
       await s.submit();
       await mergeA(s);
-      await expectPending(s);
-      const outcome = await createReconcileDeliveryService(testDb).reconcileDelivery(s.order.id);
-      expect(outcome.blockedReasons).toContain('policy_not_done');
+      await expectAccepted(s);
     }
   });
 
-  it('gate: later policy tighten (done→review) blocks; later relax (review→done) does not relax approval', async () => {
+  it('gate: later onPrMerged changes do not hold a complete auto-accept delivery', async () => {
     const tightened = await setup({ onlyA: true, onPrMerged: 'done' });
     await createProjectsService(testDb).updateProject(tightened.project.id, { onPrMerged: 'review' });
     await tightened.submit();
     await mergeA(tightened);
-    await expectPending(tightened);
+    await expectAccepted(tightened);
 
     await truncateAll(testDb);
     app = createApp({ db: testDb, githubWebhookSecret: SECRET });
@@ -668,7 +667,7 @@ describe.skipIf(!url)('delivery merge reconciliation (4B)', () => {
     await createProjectsService(testDb).updateProject(relaxed.project.id, { onPrMerged: 'done' });
     await relaxed.submit();
     await mergeA(relaxed);
-    await expectPending(relaxed);
+    await expectAccepted(relaxed);
   });
 
   it('gate: failing check blocks auto-accept despite verified PR', async () => {
@@ -723,7 +722,7 @@ describe.skipIf(!url)('delivery merge reconciliation (4B)', () => {
     expect(outcome.accepted).toBe(false);
   });
 
-  it('non-PR (research) outcome never auto-accepts', async () => {
+  it('non-PR (research) outcome auto-accepts when evidence is complete', async () => {
     const [project] = await testDb
       .insert(projects)
       .values({
@@ -734,7 +733,7 @@ describe.skipIf(!url)('delivery merge reconciliation (4B)', () => {
         onPrMerged: 'done',
       })
       .returning();
-    const issue = await createIssuesService(testDb).createIssue({
+    const issue = await insertUnqueuedIssue(testDb, {
       projectId: project!.id,
       title: 'Investigate',
     });
@@ -802,9 +801,9 @@ describe.skipIf(!url)('delivery merge reconciliation (4B)', () => {
       },
     );
     const outcome = await createReconcileDeliveryService(testDb).reconcileDelivery(order.id);
-    expect(outcome.accepted).toBe(false);
+    expect(outcome.accepted).toBe(true);
     expect(outcome.requiredPrCount).toBe(0);
-    expect((await issueRow(issue.id)).status).toBe('review');
+    expect((await issueRow(issue.id)).status).toBe('done');
   });
 
   it('explicit admin retry (reconcileProject) converges facts committed without a reconcile pass', async () => {
@@ -834,7 +833,7 @@ describe.skipIf(!url)('delivery merge reconciliation (4B)', () => {
     await expectAccepted(s);
   });
 
-  it('Fix C (I7): reconcileProject cursor pages past a blocked first 25 and eventually reconciles order 26+', async () => {
+  it('Fix C (I7): reconcileProject cursor pages past a blocked first 25 and eventually reconciles order 26+', { timeout: 20_000 }, async () => {
     const [project] = await testDb
       .insert(projects)
       .values({
@@ -881,7 +880,7 @@ describe.skipIf(!url)('delivery merge reconciliation (4B)', () => {
     // once their PR merge observations are planted below.
     const orders: Array<{ id: number; issueId: number }> = [];
     for (let i = 0; i < 30; i += 1) {
-      const issue = await issuesSvc.createIssue({
+      const issue = await insertUnqueuedIssue(testDb, {
         projectId: project!.id,
         title: `Paged ${i}`,
       });

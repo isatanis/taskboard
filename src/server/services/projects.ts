@@ -13,6 +13,7 @@ import {
 import { ApiError } from '../lib/errors.js';
 import { utf8ByteLength, WORK_PROMPT_BUDGET_BYTES } from '../lib/contextBudget.js';
 import { bumpQueueRevision, lockIssueRow, lockProjectRow } from './issueTransitions.js';
+import { autoQueueProjectBacklogTx } from './autoQueue.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import {
   appendProjectGuidanceRequestSchema,
@@ -491,6 +492,9 @@ export function createProjectsService(db: Db): ProjectsService {
         // advances in the switch transaction (a switch to paused
         // bumps too — waiters re-check and find admission closed).
         await bumpQueueRevision(tx, id);
+        if (current === 'paused' && target === 'managed') {
+          await autoQueueProjectBacklogTx(tx, id);
+        }
         return {
           resultRef: `project:${id}`,
           value: await withRepositoryIds(tx, updated),

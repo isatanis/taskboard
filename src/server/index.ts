@@ -4,12 +4,14 @@ import { createApp } from './app.js';
 import { createDb, runMigrations } from './db/client.js';
 import { parseEnv } from './env.js';
 import { createGitHubAppClient } from './github/client.js';
+import { runLegacyBackfill } from './services/legacyBackfill.js';
 
 const env = parseEnv();
 const { db, pool } = createDb(env.DATABASE_URL);
 
 try {
   await runMigrations(db);
+  await runLegacyBackfill(db);
 } catch (err) {
   console.error('Failed to run database migrations', err);
   await pool.end().catch(() => undefined);

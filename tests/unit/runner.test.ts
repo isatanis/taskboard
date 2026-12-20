@@ -481,6 +481,7 @@ describe('parseRunnerConfig', () => {
   const baseEnv = {
     RUNNER_API_TOKEN: 'tb_test-token',
     RUNNER_AGENT_COMMAND: 'fake-agent {prompt}',
+    RUNNER_AGENT_ID: '1',
   };
 
   it('applies documented defaults', () => {

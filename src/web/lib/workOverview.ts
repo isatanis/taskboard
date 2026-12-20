@@ -32,7 +32,7 @@ export function workSectionEmptyText(section: WorkOverviewSection): string {
     case 'running':
       return 'No attempt is running.';
     case 'ready':
-      return 'No approved work is ready for an eligible agent.';
+      return 'No queued work is ready for an eligible agent.';
     case 'delivered':
       return 'No submission is waiting on a verified merge.';
     case 'recentlyAccepted':
