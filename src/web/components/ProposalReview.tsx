@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { api, ApiError } from '../api/client.js';
 import Markdown from './Markdown.js';
+import MarkdownEditor from './MarkdownEditor.js';
 import type {
   ApplyWorkProposalResponse,
   RejectWorkProposalResponse,
@@ -397,11 +398,11 @@ export default function ProposalReview({
             <form onSubmit={(event) => void onSaveEdit(event)}>
               <div className="field">
                 <label htmlFor="proposal-objective">Objective</label>
-                <textarea
+                <MarkdownEditor
                   id="proposal-objective"
                   value={draft.objective}
                   rows={3}
-                  onChange={(e) => setDraft({ ...draft, objective: e.target.value })}
+                  onChange={(objective) => setDraft({ ...draft, objective })}
                 />
               </div>
               <div className="field">
@@ -435,11 +436,11 @@ export default function ProposalReview({
               </div>
               <div className="field">
                 <label htmlFor="proposal-test-plan">Test plan</label>
-                <textarea
+                <MarkdownEditor
                   id="proposal-test-plan"
                   value={draft.testPlan}
                   rows={3}
-                  onChange={(e) => setDraft({ ...draft, testPlan: e.target.value })}
+                  onChange={(testPlan) => setDraft({ ...draft, testPlan })}
                 />
               </div>
               <div className="field-row">
@@ -488,11 +489,11 @@ export default function ProposalReview({
                   </div>
                   <div className="field">
                     <label htmlFor={`proposal-child-desc-${String(index)}`}>Description</label>
-                    <textarea
+                    <MarkdownEditor
                       id={`proposal-child-desc-${String(index)}`}
                       value={child.descriptionMd}
                       rows={2}
-                      onChange={(e) => patchChild(index, { descriptionMd: e.target.value })}
+                      onChange={(descriptionMd) => patchChild(index, { descriptionMd })}
                     />
                   </div>
                   <div className="field">

@@ -8,6 +8,7 @@ import type {
   ProjectResponse,
 } from '../../shared/contracts.js';
 import { api, ApiError } from '../api/client.js';
+import MarkdownEditor from './MarkdownEditor.js';
 import { PRIORITIES, priorityLabel } from './PriorityPill.js';
 
 // Mirrors QUICK_CREATE_EVENT exported from App.tsx (the `+` buttons
@@ -224,12 +225,12 @@ export default function QuickCreate() {
 
           <div className="field">
             <label htmlFor="quick-create-description">Description (Markdown)</label>
-            <textarea
+            <MarkdownEditor
               id="quick-create-description"
               rows={4}
               value={descriptionMd}
               disabled={busy}
-              onChange={(event) => setDescriptionMd(event.target.value)}
+              onChange={setDescriptionMd}
             />
           </div>
 

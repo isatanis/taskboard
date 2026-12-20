@@ -420,6 +420,89 @@ code, kbd, time {
   resize: vertical;
 }
 
+.md-editor {
+  border: 1px solid var(--edge);
+  background: var(--sheet);
+}
+
+.md-editor:focus-within {
+  border-color: var(--ink);
+}
+
+.md-editor-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px;
+  border-bottom: 1px solid var(--line);
+  background: var(--wash);
+}
+
+.md-editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.md-editor-action,
+.md-editor-mode {
+  min-height: 32px;
+  min-width: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--sheet);
+  color: var(--ink);
+  font: 600 12px/1.2 var(--mono);
+}
+
+.md-editor-action-bold {
+  font-weight: 800;
+}
+
+.md-editor-action-italic {
+  font-style: italic;
+}
+
+.md-editor-action:hover,
+.md-editor-mode:hover {
+  border-color: var(--ink);
+}
+
+.md-editor-mode.is-active {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--sheet);
+}
+
+.field .md-editor textarea,
+.md-editor textarea {
+  display: block;
+  width: 100%;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  resize: vertical;
+}
+
+.field .md-editor textarea:hover,
+.md-editor textarea:hover {
+  border-color: transparent;
+}
+
+.md-editor-preview {
+  padding: 12px;
+  border-top: 1px dashed var(--edge);
+  background: var(--paper);
+}
+
+.md-editor-preview-empty {
+  margin: 0;
+  color: var(--muted);
+}
+
 .field input:hover, .field textarea:hover, .field select:hover {
   border-color: var(--ink);
 }
