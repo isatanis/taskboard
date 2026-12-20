@@ -692,7 +692,7 @@ export default function IssueDetailPage() {
         <div className="issue-card-top">
           <span className="issue-key">{issue.key}</span>
           {issue.assigneeKind === 'agent' && <span className="agent-badge">Agent</span>}
-          {isStaleClaim && <span className="agent-badge">Stale claim</span>}
+          {isStaleClaim && <span className="agent-badge">Agent not responding</span>}
         </div>
         {!editing && <h1>{issue.title}</h1>}
         <div className="property-row">
@@ -838,129 +838,6 @@ export default function IssueDetailPage() {
         </p>
       )}
 
-      <WorkControls
-        issueId={issue.id}
-        onChanged={() => void refetch().catch(() => undefined)}
-      />
-
-      <ProposalReview
-        issueId={issue.id}
-        onChanged={() => void refetch().catch(() => undefined)}
-      />
-
-      <section className="detail-section" aria-labelledby="issue-links-title">
-        <h2 id="issue-links-title">Dependencies</h2>
-        <p className="state-message">
-          Dependencies schedule managed work — separately from sub-issues (which group work under a
-          planning parent) and from agent questions (which wait for your decision). An issue
-          queued behind an unmet predecessor stays <code>backlog</code> and names it here; a cancelled
-          predecessor does not unblock it.
-        </p>
-        {linkCandidates.length > 0 && (
-          <div className="list-actions">
-            <button type="button" className="secondary-button" onClick={() => setSlip('link')}>
-              Add link
-            </button>
-          </div>
-        )}
-        {linksError !== null && (
-          <p className="inline-error" role="alert">
-            {linksError}
-          </p>
-        )}
-        {links.length === 0 ? (
-          <p className="state-message">No dependency links yet.</p>
-        ) : (
-          <ul className="sub-issue-list">
-            {links.map((link) => {
-              const isSource = link.sourceId === issue.id;
-              const otherKey = isSource ? link.targetKey : link.sourceKey;
-              const otherStatus = isSource ? link.targetStatus : link.sourceStatus;
-              const unmet =
-                link.kind === 'blocks' && !isSource && link.sourceStatus !== 'done';
-              return (
-                <li key={link.id} className="sub-issue-row">
-                  <span>
-                    <Link
-                      className="sub-issue-link"
-                      to={`/issues/${encodeURIComponent(otherKey)}`}
-                    >
-                      <span className="issue-key">{otherKey}</span>
-                    </Link>{' '}
-                    {link.kind === 'blocks' &&
-                      (isSource
-                        ? `is blocked by this issue (${otherStatus}).`
-                        : `blocks this issue (${otherStatus}).`)}
-                    {link.kind === 'related_to' && `is a related issue (${otherStatus}).`}
-                    {link.kind === 'duplicate_of' &&
-                      (isSource
-                        ? `is the canonical issue — this issue is marked a duplicate of it, so automatic selection of this issue is disabled until this link is resolved (${otherStatus}).`
-                        : `is a duplicate of this issue (${otherStatus}) — automatic selection of that duplicate is disabled until this link is resolved.`)}
-                    {unmet &&
-                      ' Unmet predecessor: this issue stays backlog until the predecessor is done.'}
-                  </span>
-                  <button
-                    type="button"
-                    className="secondary-button sub-issue-detach"
-                    disabled={linkDeleteBusyId !== null}
-                    onClick={() => void onDeleteLink(link)}
-                  >
-                    {linkDeleteBusyId === link.id ? 'Deleting…' : 'Delete'}
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-        {linkError !== null && slip !== 'link' && (
-          <p className="inline-error" role="alert">
-            {linkError}
-          </p>
-        )}
-      </section>
-
-      <section className="detail-section" aria-labelledby="issue-decisions-title">
-        <h2 id="issue-decisions-title">Decisions</h2>
-        <p className="state-message">
-          Reviewed decisions are concise facts carried into managed run context, so the next session
-          starts from your ruling instead of re-reading the whole timeline. Correct a decision by
-          superseding it — the earlier text stays visible as labelled history.
-        </p>
-        <div className="list-actions">
-          <button type="button" className="secondary-button" onClick={() => setSlip('decision')}>
-            Record decision
-          </button>
-        </div>
-        {decisionsError !== null && (
-          <p className="inline-error" role="alert">
-            {decisionsError}
-          </p>
-        )}
-        {decisions.length === 0 ? (
-          <p className="state-message">No reviewed decisions yet.</p>
-        ) : (
-          <ul className="sub-issue-list">
-            {decisions.map((decision) => {
-              const supersededBy = decisions.find((d) => d.supersedesId === decision.id);
-              return (
-                <li key={decision.id} className="sub-issue-row">
-                  <span>
-                    <span className="issue-key">#{decision.id}</span>{' '}
-                    {decision.sourceKind === 'question'
-                      ? `from question #${decision.questionId ?? '?'}`
-                      : 'owner decision'}{' '}
-                    · scope v{decision.scopeVersion}
-                    {supersededBy !== undefined &&
-                      ` · historical (superseded by #${supersededBy.id})`}
-                    <Markdown>{decision.bodyMd}</Markdown>
-                  </span>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </section>
-
       {(questions.length > 0 || questionsError !== null) && (
         <section className="detail-section" aria-labelledby="issue-question-title">
           <h2 id="issue-question-title">Agent question</h2>
@@ -993,8 +870,7 @@ export default function IssueDetailPage() {
               )}
               {pendingQuestion.runId !== null && (
                 <p className="question-recommended">
-                  From managed run #{pendingQuestion.runId}. Answering returns its work order to
-                  the queue — it does not launch a new attempt by itself.
+                  Answering lets the agent continue. A comment alone does not.
                 </p>
               )}
               {answerError !== null && (
@@ -1018,26 +894,17 @@ export default function IssueDetailPage() {
                   {answerBusy ? 'Answering…' : 'Answer question'}
                 </button>
               </form>
-              <p className="state-message">
-                Answering records your answer. When this question blocked the issue, answering
-                returns it to <code>todo</code> so the runner can claim it again — ordinary
-                comments never resume a blocked issue.
-              </p>
             </div>
           )}
           {pendingQuestion === null && issue.status === 'blocked' && (
             <p className="state-message">
-              This issue is blocked without an open structured question. Move it explicitly to{' '}
-              <code>todo</code> when it should be picked up again; comments alone do not resume
-              it.
+              This issue is blocked and has no open question. Move it to To do when it should
+              be picked up again. Comments alone do not resume it.
             </p>
           )}
           {answeredQuestions.map((question) => (
             <div key={question.id} className="question-card question-answered">
               <Markdown>{question.questionMd}</Markdown>
-              {question.runId !== null && (
-                <p className="question-recommended">Answered on managed run #{question.runId}</p>
-              )}
               <p className="question-recommended">Answer:</p>
               <Markdown>{question.answerMd ?? ''}</Markdown>
             </div>
@@ -1045,12 +912,8 @@ export default function IssueDetailPage() {
           {withdrawnQuestions.map((question) => (
             <div key={question.id} className="question-card">
               <Markdown>{question.questionMd}</Markdown>
-              {question.runId !== null && (
-                <p className="question-recommended">From managed run #{question.runId}</p>
-              )}
               <p className="state-message">
-                Withdrawn — the issue moved past this question before it was answered, so no
-                answer was recorded.
+                Withdrawn — the issue moved on before this question was answered.
               </p>
             </div>
           ))}
@@ -1088,6 +951,43 @@ export default function IssueDetailPage() {
           )}
         </>
       )}
+
+      <WorkControls
+        issueId={issue.id}
+        onChanged={() => void refetch().catch(() => undefined)}
+      />
+
+      <ProposalReview
+        issueId={issue.id}
+        onChanged={() => void refetch().catch(() => undefined)}
+      />
+
+      <section className="detail-section" aria-labelledby="issue-timeline-title">
+        <h2 id="issue-timeline-title">Timeline</h2>
+        <Timeline items={issue.timeline} />
+
+        {commentError !== null && (
+          <p className="inline-error" role="alert">
+            {commentError}
+          </p>
+        )}
+        <form className="auth-form comment-composer" onSubmit={onPostComment}>
+          <div className="field">
+            <label htmlFor="issue-comment-body">Add a comment</label>
+            <MarkdownEditor
+              id="issue-comment-body"
+              rows={4}
+              placeholder="Write a comment (Markdown supported)…"
+              value={commentBody}
+              onChange={setCommentBody}
+              required
+            />
+          </div>
+          <button type="submit" className="primary-button" disabled={commentBusy}>
+            {commentBusy ? 'Posting…' : 'Post comment'}
+          </button>
+        </form>
+      </section>
 
       {issue.parentId === null && (
         <section className="detail-section" aria-labelledby="issue-subs-title">
@@ -1188,31 +1088,125 @@ export default function IssueDetailPage() {
         )}
       </section>
 
-      <section className="detail-section" aria-labelledby="issue-timeline-title">
-        <h2 id="issue-timeline-title">Timeline</h2>
-        <Timeline items={issue.timeline} />
-
-        {commentError !== null && (
+      <section className="detail-section" aria-labelledby="issue-links-title">
+        <h2 id="issue-links-title">Dependencies</h2>
+        <p className="state-message">
+          {links.length === 0
+            ? 'None yet. Add a link when this issue should wait for another.'
+            : 'These links decide whether this issue can start.'}
+        </p>
+        <details className="detail-help">
+          <summary>How dependencies work</summary>
+          <p className="state-message">
+            A blocked issue stays in Backlog until the other issue is done. Sub-issues and agent
+            questions are separate: they group work or wait for your answer.
+          </p>
+        </details>
+        {linkCandidates.length > 0 && (
+          <div className="list-actions">
+            <button type="button" className="secondary-button" onClick={() => setSlip('link')}>
+              Add link
+            </button>
+          </div>
+        )}
+        {linksError !== null && (
           <p className="inline-error" role="alert">
-            {commentError}
+            {linksError}
           </p>
         )}
-        <form className="auth-form comment-composer" onSubmit={onPostComment}>
-          <div className="field">
-            <label htmlFor="issue-comment-body">Add a comment</label>
-            <MarkdownEditor
-              id="issue-comment-body"
-              rows={4}
-              placeholder="Write a comment (Markdown supported)…"
-              value={commentBody}
-              onChange={setCommentBody}
-              required
-            />
-          </div>
-          <button type="submit" className="primary-button" disabled={commentBusy}>
-            {commentBusy ? 'Posting…' : 'Post comment'}
+        {links.length > 0 && (
+          <ul className="sub-issue-list">
+            {links.map((link) => {
+              const isSource = link.sourceId === issue.id;
+              const otherKey = isSource ? link.targetKey : link.sourceKey;
+              const otherStatus = isSource ? link.targetStatus : link.sourceStatus;
+              const unmet =
+                link.kind === 'blocks' && !isSource && link.sourceStatus !== 'done';
+              return (
+                <li key={link.id} className="sub-issue-row">
+                  <span>
+                    <Link
+                      className="sub-issue-link"
+                      to={`/issues/${encodeURIComponent(otherKey)}`}
+                    >
+                      <span className="issue-key">{otherKey}</span>
+                    </Link>{' '}
+                    {link.kind === 'blocks' &&
+                      (isSource
+                        ? `is blocked by this issue (${otherStatus}).`
+                        : `blocks this issue (${otherStatus}).`)}
+                    {link.kind === 'related_to' && `is related (${otherStatus}).`}
+                    {link.kind === 'duplicate_of' &&
+                      (isSource
+                        ? `is the original issue. This one is a duplicate, so agents will not pick it until the link is removed (${otherStatus}).`
+                        : `is a duplicate of this issue (${otherStatus}). Agents will not pick the duplicate until the link is removed.`)}
+                    {unmet && ' This issue waits until that one is done.'}
+                  </span>
+                  <button
+                    type="button"
+                    className="secondary-button sub-issue-detach"
+                    disabled={linkDeleteBusyId !== null}
+                    onClick={() => void onDeleteLink(link)}
+                  >
+                    {linkDeleteBusyId === link.id ? 'Deleting…' : 'Delete'}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        {linkError !== null && slip !== 'link' && (
+          <p className="inline-error" role="alert">
+            {linkError}
+          </p>
+        )}
+      </section>
+
+      <section className="detail-section" aria-labelledby="issue-decisions-title">
+        <h2 id="issue-decisions-title">Decisions</h2>
+        <p className="state-message">
+          {decisions.length === 0
+            ? 'None yet. Record a decision the next agent run should follow.'
+            : 'Facts the next agent run should follow.'}
+        </p>
+        <details className="detail-help">
+          <summary>How decisions work</summary>
+          <p className="state-message">
+            A recorded decision is reused by later agent runs. To correct one, record a new
+            decision that replaces it. The earlier text stays visible.
+          </p>
+        </details>
+        <div className="list-actions">
+          <button type="button" className="secondary-button" onClick={() => setSlip('decision')}>
+            Record decision
           </button>
-        </form>
+        </div>
+        {decisionsError !== null && (
+          <p className="inline-error" role="alert">
+            {decisionsError}
+          </p>
+        )}
+        {decisions.length > 0 && (
+          <ul className="sub-issue-list">
+            {decisions.map((decision) => {
+              const supersededBy = decisions.find((d) => d.supersedesId === decision.id);
+              return (
+                <li key={decision.id} className="sub-issue-row">
+                  <span>
+                    <span className="issue-key">#{decision.id}</span>{' '}
+                    {decision.sourceKind === 'question'
+                      ? `from question #${decision.questionId ?? '?'}`
+                      : 'your decision'}{' '}
+                    · plan v{decision.scopeVersion}
+                    {supersededBy !== undefined &&
+                      ` · replaced by #${supersededBy.id}`}
+                    <Markdown>{decision.bodyMd}</Markdown>
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </section>
 
       {slip === 'sub' && (
@@ -1502,7 +1496,7 @@ export default function IssueDetailPage() {
                 autoFocus
                 value={decisionBody}
                 onChange={setDecisionBody}
-                placeholder="The reviewed fact the next run should act on…"
+                placeholder="The fact the next agent run should follow…"
               />
             </div>
             <div className="field">
@@ -1512,7 +1506,7 @@ export default function IssueDetailPage() {
                 value={decisionSupersedesId}
                 onChange={(event) => setDecisionSupersedesId(event.target.value)}
               >
-                <option value="">Nothing — a new decision</option>
+                <option value="">A new decision</option>
                 {decisions
                   .filter((d) => !decisions.some((other) => other.supersedesId === d.id))
                   .map((decision) => (

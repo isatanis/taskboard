@@ -204,12 +204,11 @@ export default function ProposalReview({
 
   return (
     <section className="detail-section" aria-labelledby="proposal-review-title">
-      <h2 id="proposal-review-title">Refinement proposals</h2>
+      <h2 id="proposal-review-title">Suggested rewrite</h2>
       <p className="state-message">
-        A read-only refinement run proposes how to sharpen this draft — objective, criteria and up
-        to eight child drafts. Proposals create nothing by themselves: applying one creates
-        non-runnable drafts (each child still needs its own approval), and rejecting one restores
-        this draft unchanged. Neither outcome counts as completed implementation.
+        An agent suggested a clearer objective, criteria, and child drafts. Nothing changes until
+        you apply or reject it. Applying creates the child drafts; each child still starts on its
+        own.
       </p>
       {loadError !== null && (
         <p className="inline-error" role="alert">

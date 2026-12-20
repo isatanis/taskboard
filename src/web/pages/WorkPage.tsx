@@ -155,8 +155,8 @@ export default function WorkPage() {
         )}
       </h1>
       <p className="state-message">
-        Unresolved work, separated from unread history. Opening an item goes to its issue, where
-        answering, accepting, revising or stopping happens — reading this page resolves nothing.
+        What needs you, what agents are doing, and what just finished. Open an item to act on its
+        issue. Inbox is for unread updates.
       </p>
 
       {error !== null && (

@@ -390,13 +390,13 @@ describe('web work overview labels', () => {
       'Review delivery',
     );
     expect(workItemActionLabel(item({ section: 'needsAttention', attentionKind: 'held' }))).toBe(
-      'Open work controls',
+      'Open issue',
     );
     expect(
       workItemActionLabel(
         item({ section: 'needsAttention', attentionKind: 'context_budget_hold' }),
       ),
-    ).toBe('Open work controls');
+    ).toBe('Open issue');
     expect(
       workItemKindLabel(
         item({
@@ -405,16 +405,16 @@ describe('web work overview labels', () => {
           blocker: 'context_budget_exceeded',
         }),
       ),
-    ).toBe('Context too large — consolidate with owner');
+    ).toBe('Context too large — shorten the issue');
     expect(workItemKindLabel(item({ section: 'needsAttention', attentionKind: 'held' }))).toBe(
-      'Held',
+      'Paused',
     );
     expect(
       workItemKindLabel(
         item({ section: 'needsAttention', attentionKind: 'missing_factory_profile' }),
       ),
-    ).toBe('Missing factory profile');
-    expect(workItemActionLabel(item({ section: 'ready' }))).toBe('Preview for approval');
+    ).toBe('Project setup incomplete');
+    expect(workItemActionLabel(item({ section: 'ready' }))).toBe('Open issue');
     expect(workItemActionLabel(item({ section: 'delivered' }))).toBe('Open delivery');
   });
 });

@@ -27,14 +27,54 @@ function newRequestId(): string {
 }
 
 function modelPolicyLabel(policy: ModelPolicy | undefined): string {
-  if (policy === undefined) return 'no model policy';
+  if (policy === undefined) return 'any registered agent';
   switch (policy.mode) {
     case 'inherit':
-      return `inherit ${policy.parent}`;
+      return `same as ${policy.parent}`;
     case 'exact':
-      return `exact ${policy.profileId}`;
+      return policy.profileId;
     case 'allowed':
       return `one of ${policy.profileIds.join(', ')}`;
+  }
+}
+
+function orderStateLabel(state: string): string {
+  switch (state) {
+    case 'queued':
+      return 'Queued';
+    case 'running':
+      return 'Running';
+    case 'waiting_answer':
+      return 'Waiting for your answer';
+    case 'retry_wait':
+      return 'Retry scheduled';
+    case 'held':
+      return 'Paused';
+    case 'submitted':
+      return 'Waiting for your review';
+    case 'accepted':
+      return 'Accepted';
+    case 'superseded':
+      return 'Replaced';
+    case 'cancelled':
+      return 'Cancelled';
+    default:
+      return state;
+  }
+}
+
+function workKindLabel(kind: string): string {
+  switch (kind) {
+    case 'implement':
+      return 'Implementation';
+    case 'research':
+      return 'Research';
+    case 'refine':
+      return 'Refinement';
+    case 'review':
+      return 'Review';
+    default:
+      return kind;
   }
 }
 
@@ -230,7 +270,7 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
   if (loadError !== null && view === null) {
     return (
       <section className="detail-section" aria-labelledby="work-controls-title">
-        <h2 id="work-controls-title">Managed work</h2>
+        <h2 id="work-controls-title">Agent work</h2>
         <p className="inline-error" role="alert">
           {loadError}{' '}
           <button type="button" className="secondary-button" onClick={() => void load()}>
@@ -244,9 +284,9 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
   if (view === null) {
     return (
       <section className="detail-section" aria-labelledby="work-controls-title">
-        <h2 id="work-controls-title">Managed work</h2>
+        <h2 id="work-controls-title">Agent work</h2>
         <p className="state-message" aria-busy="true">
-          Loading work state…
+          Loading agent work…
         </p>
       </section>
     );
@@ -264,40 +304,55 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
     reviewProfiles.some((p) => p.profileId === reviewProfileId)
       ? reviewProfileId
       : (reviewProfiles[0]?.profileId ?? '');
-  const approvalLabel =
-    order === null ? 'not queued' : `${order.state} (#${String(order.id)})`;
   const queuedForAgent =
     order !== null &&
     (order.state === 'queued' || order.state === 'retry_wait') &&
     (view.issue.status === 'backlog' || view.issue.status === 'todo');
+  const statusLine =
+    order === null
+      ? 'No agent work is queued for this issue.'
+      : `${workKindLabel(order.kind)} · ${orderStateLabel(order.state)}`;
 
   return (
     <section className="detail-section" aria-labelledby="work-controls-title">
-      <h2 id="work-controls-title">Managed work</h2>
+      <h2 id="work-controls-title">Agent work</h2>
 
-      <div className="chip-row work-chip-row" aria-label="Work facts">
-        <span className="chip">Assignment: {view.issue.assigneeKind}</span>
-        <span className="chip">Approval: {approvalLabel}</span>
-        <span className="chip">
-          Project mode: {view.project.executionMode} (PR merge: {view.project.onPrMerged})
-        </span>
-        <span className="chip">Scope v{String(view.issue.scopeVersion)}</span>
-        {view.openQuestion !== null && <span className="chip">Waiting on an answer</span>}
-        {order?.state === 'submitted' && <span className="chip">Delivery awaiting review</span>}
-        {order?.state === 'held' && order.holdReason !== null && (
-          <span className="chip">Hold: {order.holdReason}</span>
-        )}
-        {view.independentReview !== null && (
-          <span className="chip">
-            Independent review: {view.independentReview.state}
-            {view.independentReview.verdict !== null
-              ? ` (${view.independentReview.verdict})`
-              : ''}
-            {' '}
-            ({view.independentReview.reviewKey})
-          </span>
-        )}
-      </div>
+      <p className="state-message">{statusLine}</p>
+      {(view.project.executionMode === 'paused' ||
+        view.openQuestion !== null ||
+        order?.state === 'submitted' ||
+        (order?.state === 'held' && order.holdReason !== null) ||
+        view.independentReview !== null) && (
+        <div className="chip-row work-chip-row" aria-label="Work facts">
+          {view.project.executionMode === 'paused' && (
+            <span className="chip">Project paused</span>
+          )}
+          {view.openQuestion !== null && <span className="chip">Waiting on an answer</span>}
+          {order?.state === 'submitted' && <span className="chip">Delivery awaiting review</span>}
+          {order?.state === 'held' && order.holdReason !== null && (
+            <span className="chip">Paused: {order.holdReason}</span>
+          )}
+          {view.independentReview !== null && (
+            <span className="chip">
+              Independent review: {view.independentReview.state}
+              {view.independentReview.verdict !== null
+                ? ` (${view.independentReview.verdict})`
+                : ''}
+              {' '}
+              ({view.independentReview.reviewKey})
+            </span>
+          )}
+        </div>
+      )}
+      <details className="detail-help">
+        <summary>Work details</summary>
+        <p className="state-message">
+          Assignee: {view.issue.assigneeKind}
+          {order !== null ? ` · plan #${String(order.id)}` : ''}
+          {` · plan version ${String(view.issue.scopeVersion)}`}
+          {` · pull request merge setting: ${view.project.onPrMerged}`}
+        </p>
+      </details>
 
       {actionError !== null && (
         <p className="inline-error" role="alert">
@@ -324,10 +379,7 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
 
       {order !== null && (
         <div className="work-subsection">
-          <h3>
-            Approved scope — {order.kind} order #{String(order.id)} ({order.state}, scope v
-            {String(order.scopeVersion)})
-          </h3>
+          <h3>Approved plan</h3>
           <Markdown>{order.snapshot.objective}</Markdown>
           {order.snapshot.description.trim() !== '' && (
             <Markdown>{order.snapshot.description}</Markdown>
@@ -339,41 +391,44 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
               </li>
             ))}
           </ul>
-          <p className="state-message">
-            Required roles:{' '}
-            {order.snapshot.requiredArtifactRoles
-              .map((r) => `${r.role} (${r.kind}${r.repositoryId !== undefined ? `, repo #${String(r.repositoryId)}` : ''})`)
-              .join('; ')}
-            {' · '}
-            {order.snapshot.requiresHumanReview ? 'human review required' : 'no human review required'}
-            {' · '}
-            {order.snapshot.requiresIndependentReview
-              ? 'independent review required before acceptance'
-              : 'no independent review required'}
-            {' · '}
-            merge policy at approval: {order.snapshot.onPrMerged ?? view.project.onPrMerged}
-            {' · '}
-            model policy: {modelPolicyLabel(order.snapshot.modelPolicy)}
-            {order.snapshot.cycleLimits !== undefined && (
-              <>
-                {' · '}
-                cycle limits: maxAttempts {String(order.snapshot.maxAttempts)}
-                {order.snapshot.cycleLimits.maxWallTimeMs !== undefined && (
-                  <>
-                    {' · '}
-                    wall {String(order.snapshot.cycleLimits.maxWallTimeMs)} ms
-                  </>
-                )}
-                {order.snapshot.cycleLimits.maxCostMicros !== undefined && (
-                  <>
-                    {' · '}
-                    cost ceiling {String(order.snapshot.cycleLimits.maxCostMicros)} micros (
-                    {order.snapshot.cycleLimits.currency ?? '—'}, recorded only)
-                  </>
-                )}
-              </>
-            )}
-          </p>
+          <details className="detail-help">
+            <summary>Plan details</summary>
+            <p className="state-message">
+              Required results:{' '}
+              {order.snapshot.requiredArtifactRoles
+                .map((r) => `${r.role} (${r.kind}${r.repositoryId !== undefined ? `, repo #${String(r.repositoryId)}` : ''})`)
+                .join('; ')}
+              {' · '}
+              {order.snapshot.requiresHumanReview ? 'you review before it is done' : 'can finish without your review'}
+              {' · '}
+              {order.snapshot.requiresIndependentReview
+                ? 'needs an independent review before acceptance'
+                : 'no independent review required'}
+              {' · '}
+              pull request merge setting: {order.snapshot.onPrMerged ?? view.project.onPrMerged}
+              {' · '}
+              agent model: {modelPolicyLabel(order.snapshot.modelPolicy)}
+              {order.snapshot.cycleLimits !== undefined && (
+                <>
+                  {' · '}
+                  up to {String(order.snapshot.maxAttempts)} attempts
+                  {order.snapshot.cycleLimits.maxWallTimeMs !== undefined && (
+                    <>
+                      {' · '}
+                      time limit {String(order.snapshot.cycleLimits.maxWallTimeMs)} ms
+                    </>
+                  )}
+                  {order.snapshot.cycleLimits.maxCostMicros !== undefined && (
+                    <>
+                      {' · '}
+                      cost ceiling {String(order.snapshot.cycleLimits.maxCostMicros)} micros (
+                      {order.snapshot.cycleLimits.currency ?? '—'}, recorded only)
+                    </>
+                  )}
+                </>
+              )}
+            </p>
+          </details>
         </div>
       )}
 
@@ -381,11 +436,12 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
         <p className="state-message">
           Last run: attempt {String(view.lastRun.attempt)} by {view.lastRun.agentDisplayName} —{' '}
           {view.lastRun.state}
-          {view.lastRun.expiresAt !== null ? `, lease until ${view.lastRun.expiresAt}` : ''}
+          {view.lastRun.expiresAt !== null ? `, active until ${view.lastRun.expiresAt}` : ''}
           {view.lastRun.requestedModelProfileId !== null &&
-            `, requested profile ${view.lastRun.requestedModelProfileId}`}
+            `, model ${view.lastRun.requestedModelProfileId}`}
           {view.lastRun.observedModelProfileId !== null &&
-            `, observed profile ${view.lastRun.observedModelProfileId}`}
+            view.lastRun.observedModelProfileId !== view.lastRun.requestedModelProfileId &&
+            `, ran as ${view.lastRun.observedModelProfileId}`}
         </p>
       )}
 
@@ -466,8 +522,8 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
                 </ul>
               )}
               <p className="state-message">
-                A verdict is a recorded fact about this exact revision — it never accepts the
-                delivery by itself, and acceptance still needs every other gate.
+                This verdict is about the delivered revision. It does not accept the delivery by
+                itself.
               </p>
             </>
           ) : (
@@ -555,8 +611,7 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
             ))}
           </ul>
           <p className="state-message">
-            A managed parent is a planning container: it completes only by explicit owner
-            acknowledgment of these exact children, never automatically.
+            This parent finishes only when you acknowledge these sub-issues.
           </p>
         </div>
       )}

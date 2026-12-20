@@ -246,7 +246,7 @@ const AUTOMATION_TRIGGER_TYPES: Array<{ value: AutomationTrigger['type']; label:
   { value: 'agent_comment', label: 'Agent comment added' },
   { value: 'agent_claimed', label: 'Issue claimed by an agent' },
   { value: 'run_started', label: 'Managed run started' },
-  { value: 'work_submitted', label: 'Managed work submitted' },
+  { value: 'work_submitted', label: 'Agent work submitted' },
   { value: 'question_opened', label: 'Managed question opened' },
 ];
 
@@ -265,7 +265,7 @@ function automationTriggerLabel(trigger: AutomationTrigger): string {
     case 'run_started':
       return 'Managed run started';
     case 'work_submitted':
-      return 'Managed work submitted';
+      return 'Agent work submitted';
     case 'question_opened':
       return 'Managed question opened';
   }

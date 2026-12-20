@@ -62,7 +62,7 @@ export default function WorkOverviewItem({ item }: { item: WorkOverviewItemData 
             )}
             {item.order !== null && (
               <li>
-                Order #{String(item.order.id)} · {item.order.kind} · {item.order.state} · scope v
+                Plan #{String(item.order.id)} · {item.order.kind} · {item.order.state} · version{' '}
                 {String(item.order.scopeVersion)}
               </li>
             )}
