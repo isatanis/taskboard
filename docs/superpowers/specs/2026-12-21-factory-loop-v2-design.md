@@ -1,0 +1,279 @@
+# Factory loop v2: one issue, one workspace, GitHub-native review and merge
+
+Date: 2026-12-21
+Status: draft
+Supersedes: the "Later slices" section of `2026-12-19-autonomous-development-factory-design.md`
+
+## Goal
+
+The owner opens an issue and does nothing else unless asked. The factory
+refines it, implements it, opens a pull request, reviews it on GitHub,
+repairs until the review passes, merges, waits for the Coolify deploy, runs
+QA against the deployed app, and opens new issues for anything QA finds.
+
+Constraints:
+
+- Every stage of one issue runs in one workspace and one branch, and an
+  interrupted run resumes from that workspace.
+- Review findings live on the GitHub pull request. Taskboard keeps a short
+  summary and a link.
+- Orchestration is deterministic Taskboard state, not an LLM orchestrator.
+- High-volume stages run on Grok. Claude runs are few and capped per usage
+  window, because the same Claude window is used interactively.
+- No new feature reimplements something GitHub or Coolify already does.
+
+## Current gaps this design closes
+
+| Gap | Where |
+|---|---|
+| A worktree and branch per run (`<KEY>-r<runId>-<repoId>`), while the server prompt asks for `<KEY>-<slug>`. A repair cycle can open a second PR. | `runner/src/workspace.ts`, `src/server/services/workContext.ts` |
+| Crash retries copy leftover files into a fresh worktree instead of reusing it. | `runner/src/workspace.ts` |
+| Independent review is a separate top-level issue with its own detached checkout. | `src/server/services/reviews.ts` |
+| Review findings are never written to GitHub. The GitHub App is read-only in code. | `src/server/github/client.ts` |
+| `autoMerge` is stored and unused, while acceptance waits for a merge. A passed review stalls until a human merges. | `project_factory_profiles`, `reconcileDelivery.ts` |
+| No `qa` order kind and no deploy awareness. | — |
+| Refinement needs owner approval with an explicit model policy, and auto-queue never creates it. | `autoQueue.ts`, `workOrders.ts` |
+| Durable project clones are made from an operator checkout, which a server does not have. | `runner/src/workspace.ts` |
+| No per-agent usage cap. | — |
+
+## Pipeline
+
+```
+issue created
+  → refine      (Claude, short)  complete scope; ask only product decisions
+  → implement   (Grok)           branch <KEY>-<slug>, open PR
+  → review      (Claude)         GitHub PR review + Taskboard summary
+      changes_requested → fix (Grok, same branch) → review   (cap 5)
+      pass → server enables GitHub auto-merge
+  → CI red      → fix with failing check names (same cycle counter)
+  → merged      → wait until the deployed app reports the merge SHA
+  → qa          (Grok)           test the deployed app
+      findings → create_followup → new issues → their own cycles
+      clean    → issue done, workspace removed
+```
+
+Every stage is a work order on the **same issue**. The existing invariant of
+at most one running run per issue serializes the stages, so they can share a
+workspace safely.
+
+Healthy cycles never notify the owner. The owner is notified (inbox
+`needsAttention`, as today) for: an open question, cycle cap reached,
+`inconclusive` review, merge conflict, deploy SHA timeout, QA setup failure,
+and a QA finding that is a product decision rather than a defect.
+
+## 1. Issue workspace and stable branch
+
+- On the first implement acquisition the server assigns the issue a branch
+  name `<KEY>-<slug-of-title>` (max 60 chars) and stores it on the issue
+  (`issues.work_branch`, nullable, immutable once set). It is on every work
+  payload. The PR number is already tracked through `issue_pull_requests`.
+- The runner provisions one workspace per issue:
+  `<root>/projects/<projectSlug>/issues/<KEY>/<repoSlug>/`, a worktree of the
+  durable clone on `work_branch`. Every later order on the issue (fix,
+  review, QA, crash retry) reuses it.
+- Before each spawn the runner normalizes the workspace for the order kind:
+  - implement/fix: check out `work_branch`; `git fetch`; if the remote branch
+    exists and is ahead, fast-forward. Local uncommitted changes from an
+    interrupted run are kept (that is the resume).
+  - review: require a clean tree (leftover implementer changes are never
+    stashed or discarded silently; a dirty tree holds as
+    `workspace_uncertain`); check out the delivered PR head detached.
+  - qa: detached at the merge commit.
+- The prompt says "this workspace may contain work from a previous attempt;
+  read `git status` and `git log` first". No file copying between run
+  directories.
+- The workspace is removed only when the issue reaches `done` or
+  `cancelled`, and only if the branch is merged or pushed. Otherwise it is
+  retained and reported, as today.
+- Durable clones come from the repository's git URL (`expectedRemote`) when
+  the mapping has no local `path`. Identity is still repository id plus
+  remote.
+- Removed: per-run run directories, leftover-file copy and `WORKSPACE_HELD`
+  copy verification.
+
+## 2. Review on GitHub
+
+- Review becomes a `review` order on the source issue. No separate review
+  issue. The distinct-agent and distinct-token rules, the revision digest and
+  the `changes_requested` cap stay.
+- The reviewer verdict JSON gains an optional `line` per finding.
+- After the verdict is recorded, the server posts it once per revision digest
+  as a GitHub pull request review through the GitHub App:
+  - `changes_requested` → review event `REQUEST_CHANGES`, one inline comment
+    per finding with `path` + `line`, findings without a line in the body.
+  - `pass` → `APPROVE` with the summary.
+  - `inconclusive` → `COMMENT`.
+  The App identity differs from the author's account, so GitHub accepts
+  approve/request-changes. Posting is idempotent: the review id is stored on
+  the review request, and a retry never posts twice. A GitHub failure does
+  not undo the verdict; it is retried by reconciliation.
+- Taskboard records one system comment: verdict, finding count, a one-line
+  summary, and the GitHub review link. Not the findings themselves.
+- The fix order's prompt carries the review link and the findings (already
+  bounded), and instructs: push to `work_branch`, do not open a new PR, reply
+  to each addressed comment.
+- App permissions: Pull requests read/write, Checks read, Contents read,
+  Metadata read. Code push stays with the runner's git credentials.
+
+## 3. Merge and CI
+
+- Merge uses GitHub, not Taskboard gates. Repository setup (documented, done
+  once per repo): branch protection on the default branch with required
+  status checks and one required approving review; "Allow auto-merge" on.
+- On `pass` the server calls `enablePullRequestAutoMerge` (squash) for the
+  PR. GitHub merges when checks are green. The existing merge webhook and
+  merge observation then drive acceptance unchanged.
+- Webhook handles `check_suite` `completed` with conclusion `failure` for a
+  PR head that has a live factory cycle: the server queues a fix order whose
+  findings are the failing check names and their summary text. It counts as
+  a factory cycle.
+- A new push dismisses the stale approval (branch protection setting), and
+  the existing digest rule invalidates the old pass, so a new review runs.
+- Merge conflict (`mergeable_state: dirty`) queues one fix order asking for a
+  rebase on the default branch; a second conflict holds for the owner.
+- `autoMerge` in the factory profile becomes live (default on). Off means the
+  loop stops at "approved, ready to merge".
+
+## 4. Post-deploy QA (Coolify)
+
+- Coolify deploys on merge. The deployed app must expose the commit it runs:
+  `GET <healthUrl>` returns `{ "commit": "<sha>" }`. In Coolify this comes
+  from the build-time `SOURCE_COMMIT` variable (verify it is enabled for the
+  application; Coolify exposes it as a predefined variable). This is the only
+  per-project app change and needs no Coolify API token.
+- The factory profile `qaProfile` becomes live, minimal shape:
+  `{ healthUrl, appUrl, deployTimeoutMs (default 15 min), notes? }`.
+  Secrets stay in the runner-side env file.
+- After the merge observation, the server queues a `qa` order on the issue.
+  The QA runner, before spawning, polls `healthUrl` until `commit` exactly
+  equals the merge commit, or until the timeout passes (timeout holds with `deploy_not_observed`; no child is
+  spawned and no defect issue is opened for an environment problem).
+- The QA child tests the changed path plus one neighbouring flow against
+  `appUrl` and writes checks plus a report. Findings go through the existing
+  `followups` outcome field (`create_followup`), linked `related_to` the
+  source. Each new issue enters the pipeline at refine.
+- QA pass accepts the issue (`done`). QA with findings also accepts the
+  source; the findings live in the new issues. A project without `qaProfile`
+  accepts on merge, as today.
+- Webhooks from Coolify are not used. Polling the app's own health endpoint
+  works for any host and is the single source of truth for "deployed".
+
+## 5. Refine every issue
+
+- Every new leaf issue is auto-queued as a `refine` order first. Its model
+  policy comes from the factory profile (`refineModelPolicy`), so no owner
+  approval step exists for refine.
+- The refine child reads the issue and the code, then edits the issue in
+  place through its proposal:
+  - keeps every owner-written criterion verbatim and appends missing ones,
+    each prefixed `(agent)`;
+  - adds a short "Scope / Out of scope / Test plan" block to the description;
+  - splits into children only when the work cannot ship as one reviewable PR
+    (rare; at most 5 children).
+- If the proposal has no `unresolvedDecisions`, the server applies it
+  automatically and queues implement. If it has any, the child asks them as
+  one structured question with recommended defaults; the owner's answer
+  re-queues refine, which then applies.
+- The owner can edit the issue at any time before implement starts; the
+  existing queued-snapshot rebuild covers that.
+- `startMode: human_gated` still stops after refine for owner approval.
+
+## 6. Skills
+
+Skill packs stay as built in slice 1 (pinned git pack, per-role skill ids,
+materialized into the run). The role set becomes stage-based:
+
+| Stage | Default skills |
+|---|---|
+| refine | `grilling` (asks only decision questions), `domain-modeling` |
+| implement | `pre-pr-gate` |
+| fix | `own-pr-shepherd` |
+| review | `code-review` or `team-pr-review` |
+| qa | `post-deploy-qa` |
+
+`roleSkillIds` gains `refine` and `fix` keys. Skills materialize into
+`<issue workspace>/.skills/<stage>/`, outside every git tree (excluded via the
+worktree's `info/exclude`). In factory runs the implementer skips the
+in-session independent reviewer subagent of `pre-pr-gate`, because the
+review stage is the independent review; the always-on rule file states this.
+
+## 7. Models and usage caps
+
+| Stage | Default model | Why |
+|---|---|---|
+| refine | Claude Opus | Few, short, high leverage |
+| implement / fix | Grok | High volume |
+| review | Claude Sonnet | Different family from the author |
+| qa | Grok | Long, browser-heavy |
+
+- One runner process per model, not per role: the Claude runner takes
+  refine + review, the Grok runner takes implement + fix + qa. Agent
+  registration gets `allowedKinds` (already present on model profiles); the
+  one-role-per-process limit is lifted. Distinct-agent review still holds
+  because Claude and Grok are different agents and tokens.
+- New runner settings `RUNNER_MAX_RUNS_PER_WINDOW` and
+  `RUNNER_USAGE_WINDOW_MS` (default 5 h). When the window is full the runner
+  stops claiming until the oldest run ages out. It never falls back to
+  another model. Suggested Claude setting: 8 runs per 5 h, concurrency 1.
+- No orchestrator LLM. Taskboard state transitions decide the next stage.
+
+## 8. Runner on Ubuntu
+
+Documented in `docs/runner.md`, no code beyond section 1's clone-from-remote:
+
+- one Linux user `taskboard-runner`, no production secrets on the box;
+- one systemd unit per runner (`claude`, `grok`), `Restart=always`, each with
+  its own `runner.env`;
+- git push credentials: a bot GitHub account or fine-grained token scoped to
+  the factory repositories;
+- agent CLIs authenticated under that user's `HOME`.
+
+## Removals and freezes
+
+- Remove: separate review issues, per-run run directories, leftover-file
+  copy, the one-role-per-process limit.
+- Freeze (keep, no new work): wake hints, cost/usage metrics, model pricing
+  assertions, Insights managed outcomes.
+- Keep: leases, receipts, fenced runs, delivery evidence, digest-bound
+  review, cycle cap, context budget.
+
+## Data model changes
+
+- `issues.work_branch` text null.
+- `work_orders.kind` adds `qa`.
+- `pull_requests.merge_commit_sha` text null, written from the merged
+  webhook's `pull_request.merge_commit_sha`. Used only as the QA deploy
+  target. The merge observation keeps `pull_request.head.sha` and stays the
+  acceptance evidence.
+- `review_requests.github_review_id` bigint null; review issue columns become
+  nullable, then dropped after migration of existing rows.
+- `project_factory_profiles`: `refineModelPolicy` jsonb null; `qaProfile`
+  shape fixed by Zod; `roleSkillIds` gains `refine`, `fix`.
+- `work_orders.hold_reason` values add `deploy_not_observed`,
+  `merge_conflict`.
+
+## Slices (one PR each, in order)
+
+1. **Issue workspace + stable branch** (sections 1, 8 clone-from-remote).
+   Done when: a crash mid-implement resumes in the same directory; a
+   `changes_requested` repair pushes to the same branch and PR.
+2. **Review on the source issue + GitHub review posting** (section 2).
+   Done when: a review posts inline comments on the PR once per digest and
+   Taskboard shows a one-line summary with a link.
+3. **Auto-merge + CI-red repair + conflict handling** (section 3).
+4. **Post-deploy QA** (section 4). Done when: a merged change on a Coolify
+   app is tested only after `/healthz` reports the merge SHA, and a finding
+   opens a linked issue that enters the pipeline.
+5. **Refine-first** (section 5) and stage skill keys (section 6).
+6. **Mixed-kind runners + usage cap** (section 7) and the Ubuntu runbook.
+
+Each slice updates the docs its rows in the AGENTS.md documentation table
+require, ships its migration, and is validated against the test database.
+
+## Non-goals
+
+- An LLM orchestrator or planner agent.
+- Taskboard-side CI or merge gates beyond what GitHub enforces.
+- Coolify API integration or Coolify webhooks.
+- Sandboxing agent processes.
+- Preview-deployment QA before merge (possible later via Coolify PR previews).
