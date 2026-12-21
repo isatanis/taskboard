@@ -551,6 +551,13 @@ export default function SettingsPage() {
   }
 
   function selectSubject(next: SettingsSubject) {
+    if (creating || agentCreating || automationBusy || agentEditBusy) return;
+    setSearchParams(next === 'tokens' ? {} : { subject: next }, { replace: true });
+  }
+
+  // The section also changes through the Settings nav link and browser
+  // history, so leaving one is handled here rather than in selectSubject.
+  useEffect(() => {
     setSlip(null);
     setEditingAgentId(null);
     setAgentSaved(false);
@@ -558,8 +565,7 @@ export default function SettingsPage() {
     setNewPassword('');
     setPasswordError(null);
     setPasswordSuccess(null);
-    setSearchParams(next === 'tokens' ? {} : { subject: next }, { replace: true });
-  }
+  }, [subject]);
 
   useEffect(() => {
     void loadTokens();

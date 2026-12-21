@@ -31,7 +31,7 @@ import {
   isMissingFactoryProfile,
   type FactoryWorkspaceForm,
 } from '../lib/factorySettings.js';
-import { defaultRepositoriesLabel, projectPath } from '../lib/recordPages.js';
+import { defaultRepositoriesLabel, projectPath, replaceById } from '../lib/recordPages.js';
 
 function errorMessage(err: unknown): string {
   return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
@@ -266,7 +266,8 @@ function ProjectForm({
  * checked out in the repository itself.
  */
 function ProjectGuidancePanel({ project }: { project: ProjectResponse }) {
-  const [guidance, setGuidance] = useState<ProjectGuidanceResponse[]>([]);
+  const [guidance, setGuidance] = useState<ProjectGuidanceResponse[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [bodyMd, setBodyMd] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -280,7 +281,6 @@ function ProjectGuidancePanel({ project }: { project: ProjectResponse }) {
 
   function closeSlip() {
     if (busy) return;
-    setError(null);
     setOpen(false);
   }
 
@@ -291,9 +291,9 @@ function ProjectGuidancePanel({ project }: { project: ProjectResponse }) {
           `/api/v1/work/projects/${String(project.id)}/guidance`,
         ),
       );
-      setError(null);
+      setLoadError(null);
     } catch (err) {
-      setError(errorMessage(err));
+      setLoadError(errorMessage(err));
     }
   }, [project.id]);
 
@@ -320,29 +320,36 @@ function ProjectGuidancePanel({ project }: { project: ProjectResponse }) {
     }
   }
 
-  const latest = guidance[guidance.length - 1];
+  const latest = guidance?.[guidance.length - 1];
   const textareaId = `project-guidance-${project.id}`;
 
   return (
     <div className="entity-guidance">
       <h3>Project guidance</h3>
-      {!open && error !== null && (
-        <p className="inline-error" role="alert">
-          {error}
-        </p>
+      {loadError !== null && (
+        <div className="inline-error" role="alert">
+          <p>{loadError}</p>
+          <button type="button" className="secondary-button" onClick={() => void load()}>
+            Retry
+          </button>
+        </div>
       )}
       {latest !== undefined ? (
         <div className="entity-description">
           <Markdown>{latest.bodyMd}</Markdown>
           <p className="field-hint">
             Revision {latest.revision} · approved {new Date(latest.approvedAt).toLocaleString()}
-            {guidance.length > 1 ? ` · ${guidance.length} revisions recorded` : ''}. New approvals
+            {(guidance?.length ?? 0) > 1 ? ` · ${guidance?.length} revisions recorded` : ''}. New approvals
             pin this revision; append a new revision to correct it.
           </p>
         </div>
-      ) : (
+      ) : guidance !== null ? (
         <p className="state-message">No guidance yet — managed runs see only the approved scope.</p>
-      )}
+      ) : loadError === null ? (
+        <p className="state-message" aria-busy="true">
+          Loading guidance…
+        </p>
+      ) : null}
       <div className="record-actions">
         <button type="button" className="secondary-button" onClick={openSlip}>
           Append revision
@@ -1303,8 +1310,10 @@ function ProjectRecord({ slug }: { slug: string }) {
     try {
       setProjects(await api<ProjectResponse[]>('/api/v1/projects'));
       setError(null);
+      return true;
     } catch (err) {
       setError(errorMessage(err));
+      return false;
     } finally {
       setLoading(false);
     }
@@ -1371,9 +1380,13 @@ function ProjectRecord({ slug }: { slug: string }) {
       navigate(projectPath(saved.slug), { replace: true });
       return;
     }
-    setEditing(false);
-    await load();
+    // The write landed: show it even if the reload below fails.
+    setProjects((rows) => replaceById(rows, saved));
     await loadRepositories();
+    if (!(await load())) {
+      setError((message) => `${message ?? ''} The change was saved; retry to reload.`);
+    }
+    setEditing(false);
   }
 
   /**

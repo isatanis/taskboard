@@ -8,6 +8,10 @@ export function repositoryPath(slug: string): string {
   return `/repositories/${encodeURIComponent(slug)}`;
 }
 
+export function replaceById<T extends { id: number }>(rows: readonly T[], saved: T): T[] {
+  return rows.map((row) => (row.id === saved.id ? saved : row));
+}
+
 export function defaultRepositoriesLabel(
   ids: readonly number[],
   repositories: readonly Pick<RepositoryResponse, 'id' | 'name'>[],
