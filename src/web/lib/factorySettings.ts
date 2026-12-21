@@ -169,6 +169,7 @@ export type FactoryWorkspaceForm = {
   cycleCap: string;
   defaultStartMode: StartMode;
   requiresIndependentReview: boolean;
+  autoMerge: boolean;
   defaultModelProfileId: string;
   defaultModelProvider: string;
   defaultModel: string;
@@ -187,6 +188,7 @@ export function emptyFactoryWorkspaceForm(): FactoryWorkspaceForm {
     cycleCap: '5',
     defaultStartMode: 'autonomous',
     requiresIndependentReview: true,
+    autoMerge: true,
     defaultModelProfileId: '',
     defaultModelProvider: '',
     defaultModel: '',
@@ -213,6 +215,7 @@ export function factoryWorkspaceFormFromProfile(
     cycleCap: String(profile.cycleCap),
     defaultStartMode: profile.defaultStartMode,
     requiresIndependentReview: profile.requiresIndependentReview,
+    autoMerge: profile.autoMerge,
     defaultModelProfileId:
       profile.defaultModelPolicy?.mode === 'exact' ? profile.defaultModelPolicy.profileId : '',
     defaultModelProvider:
@@ -262,6 +265,7 @@ export function buildFactoryProfilePayload(
     cycleCap,
     alwaysOnRulePath: form.alwaysOnRulePath.trim() === '' ? null : form.alwaysOnRulePath.trim(),
     requiresIndependentReview: form.requiresIndependentReview,
+    autoMerge: form.autoMerge,
   };
 
   const defaultProfileId = form.defaultModelProfileId.trim();

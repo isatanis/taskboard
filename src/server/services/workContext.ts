@@ -7,6 +7,7 @@ import {
   comments,
   deliveries,
   deliveryArtifacts,
+  factoryCycles,
   issues,
   issueDecisions,
   issueLinks,
@@ -643,17 +644,30 @@ export async function probeMandatoryContextBudget(
  * locks already held) so the snapshot is consistent with the
  * `contextVersion` read beside it.
  */
+interface RepairFeedback {
+  kind: 'review' | 'ci' | 'conflict';
+  /** GitHub review link (review repairs only). */
+  reviewUrl: string | null;
+  /** Head SHA the CI/conflict repair was raised for. */
+  headSha: string | null;
+  lines: string[];
+}
+
+function formatReviewFinding(finding: ReviewFinding): string {
+  return `- ${finding.criterionId ? `[${finding.criterionId}] ` : ''}${finding.path ? `${finding.path}${finding.line !== undefined ? `:${String(finding.line)}` : ''}: ` : ''}${finding.message}`;
+}
+
 /**
- * Findings of the decided review that caused this order to be queued as
- * a repair (the order replaced the review's source order). Optional,
- * budget-bounded prompt content: the visible issue comment is only a
- * short summary.
+ * Why this order was queued as a repair of its superseded source order:
+ * the findings of the decided review, or the failing CI checks / merge
+ * conflict recorded on the factory cycle. Optional, budget-bounded prompt
+ * content: the visible issue comment is only a short summary.
  */
 async function loadRepairFeedback(
   executor: Executor,
   orderId: number,
-): Promise<{ findings: ReviewFinding[]; reviewUrl: string | null } | null> {
-  const [row] = await executor
+): Promise<RepairFeedback | null> {
+  const [review] = await executor
     .select({
       findings: reviewRequests.findings,
       reviewUrl: reviewRequests.githubReviewUrl,
@@ -670,7 +684,39 @@ async function loadRepairFeedback(
     )
     .orderBy(desc(reviewRequests.decidedAt))
     .limit(1);
-  return row ? { findings: row.findings, reviewUrl: row.reviewUrl } : null;
+  if (review) {
+    return {
+      kind: 'review',
+      reviewUrl: review.reviewUrl,
+      headSha: null,
+      lines: review.findings.map(formatReviewFinding),
+    };
+  }
+  const [cycle] = await executor
+    .select({
+      kind: factoryCycles.kind,
+      headSha: factoryCycles.headSha,
+      findings: factoryCycles.repairFindings,
+    })
+    .from(workEvents)
+    .innerJoin(deliveries, eq(deliveries.orderId, workEvents.supersedesOrderId))
+    .innerJoin(factoryCycles, eq(factoryCycles.deliveryId, deliveries.id))
+    .where(
+      and(
+        eq(workEvents.orderId, orderId),
+        eq(workEvents.kind, 'order_approved'),
+        inArray(factoryCycles.kind, ['ci', 'conflict']),
+      ),
+    )
+    .orderBy(desc(factoryCycles.id))
+    .limit(1);
+  if (!cycle) return null;
+  return {
+    kind: cycle.kind === 'conflict' ? 'conflict' : 'ci',
+    reviewUrl: null,
+    headSha: cycle.headSha,
+    lines: cycle.findings.map((line) => `- ${line}`),
+  };
 }
 
 export async function buildWorkContext(
@@ -956,20 +1002,26 @@ export async function buildWorkContext(
   const sections: PromptSection[] = [...mandatory.sections];
 
   if (repairFeedback !== null) {
+    const branch = issue.workBranch ?? deriveWorkBranch(issue.key, issue.title);
+    const sha7 = repairFeedback.headSha?.slice(0, 7) ?? '';
+    const title =
+      repairFeedback.kind === 'ci'
+        ? `CI failures on ${sha7}:`
+        : repairFeedback.kind === 'conflict'
+          ? 'Merge conflict:'
+          : `Independent review requested changes${repairFeedback.reviewUrl !== null ? ` (GitHub review: ${repairFeedback.reviewUrl})` : ''}:`;
+    const instruction =
+      repairFeedback.kind === 'conflict'
+        ? `Push to ${branch}: do not open a new pull request.`
+        : `Fix these on ${branch}: push to the existing pull request and do not open a new one.${repairFeedback.kind === 'review' ? ' Replying to the GitHub comments is optional.' : ''}`;
     sections.push({
-      id: 'review-feedback',
+      id: 'repair-feedback',
       order: 14,
       priority: 10,
-      title: `Independent review requested changes${repairFeedback.reviewUrl !== null ? ` (GitHub review: ${repairFeedback.reviewUrl})` : ''}:`,
+      title,
       items: [
-        {
-          text: `Fix these on ${issue.workBranch ?? deriveWorkBranch(issue.key, issue.title)}: push to the existing pull request and do not open a new one. Replying to the GitHub comments is optional.`,
-          priority: -1,
-        },
-        ...repairFeedback.findings.map((finding, index) => ({
-          text: `- ${finding.criterionId ? `[${finding.criterionId}] ` : ''}${finding.path ? `${finding.path}${finding.line !== undefined ? `:${String(finding.line)}` : ''}: ` : ''}${finding.message}`,
-          priority: index,
-        })),
+        { text: instruction, priority: -1 },
+        ...repairFeedback.lines.map((line, index) => ({ text: line, priority: index })),
       ],
     });
   }

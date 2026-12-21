@@ -108,7 +108,7 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
 
   // Authenticated by HMAC signature, not session/CSRF: mounted outside
   // `/api/v1` so the CSRF middleware above never applies to it.
-  app.route('/webhooks/github', createWebhookRoutes(deps.githubWebhookSecret));
+  app.route('/webhooks/github', createWebhookRoutes(deps.githubWebhookSecret, githubClient));
 
   // Bearer-token guard for the MCP endpoint. Registered outside
   // `/api/v1/*` on purpose: it requires neither a session cookie nor

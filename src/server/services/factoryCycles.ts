@@ -1,8 +1,13 @@
 import { and, desc, eq, or } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
-import { factoryCycles, workOrders } from '../db/schema.js';
+import { comments, deliveries, factoryCycles, workOrders } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
-import { holdSourceOrderTx, reviseFromFactoryTx } from './workOrders.js';
+import { bumpContext } from './workContext.js';
+import {
+  holdSourceOrderTx,
+  lockWorkOrderContext,
+  reviseFromFactoryTx,
+} from './workOrders.js';
 
 type Executor = Pick<Db, 'select' | 'insert' | 'update' | 'delete'>;
 
@@ -66,19 +71,100 @@ export async function applyFactoryReviewOutcomeTx(
     .limit(1);
   if (existing) return;
 
-  const cycleNumber = await nextCycleNumber(tx, sourceOrder.issueId, sourceOrder.scopeVersion);
-  const cap = sourceOrder.snapshot.factoryCycleCap ?? 5;
-  await tx.insert(factoryCycles).values({
-    sourceIssueId: sourceOrder.issueId,
-    scopeVersion: sourceOrder.scopeVersion,
-    cycleNumber,
+  const state = await openCycleTx(tx, sourceOrder, {
     deliveryId: args.deliveryId,
     reviewRequestId: args.reviewRequestId,
-    state: cycleNumber >= cap ? 'held' : 'repairing',
   });
-  if (cycleNumber >= cap) {
+  if (state === 'held') {
     await holdSourceOrderTx(tx, args.sourceOrderId, 'factory_cycle_cap');
     return;
   }
   await reviseFromFactoryTx(tx, args.sourceOrderId);
+}
+
+/**
+ * Record the next factory cycle for a source order and report whether the
+ * cycle cap sends it to a human hold instead of a repair.
+ */
+async function openCycleTx(
+  tx: Executor,
+  sourceOrder: typeof workOrders.$inferSelect,
+  cycle: {
+    deliveryId: number;
+    reviewRequestId?: number;
+    kind?: 'ci' | 'conflict';
+    headSha?: string;
+    repairFindings?: string[];
+  },
+): Promise<'repairing' | 'held'> {
+  const cycleNumber = await nextCycleNumber(tx, sourceOrder.issueId, sourceOrder.scopeVersion);
+  const cap = sourceOrder.snapshot.factoryCycleCap ?? 5;
+  const state = cycleNumber >= cap ? 'held' : 'repairing';
+  await tx.insert(factoryCycles).values({
+    sourceIssueId: sourceOrder.issueId,
+    scopeVersion: sourceOrder.scopeVersion,
+    cycleNumber,
+    deliveryId: cycle.deliveryId,
+    reviewRequestId: cycle.reviewRequestId ?? null,
+    state,
+    kind: cycle.kind ?? 'review',
+    headSha: cycle.headSha ?? null,
+    repairFindings: cycle.repairFindings ?? [],
+  });
+  return state;
+}
+
+export type FactoryRepairOutcome = 'revised' | 'held' | 'skipped';
+
+/**
+ * Queue a factory repair for a delivery whose pull request failed CI or
+ * cannot merge. Counts against the same cycle cap as review repairs and is
+ * idempotent per (delivery, head SHA): once the source order is revised or
+ * held, a redelivered trigger finds it no longer submitted and does nothing.
+ */
+export async function applyFactoryRepairTx(
+  tx: Executor,
+  args: {
+    sourceOrderId: number;
+    deliveryId: number;
+    kind: 'ci' | 'conflict';
+    headSha: string;
+    findings: string[];
+    comment: string;
+  },
+): Promise<FactoryRepairOutcome> {
+  const { issue, order } = await lockWorkOrderContext(tx, args.sourceOrderId);
+  if (order.state !== 'submitted') return 'skipped';
+  const [latest] = await tx
+    .select({ id: deliveries.id })
+    .from(deliveries)
+    .where(eq(deliveries.orderId, order.id))
+    .orderBy(desc(deliveries.id))
+    .limit(1);
+  if (latest?.id !== args.deliveryId) return 'skipped';
+  const [existing] = await tx
+    .select({ id: factoryCycles.id })
+    .from(factoryCycles)
+    .where(eq(factoryCycles.deliveryId, args.deliveryId))
+    .limit(1);
+  if (existing) return 'skipped';
+
+  const state = await openCycleTx(tx, order, {
+    deliveryId: args.deliveryId,
+    kind: args.kind,
+    headSha: args.headSha,
+    repairFindings: args.findings,
+  });
+  await bumpContext(tx, issue.id);
+  await tx.insert(comments).values({
+    issueId: issue.id,
+    authorKind: 'system',
+    bodyMd: state === 'held' ? `${args.comment} Factory cycle cap reached; held for the owner.` : args.comment,
+  });
+  if (state === 'held') {
+    await holdSourceOrderTx(tx, args.sourceOrderId, 'factory_cycle_cap');
+    return 'held';
+  }
+  await reviseFromFactoryTx(tx, args.sourceOrderId);
+  return 'revised';
 }

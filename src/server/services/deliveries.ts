@@ -52,6 +52,7 @@ import {
   REVIEW_VERDICT_ARTIFACT_ROLE,
 } from './reviews.js';
 import { applyFactoryReviewOutcomeTx } from './factoryCycles.js';
+import { createFactoryMergeService, type FactoryMergeGitHubClient } from './factoryMerge.js';
 import { createReviewPublishingService } from './reviewPublishing.js';
 import type { GitHubAppClient } from '../github/client.js';
 import {
@@ -87,7 +88,9 @@ export interface DeliveriesServiceDeps {
   now?: () => Date;
   automations?: AutomationsService;
   /** Optional: a decided review is posted to GitHub after commit. */
-  githubClient?: Pick<GitHubAppClient, 'createPullRequestReview'> | null;
+  githubClient?:
+    | (Pick<GitHubAppClient, 'createPullRequestReview'> & Partial<FactoryMergeGitHubClient>)
+    | null;
 }
 
 export interface DeliveriesService {
@@ -334,6 +337,10 @@ export function createDeliveriesService(
   const automations = deps?.automations ?? createAutomationsService(db);
   const reconcileDeliveryService = createReconcileDeliveryService(db, { now, automations });
   const reviewPublishing = createReviewPublishingService(db, {
+    githubClient: deps?.githubClient ?? null,
+    now,
+  });
+  const factoryMerge = createFactoryMergeService(db, {
     githubClient: deps?.githubClient ?? null,
     now,
   });
@@ -802,6 +809,8 @@ export function createDeliveriesService(
     // harmlessly: an already-posted review is skipped.
     if (decidedReviewRequestId !== undefined) {
       await reviewPublishing.publish(decidedReviewRequestId);
+      // A pass may complete the merge gate; `mergeForReviewRequest` never throws.
+      await factoryMerge.mergeForReviewRequest(decidedReviewRequestId);
     }
 
     // Preapproved independent review (7C): the snapshotted owner

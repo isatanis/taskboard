@@ -502,6 +502,15 @@ describe.skipIf(!url)('delivery merge reconciliation (4B)', () => {
       async createPullRequestReview() {
         throw new Error('not used in this test');
       },
+      async listCheckRuns() {
+        throw new Error('not used in this test');
+      },
+      async getCombinedStatus() {
+        throw new Error('not used in this test');
+      },
+      async mergePullRequest() {
+        throw new Error('not used in this test');
+      },
       async connectionStatus() {
         return { configured: true, installations: [] };
       },

@@ -1097,6 +1097,12 @@ export const factoryCycles = pgTable(
       onDelete: 'set null',
     }),
     state: text('state').notNull(),
+    /** What triggered the repair: a review verdict, failing CI, or a merge conflict. */
+    kind: text('kind').notNull().default('review'),
+    /** Claimed head SHA the CI/conflict repair was raised for. */
+    headSha: text('head_sha'),
+    /** Prompt text of a CI/conflict repair; review repairs read the review request. */
+    repairFindings: jsonb('repair_findings').$type<string[]>().notNull().default([]),
     ...timestamps,
   },
   (table) => [
@@ -1105,5 +1111,28 @@ export const factoryCycles = pgTable(
       table.scopeVersion,
       table.cycleNumber,
     ),
+    uniqueIndex('factory_cycles_delivery_head_unique')
+      .on(table.deliveryId, table.headSha)
+      .where(sql`${table.headSha} IS NOT NULL`),
+  ],
+);
+
+// One row per merge attempt for a pull request head. The unique key is the
+// idempotency guard: a head is claimed once before the GitHub call, so
+// concurrent triggers and redelivered webhooks never merge twice.
+export const pullRequestMergeRequests = pgTable(
+  'pull_request_merge_requests',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    pullRequestId: integer('pull_request_id')
+      .notNull()
+      .references(() => pullRequests.id, { onDelete: 'cascade' }),
+    headSha: text('head_sha').notNull(),
+    outcome: text('outcome').notNull(),
+    errorClass: text('error_class'),
+    ...timestamps,
+  },
+  (table) => [
+    unique('pull_request_merge_requests_pr_head_unique').on(table.pullRequestId, table.headSha),
   ],
 );

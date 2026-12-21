@@ -1,0 +1,554 @@
+import { and, asc, desc, eq, lt, or, sql } from 'drizzle-orm';
+import type { Db } from '../db/client.js';
+import {
+  comments,
+  deliveries,
+  deliveryArtifacts,
+  issues,
+  projectFactoryProfiles,
+  pullRequestMergeRequests,
+  pullRequests,
+  repositories,
+  reviewRequests,
+  workOrders,
+} from '../db/schema.js';
+import { ApiError } from '../lib/errors.js';
+import { deriveWorkBranch } from '../lib/workBranch.js';
+import type {
+  GitHubAppClient,
+  GitHubCheckRunList,
+  GitHubCombinedStatus,
+} from '../github/client.js';
+import { applyFactoryRepairTx } from './factoryCycles.js';
+import { createReconcileDeliveryService } from './reconcileDelivery.js';
+import { loadReviewGateState } from './reviews.js';
+import { bumpContext } from './workContext.js';
+
+const HEAD_SHA_PATTERN = /^[0-9a-f]{40}$/i;
+const MERGE_ONLY_BLOCKED_REASONS: ReadonlySet<string> = new Set(['required_pr_unverified']);
+const REPAIRABLE_CONCLUSIONS: ReadonlySet<string> = new Set(['failure', 'timed_out']);
+const PASSING_CONCLUSIONS: ReadonlySet<string> = new Set(['success', 'neutral', 'skipped']);
+
+export const MAX_CI_FAILURES = 10;
+export const CI_FAILURE_DETAIL_CHARS = 2048;
+export const MERGE_SWEEP_LIMIT = 25;
+/** An attempt that never recorded an outcome (crash) may be claimed again after this long. */
+const ATTEMPT_STALE_MS = 10 * 60 * 1000;
+
+export interface FailedCheck {
+  name: string;
+  detail: string;
+}
+
+export interface ChecksSummary {
+  /**
+   * `red` covers repairable failures (listed in `failures`) and blocking
+   * conclusions with nothing to repair (cancelled, action required);
+   * `pending` means something is still queued or running.
+   */
+  state: 'green' | 'pending' | 'red';
+  failures: FailedCheck[];
+}
+
+function truncate(text: string, maxChars: number): string {
+  return text.length <= maxChars ? text : `${text.slice(0, maxChars - 1)}…`;
+}
+
+/**
+ * Fold the check runs and the combined commit status of one head SHA into
+ * a single verdict. A commit with no checks and no statuses is green.
+ */
+export function summarizeChecks(
+  runs: GitHubCheckRunList,
+  combined: GitHubCombinedStatus,
+): ChecksSummary {
+  const failures: FailedCheck[] = [];
+  let blocked = false;
+  let pending = runs.totalCount > runs.runs.length;
+
+  for (const run of runs.runs) {
+    if (run.status !== 'completed') {
+      pending = true;
+      continue;
+    }
+    const conclusion = run.conclusion ?? '';
+    if (PASSING_CONCLUSIONS.has(conclusion)) continue;
+    if (REPAIRABLE_CONCLUSIONS.has(conclusion)) {
+      const detail = [run.outputTitle, run.outputSummary]
+        .filter((part): part is string => part !== null && part.trim() !== '')
+        .join('\n');
+      failures.push({
+        name: run.name,
+        detail: truncate(detail === '' ? `${run.name} ${conclusion}` : detail, CI_FAILURE_DETAIL_CHARS),
+      });
+    } else {
+      blocked = true;
+    }
+  }
+
+  if (combined.totalCount > 0) {
+    if (combined.state === 'failure' || combined.state === 'error') {
+      const failed = combined.statuses.filter(
+        (status) => status.state === 'failure' || status.state === 'error',
+      );
+      if (failed.length === 0) blocked = true;
+      for (const status of failed) {
+        failures.push({
+          name: status.context,
+          detail: truncate(status.description ?? `${status.context} ${status.state}`, CI_FAILURE_DETAIL_CHARS),
+        });
+      }
+    } else if (combined.state !== 'success') {
+      pending = true;
+    }
+  }
+
+  if (failures.length > 0 || blocked) {
+    return { state: 'red', failures: failures.slice(0, MAX_CI_FAILURES) };
+  }
+  return { state: pending ? 'pending' : 'green', failures: [] };
+}
+
+export type FactoryMergeOutcome =
+  | 'skipped'
+  | 'pending'
+  | 'merged'
+  | 'repaired'
+  | 'held'
+  | 'error';
+
+export type FactoryMergeGitHubClient = Pick<
+  GitHubAppClient,
+  'getPullRequest' | 'listCheckRuns' | 'getCombinedStatus' | 'mergePullRequest'
+>;
+
+function asMergeClient(
+  candidate: Partial<FactoryMergeGitHubClient> | null | undefined,
+): FactoryMergeGitHubClient | null {
+  return candidate?.getPullRequest &&
+    candidate.listCheckRuns &&
+    candidate.getCombinedStatus &&
+    candidate.mergePullRequest
+    ? (candidate as FactoryMergeGitHubClient)
+    : null;
+}
+
+export interface FactoryMergeServiceDeps {
+  /** Partial fakes (review-only clients) simply disable merging. */
+  githubClient?: Partial<FactoryMergeGitHubClient> | null;
+  now?: () => Date;
+}
+
+export interface FactoryMergeService {
+  /**
+   * Re-evaluate one submitted implement order: queue a CI repair when its
+   * pull request has failing checks, otherwise merge it when the merge gate
+   * holds. Never throws; a missing GitHub client skips.
+   */
+  evaluateOrder(orderId: number, options?: { retryErrors?: boolean }): Promise<FactoryMergeOutcome>;
+  /** Trigger after a review verdict: only a `pass` can lead to a merge. */
+  mergeForReviewRequest(reviewRequestId: number): Promise<FactoryMergeOutcome>;
+  /** `check_suite` completed for a head SHA of a registered repository. */
+  handleCheckSuiteCompleted(args: { githubRepoId: number; headSha: string }): Promise<number>;
+  /** Bounded reconcile sweep of one project's submitted implement orders. */
+  sweepProject(projectId: number, limit?: number): Promise<{ scanned: number; merged: number }>;
+}
+
+interface PrTarget {
+  pullRequestId: number;
+  fullName: string;
+  number: number;
+  branch: string | null;
+  defaultBranch: string;
+  headSha: string;
+}
+
+function httpStatus(err: unknown): number | null {
+  const status = (err as { status?: unknown } | null)?.status;
+  return typeof status === 'number' ? status : null;
+}
+
+function describeError(err: unknown): string {
+  return (err instanceof Error ? err.message : String(err)).slice(0, 300);
+}
+
+export function createFactoryMergeService(
+  db: Db,
+  deps?: FactoryMergeServiceDeps,
+): FactoryMergeService {
+  const client = asMergeClient(deps?.githubClient);
+  const now = deps?.now ?? (() => new Date());
+  const reconcile = createReconcileDeliveryService(db, { now });
+
+  async function postSystemComment(issueId: number, bodyMd: string): Promise<void> {
+    await db.transaction(async (tx) => {
+      await bumpContext(tx, issueId);
+      await tx.insert(comments).values({ issueId, authorKind: 'system', bodyMd });
+    });
+  }
+
+  /** Claim one (pull request, head SHA) merge attempt; null when already taken. */
+  async function claimMerge(
+    pullRequestId: number,
+    headSha: string,
+    retryErrors: boolean,
+  ): Promise<{ id: number; fresh: boolean } | null> {
+    const at = now();
+    const [inserted] = await db
+      .insert(pullRequestMergeRequests)
+      .values({ pullRequestId, headSha, outcome: 'attempting', createdAt: at, updatedAt: at })
+      .onConflictDoNothing()
+      .returning({ id: pullRequestMergeRequests.id });
+    if (inserted) return { id: inserted.id, fresh: true };
+
+    const stale = new Date(at.getTime() - ATTEMPT_STALE_MS);
+    const reclaimable = and(
+      eq(pullRequestMergeRequests.outcome, 'attempting'),
+      lt(pullRequestMergeRequests.updatedAt, stale),
+    );
+    const [reclaimed] = await db
+      .update(pullRequestMergeRequests)
+      .set({ outcome: 'attempting', errorClass: null, updatedAt: at })
+      .where(
+        and(
+          eq(pullRequestMergeRequests.pullRequestId, pullRequestId),
+          eq(pullRequestMergeRequests.headSha, headSha),
+          retryErrors
+            ? or(eq(pullRequestMergeRequests.outcome, 'error'), reclaimable)
+            : reclaimable,
+        ),
+      )
+      .returning({ id: pullRequestMergeRequests.id });
+    return reclaimed ? { id: reclaimed.id, fresh: false } : null;
+  }
+
+  async function recordMergeOutcome(
+    id: number,
+    outcome: 'merged' | 'conflict' | 'error' | 'released',
+    errorClass: string | null = null,
+  ): Promise<void> {
+    if (outcome === 'released') {
+      await db.delete(pullRequestMergeRequests).where(eq(pullRequestMergeRequests.id, id));
+      return;
+    }
+    await db
+      .update(pullRequestMergeRequests)
+      .set({ outcome, errorClass, updatedAt: now() })
+      .where(eq(pullRequestMergeRequests.id, id));
+  }
+
+  async function readChecks(
+    github: FactoryMergeGitHubClient,
+    target: PrTarget,
+  ): Promise<ChecksSummary> {
+    const [runs, combined] = await Promise.all([
+      github.listCheckRuns(target.fullName, target.headSha),
+      github.getCombinedStatus(target.fullName, target.headSha),
+    ]);
+    return summarizeChecks(runs, combined);
+  }
+
+  async function repairFromConflict(args: {
+    orderId: number;
+    deliveryId: number;
+    issueId: number;
+    target: PrTarget;
+    workBranch: string;
+  }): Promise<FactoryMergeOutcome> {
+    const branch = args.target.branch ?? args.workBranch;
+    const outcome = await db.transaction((tx) =>
+      applyFactoryRepairTx(tx, {
+        sourceOrderId: args.orderId,
+        deliveryId: args.deliveryId,
+        kind: 'conflict',
+        headSha: args.target.headSha,
+        findings: [
+          `Rebase \`${branch}\` on \`${args.target.defaultBranch}\` and resolve conflicts; push to the same branch.`,
+        ],
+        comment: `Merge conflict on ${args.target.headSha.slice(0, 7)} (${args.target.fullName}#${String(args.target.number)}); asked the agent to rebase on ${args.target.defaultBranch}.`,
+      }),
+    );
+    return outcome === 'revised' ? 'repaired' : outcome === 'held' ? 'held' : 'skipped';
+  }
+
+  async function mergeTarget(
+    github: FactoryMergeGitHubClient,
+    args: {
+      orderId: number;
+      deliveryId: number;
+      issueId: number;
+      workBranch: string;
+      target: PrTarget;
+      retryErrors: boolean;
+    },
+  ): Promise<FactoryMergeOutcome> {
+    const { target } = args;
+    const info = await github.getPullRequest(target.fullName, target.number);
+    if (info.state !== 'open') return 'skipped';
+    // The claimed head moved after submission: the delivery is stale and the
+    // implementer's next submission carries the new head.
+    if (info.headSha !== undefined && info.headSha.toLowerCase() !== target.headSha.toLowerCase()) {
+      return 'skipped';
+    }
+
+    const claim = await claimMerge(target.pullRequestId, target.headSha, args.retryErrors);
+    if (claim === null) return 'skipped';
+
+    if (info.mergeableState === 'dirty') {
+      await recordMergeOutcome(claim.id, 'conflict');
+      return repairFromConflict(args);
+    }
+
+    try {
+      const result = await github.mergePullRequest(target.fullName, target.number, {
+        sha: target.headSha,
+        method: 'squash',
+      });
+      if (!result.merged) throw new Error('GitHub did not merge the pull request');
+      await recordMergeOutcome(claim.id, 'merged');
+      return 'merged';
+    } catch (err) {
+      const status = httpStatus(err);
+      if (status === 503 && err instanceof ApiError) {
+        await recordMergeOutcome(claim.id, 'released');
+        return 'skipped';
+      }
+      if (status === 405 || status === 409) {
+        const fresh = await github.getPullRequest(target.fullName, target.number).catch(() => null);
+        if (fresh?.mergeableState === 'dirty') {
+          await recordMergeOutcome(claim.id, 'conflict');
+          return repairFromConflict(args);
+        }
+      }
+      const errorClass =
+        status === 405
+          ? 'not_mergeable'
+          : status === 409
+            ? 'head_moved'
+            : status !== null
+              ? `github_${String(status)}`
+              : 'network';
+      await recordMergeOutcome(claim.id, 'error', errorClass);
+      console.error(
+        `Auto-merge failed for ${target.fullName}#${String(target.number)} (${errorClass}): ${describeError(err)}`,
+      );
+      if (claim.fresh) {
+        await postSystemComment(
+          args.issueId,
+          `Auto-merge of ${target.fullName}#${String(target.number)} failed (${errorClass}); trigger a reconcile to retry.`,
+        );
+      }
+      return 'error';
+    }
+  }
+
+  async function evaluateOrderUnsafe(
+    github: FactoryMergeGitHubClient,
+    orderId: number,
+    retryErrors: boolean,
+  ): Promise<FactoryMergeOutcome> {
+    const [row] = await db
+      .select({ order: workOrders, issue: issues })
+      .from(workOrders)
+      .innerJoin(issues, eq(issues.id, workOrders.issueId))
+      .where(eq(workOrders.id, orderId))
+      .limit(1);
+    if (!row || row.order.state !== 'submitted' || row.order.kind !== 'implement') {
+      return 'skipped';
+    }
+    const { order, issue } = row;
+    const [profile] = await db
+      .select()
+      .from(projectFactoryProfiles)
+      .where(eq(projectFactoryProfiles.projectId, issue.projectId))
+      .limit(1);
+    if (!profile) return 'skipped';
+
+    const [delivery] = await db
+      .select()
+      .from(deliveries)
+      .where(eq(deliveries.orderId, order.id))
+      .orderBy(desc(deliveries.id))
+      .limit(1);
+    if (!delivery) return 'skipped';
+    const artifacts = await db
+      .select()
+      .from(deliveryArtifacts)
+      .where(eq(deliveryArtifacts.deliveryId, delivery.id))
+      .orderBy(asc(deliveryArtifacts.id));
+
+    const targetRows = await db
+      .select({
+        pullRequestId: pullRequests.id,
+        number: pullRequests.number,
+        state: pullRequests.state,
+        branch: pullRequests.branch,
+        fullName: repositories.githubFullName,
+        defaultBranch: repositories.defaultBranch,
+        headSha: deliveryArtifacts.headSha,
+      })
+      .from(deliveryArtifacts)
+      .innerJoin(pullRequests, eq(pullRequests.id, deliveryArtifacts.pullRequestId))
+      .innerJoin(repositories, eq(repositories.id, pullRequests.repositoryId))
+      .where(and(eq(deliveryArtifacts.deliveryId, delivery.id), eq(deliveryArtifacts.kind, 'pr')))
+      .orderBy(asc(deliveryArtifacts.id));
+    const targets: PrTarget[] = [];
+    for (const target of targetRows) {
+      if (target.state !== 'open' || target.fullName === null || target.number === null) continue;
+      const headSha = target.headSha?.trim() ?? '';
+      if (!HEAD_SHA_PATTERN.test(headSha)) continue;
+      targets.push({
+        pullRequestId: target.pullRequestId,
+        fullName: target.fullName,
+        number: target.number,
+        branch: target.branch,
+        defaultBranch: target.defaultBranch,
+        headSha: headSha.toLowerCase(),
+      });
+    }
+    if (targets.length === 0) return 'skipped';
+
+    const summaries: ChecksSummary[] = [];
+    for (const target of targets) summaries.push(await readChecks(github, target));
+
+    const failingIndex = summaries.findIndex(
+      (summary) => summary.state === 'red' && summary.failures.length > 0,
+    );
+    if (failingIndex >= 0) {
+      const target = targets[failingIndex]!;
+      const failures = summaries[failingIndex]!.failures;
+      const names = failures.map((failure) => failure.name).join(', ');
+      const outcome = await db.transaction((tx) =>
+        applyFactoryRepairTx(tx, {
+          sourceOrderId: order.id,
+          deliveryId: delivery.id,
+          kind: 'ci',
+          headSha: target.headSha,
+          findings: failures.map((failure) => `${failure.name}: ${failure.detail}`),
+          comment: `CI failed on ${target.headSha.slice(0, 7)}: ${truncate(names, 300)}.`,
+        }),
+      );
+      return outcome === 'revised' ? 'repaired' : outcome === 'held' ? 'held' : 'skipped';
+    }
+
+    if (!profile.autoMerge) return 'skipped';
+    const reviewGate = await loadReviewGateState(db, { order, delivery, artifacts });
+    if (!reviewGate.validPass) return 'skipped';
+    const verdict = await reconcile.evaluateDelivery(order.id);
+    if (!verdict.blockedReasons.every((reason) => MERGE_ONLY_BLOCKED_REASONS.has(reason))) {
+      return 'skipped';
+    }
+    if (summaries.some((summary) => summary.state === 'red')) return 'skipped';
+    if (summaries.some((summary) => summary.state === 'pending')) return 'pending';
+
+    const workBranch = issue.workBranch ?? deriveWorkBranch(issue.key, issue.title);
+    let result: FactoryMergeOutcome = 'skipped';
+    for (const target of targets) {
+      result = await mergeTarget(github, {
+        orderId: order.id,
+        deliveryId: delivery.id,
+        issueId: issue.id,
+        workBranch,
+        target,
+        retryErrors,
+      });
+      if (result !== 'merged') break;
+    }
+    return result;
+  }
+
+  async function evaluateOrder(
+    orderId: number,
+    options?: { retryErrors?: boolean },
+  ): Promise<FactoryMergeOutcome> {
+    if (client === null) return 'skipped';
+    try {
+      return await evaluateOrderUnsafe(client, orderId, options?.retryErrors ?? false);
+    } catch (err) {
+      // An unconfigured App is a normal deployment, not an error.
+      if (err instanceof ApiError && err.status === 503) return 'skipped';
+      console.error(`Factory merge evaluation failed for order ${String(orderId)}: ${describeError(err)}`);
+      return 'error';
+    }
+  }
+
+  async function mergeForReviewRequest(reviewRequestId: number): Promise<FactoryMergeOutcome> {
+    if (client === null) return 'skipped';
+    try {
+      const [row] = await db
+        .select({
+          state: reviewRequests.state,
+          verdict: reviewRequests.verdict,
+          orderId: deliveries.orderId,
+        })
+        .from(reviewRequests)
+        .innerJoin(deliveries, eq(deliveries.id, reviewRequests.deliveryId))
+        .where(eq(reviewRequests.id, reviewRequestId))
+        .limit(1);
+      if (!row || row.state !== 'decided' || row.verdict !== 'pass') return 'skipped';
+      return await evaluateOrder(row.orderId);
+    } catch (err) {
+      console.error(`Factory merge after review ${String(reviewRequestId)} failed: ${describeError(err)}`);
+      return 'error';
+    }
+  }
+
+  async function handleCheckSuiteCompleted(args: {
+    githubRepoId: number;
+    headSha: string;
+  }): Promise<number> {
+    if (client === null || !HEAD_SHA_PATTERN.test(args.headSha)) return 0;
+    try {
+      const rows = await db
+        .selectDistinct({ orderId: workOrders.id })
+        .from(deliveryArtifacts)
+        .innerJoin(deliveries, eq(deliveries.id, deliveryArtifacts.deliveryId))
+        .innerJoin(workOrders, eq(workOrders.id, deliveries.orderId))
+        .innerJoin(repositories, eq(repositories.id, deliveryArtifacts.repositoryId))
+        .where(
+          and(
+            eq(repositories.githubRepoId, args.githubRepoId),
+            eq(deliveryArtifacts.kind, 'pr'),
+            eq(workOrders.state, 'submitted'),
+            eq(workOrders.kind, 'implement'),
+            sql`lower(${deliveryArtifacts.headSha}) = ${args.headSha.toLowerCase()}`,
+          ),
+        )
+        .orderBy(asc(workOrders.id))
+        .limit(10);
+      for (const { orderId } of rows) await evaluateOrder(orderId);
+      return rows.length;
+    } catch (err) {
+      console.error(`Check suite handling failed: ${describeError(err)}`);
+      return 0;
+    }
+  }
+
+  async function sweepProject(
+    projectId: number,
+    limit = MERGE_SWEEP_LIMIT,
+  ): Promise<{ scanned: number; merged: number }> {
+    if (client === null) return { scanned: 0, merged: 0 };
+    const effectiveLimit = Math.max(1, Math.min(limit, MERGE_SWEEP_LIMIT));
+    const rows = await db
+      .select({ orderId: workOrders.id })
+      .from(workOrders)
+      .innerJoin(issues, eq(issues.id, workOrders.issueId))
+      .where(
+        and(
+          eq(issues.projectId, projectId),
+          eq(workOrders.state, 'submitted'),
+          eq(workOrders.kind, 'implement'),
+        ),
+      )
+      .orderBy(asc(workOrders.id))
+      .limit(effectiveLimit);
+    let merged = 0;
+    for (const { orderId } of rows) {
+      if ((await evaluateOrder(orderId, { retryErrors: true })) === 'merged') merged += 1;
+    }
+    return { scanned: rows.length, merged };
+  }
+
+  return { evaluateOrder, mergeForReviewRequest, handleCheckSuiteCompleted, sweepProject };
+}

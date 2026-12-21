@@ -9,8 +9,8 @@ Set all three variables to turn the integration on. The private key may be a PEM
 Do this only when you want pull-request linking. The private key and webhook secret belong in the host environment (Coolify env, or a local `.env` that is not committed), never in the repo.
 
 1. On GitHub: **Settings → Developer settings → GitHub Apps → New GitHub App**. Set the homepage URL to `https://<domain>`.
-2. **Webhook.** URL: `https://<domain>/webhooks/github`. Secret: the same value as `GITHUB_WEBHOOK_SECRET`. Subscribe to the **Pull requests** (`pull_request`) event only.
-3. **Permissions.** Repository permissions → **Metadata: Read** (GitHub requires this), **Pull requests: Read and write** (read for linking; write so the App can post independent-review verdicts as pull request reviews), **Checks: Read**, and **Contents: Read**. Nothing else. Code is pushed by the runner's own git credentials, never by the App. Linking alone works with Metadata and Pull requests read; without write access verdicts are still recorded in Taskboard and simply not posted.
+2. **Webhook.** URL: `https://<domain>/webhooks/github`. Secret: the same value as `GITHUB_WEBHOOK_SECRET`. Subscribe to the **Pull request** (`pull_request`) and **Check suite** (`check_suite`) events.
+3. **Permissions.** Repository permissions → **Metadata: Read** (GitHub requires this), **Pull requests: Read and write** (read for linking; write so the App can post independent-review verdicts as pull request reviews), **Contents: Read and write** (GitHub requires it to merge a pull request through the API), **Checks: Read**, and **Commit statuses: Read**. Nothing else. Code is pushed by the runner's own git credentials, never by the App. Linking alone works with Metadata and Pull requests read; without write access verdicts are still recorded in Taskboard and simply not posted, and without Contents write the factory merge below is refused by GitHub.
 4. Generate a private key (the `.pem` download). Set `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, and `GITHUB_WEBHOOK_SECRET` in the environment.
 5. Install the app on the account or organization and choose the repositories Taskboard should see. After the app is configured, **Settings → GitHub App** in Taskboard lists those installations. Register the repositories Taskboard should attach to issues (a webhook only links a pull request when the GitHub repository id matches a registered repository).
 
@@ -22,11 +22,11 @@ Deploy-time ordering (domain, TLS, then the app) is in [Deployment](deployment.m
 
 - Unsigned, missing, or wrong secret: `401` and `{"error":"Invalid signature"}`. This includes the case where `GITHUB_WEBHOOK_SECRET` is unset. The handler does not parse JSON first.
 - Body larger than 5 MiB: `413` before the signature check.
-- Signed, but not a `pull_request` event, or a `pull_request` action other than `opened`, `reopened`, `synchronize`, or `closed`: `204` with no body.
+- Signed, but not a `pull_request` or `check_suite` event, a `pull_request` action other than `opened`, `reopened`, `synchronize`, or `closed`, or a `check_suite` action other than `completed`: `204` with no body.
 - Signed `pull_request` for a repository that is not registered (no row with that GitHub repository id): `204`.
 - Signed, handled delivery that Taskboard accepts: `200` and `{"ok":true}`.
 
-Handled actions are `opened`, `reopened`, `synchronize`, and `closed`. On `closed`, a pull request with `merged: true` is stored as `merged`; otherwise it is `closed`.
+Handled actions are `opened`, `reopened`, `synchronize`, and `closed`. On `closed`, a pull request with `merged: true` is stored as `merged`; otherwise it is `closed`. A completed `check_suite` (repository registered, `head_sha` present) answers `200` and re-evaluates the submitted deliveries that claim that head SHA; see [Merge and CI repair](#merge-and-ci-repair).
 
 ## How issue keys are found
 
@@ -99,13 +99,32 @@ If GitHub answers `422` (an inline line is not part of the diff), the post is re
 
 The source issue gets one short system comment (verdict, finding count, one-line summary, PR link). The repair order's prompt carries the findings and the review URL and tells the agent to push to the issue's work branch and not open a new pull request.
 
+## Merge and CI repair
+
+Taskboard merges approved pull requests itself instead of enabling GitHub auto-merge, which stays armed across later pushes and could merge an unreviewed fix commit. For a submitted implement delivery with an open pull request artifact, the merge gate holds only when all of these are true:
+
+1. The project's factory profile exists and `autoMerge` is on (default on; the checkbox is under **Advanced factory settings**). A project without a factory profile is never auto-merged.
+2. A decided `pass` independent review is bound to the delivery's current revision digest (a stale or different-agent pass does not count).
+3. The delivery gate verdict has no blocking reason other than the missing merge evidence (`required_pr_unverified`). Human-review requirements, failing declared checks, scope changes and open decisions all keep the merge from happening.
+4. Checks are green on the artifact's claimed head SHA: every check run completed as `success`, `neutral` or `skipped`, and the combined commit status is `success` or has no statuses. A commit with no checks is green. Queued or running checks mean "wait"; nothing happens until a later trigger.
+
+Then the server calls `PUT /repos/{owner}/{repo}/pulls/{n}/merge` with `merge_method: squash` and `sha` set to the claimed head SHA. GitHub refuses the merge when the head moved, and Taskboard never retries against a moved head. Each (pull request, head SHA) is claimed once in `pull_request_merge_requests` before the call, so concurrent triggers and redelivered webhooks cannot merge twice. A delivery with several pull requests merges only when every one is green, and merges them in order. The normal `closed`/merged webhook then records the verified merge observation and the delivery is accepted unchanged.
+
+Triggers: a `pass` review being published, a completed `check_suite` for a claimed head SHA, and the explicit `POST /api/v1/work/projects/:id/reconcile` sweep (at most 25 submitted implement orders; it is also the only trigger that retries a head whose merge ended in an error). A missing or unconfigured App skips everything.
+
+**CI repair.** When a head SHA has failing checks (`failure` or `timed_out`; cancelled and action-required runs only block the merge), Taskboard fetches up to 10 failing check runs (name, output title and summary, 2 KiB each) and runs the same factory revision as a `changes_requested` review: the submitted order is superseded and a replacement is queued, with the failures in its prompt under "CI failures on <sha7>". It counts as a factory cycle against the cap (reaching it holds the order with `factory_cycle_cap`) and the issue gets one short system comment ("CI failed on <sha7>: <check names>"). Idempotent per delivery and head SHA, so a redelivered `check_suite` never revises twice. This does not need a review verdict first.
+
+**Merge conflicts.** When GitHub reports `mergeable_state: dirty`, or refuses a merge with `405`/`409` and the pull request is then `dirty`, one revision is queued with the single finding "Rebase `<branch>` on `<default branch>` and resolve conflicts; push to the same branch." It counts as a factory cycle. Any other merge refusal (not mergeable for another reason such as branch protection, head moved, GitHub errors) records its class on the merge request row, posts one short system comment, and is not retried by webhooks; run a reconcile to retry.
+
+**Branch protection (optional).** Required status checks on the default branch are compatible: Taskboard's check gate waits for the same checks, and GitHub refuses a merge while one is missing. A required approving review may block the API merge because the App's `APPROVE` review might not satisfy your rules, so leave required approvals off (or let the App bypass them) when Taskboard should merge.
+
 ## Test delivery
 
 After the app is installed and the repository is registered:
 
 - A signed `pull_request` delivery that Taskboard handles returns `200` and `{"ok":true}`. A pull request whose branch, title, or body mentions an issue key shows up on that issue. On merge, only the branch-key issue and explicit closing references (`Fixes IS-15`, `Closes IS-15`, …) record `pr_merged` and a verified observation; a key merely mentioned in the title/body (e.g. as a follow-up) is linked but records no merge. Issue status does not change. Redelivering the same merged event is safe (one merge record, even if deliveries run concurrently), and an older open/synchronize delivery arriving after the merge is ignored.
 - An unsigned delivery, or one signed with a different secret, returns `401` before the body is parsed as JSON.
-- GitHub's ping event is not `pull_request`. A signed ping is acknowledged with `204`, not `200`.
+- GitHub's ping event is neither `pull_request` nor `check_suite`. A signed ping is acknowledged with `204`, not `200`.
 
 ## See also
 

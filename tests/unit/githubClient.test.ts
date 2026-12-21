@@ -92,7 +92,8 @@ function makeMockFetch() {
         state: 'open',
         merged_at: null,
         html_url: 'https://github.com/octo/hello/pull/5',
-        head: { ref: 'feature/fix' },
+        head: { ref: 'feature/fix', sha: 'a'.repeat(40) },
+        mergeable_state: 'clean',
         user: { login: 'dev' },
       });
     }
@@ -357,6 +358,8 @@ describe('GitHubAppClient.getPullRequest', () => {
       branch: 'feature/fix',
       authorLogin: 'dev',
       htmlUrl: 'https://github.com/octo/hello/pull/5',
+      headSha: 'a'.repeat(40),
+      mergeableState: 'clean',
     });
     expect(tokenCallCount()).toBe(1);
     const prCall = calls.find((c) => c.url.endsWith('/repos/octo/hello/pulls/5'));

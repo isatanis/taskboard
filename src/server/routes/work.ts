@@ -14,6 +14,7 @@ import {
   type IssueDecisionRow,
 } from '../services/workContext.js';
 import { createRunsService } from '../services/runs.js';
+import { createFactoryMergeService, type FactoryMergeGitHubClient } from '../services/factoryMerge.js';
 import { createReviewPublishingService } from '../services/reviewPublishing.js';
 import type { GitHubAppClient } from '../github/client.js';
 import {
@@ -378,7 +379,7 @@ function projectOut(project: Project) {
  * action is reachable via GET; reconcile never launches work.
  */
 export function createWorkRoutes(
-  githubClient?: Pick<GitHubAppClient, 'createPullRequestReview'>,
+  githubClient?: Pick<GitHubAppClient, 'createPullRequestReview'> & Partial<FactoryMergeGitHubClient>,
 ): Hono<AuthEnv> {
   const routes = new Hono<AuthEnv>();
 
@@ -585,6 +586,9 @@ export function createWorkRoutes(
         id,
         limit,
       );
+      // Bounded merge/CI-repair sweep for submitted deliveries whose webhook
+      // trigger was missed or whose earlier merge attempt errored.
+      await createFactoryMergeService(db, { githubClient }).sweepProject(id, limit);
       return c.json({
         expiredRuns,
         scanned: result.scanned,
