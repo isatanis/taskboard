@@ -190,6 +190,11 @@ export type FactoryWorkspaceForm = {
   refineModel: string;
   refineModelReasoningEffort: string;
   preservedRefineModelPolicy: ProjectFactoryProfile['refineModelPolicy'];
+  reviewModelProfileId: string;
+  reviewModelProvider: string;
+  reviewModel: string;
+  reviewModelReasoningEffort: string;
+  preservedReviewModelPolicy: ProjectFactoryProfile['reviewModelPolicy'];
 };
 
 type ExactPolicyFields = { profileId: string; provider: string; model: string; reasoning: string };
@@ -296,6 +301,11 @@ export function emptyFactoryWorkspaceForm(): FactoryWorkspaceForm {
     refineModel: '',
     refineModelReasoningEffort: '',
     preservedRefineModelPolicy: null,
+    reviewModelProfileId: '',
+    reviewModelProvider: '',
+    reviewModel: '',
+    reviewModelReasoningEffort: '',
+    preservedReviewModelPolicy: null,
   };
 }
 
@@ -307,6 +317,7 @@ export function factoryWorkspaceFormFromProfile(
     profile.skillPackId == null ? undefined : packs.find((row) => row.id === profile.skillPackId);
   const defaultFields = exactPolicyFields(profile.defaultModelPolicy);
   const refineFields = exactPolicyFields(profile.refineModelPolicy);
+  const reviewFields = exactPolicyFields(profile.reviewModelPolicy);
   return {
     skillPackId: profile.skillPackId == null ? '' : String(profile.skillPackId),
     // A profile pin that lags the shared pack must not be offered as a
@@ -333,6 +344,11 @@ export function factoryWorkspaceFormFromProfile(
     refineModel: refineFields.model,
     refineModelReasoningEffort: refineFields.reasoning,
     preservedRefineModelPolicy: profile.refineModelPolicy,
+    reviewModelProfileId: reviewFields.profileId,
+    reviewModelProvider: reviewFields.provider,
+    reviewModel: reviewFields.model,
+    reviewModelReasoningEffort: reviewFields.reasoning,
+    preservedReviewModelPolicy: profile.reviewModelPolicy,
   };
 }
 
@@ -419,6 +435,20 @@ export function buildFactoryProfilePayload(
   );
   if (!refinePolicy.ok) return refinePolicy;
   payload.refineModelPolicy = refinePolicy.payload;
+  const reviewPolicy = buildExactPolicy(
+    {
+      profileId: form.reviewModelProfileId,
+      provider: form.reviewModelProvider,
+      model: form.reviewModel,
+      reasoning: form.reviewModelReasoningEffort,
+    },
+    form.preservedReviewModelPolicy,
+    'review',
+  );
+  if (!reviewPolicy.ok) return reviewPolicy;
+  // The server accepts only an exact review policy; a stored non-exact one cannot exist.
+  payload.reviewModelPolicy =
+    reviewPolicy.payload?.mode === 'exact' ? reviewPolicy.payload : null;
 
   if (skillPackId === null) {
     payload.skillPinSha = null;

@@ -1105,6 +1105,7 @@ export const projectFactoryProfiles = pgTable('project_factory_profiles', {
   defaultStartMode: startModeEnum('default_start_mode').notNull().default('autonomous'),
   defaultModelPolicy: jsonb('default_model_policy').$type<ModelPolicy>(),
   refineModelPolicy: jsonb('refine_model_policy').$type<ModelPolicy>(),
+  reviewModelPolicy: jsonb('review_model_policy').$type<ModelPolicy>(),
   cycleCap: integer('cycle_cap').notNull().default(5),
   wallTimeCapMs: integer('wall_time_cap_ms'),
   requiresIndependentReview: boolean('requires_independent_review').notNull().default(true),

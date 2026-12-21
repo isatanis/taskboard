@@ -90,6 +90,7 @@ describe('factory contracts', () => {
         defaultStartMode: 'autonomous',
         defaultModelPolicy: null,
         refineModelPolicy: null,
+        reviewModelPolicy: null,
         cycleCap: 5,
         wallTimeCapMs: null,
         requiresIndependentReview: true,
