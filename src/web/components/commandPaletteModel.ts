@@ -228,7 +228,7 @@ export function paletteActionsForIssue(issue: {
     },
     {
       kind: 'preview-approval',
-      label: `Preview ${issue.key} for approval`,
+      label: `Open ${issue.key}`,
       keywords: 'preview approval approve scope inspect detail',
     },
   ];

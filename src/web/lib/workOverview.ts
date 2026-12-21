@@ -49,8 +49,8 @@ export function workItemActionLabel(item: WorkOverviewItem): string {
   ) {
     return 'Review delivery';
   }
-  if (item.section === 'needsAttention') return 'Open work controls';
-  if (item.section === 'ready') return 'Preview for approval';
+  if (item.section === 'needsAttention') return 'Open issue';
+  if (item.section === 'ready') return 'Open issue';
   if (item.section === 'delivered') return 'Open delivery';
   return 'Open issue';
 }
@@ -63,10 +63,10 @@ export function workItemKindLabel(item: WorkOverviewItem): string {
       // A quarantined over-budget head (I4) names its remedy, like
       // the still-queued `context_budget_hold` probe label below.
       return item.blocker === 'context_budget_exceeded'
-        ? 'Context too large — consolidate with owner'
-        : 'Held';
+        ? 'Context too large — shorten the issue'
+        : 'On hold';
     case 'expired_run':
-      return 'Lease expired';
+      return 'Agent stopped responding';
     case 'failed_evidence':
       return 'Evidence needs revision';
     case 'owner_review':
@@ -82,11 +82,11 @@ export function workItemKindLabel(item: WorkOverviewItem): string {
     case 'retry_cooldown':
       return 'Retry scheduled';
     case 'context_budget_hold':
-      return 'Context too large — consolidate with owner';
+      return 'Context too large — shorten the issue';
     case 'model_profile_unavailable':
-      return 'Waiting for its model profile';
+      return 'Waiting for a matching agent';
     case 'missing_factory_profile':
-      return 'Missing factory profile';
+      return 'Project setup incomplete';
     case null:
       return item.section === 'running'
         ? 'Running'
