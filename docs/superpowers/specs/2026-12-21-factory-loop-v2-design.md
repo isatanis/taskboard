@@ -46,15 +46,17 @@ issue created
       changes_requested → fix (Grok, same branch) → review   (cap 5)
       pass → server enables GitHub auto-merge
   → CI red      → fix with failing check names (same cycle counter)
-  → merged      → wait until the deployed app reports the merge SHA
-  → qa          (Grok)           test the deployed app
+  → merged      → source accepted; a linked QA issue is queued
+  → qa          (Grok)           wait until the deployed app reports the
+                                 merge SHA, then test it (own QA issue)
       findings → create_followup → new issues → their own cycles
-      clean    → issue done, workspace removed
+      done     → QA issue done, source workspace removed
 ```
 
-Every stage is a work order on the **same issue**. The existing invariant of
-at most one running run per issue serializes the stages, so they can share a
-workspace safely.
+Every stage except QA is a work order on the **same issue**. The existing
+invariant of at most one running run per issue serializes the stages, so they
+can share a workspace safely. QA is a work order on its own linked QA issue
+that checks out into the source issue's workspace.
 
 Healthy cycles never notify the owner. The owner is notified (inbox
 `needsAttention`, as today) for: an open question, cycle cap reached,
@@ -157,25 +159,61 @@ and a QA finding that is a product decision rather than a defect.
 
 ## 4. Post-deploy QA (Coolify)
 
+QA runs on a **separate QA issue**, modelled on the independent review issue,
+so the source issue is accepted on merge exactly as before and QA never
+blocks or reopens it.
+
 - Coolify deploys on merge. The deployed app must expose the commit it runs:
   `GET <healthUrl>` returns `{ "commit": "<sha>" }`. In Coolify this comes
-  from the build-time `SOURCE_COMMIT` variable (verify it is enabled for the
-  application; Coolify exposes it as a predefined variable). This is the only
-  per-project app change and needs no Coolify API token.
-- The factory profile `qaProfile` becomes live, minimal shape:
-  `{ healthUrl, appUrl, deployTimeoutMs (default 15 min), notes? }`.
-  Secrets stay in the runner-side env file.
-- After the merge observation, the server queues a `qa` order on the issue.
-  The QA runner, before spawning, polls `healthUrl` until `commit` exactly
-  equals the merge commit, or until the timeout passes (timeout holds with `deploy_not_observed`; no child is
-  spawned and no defect issue is opened for an environment problem).
+  from the predefined `SOURCE_COMMIT` variable (verify it reaches the running
+  application). Taskboard does this itself: the optional server env
+  `SOURCE_COMMIT` is reported by `/healthz` as `{ "status": "ok", "commit":
+  <value|null> }`. This is the only per-project app change and needs no
+  Coolify API token.
+- `pull_requests.merge_commit_sha` is written from the merged webhook. The
+  merge observation keeps `head.sha` as acceptance evidence.
+- The factory profile `qaProfile` is `{ healthUrl, appUrl, deployTimeoutMs?
+  (60 000 to 3 600 000, default 900 000), notes? (at most 2000) }`, validated
+  on write and edited in the Projects factory form. Secrets stay in the
+  runner-side env file.
+- When a source **implement** order is accepted (auto or manual) and the
+  profile has a `qaProfile` and every PR artifact of the delivery has a
+  `merge_commit_sha`, the server creates, once per source order (unique
+  `qa_requests.sourceOrderId`), a top-level issue `QA: <KEY> <title>`
+  `related_to` the source, with one queued `qa` order. Creation runs after the
+  acceptance commit and is idempotent and best-effort. Merges recorded before
+  the migration have no `merge_commit_sha` and get no QA. `qa` orders are never
+  created by generic approval or revision.
+- QA snapshot: objective "Verify <KEY> on the deployed app", criteria copied
+  from the source, one required `qa_report` report artifact, the factory
+  profile default model policy, factory fields as for review orders, and
+  `qaTarget { sourceIssueKey, mergeCommitShas[{repositoryId, sha}], healthUrl,
+  appUrl, deployTimeoutMs }`. The work payload carries `sourceIssueKey` and
+  `qaTarget`.
+- Roles: `qa` takes only `qa` orders; implementer and reviewer never take
+  them; an unset role may take any kind.
+- The runner, before provisioning or spawning, polls `healthUrl` (GET, 10 s
+  timeout, every 15 s, lease heartbeats continuing) until the JSON `commit`
+  matches a merge commit. Match is case-insensitive and a prefix of at least 7
+  characters matches in either direction; any one of `mergeCommitShas` is
+  enough. On `deployTimeoutMs` it releases non-retryable
+  `deploy_not_observed`: the order is `held` with that hold reason, shown in
+  `/work` needsAttention, no child is spawned and no defect issue is opened
+  for an environment problem.
 - The QA child tests the changed path plus one neighbouring flow against
-  `appUrl` and writes checks plus a report. Findings go through the existing
-  `followups` outcome field (`create_followup`), linked `related_to` the
-  source. Each new issue enters the pipeline at refine.
-- QA pass accepts the issue (`done`). QA with findings also accepts the
-  source; the findings live in the new issues. A project without `qaProfile`
-  accepts on merge, as today.
+  `appUrl`, read-only, with one check per criterion plus `qa_report`. Each
+  defect is a `followups` entry (repro, expected vs actual) through
+  `create_followup`, linked `related_to` the **source** issue and auto-queued,
+  so it enters the pipeline at refine.
+- The QA order auto-accepts when the report is complete (a failing check is a
+  finding, not missing evidence) and the QA issue becomes `done`. A failing
+  check never reopens the source. A project without `qaProfile` creates no QA.
+- Workspace: a detached checkout at the merge commit in
+  `issues/<sourceKey>/.qa/<repoSlug>/`, skills in `.qa/.skills/qa/`. After the
+  runner successfully submits the QA outcome it removes the source issue
+  workspace `issues/<sourceKey>/` (branch worktrees, `.review/`, `.qa/`):
+  only clean worktrees whose HEAD is contained in a remote branch, never
+  forced. Anything else is retained and reported.
 - Webhooks from Coolify are not used. Polling the app's own health endpoint
   works for any host and is the single source of truth for "deployed".
 
@@ -262,6 +300,8 @@ Documented in `docs/runner.md`, no code beyond section 1's clone-from-remote:
 
 - `issues.work_branch` text null.
 - `work_orders.kind` adds `qa`.
+- `qa_requests` (unique `source_order_id`, unique `qa_issue_id`, `qa_order_id`):
+  the exactly-once guard linking a source order to its QA issue and order.
 - `pull_requests.merge_commit_sha` text null, written from the merged
   webhook's `pull_request.merge_commit_sha`. Used only as the QA deploy
   target. The merge observation keeps `pull_request.head.sha` and stays the
@@ -283,8 +323,9 @@ Documented in `docs/runner.md`, no code beyond section 1's clone-from-remote:
    Taskboard shows a one-line summary with a link.
 3. **Auto-merge + CI-red repair + conflict handling** (section 3).
 4. **Post-deploy QA** (section 4). Done when: a merged change on a Coolify
-   app is tested only after `/healthz` reports the merge SHA, and a finding
-   opens a linked issue that enters the pipeline.
+   app is tested only after `/healthz` reports the merge SHA, a finding
+   opens a linked issue that enters the pipeline, and the finished issue's
+   workspace is removed.
 5. **Refine-first** (section 5) and stage skill keys (section 6).
 6. **Mixed-kind runners + usage cap** (section 7) and the Ubuntu runbook.
 

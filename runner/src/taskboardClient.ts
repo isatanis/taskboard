@@ -234,6 +234,14 @@ export interface ManagedWorkRepositoryPayload {
   baseSha: string | null;
 }
 
+export interface ManagedQaTarget {
+  sourceIssueKey: string;
+  mergeCommitShas: Array<{ repositoryId: number; sha: string }>;
+  healthUrl: string;
+  appUrl: string;
+  deployTimeoutMs: number;
+}
+
 export interface ManagedWorkPayload {
   runId: number;
   orderId: number;
@@ -285,6 +293,12 @@ export interface ManagedWorkPayload {
    * servers.
    */
   sourceIssueKey?: string | null;
+  /**
+   * Deployed-app target of a `qa` order: the runner waits until `healthUrl`
+   * reports one of the merge commits, then QA tests `appUrl`. Absent on
+   * older servers and on every other kind.
+   */
+  qaTarget?: ManagedQaTarget | null;
   /** Agent factory role at acquisition, when the server sends it. */
   factoryRole?: 'implementer' | 'reviewer' | 'qa' | null;
   /** Snapshotted skill index for this run's role, when the server sends it. */
@@ -328,6 +342,7 @@ export type ManagedReleaseReason =
   | 'voluntary'
   | 'invalid_result'
   | 'workspace_uncertain'
+  | 'deploy_not_observed'
   | 'crash'
   | 'timeout';
 
@@ -399,6 +414,15 @@ export interface ManagedTaskboardClient {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const protocol = new URL(value).protocol;
+    return protocol === 'http:' || protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
 
 function validWorkPayload(value: unknown, tool: string): ManagedWorkPayload {
@@ -489,7 +513,7 @@ function validWorkPayload(value: unknown, tool: string): ManagedWorkPayload {
   if (
     value.kind !== undefined &&
     (typeof value.kind !== 'string' ||
-      !['implement', 'research', 'refine', 'review'].includes(value.kind))
+      !['implement', 'research', 'refine', 'review', 'qa'].includes(value.kind))
   ) {
     throw bad('kind is malformed');
   }
@@ -522,6 +546,33 @@ function validWorkPayload(value: unknown, tool: string): ManagedWorkPayload {
     (typeof value.sourceIssueKey !== 'string' || !isSafeIssueKey(value.sourceIssueKey))
   ) {
     throw bad('sourceIssueKey is malformed');
+  }
+  if (value.qaTarget !== undefined && value.qaTarget !== null) {
+    if (!isRecord(value.qaTarget)) throw bad('qaTarget is malformed');
+    const target = value.qaTarget;
+    if (
+      typeof target.sourceIssueKey !== 'string' ||
+      !isSafeIssueKey(target.sourceIssueKey) ||
+      !Array.isArray(target.mergeCommitShas) ||
+      target.mergeCommitShas.length === 0 ||
+      target.mergeCommitShas.some(
+        (entry) =>
+          !isRecord(entry) ||
+          typeof entry.repositoryId !== 'number' ||
+          !Number.isInteger(entry.repositoryId) ||
+          typeof entry.sha !== 'string' ||
+          !/^[0-9a-fA-F]{7,64}$/.test(entry.sha),
+      ) ||
+      typeof target.healthUrl !== 'string' ||
+      !isHttpUrl(target.healthUrl) ||
+      typeof target.appUrl !== 'string' ||
+      !isHttpUrl(target.appUrl) ||
+      typeof target.deployTimeoutMs !== 'number' ||
+      !Number.isInteger(target.deployTimeoutMs) ||
+      target.deployTimeoutMs < 1
+    ) {
+      throw bad('qaTarget fields are malformed');
+    }
   }
   if (
     value.factoryRole !== undefined &&

@@ -28,6 +28,8 @@ import {
   buildInteractiveWorkInstructions,
   buildRefineInteractiveWorkInstructions,
   buildRefineRunnerWorkInstructions,
+  buildQaInteractiveWorkInstructions,
+  buildQaRunnerWorkInstructions,
   buildReviewInteractiveWorkInstructions,
   buildReviewRunnerWorkInstructions,
   buildRunnerWorkInstructions,
@@ -511,6 +513,11 @@ export function assertSnapshotFitsBudget(args: {
           utf8ByteLength(buildReviewRunnerWorkInstructions(args.issueKey)),
           utf8ByteLength(buildReviewInteractiveWorkInstructions(args.issueKey)),
         )
+      : args.kind === 'qa'
+        ? Math.max(
+            utf8ByteLength(buildQaRunnerWorkInstructions(args.issueKey)),
+            utf8ByteLength(buildQaInteractiveWorkInstructions(args.issueKey)),
+          )
       : args.kind === 'refine'
         ? Math.max(
             utf8ByteLength(buildRefineRunnerWorkInstructions(args.issueKey)),
@@ -906,6 +913,12 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
       throw new ApiError(
         409,
         'Review orders are created by an independent review request on a submitted delivery, not by generic approval',
+      );
+    }
+    if (explicitKind === 'qa') {
+      throw new ApiError(
+        409,
+        'QA orders are created by the server when an implement order is accepted, not by generic approval',
       );
     }
 
@@ -1441,6 +1454,12 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
             'A revision cannot approve a review order; independent reviews are requested on a submitted delivery',
           );
         }
+        if (order.kind === 'qa' || resolvedKind === 'qa') {
+          throw new ApiError(
+            409,
+            'QA orders are created by the server and cannot be revised; QA defects become follow-up issues',
+          );
+        }
         if (input.expectedScopeVersion !== issue.scopeVersion) {
           throw new ApiError(
             409,
@@ -1817,7 +1836,7 @@ export async function reviseFromFactoryTx(
       `Work order ${sourceOrderId} is ${order.state}; only a submitted delivery can be revised`,
     );
   }
-  if (order.kind === 'review' || order.kind === 'refine') {
+  if (order.kind === 'review' || order.kind === 'refine' || order.kind === 'qa') {
     throw new ApiError(
       409,
       `Work order ${sourceOrderId} is a ${order.kind} order and cannot be factory-revised`,

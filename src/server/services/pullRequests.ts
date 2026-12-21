@@ -106,6 +106,12 @@ export interface PullRequestsService {
   recordVerifiedMergeObservation(
     input: RecordMergeObservationInput,
   ): Promise<PullRequestMergeObservation | null>;
+  /**
+   * Store the webhook's `pull_request.merge_commit_sha` (the commit a
+   * deploy will report). First write wins; a missing or non-40-hex value
+   * is ignored. It is a QA deploy target only — never acceptance evidence.
+   */
+  recordMergeCommitSha(pullRequestId: number, mergeCommitSha: string | null): Promise<void>;
 }
 
 type IssueRow = typeof issues.$inferSelect;
@@ -839,11 +845,24 @@ export function createPullRequestsService(
     return existing ?? null;
   }
 
+  async function recordMergeCommitSha(
+    pullRequestId: number,
+    mergeCommitSha: string | null,
+  ): Promise<void> {
+    const sha = mergeCommitSha?.trim().toLowerCase() ?? '';
+    if (!/^[0-9a-f]{40}$/.test(sha)) return;
+    await db
+      .update(pullRequests)
+      .set({ mergeCommitSha: sha })
+      .where(and(eq(pullRequests.id, pullRequestId), sql`${pullRequests.mergeCommitSha} IS NULL`));
+  }
+
   return {
     linkPullRequestByUrl,
     linkPullRequest,
     upsertGithubPullRequest,
     applyPullRequestMerged,
     recordVerifiedMergeObservation,
+    recordMergeCommitSha,
   };
 }

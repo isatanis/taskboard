@@ -167,8 +167,9 @@ export function createWebhookRoutes(
     const branch = stringOrNull(head.ref);
     // Immutable source identity for the verified merge observation
     // (4B): the PR's head SHA at merge time — never the merge commit
-    // SHA, which lives elsewhere in the payload and is ignored here.
+    // SHA, which is stored separately as the QA deploy target.
     const headSha = stringOrNull(head.sha) ?? '';
+    const mergeCommitSha = stringOrNull(prPayload.merge_commit_sha);
     const user = isRecord(prPayload.user) ? prPayload.user : {};
     const authorLogin = stringOrNull(user.login);
 
@@ -225,6 +226,7 @@ export function createWebhookRoutes(
         headSha,
         observedAt: new Date(),
       });
+      await prService.recordMergeCommitSha(pr.id, mergeCommitSha);
     }
 
     if (!staleAfterMerge) {

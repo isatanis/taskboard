@@ -25,7 +25,9 @@ import {
   type ManagedTaskboardClient,
   type ManagedWorkPayload,
 } from './taskboardClient.js';
+import { waitForDeploy, type DeployWaitOptions } from './deployWait.js';
 import {
+  cleanupIssueWorkspace as defaultCleanupIssueWorkspace,
   prepareWorkspace as defaultPrepareWorkspace,
   isSafeProjectSlug,
   WorkspaceSetupError,
@@ -91,6 +93,10 @@ export interface ManagedRunnerDeps {
   homeDir?: string;
   cwd?: string;
   prepareWorkspace?: typeof defaultPrepareWorkspace;
+  /** Removes the finished issue's workspace after a QA submission (tests inject). */
+  cleanupIssueWorkspace?: typeof defaultCleanupIssueWorkspace;
+  /** Health-URL fetch for the QA deploy wait (tests inject; default global fetch). */
+  fetchFn?: DeployWaitOptions['fetchFn'];
   materializeSkills?: (input: MaterializeSkillsInput) => Promise<MaterializeSkillsResult>;
   /**
    * Optional submit-adapter override (tests). Absent = the client's real
@@ -349,9 +355,9 @@ function validManagedWork(work: ManagedWorkPayload): boolean {
   );
 }
 
-/** Review and refine orders are read-only and carry no work branch. */
+/** Review, refine and QA orders are read-only and carry no work branch. */
 function usesWorkBranch(kind: string | undefined): boolean {
-  return kind !== 'review' && kind !== 'refine';
+  return kind !== 'review' && kind !== 'refine' && kind !== 'qa';
 }
 
 function isInsidePath(child: string, parent: string): boolean {
@@ -387,6 +393,9 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
   const agentId = deps.agentId ?? config.managedAgentId;
   const projectKey = deps.projectKey ?? config.managedProjectKey;
   const prepareFn = deps.prepareWorkspace ?? defaultPrepareWorkspace;
+  const cleanupIssueFn = deps.cleanupIssueWorkspace ?? defaultCleanupIssueWorkspace;
+  const fetchFn: DeployWaitOptions['fetchFn'] =
+    deps.fetchFn ?? ((url, init) => fetch(url, { signal: init.signal }));
   const materializeFn = deps.materializeSkills ?? defaultMaterializeSkills;
   const random = deps.random ?? Math.random;
   const uuid = deps.uuid ?? randomUUID;
@@ -601,6 +610,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       dispatchKind: null,
       finished: false,
     };
+    let qaSubmitted = false;
     let workspace: PreparedWorkspace | null = null;
     let outcomeDir: string | null = null;
     let resultPath: string | null = null;
@@ -798,6 +808,46 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       // Renewal starts at acquisition, covering workspace setup below.
       scheduleRenewal(control);
 
+      // --- QA deploy wait: never test (or spawn) before the deployed app
+      // reports the merged commit. Lease renewal keeps running meanwhile.
+      if (claimedWork.kind === 'qa') {
+        const target = claimedWork.qaTarget ?? null;
+        if (target === null) {
+          logger.error(`run ${control.runId}: QA work carries no qaTarget; holding as invalid_result`);
+          await dispatchRelease('invalid_result', false, () => {
+            entry.invalidResult++;
+          });
+          return entry;
+        }
+        logger.info(
+          `run ${control.runId}: waiting up to ${Math.round(target.deployTimeoutMs / 1000)}s for ${target.healthUrl} to report the merged commit`,
+        );
+        const waited = await waitForDeploy({
+          healthUrl: target.healthUrl,
+          targetShas: target.mergeCommitShas.map((entryItem) => entryItem.sha),
+          timeoutMs: target.deployTimeoutMs,
+          fetchFn,
+          now,
+          sleep,
+          shouldStop: () => control.leaseLost,
+        });
+        if (control.leaseLost || waited.status === 'aborted') {
+          entry.lostLease = 1;
+          logger.error(`run ${control.runId}: lease lost during the deploy wait; not spawning`);
+          return entry;
+        }
+        if (waited.status === 'timeout') {
+          logger.error(
+            `run ${control.runId}: deployed app never reported the merged commit within the timeout (last reported: ${waited.lastObserved ?? 'none'}); releasing as deploy_not_observed, no child spawned`,
+          );
+          await dispatchRelease('deploy_not_observed', false, () => {
+            entry.failed++;
+          });
+          return entry;
+        }
+        logger.info(`run ${control.runId}: deployed app reports ${waited.commit}; starting QA`);
+      }
+
       // --- Workspace (3B) before any spawn ---------------------------------
       // Resume refs (5C): the full work context carries known-good
       // commits from earlier deliveries; fetch it once here and pass
@@ -828,7 +878,11 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           workBranch: claimedWork.workBranch ?? null,
           // Review orders check the delivered head out inside the source
           // issue's workspace tree instead of a throwaway run directory.
-          sourceIssueKey: claimedWork.kind === 'review' ? (claimedWork.sourceIssueKey ?? null) : null,
+          sourceIssueKey:
+            claimedWork.kind === 'review' || claimedWork.kind === 'qa'
+              ? (claimedWork.sourceIssueKey ?? null)
+              : null,
+          checkoutKind: claimedWork.kind === 'qa' ? 'qa' : 'review',
           ...(claimedWork.projectSlug !== undefined
             ? { projectSlug: claimedWork.projectSlug }
             : {}),
@@ -1315,6 +1369,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       );
       applyDispatch(result, () => {
         entry.submitted++;
+        if (claimedWork.kind === 'qa') qaSubmitted = true;
       });
       return entry;
     } catch (err) {
@@ -1350,6 +1405,37 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           logger.error(
             `run ${control.runId}: workspace cleanup uncertain; retained at ${workspace.cwd}`,
           );
+        }
+      }
+      // QA is the last stage of the source issue: once its outcome is
+      // recorded, remove the whole issue workspace under the safe rules
+      // (clean + pushed/merged only; anything else is retained and reported).
+      if (qaSubmitted) {
+        const sourceKey = claimedWork.qaTarget?.sourceIssueKey ?? claimedWork.sourceIssueKey ?? null;
+        const slug = claimedWork.projectSlug?.trim() ?? '';
+        if (sourceKey !== null && slug !== '') {
+          try {
+            const cleaned = await cleanupIssueFn({
+              root: config.managedWorkspaceRoot,
+              homeDir: deps.homeDir,
+              cwd: deps.cwd,
+              projectSlug: slug,
+              issueKey: sourceKey,
+            });
+            if (cleaned.removedPaths.length > 0) {
+              logger.info(
+                `run ${control.runId}: removed ${sourceKey} workspace worktree(s): ${cleaned.removedPaths.join(', ')}`,
+              );
+            }
+            if (cleaned.retainedPaths.length > 0) {
+              entry.retainedWorkspacePaths.push(...cleaned.retainedPaths);
+              logger.warn(
+                `run ${control.runId}: retained ${sourceKey} workspace path(s) (dirty, unpushed or unverified): ${cleaned.retainedPaths.join(', ')}`,
+              );
+            }
+          } catch {
+            logger.error(`run ${control.runId}: ${sourceKey} workspace cleanup failed; left in place`);
+          }
         }
       }
       // The outcome file is private per-run output: remove best-effort

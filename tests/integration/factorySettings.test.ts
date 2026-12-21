@@ -471,7 +471,11 @@ describe.skipIf(!url)('factory settings: owner agent updates', () => {
       },
       cycleCap: 5,
       autoMerge: false,
-      qaProfile: { command: 'npm test' },
+      qaProfile: {
+        healthUrl: 'https://app.example.com/healthz',
+        appUrl: 'https://app.example.com',
+        notes: 'demo user',
+      },
     });
     expect(put.status).toBe(200);
     expect(put.body.projectId).toBe(project.id);
@@ -479,7 +483,26 @@ describe.skipIf(!url)('factory settings: owner agent updates', () => {
     expect(put.body.cycleCap).toBe(5);
     expect(put.body.defaultStartMode).toBe('autonomous');
     expect(put.body.autoMerge).toBe(false);
-    expect(put.body.qaProfile).toEqual({ command: 'npm test' });
+    expect(put.body.qaProfile).toEqual({
+      healthUrl: 'https://app.example.com/healthz',
+      appUrl: 'https://app.example.com',
+      deployTimeoutMs: 900_000,
+      notes: 'demo user',
+    });
+    const badQa = await req('PUT', `/api/v1/work/projects/${project.id}/factory-profile`, {
+      roleSkillIds: { implementer: [], reviewer: [], qa: [] },
+      qaProfile: { command: 'npm test' },
+    });
+    expect(badQa.status).toBe(400);
+    const badTimeout = await req('PUT', `/api/v1/work/projects/${project.id}/factory-profile`, {
+      roleSkillIds: { implementer: [], reviewer: [], qa: [] },
+      qaProfile: {
+        healthUrl: 'https://app.example.com/healthz',
+        appUrl: 'https://app.example.com',
+        deployTimeoutMs: 1000,
+      },
+    });
+    expect(badTimeout.status).toBe(400);
     expect(put.body.requiresIndependentReview).toBe(true);
 
     const got = await req('GET', `/api/v1/work/projects/${project.id}/factory-profile`);

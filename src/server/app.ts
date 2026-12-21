@@ -31,6 +31,8 @@ export interface AppDeps {
   // poll and its capability advertisement. Default off; index.ts maps
   // TASKBOARD_WAIT_FOR_WORK_ENABLED=true onto it.
   waitForWorkEnabled?: boolean;
+  // Commit this build runs, reported on /healthz (`SOURCE_COMMIT`).
+  sourceCommit?: string;
   // Absolute path to the built SPA (`dist/web`). When set, the app serves
   // static assets plus an index.html fallback for page routes. `index.ts`
   // derives the default from `import.meta.url` (never `process.cwd()`), so
@@ -81,7 +83,7 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
     await next();
   });
 
-  app.get('/healthz', (c) => c.json({ status: 'ok' }));
+  app.get('/healthz', (c) => c.json({ status: 'ok', commit: deps.sourceCommit ?? null }));
 
   // Pre-session entry points (setup/login) are registered BEFORE
   // csrfProtection so they are exempt from the double-submit check by

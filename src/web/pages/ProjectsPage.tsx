@@ -824,6 +824,59 @@ function FactoryWorkspacePanel({
         </div>
         <div className="field-row">
           <div className="field">
+            <label htmlFor={`${idPrefix}-qa-health-url`}>QA health URL</label>
+            <input
+              id={`${idPrefix}-qa-health-url`}
+              type="url"
+              autoComplete="off"
+              value={form.qaHealthUrl}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('qaHealthUrl', event.target.value)}
+            />
+            <span className="field-hint">
+              GET must return JSON with the running commit, for example
+              {' {"commit":"…"}'}. Leave both URLs empty to skip post-deploy QA.
+            </span>
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-qa-app-url`}>QA app URL</label>
+            <input
+              id={`${idPrefix}-qa-app-url`}
+              type="url"
+              autoComplete="off"
+              value={form.qaAppUrl}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('qaAppUrl', event.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-qa-timeout`}>Deploy timeout (minutes)</label>
+            <input
+              id={`${idPrefix}-qa-timeout`}
+              type="number"
+              min={1}
+              max={60}
+              value={form.qaDeployTimeoutMinutes}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('qaDeployTimeoutMinutes', event.target.value)}
+            />
+          </div>
+        </div>
+        <div className="field">
+          <label htmlFor={`${idPrefix}-qa-notes`}>QA notes</label>
+          <textarea
+            id={`${idPrefix}-qa-notes`}
+            rows={2}
+            value={form.qaNotes}
+            disabled={fieldsDisabled}
+            onChange={(event) => patch('qaNotes', event.target.value)}
+          />
+          <span className="field-hint">
+            Optional hints for the QA agent. Never put secrets here.
+          </span>
+        </div>
+        <div className="field-row">
+          <div className="field">
             <label htmlFor={`${idPrefix}-default-profile`}>Default model profile id</label>
             <input
               id={`${idPrefix}-default-profile`}

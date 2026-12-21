@@ -15,6 +15,9 @@ export const envSchema = z.object({
   // Opt-in wake hints (7D): exactly 'true' enables wait_for_work;
   // anything else (including unset/empty) keeps polling-only default.
   TASKBOARD_WAIT_FOR_WORK_ENABLED: optionalEnvString,
+  // Commit this build runs; Coolify provides it as `SOURCE_COMMIT`. Exposed on
+  // /healthz so post-deploy QA can tell when the new build is live.
+  SOURCE_COMMIT: optionalEnvString,
 });
 
 export type Env = z.infer<typeof envSchema>;

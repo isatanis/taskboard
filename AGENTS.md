@@ -222,7 +222,11 @@ Product detail lives in `docs/mcp.md`, `docs/runner.md`, and
 - Strict model profiles match field-by-field. Never substitute or
   downgrade a required profile. Factory roles gate acquisition:
   `reviewer` takes only `review` orders, `implementer` does not take
-  `review` orders, `qa` takes none until `qa` orders exist.
+  `review` or `qa` orders, `qa` takes only `qa` orders, and an unset role
+  keeps pre-factory eligibility (including `qa`). `qa` orders are created
+  only by the server when an implement order is accepted; the runner waits
+  for the deployed app to report the merge commit before it spawns, and a
+  timeout releases `deploy_not_observed` (non-retryable).
 - Independent review is read-only, bound to a revision digest, and must
   come from a different registered agent. A pass meets only that gate.
 - The runner verifies `get_capabilities` (including `managed_v2`) before

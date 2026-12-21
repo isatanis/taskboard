@@ -116,6 +116,7 @@ export const workOrderKindEnum = pgEnum('work_order_kind', [
   'research',
   'refine',
   'review',
+  'qa',
 ]);
 
 export const agentKindEnum = pgEnum('agent_kind', ['runner', 'interactive']);
@@ -320,6 +321,9 @@ export const pullRequests = pgTable(
     state: prStateEnum('state').notNull().default('open'),
     branch: text('branch'),
     authorLogin: text('author_login'),
+    // `pull_request.merge_commit_sha` from the merged webhook; used only as
+    // the QA deploy target. The merge observation keeps the head SHA.
+    mergeCommitSha: text('merge_commit_sha'),
     ...timestamps,
   },
   (table) => [
@@ -1056,6 +1060,25 @@ export const skillPacks = pgTable('skill_packs', {
   name: text('name').notNull(),
   gitUrl: text('git_url').notNull(),
   pinSha: text('pin_sha').notNull(),
+  ...timestamps,
+});
+
+// One QA issue per accepted implement order. The unique source order is the
+// exactly-once guard for QA creation.
+export const qaRequests = pgTable('qa_requests', {
+  id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+  sourceOrderId: integer('source_order_id')
+    .notNull()
+    .unique()
+    .references(() => workOrders.id, { onDelete: 'cascade' }),
+  sourceIssueId: integer('source_issue_id')
+    .notNull()
+    .references(() => issues.id, { onDelete: 'cascade' }),
+  qaIssueId: integer('qa_issue_id')
+    .notNull()
+    .unique()
+    .references(() => issues.id, { onDelete: 'cascade' }),
+  qaOrderId: integer('qa_order_id').references(() => workOrders.id, { onDelete: 'set null' }),
   ...timestamps,
 });
 
