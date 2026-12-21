@@ -169,6 +169,8 @@ export type FactoryWorkspaceForm = {
   implementerSkillIds: string;
   reviewerSkillIds: string;
   qaSkillIds: string;
+  refineSkillIds: string;
+  fixSkillIds: string;
   alwaysOnRulePath: string;
   cycleCap: string;
   defaultStartMode: StartMode;
@@ -183,7 +185,73 @@ export type FactoryWorkspaceForm = {
   defaultModel: string;
   defaultModelReasoningEffort: string;
   preservedDefaultModelPolicy: ProjectFactoryProfile['defaultModelPolicy'];
+  refineModelProfileId: string;
+  refineModelProvider: string;
+  refineModel: string;
+  refineModelReasoningEffort: string;
+  preservedRefineModelPolicy: ProjectFactoryProfile['refineModelPolicy'];
 };
+
+type ExactPolicyFields = { profileId: string; provider: string; model: string; reasoning: string };
+
+function exactPolicyFields(policy: ProjectFactoryProfile['defaultModelPolicy']): ExactPolicyFields {
+  return policy?.mode === 'exact'
+    ? {
+        profileId: policy.profileId,
+        provider: policy.provider ?? '',
+        model: policy.model ?? '',
+        reasoning: policy.reasoningEffort ?? '',
+      }
+    : { profileId: '', provider: '', model: '', reasoning: '' };
+}
+
+/**
+ * Exact-policy fields back to a policy. All blank keeps a non-exact stored
+ * policy (allowed/inherit) untouched and otherwise clears it; a partial
+ * exact tuple is refused.
+ */
+function buildExactPolicy(
+  fields: ExactPolicyFields,
+  stored: ProjectFactoryProfile['defaultModelPolicy'],
+  label: string,
+): BuildResult<ProjectFactoryProfile['defaultModelPolicy']> {
+  const profileId = fields.profileId.trim();
+  const provider = fields.provider.trim();
+  const model = fields.model.trim();
+  const reasoning = fields.reasoning.trim();
+  if (profileId === '' && provider === '' && model === '' && reasoning === '') {
+    return {
+      ok: true,
+      payload: stored !== null && stored.mode !== 'exact' ? stored : null,
+    };
+  }
+  if (profileId === '' || provider === '' || model === '') {
+    return {
+      ok: false,
+      error: `A ${label} model policy needs a profile id, the provider, and the exact model/version.`,
+    };
+  }
+  const sameExactIdentity =
+    stored !== null &&
+    stored.mode === 'exact' &&
+    stored.profileId === profileId &&
+    (stored.provider ?? '') === provider &&
+    (stored.model ?? '') === model &&
+    (stored.reasoningEffort ?? '') === reasoning;
+  return {
+    ok: true,
+    payload: {
+      mode: 'exact',
+      profileId,
+      provider,
+      model,
+      ...(reasoning !== '' ? { reasoningEffort: reasoning } : {}),
+      ...(sameExactIdentity && stored.pricingSupported !== undefined
+        ? { pricingSupported: stored.pricingSupported }
+        : {}),
+    },
+  };
+}
 
 function qaFieldsFromProfile(
   qaProfile: unknown,
@@ -210,6 +278,8 @@ export function emptyFactoryWorkspaceForm(): FactoryWorkspaceForm {
     implementerSkillIds: '',
     reviewerSkillIds: '',
     qaSkillIds: '',
+    refineSkillIds: '',
+    fixSkillIds: '',
     alwaysOnRulePath: '',
     cycleCap: '5',
     defaultStartMode: 'autonomous',
@@ -221,6 +291,11 @@ export function emptyFactoryWorkspaceForm(): FactoryWorkspaceForm {
     defaultModel: '',
     defaultModelReasoningEffort: '',
     preservedDefaultModelPolicy: null,
+    refineModelProfileId: '',
+    refineModelProvider: '',
+    refineModel: '',
+    refineModelReasoningEffort: '',
+    preservedRefineModelPolicy: null,
   };
 }
 
@@ -230,6 +305,8 @@ export function factoryWorkspaceFormFromProfile(
 ): FactoryWorkspaceForm {
   const pack =
     profile.skillPackId == null ? undefined : packs.find((row) => row.id === profile.skillPackId);
+  const defaultFields = exactPolicyFields(profile.defaultModelPolicy);
+  const refineFields = exactPolicyFields(profile.refineModelPolicy);
   return {
     skillPackId: profile.skillPackId == null ? '' : String(profile.skillPackId),
     // A profile pin that lags the shared pack must not be offered as a
@@ -238,25 +315,24 @@ export function factoryWorkspaceFormFromProfile(
     implementerSkillIds: joinCommaList(profile.roleSkillIds.implementer),
     reviewerSkillIds: joinCommaList(profile.roleSkillIds.reviewer),
     qaSkillIds: joinCommaList(profile.roleSkillIds.qa),
+    refineSkillIds: joinCommaList(profile.roleSkillIds.refine ?? []),
+    fixSkillIds: joinCommaList(profile.roleSkillIds.fix ?? []),
     alwaysOnRulePath: profile.alwaysOnRulePath ?? '',
     cycleCap: String(profile.cycleCap),
     defaultStartMode: profile.defaultStartMode,
     requiresIndependentReview: profile.requiresIndependentReview,
     autoMerge: profile.autoMerge,
     ...qaFieldsFromProfile(profile.qaProfile),
-    defaultModelProfileId:
-      profile.defaultModelPolicy?.mode === 'exact' ? profile.defaultModelPolicy.profileId : '',
-    defaultModelProvider:
-      profile.defaultModelPolicy?.mode === 'exact'
-        ? (profile.defaultModelPolicy.provider ?? '')
-        : '',
-    defaultModel:
-      profile.defaultModelPolicy?.mode === 'exact' ? (profile.defaultModelPolicy.model ?? '') : '',
-    defaultModelReasoningEffort:
-      profile.defaultModelPolicy?.mode === 'exact'
-        ? (profile.defaultModelPolicy.reasoningEffort ?? '')
-        : '',
+    defaultModelProfileId: defaultFields.profileId,
+    defaultModelProvider: defaultFields.provider,
+    defaultModel: defaultFields.model,
+    defaultModelReasoningEffort: defaultFields.reasoning,
     preservedDefaultModelPolicy: profile.defaultModelPolicy,
+    refineModelProfileId: refineFields.profileId,
+    refineModelProvider: refineFields.provider,
+    refineModel: refineFields.model,
+    refineModelReasoningEffort: refineFields.reasoning,
+    preservedRefineModelPolicy: profile.refineModelPolicy,
   };
 }
 
@@ -308,6 +384,8 @@ export function buildFactoryProfilePayload(
       implementer: parseCommaList(form.implementerSkillIds),
       reviewer: parseCommaList(form.reviewerSkillIds),
       qa: parseCommaList(form.qaSkillIds),
+      refine: parseCommaList(form.refineSkillIds),
+      fix: parseCommaList(form.fixSkillIds),
     },
     defaultStartMode: form.defaultStartMode,
     cycleCap,
@@ -317,46 +395,30 @@ export function buildFactoryProfilePayload(
     qaProfile,
   };
 
-  const defaultProfileId = form.defaultModelProfileId.trim();
-  const defaultProvider = form.defaultModelProvider.trim();
-  const defaultModel = form.defaultModel.trim();
-  const defaultReasoning = form.defaultModelReasoningEffort.trim();
-  if (
-    defaultProfileId === '' &&
-    defaultProvider === '' &&
-    defaultModel === '' &&
-    defaultReasoning === ''
-  ) {
-    payload.defaultModelPolicy =
-      form.preservedDefaultModelPolicy !== null &&
-      form.preservedDefaultModelPolicy.mode !== 'exact'
-        ? form.preservedDefaultModelPolicy
-        : null;
-  } else if (defaultProfileId === '' || defaultProvider === '' || defaultModel === '') {
-    return {
-      ok: false,
-      error: 'A default model policy needs a profile id, the provider, and the exact model/version.',
-    };
-  } else {
-    const stored = form.preservedDefaultModelPolicy;
-    const sameExactIdentity =
-      stored !== null &&
-      stored.mode === 'exact' &&
-      stored.profileId === defaultProfileId &&
-      (stored.provider ?? '') === defaultProvider &&
-      (stored.model ?? '') === defaultModel &&
-      (stored.reasoningEffort ?? '') === defaultReasoning;
-    payload.defaultModelPolicy = {
-      mode: 'exact',
-      profileId: defaultProfileId,
-      provider: defaultProvider,
-      model: defaultModel,
-      ...(defaultReasoning !== '' ? { reasoningEffort: defaultReasoning } : {}),
-      ...(sameExactIdentity && stored.pricingSupported !== undefined
-        ? { pricingSupported: stored.pricingSupported }
-        : {}),
-    };
-  }
+  const defaultPolicy = buildExactPolicy(
+    {
+      profileId: form.defaultModelProfileId,
+      provider: form.defaultModelProvider,
+      model: form.defaultModel,
+      reasoning: form.defaultModelReasoningEffort,
+    },
+    form.preservedDefaultModelPolicy,
+    'default',
+  );
+  if (!defaultPolicy.ok) return defaultPolicy;
+  payload.defaultModelPolicy = defaultPolicy.payload;
+  const refinePolicy = buildExactPolicy(
+    {
+      profileId: form.refineModelProfileId,
+      provider: form.refineModelProvider,
+      model: form.refineModel,
+      reasoning: form.refineModelReasoningEffort,
+    },
+    form.preservedRefineModelPolicy,
+    'refine',
+  );
+  if (!refinePolicy.ok) return refinePolicy;
+  payload.refineModelPolicy = refinePolicy.payload;
 
   if (skillPackId === null) {
     payload.skillPinSha = null;

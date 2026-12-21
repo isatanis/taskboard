@@ -691,10 +691,17 @@ function FactoryWorkspacePanel({
   const fieldsDisabled = busy || loading || saveBlocked;
   const idPrefix = `factory-${String(project.id)}`;
   const roleFields: Array<{
-    role: (typeof FACTORY_ROLES)[number];
-    key: 'implementerSkillIds' | 'reviewerSkillIds' | 'qaSkillIds';
+    role: (typeof FACTORY_ROLES)[number] | 'refine' | 'fix';
+    key:
+      | 'implementerSkillIds'
+      | 'reviewerSkillIds'
+      | 'qaSkillIds'
+      | 'refineSkillIds'
+      | 'fixSkillIds';
   }> = [
+    { role: 'refine', key: 'refineSkillIds' },
     { role: 'implementer', key: 'implementerSkillIds' },
+    { role: 'fix', key: 'fixSkillIds' },
     { role: 'reviewer', key: 'reviewerSkillIds' },
     { role: 'qa', key: 'qaSkillIds' },
   ];
@@ -925,6 +932,58 @@ function FactoryWorkspacePanel({
         <p className="field-hint">
           Independent review needs an exact default model policy. Leave the model fields empty
           to keep a non-exact stored policy, or to queue work with no default policy.
+        </p>
+        <div className="field-row">
+          <div className="field">
+            <label htmlFor={`${idPrefix}-refine-profile`}>Refine model profile id</label>
+            <input
+              id={`${idPrefix}-refine-profile`}
+              type="text"
+              autoComplete="off"
+              value={form.refineModelProfileId}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('refineModelProfileId', event.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-refine-provider`}>Refine model provider</label>
+            <input
+              id={`${idPrefix}-refine-provider`}
+              type="text"
+              autoComplete="off"
+              value={form.refineModelProvider}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('refineModelProvider', event.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-refine-model`}>Refine exact model</label>
+            <input
+              id={`${idPrefix}-refine-model`}
+              type="text"
+              autoComplete="off"
+              value={form.refineModel}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('refineModel', event.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-refine-reasoning`}>Refine reasoning setting</label>
+            <input
+              id={`${idPrefix}-refine-reasoning`}
+              type="text"
+              autoComplete="off"
+              placeholder="e.g. high"
+              value={form.refineModelReasoningEffort}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('refineModelReasoningEffort', event.target.value)}
+            />
+          </div>
+        </div>
+        <p className="field-hint">
+          New issues are refined before implementation, using this policy. With no refine policy
+          the default policy is used; with neither, issues skip refinement and go straight to
+          implementation.
         </p>
         <div className="field-row">
           <div className="field">

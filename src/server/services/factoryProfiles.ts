@@ -128,6 +128,10 @@ export function createFactoryProfilesService(db: Db): FactoryProfilesService {
           data.defaultModelPolicy === undefined
             ? (existing?.defaultModelPolicy ?? null)
             : data.defaultModelPolicy,
+        refineModelPolicy:
+          data.refineModelPolicy === undefined
+            ? (existing?.refineModelPolicy ?? null)
+            : data.refineModelPolicy,
         cycleCap: data.cycleCap ?? existing?.cycleCap ?? DEFAULT_CYCLE_CAP,
         wallTimeCapMs:
           data.wallTimeCapMs === undefined

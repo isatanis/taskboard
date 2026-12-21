@@ -41,6 +41,7 @@ import {
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import { insertWorkEvent, runUsageColumns } from './workEvents.js';
 import {
+  createProposalsService,
   parseProposalArtifactValue,
   PROPOSAL_ARTIFACT_ROLE,
 } from './proposals.js';
@@ -340,6 +341,7 @@ export function createDeliveriesService(
     githubClient: deps?.githubClient ?? null,
     now,
   });
+  const proposals = createProposalsService(db, { now, automations });
   const factoryMerge = createFactoryMergeService(db, {
     githubClient: deps?.githubClient ?? null,
     now,
@@ -385,6 +387,7 @@ export function createDeliveriesService(
     let submittedToStatus: SubmitWorkResponse['issueStatus'] | undefined;
     let submittedOrderId: number | undefined;
     let submittedRequiresIndependentReview = false;
+    let submittedRefine = false;
     let decidedReviewRequestId: number | undefined;
 
     type SubmitOutcome = SubmitWorkResponse | { expired: true };
@@ -631,8 +634,10 @@ export function createDeliveriesService(
         submittedIssueId = ctx.issue.id;
         submittedFromStatus = ctx.issue.status;
         submittedOrderId = ctx.order.id;
+        submittedRefine = ctx.order.kind === 'refine';
         submittedRequiresIndependentReview =
           ctx.order.kind !== 'review' &&
+          ctx.order.kind !== 'refine' &&
           ctx.order.snapshot.requiresIndependentReview === true;
         await transitionIssue(tx, ctx.issue, {
           actor: transitionActor,
@@ -811,6 +816,17 @@ export function createDeliveriesService(
       await reviewPublishing.publish(decidedReviewRequestId);
       // A pass may complete the merge gate; `mergeForReviewRequest` never throws.
       await factoryMerge.mergeForReviewRequest(decidedReviewRequestId);
+    }
+
+    // An autonomous issue's clean refine proposal is applied by the system
+    // right after commit; `autoApplyForDelivery` leaves anything needing a
+    // human pending, and a failure here never fails the recorded delivery.
+    if (!outcome.replayed && submittedRefine) {
+      try {
+        await proposals.autoApplyForDelivery(outcome.value.deliveryId);
+      } catch (err) {
+        console.error('Automatic proposal apply failed', err);
+      }
     }
 
     // Preapproved independent review (7C): the snapshotted owner

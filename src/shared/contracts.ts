@@ -223,6 +223,11 @@ export const startModeSchema = z.enum(['human_gated', 'autonomous']);
 
 export const factoryRoleSchema = z.enum(['implementer', 'reviewer', 'qa']);
 
+// The stage a run belongs to selects its skill ids. `refine` and `fix` are
+// stages, not agent roles: they reuse the implementer agent role.
+export const skillStageSchema = z.enum(['refine', 'implementer', 'fix', 'reviewer', 'qa']);
+export type SkillStage = z.infer<typeof skillStageSchema>;
+
 export const createIssueRequestSchema = z.object({
   projectId: positiveIntSchema('Project id'),
   title: z.string().trim().min(1, 'Title is required'),
@@ -668,6 +673,8 @@ function createWorkOrderSnapshotSchema(capped: boolean) {
         implementer: z.array(z.string().trim().min(1)),
         reviewer: z.array(z.string().trim().min(1)),
         qa: z.array(z.string().trim().min(1)),
+        refine: z.array(z.string().trim().min(1)).optional(),
+        fix: z.array(z.string().trim().min(1)).optional(),
       })
       .optional(),
     // Always-on rule path captured at approval so a later profile edit
@@ -844,6 +851,8 @@ const roleSkillIdsSchema = z.object({
   implementer: z.array(z.string().trim().min(1)),
   reviewer: z.array(z.string().trim().min(1)),
   qa: z.array(z.string().trim().min(1)),
+  refine: z.array(z.string().trim().min(1)).optional(),
+  fix: z.array(z.string().trim().min(1)).optional(),
 });
 
 export const upsertProjectFactoryProfileRequestSchema = z.object({
@@ -853,6 +862,7 @@ export const upsertProjectFactoryProfileRequestSchema = z.object({
   roleSkillIds: roleSkillIdsSchema,
   defaultStartMode: startModeSchema.optional(),
   defaultModelPolicy: modelPolicySchema.nullable().optional(),
+  refineModelPolicy: modelPolicySchema.nullable().optional(),
   cycleCap: z.number().int().min(1).max(20).optional(),
   wallTimeCapMs: z.number().int().positive().nullable().optional(),
   requiresIndependentReview: z.boolean().optional(),
@@ -884,6 +894,7 @@ export const projectFactoryProfileSchema = z.object({
   roleSkillIds: roleSkillIdsSchema,
   defaultStartMode: startModeSchema,
   defaultModelPolicy: modelPolicySchema.nullable(),
+  refineModelPolicy: modelPolicySchema.nullable(),
   cycleCap: z.number().int().min(1).max(20),
   wallTimeCapMs: z.number().int().positive().nullable(),
   requiresIndependentReview: z.boolean(),
@@ -1032,7 +1043,7 @@ export const workSchema = z.object({
   factoryRole: factoryRoleSchema.nullable().optional(),
   skillIndex: z
     .object({
-      role: factoryRoleSchema,
+      role: skillStageSchema,
       alwaysOnRulePath: z.string().nullable(),
       skillIds: z.array(z.string()),
       pinSha: z.string().nullable(),

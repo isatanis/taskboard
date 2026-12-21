@@ -37,6 +37,7 @@ function profile(over: Partial<ProjectFactoryProfile> = {}): ProjectFactoryProfi
     },
     defaultStartMode: 'autonomous',
     defaultModelPolicy: null,
+    refineModelPolicy: null,
     cycleCap: 5,
     wallTimeCapMs: null,
     requiresIndependentReview: true,
@@ -234,6 +235,8 @@ describe('buildFactoryProfilePayload', () => {
         implementer: ['pre-pr-gate'],
         reviewer: ['team-pr-review'],
         qa: [],
+        refine: [],
+        fix: [],
       },
       defaultStartMode: 'autonomous',
       cycleCap: 5,
@@ -242,6 +245,7 @@ describe('buildFactoryProfilePayload', () => {
       autoMerge: true,
       qaProfile: null,
       defaultModelPolicy: null,
+      refineModelPolicy: null,
     });
     expect(result.payload.updatePackPin).toBeUndefined();
   });
@@ -396,7 +400,7 @@ describe('buildFactoryProfilePayload', () => {
     expect(result.payload).toEqual({
       skillPackId: null,
       skillPinSha: null,
-      roleSkillIds: { implementer: [], reviewer: [], qa: [] },
+      roleSkillIds: { implementer: [], reviewer: [], qa: [], refine: [], fix: [] },
       defaultStartMode: 'autonomous',
       cycleCap: 5,
       alwaysOnRulePath: null,
@@ -404,6 +408,42 @@ describe('buildFactoryProfilePayload', () => {
       autoMerge: true,
       qaProfile: null,
       defaultModelPolicy: null,
+      refineModelPolicy: null,
     });
+  });
+
+  it('round-trips the refine model policy and stage skill ids', () => {
+    const form = factoryWorkspaceFormFromProfile(profile());
+    form.refineSkillIds = 'grilling, domain-modeling';
+    form.fixSkillIds = 'own-pr-shepherd';
+    form.refineModelProfileId = 'claude-opus';
+    form.refineModelProvider = 'anthropic';
+    form.refineModel = 'claude-opus-5';
+    const built = buildFactoryProfilePayload(form, [PACK]);
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+    expect(built.payload.roleSkillIds).toMatchObject({
+      refine: ['grilling', 'domain-modeling'],
+      fix: ['own-pr-shepherd'],
+    });
+    expect(built.payload.refineModelPolicy).toEqual({
+      mode: 'exact',
+      profileId: 'claude-opus',
+      provider: 'anthropic',
+      model: 'claude-opus-5',
+    });
+    const again = factoryWorkspaceFormFromProfile(
+      profile({
+        refineModelPolicy: built.payload.refineModelPolicy ?? null,
+        roleSkillIds: { ...profile().roleSkillIds, ...built.payload.roleSkillIds },
+      }),
+    );
+    expect(again.refineModel).toBe('claude-opus-5');
+    expect(again.refineSkillIds).toBe('grilling, domain-modeling');
+
+    form.refineModel = '';
+    const partial = buildFactoryProfilePayload(form, [PACK]);
+    expect(partial.ok).toBe(false);
+    if (!partial.ok) expect(partial.error).toContain('refine model policy');
   });
 });

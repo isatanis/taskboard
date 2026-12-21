@@ -303,7 +303,7 @@ export interface ManagedWorkPayload {
   factoryRole?: 'implementer' | 'reviewer' | 'qa' | null;
   /** Snapshotted skill index for this run's role, when the server sends it. */
   skillIndex?: {
-    role: 'implementer' | 'reviewer' | 'qa';
+    role: 'refine' | 'implementer' | 'fix' | 'reviewer' | 'qa';
     alwaysOnRulePath: string | null;
     skillIds: string[];
     pinSha: string | null;
@@ -587,7 +587,7 @@ function validWorkPayload(value: unknown, tool: string): ManagedWorkPayload {
     const index = value.skillIndex;
     if (
       typeof index.role !== 'string' ||
-      !['implementer', 'reviewer', 'qa'].includes(index.role) ||
+      !['refine', 'implementer', 'fix', 'reviewer', 'qa'].includes(index.role) ||
       !(index.alwaysOnRulePath === null || typeof index.alwaysOnRulePath === 'string') ||
       !Array.isArray(index.skillIds) ||
       index.skillIds.some((id) => typeof id !== 'string') ||

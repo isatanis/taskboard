@@ -60,6 +60,7 @@ import {
   type IssueStatus,
   type PullRequestResponse,
   type FactoryRole,
+  type SkillStage,
   type Work,
   type WorkContextDecision,
   type WorkContextDependency,
@@ -107,9 +108,30 @@ function firstIssueMessage(errorObj: { issues: { message: string }[] }): string 
 }
 
 /**
- * Skill index for a live run: role from the acquiring agent, skill ids
- * and pin from the order snapshot so a later profile edit cannot change
- * in-flight work. `alwaysOnRulePath` prefers the snapshotted path;
+ * The skill stage of a run: the order kind decides, and an implement
+ * order that carries repair feedback (review, CI or conflict) is a fix.
+ */
+export function skillStageFor(kind: WorkOrderKind, hasRepairFeedback: boolean): SkillStage {
+  if (kind === 'refine') return 'refine';
+  if (kind === 'review') return 'reviewer';
+  if (kind === 'qa') return 'qa';
+  return hasRepairFeedback ? 'fix' : 'implementer';
+}
+
+export function skillIdsForStage(
+  ids: WorkOrderSnapshot['roleSkillIds'],
+  stage: SkillStage,
+): string[] {
+  const own = ids?.[stage] ?? [];
+  const resolved = stage === 'fix' && own.length === 0 ? (ids?.implementer ?? []) : own;
+  return [...resolved];
+}
+
+/**
+ * Skill index for a live run: stage from the order (only for agents that
+ * carry a factory role), skill ids and pin from the order snapshot so a
+ * later profile edit cannot change in-flight work. A fix stage without
+ * its own skill ids uses the implementer's. `alwaysOnRulePath` prefers the snapshotted path;
  * pre-factory snapshots that already carry a pin fall back to the live
  * project profile once.
  */
@@ -117,6 +139,7 @@ async function skillIndexForWork(
   executor: Executor,
   projectId: number,
   factoryRole: FactoryRole | null,
+  stage: SkillStage,
   snapshot: WorkOrderSnapshot,
 ): Promise<Work['skillIndex']> {
   if (factoryRole === null) return null;
@@ -130,9 +153,9 @@ async function skillIndexForWork(
     alwaysOnRulePath = profile?.alwaysOnRulePath ?? null;
   }
   return {
-    role: factoryRole,
+    role: stage,
     alwaysOnRulePath,
-    skillIds: [...(snapshot.roleSkillIds?.[factoryRole] ?? [])],
+    skillIds: skillIdsForStage(snapshot.roleSkillIds, stage),
     pinSha: snapshot.skillPin?.sha ?? null,
   };
 }
@@ -792,7 +815,13 @@ export async function buildWorkContext(
       ? null
       : await loadRepairFeedback(executor, order.id);
   const factoryRole = agentRow?.factoryRole ?? null;
-  const skillIndex = await skillIndexForWork(executor, issue.projectId, factoryRole, snapshot);
+  const skillIndex = await skillIndexForWork(
+    executor,
+    issue.projectId,
+    factoryRole,
+    skillStageFor(order.kind, repairFeedback !== null),
+    snapshot,
+  );
   const instructions =
     order.kind === 'review'
       ? agentRow?.kind === 'runner'

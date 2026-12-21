@@ -29,7 +29,11 @@ import {
 import { bumpQueueRevision, lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { insertWorkEvent } from './workEvents.js';
 import { loadLatestGuidance } from './projects.js';
-import { workOrderSnapshotSchema, type WorkOrderSnapshot } from '../../shared/contracts.js';
+import {
+  workOrderSnapshotSchema,
+  type WorkOrderKind,
+  type WorkOrderSnapshot,
+} from '../../shared/contracts.js';
 
 type Executor = Pick<Db, 'select' | 'insert' | 'update' | 'delete'>;
 
@@ -57,6 +61,24 @@ async function isReviewIssue(tx: Executor, issueId: number): Promise<boolean> {
     .where(eq(qaRequests.qaIssueId, issueId))
     .limit(1);
   return qaRow !== undefined;
+}
+
+/** Refine order shape: a read-only run whose only artifact is the proposal report. */
+const REFINE_ARTIFACT_ROLES: WorkOrderSnapshot['requiredArtifactRoles'] = [
+  { role: 'proposal', kind: 'report' },
+];
+
+/**
+ * Issues that already had implement/research work predate refine-first
+ * (or were refined manually); re-queuing them must not start a refine.
+ */
+async function hasImplementationHistory(tx: Executor, issueId: number): Promise<boolean> {
+  const [row] = await tx
+    .select({ id: workOrders.id })
+    .from(workOrders)
+    .where(and(eq(workOrders.issueId, issueId), inArray(workOrders.kind, ['implement', 'research'])))
+    .limit(1);
+  return row !== undefined;
 }
 
 async function hasChild(tx: Executor, issueId: number): Promise<boolean> {
@@ -124,16 +146,32 @@ export async function autoQueueIssueTx(tx: Executor, issueId: number): Promise<A
       .from(projectFactoryProfiles)
       .where(eq(projectFactoryProfiles.projectId, project.id))
       .limit(1);
+    // Refine first, but only where a refine policy can be named: refine
+    // orders need an explicit model policy, so a profile with neither
+    // `refineModelPolicy` nor `defaultModelPolicy` implements directly.
+    // Sub-issues are never refined (a proposal cannot nest below one).
+    const refinePolicy = profile?.refineModelPolicy ?? profile?.defaultModelPolicy ?? null;
+    const refineFirst =
+      profile !== undefined &&
+      refinePolicy !== null &&
+      issue.refinedAt === null &&
+      issue.parentId === null &&
+      !(await hasImplementationHistory(tx, issueId));
+    const kind: WorkOrderKind = refineFirst ? 'refine' : derived.kind;
     const pinnedGuidance = await loadLatestGuidance(tx, project.id);
     const snapshot: WorkOrderSnapshot = {
       ...derived.snapshot,
-      ...(profile?.defaultModelPolicy &&
-      !(issue.parentId !== null && profile.defaultModelPolicy.mode === 'allowed')
-        ? { modelPolicy: profile.defaultModelPolicy }
-        : {}),
+      ...(refineFirst
+        ? { requiredArtifactRoles: REFINE_ARTIFACT_ROLES, modelPolicy: refinePolicy }
+        : profile?.defaultModelPolicy &&
+            !(issue.parentId !== null && profile.defaultModelPolicy.mode === 'allowed')
+          ? { modelPolicy: profile.defaultModelPolicy }
+          : {}),
       // Factory profiles own the independent-review default. Projects
       // without a profile keep the managed-queue default of false.
-      requiresIndependentReview: profile?.requiresIndependentReview ?? false,
+      requiresIndependentReview: refineFirst
+        ? false
+        : (profile?.requiresIndependentReview ?? false),
       onPrMerged: project.onPrMerged,
       exclusions: derived.snapshot.exclusions ?? [],
       projectGuidanceRevision: pinnedGuidance?.revision ?? null,
@@ -167,7 +205,7 @@ export async function autoQueueIssueTx(tx: Executor, issueId: number): Promise<A
         issueKey: issue.key,
         issueTitle: issue.title,
         repositoryLinesBytes: repositoryLinesBytes(repoRows, approvedSnapshot),
-        kind: derived.kind,
+        kind,
       });
     } catch (err) {
       if (err instanceof ApiError && err.code === 'CONTEXT_BUDGET_EXCEEDED') {
@@ -183,7 +221,7 @@ export async function autoQueueIssueTx(tx: Executor, issueId: number): Promise<A
       .values({
         issueId,
         state: holdForBudget ? 'held' : 'queued',
-        kind: derived.kind,
+        kind,
         scopeVersion: issue.scopeVersion,
         snapshot: approvedSnapshot,
         approvedAt: at,

@@ -219,20 +219,37 @@ blocks or reopens it.
 
 ## 5. Refine every issue
 
-- Every new leaf issue is auto-queued as a `refine` order first. Its model
-  policy comes from the factory profile (`refineModelPolicy`), so no owner
-  approval step exists for refine.
+Built in slice 5.
+
+- In a project with a factory profile, every eligible backlog leaf with
+  `issues.refined_at` null is auto-queued as a `refine` order first. Its
+  model policy is the profile's `refineModelPolicy`, falling back to
+  `defaultModelPolicy`; with neither, refine cannot name the explicit policy
+  it requires, so the issue is queued as `implement` directly. Sub-issues,
+  issues that already had implement/research work, and review/QA issues are
+  never refined. Projects without a profile are unchanged. Follow-up issues
+  (for example from QA) start unrefined, so they are refined too.
 - The refine child reads the issue and the code, then edits the issue in
-  place through its proposal:
-  - keeps every owner-written criterion verbatim and appends missing ones,
-    each prefixed `(agent)`;
-  - adds a short "Scope / Out of scope / Test plan" block to the description;
-  - splits into children only when the work cannot ship as one reviewable PR
-    (rare; at most 5 children).
-- If the proposal has no `unresolvedDecisions`, the server applies it
-  automatically and queues implement. If it has any, the child asks them as
-  one structured question with recommended defaults; the owner's answer
-  re-queues refine, which then applies.
+  place through its proposal (the shared apply core):
+  - every owner-written criterion stays verbatim; each proposed criterion not
+    already present (case-insensitive) is appended as `(agent) <text>`;
+  - the description gets one short block (scope, out of scope, test plan)
+    fenced by `<!-- refine -->` / `<!-- /refine -->`; a later refine replaces
+    the block instead of stacking another;
+  - children only when the work cannot ship as one reviewable pull request
+    (at most 5); children are created already refined.
+- Applying sets `refined_at`, bumps the scope version, and the issue
+  re-enters auto-queue as `implement` (or its children are queued).
+- If the issue is `autonomous` and the proposal has no `unresolvedDecisions`
+  (and no apply blocker), the server applies it right after the delivery
+  commits, as the system. The pending state under the proposal lock is the
+  exactly-once guard; no receipt is written because receipt owner keys are
+  limited to users and tokens. Otherwise the proposal stays pending and shows
+  up in `/work` needsAttention as an owner-review item.
+- When a product decision is genuinely needed the agent writes a `question`
+  outcome (options and a recommended default) instead of submitting; the
+  answer re-queues the same refine order. It never asks about anything
+  answerable from the code or best practice.
 - The owner can edit the issue at any time before implement starts; the
   existing queued-snapshot rebuild covers that.
 - `startMode: human_gated` still stops after refine for owner approval.
@@ -240,17 +257,19 @@ blocks or reopens it.
 ## 6. Skills
 
 Skill packs stay as built in slice 1 (pinned git pack, per-role skill ids,
-materialized into the run). The role set becomes stage-based:
+materialized into the run). Skill ids are now chosen by stage, not only by
+agent role:
 
-| Stage | Default skills |
-|---|---|
-| refine | `grilling` (asks only decision questions), `domain-modeling` |
-| implement | `pre-pr-gate` |
-| fix | `own-pr-shepherd` |
-| review | `code-review` or `team-pr-review` |
-| qa | `post-deploy-qa` |
+| Stage | Chosen when | Default skills |
+|---|---|---|
+| refine | `refine` order | `grilling` (asks only decision questions), `domain-modeling` |
+| implementer | other `implement`/`research` orders | `pre-pr-gate` |
+| fix | `implement` order carrying repair feedback (review, CI, conflict); falls back to the `implementer` ids when none are set | `own-pr-shepherd` |
+| reviewer | `review` order | `code-review` or `team-pr-review` |
+| qa | `qa` order | `post-deploy-qa` |
 
-`roleSkillIds` gains `refine` and `fix` keys. Skills materialize into
+`roleSkillIds` gains optional `refine` and `fix` keys, `skillIndex.role`
+reports the stage, and skills materialize into
 `<issue workspace>/.skills/<stage>/`, outside every git tree (excluded via the
 worktree's `info/exclude`). In factory runs the implementer skips the
 in-session independent reviewer subagent of `pre-pr-gate`, because the
@@ -308,6 +327,7 @@ Documented in `docs/runner.md`, no code beyond section 1's clone-from-remote:
   acceptance evidence.
 - `review_requests.github_review_id` bigint null; review issue columns become
   nullable, then dropped after migration of existing rows.
+- `issues.refined_at` timestamp null.
 - `project_factory_profiles`: `refineModelPolicy` jsonb null; `qaProfile`
   shape fixed by Zod; `roleSkillIds` gains `refine`, `fix`.
 - `work_orders.hold_reason` values add `deploy_not_observed`,
