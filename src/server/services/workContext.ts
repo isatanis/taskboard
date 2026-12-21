@@ -16,9 +16,12 @@ import {
   projects,
   pullRequests,
   repositories,
+  reviewRequests,
+  workEvents,
   workOrders,
 } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
+import type { ReviewFinding } from '../../shared/contracts.js';
 import {
   assemblePromptSections,
   ContextBudgetExceededError,
@@ -640,6 +643,36 @@ export async function probeMandatoryContextBudget(
  * locks already held) so the snapshot is consistent with the
  * `contextVersion` read beside it.
  */
+/**
+ * Findings of the decided review that caused this order to be queued as
+ * a repair (the order replaced the review's source order). Optional,
+ * budget-bounded prompt content: the visible issue comment is only a
+ * short summary.
+ */
+async function loadRepairFeedback(
+  executor: Executor,
+  orderId: number,
+): Promise<{ findings: ReviewFinding[]; reviewUrl: string | null } | null> {
+  const [row] = await executor
+    .select({
+      findings: reviewRequests.findings,
+      reviewUrl: reviewRequests.githubReviewUrl,
+    })
+    .from(workEvents)
+    .innerJoin(reviewRequests, eq(reviewRequests.sourceOrderId, workEvents.supersedesOrderId))
+    .where(
+      and(
+        eq(workEvents.orderId, orderId),
+        eq(workEvents.kind, 'order_approved'),
+        eq(reviewRequests.state, 'decided'),
+        eq(reviewRequests.verdict, 'changes_requested'),
+      ),
+    )
+    .orderBy(desc(reviewRequests.decidedAt))
+    .limit(1);
+  return row ? { findings: row.findings, reviewUrl: row.reviewUrl } : null;
+}
+
 export async function buildWorkContext(
   executor: Executor,
   orderId: number,
@@ -689,6 +722,20 @@ export async function buildWorkContext(
     .from(projects)
     .where(eq(projects.id, issue.projectId))
     .limit(1);
+  let sourceIssueKey: string | null = null;
+  if (order.kind === 'review') {
+    const [source] = await executor
+      .select({ key: issues.key })
+      .from(reviewRequests)
+      .innerJoin(issues, eq(issues.id, reviewRequests.sourceIssueId))
+      .where(eq(reviewRequests.reviewOrderId, order.id))
+      .limit(1);
+    sourceIssueKey = source?.key ?? null;
+  }
+  const repairFeedback =
+    order.kind === 'review' || order.kind === 'refine'
+      ? null
+      : await loadRepairFeedback(executor, order.id);
   const factoryRole = agentRow?.factoryRole ?? null;
   const skillIndex = await skillIndexForWork(executor, issue.projectId, factoryRole, snapshot);
   const instructions =
@@ -908,6 +955,25 @@ export async function buildWorkContext(
   const decisionCoreTexts = mandatory.decisionCoreTexts;
   const sections: PromptSection[] = [...mandatory.sections];
 
+  if (repairFeedback !== null) {
+    sections.push({
+      id: 'review-feedback',
+      order: 14,
+      priority: 10,
+      title: `Independent review requested changes${repairFeedback.reviewUrl !== null ? ` (GitHub review: ${repairFeedback.reviewUrl})` : ''}:`,
+      items: [
+        {
+          text: `Fix these on ${issue.workBranch ?? deriveWorkBranch(issue.key, issue.title)}: push to the existing pull request and do not open a new one. Replying to the GitHub comments is optional.`,
+          priority: -1,
+        },
+        ...repairFeedback.findings.map((finding, index) => ({
+          text: `- ${finding.criterionId ? `[${finding.criterionId}] ` : ''}${finding.path ? `${finding.path}${finding.line !== undefined ? `:${String(finding.line)}` : ''}: ` : ''}${finding.message}`,
+          priority: index,
+        })),
+      ],
+    });
+  }
+
   sections.push({
     id: 'issue-description',
     order: 15,
@@ -1072,6 +1138,7 @@ export async function buildWorkContext(
       ),
       cycleLimits: snapshot.cycleLimits ?? null,
       projectSlug: project?.slug,
+      sourceIssueKey,
       workBranch: kindUsesWorkBranch(order.kind)
         ? (issue.workBranch ?? deriveWorkBranch(issue.key, issue.title))
         : null,

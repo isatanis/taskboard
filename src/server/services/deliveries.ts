@@ -52,6 +52,8 @@ import {
   REVIEW_VERDICT_ARTIFACT_ROLE,
 } from './reviews.js';
 import { applyFactoryReviewOutcomeTx } from './factoryCycles.js';
+import { createReviewPublishingService } from './reviewPublishing.js';
+import type { GitHubAppClient } from '../github/client.js';
 import {
   deliverySubmissionSchema,
   MAX_WORK_ORDER_ARTIFACT_ROLES,
@@ -84,6 +86,8 @@ export const MAX_DELIVERY_TOTAL_BYTES = 64 * 1024;
 export interface DeliveriesServiceDeps {
   now?: () => Date;
   automations?: AutomationsService;
+  /** Optional: a decided review is posted to GitHub after commit. */
+  githubClient?: Pick<GitHubAppClient, 'createPullRequestReview'> | null;
 }
 
 export interface DeliveriesService {
@@ -329,6 +333,10 @@ export function createDeliveriesService(
   const now = deps?.now ?? (() => new Date());
   const automations = deps?.automations ?? createAutomationsService(db);
   const reconcileDeliveryService = createReconcileDeliveryService(db, { now, automations });
+  const reviewPublishing = createReviewPublishingService(db, {
+    githubClient: deps?.githubClient ?? null,
+    now,
+  });
 
   async function submit(
     owner: RunOwner,
@@ -370,6 +378,7 @@ export function createDeliveriesService(
     let submittedToStatus: SubmitWorkResponse['issueStatus'] | undefined;
     let submittedOrderId: number | undefined;
     let submittedRequiresIndependentReview = false;
+    let decidedReviewRequestId: number | undefined;
 
     type SubmitOutcome = SubmitWorkResponse | { expired: true };
     const outcome = await withReceipt<SubmitOutcome>(
@@ -647,12 +656,12 @@ export function createDeliveriesService(
         // cancelling a still-running one, and the later submitted
         // update cannot reopen it.
         if (recordedReview !== undefined) {
+          decidedReviewRequestId = recordedReview.reviewRequestId;
           await applyFactoryReviewOutcomeTx(tx, {
             sourceOrderId: recordedReview.sourceOrderId,
             reviewRequestId: recordedReview.reviewRequestId,
             deliveryId: recordedReview.deliveryId,
             verdict: recordedReview.verdict,
-            findings: recordedReview.findings,
           });
         }
 
@@ -785,6 +794,14 @@ export function createDeliveriesService(
       } catch (err) {
         console.error('Delivery reconciliation failed', err);
       }
+    }
+
+    // Publish the decided verdict to GitHub only after the commit and
+    // outside every lock; `publish` never throws and a failure leaves the
+    // verdict intact for the reconcile retry. A replay re-enters here
+    // harmlessly: an already-posted review is skipped.
+    if (decidedReviewRequestId !== undefined) {
+      await reviewPublishing.publish(decidedReviewRequestId);
     }
 
     // Preapproved independent review (7C): the snapshotted owner

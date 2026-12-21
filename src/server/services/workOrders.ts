@@ -1792,8 +1792,9 @@ export async function holdSourceOrderTx(
 
 /**
  * Factory repair revision: copy the live snapshot, supersede the
- * submitted source order, queue a replacement, and write findings as
- * a system comment. Does not go through the human owner receipt path
+ * submitted source order, and queue a replacement. The findings are not
+ * copied anywhere: the replacement's context reads them from the decided
+ * review request. Does not go through the human owner receipt path
  * and does not accept the delivery. A second call for an already
  * superseded source is a no-op so the same review cannot mint two
  * replacements.
@@ -1801,12 +1802,7 @@ export async function holdSourceOrderTx(
 export async function reviseFromFactoryTx(
   tx: Executor,
   sourceOrderId: number,
-  feedbackMd: string,
 ): Promise<WorkOrder | null> {
-  const trimmed = feedbackMd.trim();
-  if (trimmed === '') {
-    throw new ApiError(400, 'Revision feedback is required');
-  }
   const { issue, order, project } = await lockWorkOrderContext(tx, sourceOrderId);
   if (order.state === 'superseded') return null;
   if (project.executionMode === 'legacy') {
@@ -1834,11 +1830,6 @@ export async function reviseFromFactoryTx(
     .update(workOrders)
     .set({ state: 'superseded', endedAt: at, retryAt: null, holdReason: null })
     .where(eq(workOrders.id, sourceOrderId));
-  await tx.insert(comments).values({
-    issueId: issue.id,
-    authorKind: 'system',
-    bodyMd: trimmed,
-  });
 
   const snapshot: WorkOrderSnapshot = { ...order.snapshot };
   let replacement: WorkOrder;

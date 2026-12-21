@@ -10,6 +10,7 @@ import {
   deliveryArtifacts,
   issueQuestions,
   issues,
+  pullRequests,
   repositories,
   reviewRequests,
   workOrders,
@@ -22,6 +23,7 @@ import { insertIssueLinkTx } from './issueLinks.js';
 import { bumpContext, lockIssueRow, transitionIssue } from './issueTransitions.js';
 import { insertWorkEvent } from './workEvents.js';
 import { loadLatestGuidance } from './projects.js';
+import { renderReviewSummaryComment } from './reviewPublishing.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import {
   assertSnapshotFitsBudget,
@@ -1260,7 +1262,8 @@ export async function assertReviewVerdictAllowedTx(
  * Record the decided verdict after the review delivery inserts, in
  * the same transaction: the request row becomes the immutable fact
  * (verdict, findings, reviewer identity, decision time), the source
- * timeline gains the verdict comment, and the review order gains its
+ * timeline gains one short summary comment (findings live on GitHub
+ * and in the repair order's context), and the review order gains its
  * `review_decided` fact. Recording the verdict does not accept the
  * source delivery; the factory outcome that follows may revise or
  * hold the source order.
@@ -1297,24 +1300,25 @@ export async function recordReviewVerdictTx(
     })
     .where(eq(reviewRequests.id, row.id));
 
-  const findingLines = args.verdict.findings.map(
-    (finding) =>
-      `- ${finding.criterionId ? `[${finding.criterionId}] ` : ''}${finding.path ? `${finding.path}: ` : ''}${finding.message}`,
-  );
-  const body = truncate(
-    [
-      `Independent review verdict: ${args.verdict.verdict} (delivery #${String(row.deliveryId)}, reviewer agent ${String(args.run.agentId)}).`,
-      args.verdict.summary,
-      ...findingLines,
-      'This verdict is a recorded fact; it does not by itself accept the delivery.',
-    ].join('\n'),
-    4000,
-  );
+  const prRows = await executor
+    .select({ url: pullRequests.url })
+    .from(deliveryArtifacts)
+    .innerJoin(pullRequests, eq(pullRequests.id, deliveryArtifacts.pullRequestId))
+    .where(
+      and(eq(deliveryArtifacts.deliveryId, row.deliveryId), eq(deliveryArtifacts.kind, 'pr')),
+    )
+    .orderBy(asc(deliveryArtifacts.id));
   await bumpContext(executor, binding.sourceIssue.id);
   await executor.insert(comments).values({
     issueId: binding.sourceIssue.id,
-    authorKind: 'agent',
-    bodyMd: body,
+    authorKind: 'system',
+    bodyMd: renderReviewSummaryComment({
+      verdict: args.verdict.verdict,
+      deliveryId: row.deliveryId,
+      findingCount: args.verdict.findings.length,
+      summary: args.verdict.summary,
+      pullRequestUrls: prRows.map((pr) => pr.url),
+    }),
   });
   await insertWorkEvent(executor, {
     issueId: row.reviewIssueId,

@@ -28,6 +28,7 @@ import { createIssuesService } from '../../src/server/services/issues.js';
 import { createSkillPacksService } from '../../src/server/services/skillPacks.js';
 import { createReconcileDeliveryService } from '../../src/server/services/reconcileDelivery.js';
 import { createReviewsService } from '../../src/server/services/reviews.js';
+import { createReviewPublishingService } from '../../src/server/services/reviewPublishing.js';
 import { createRunsService } from '../../src/server/services/runs.js';
 import { createWorkOverviewService } from '../../src/server/services/workOverview.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
@@ -344,8 +345,9 @@ async function submitVerdict(opts: {
   reviewerAgentId: number;
   reviewKey: string;
   verdict: ReviewVerdict;
-  findings?: Array<{ criterionId?: string; path?: string; message: string }>;
+  findings?: Array<{ criterionId?: string; path?: string; line?: number; message: string }>;
   requestId?: string;
+  deliveriesDeps?: Parameters<typeof createDeliveriesService>[1];
 }) {
   const queue = createWorkQueueService(testDb);
   const acquired = await queue.acquire(opts.reviewerOwner, {
@@ -355,7 +357,7 @@ async function submitVerdict(opts: {
   });
   expect(acquired.work).not.toBeNull();
   const work = acquired.work!;
-  const submitted = await createDeliveriesService(testDb).submit(
+  const submitted = await createDeliveriesService(testDb, opts.deliveriesDeps).submit(
     opts.reviewerOwner,
     { runId: work.runId, requestId: opts.requestId ?? randomUUID() },
     {
@@ -925,9 +927,13 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
       .select()
       .from(commentsTable)
       .where(and(eq(commentsTable.issueId, s.issue.id), eq(commentsTable.authorKind, 'system')));
-    expect(systemComments.some((comment) => comment.bodyMd.includes('Null dereference on empty filter set'))).toBe(
-      true,
+    // One short summary: the findings stay out of the visible timeline.
+    const reviewComments = systemComments.filter((comment) =>
+      comment.bodyMd.startsWith('Independent review (delivery'),
     );
+    expect(reviewComments).toHaveLength(1);
+    expect(reviewComments[0]!.bodyMd).toContain('changes_requested, 1 finding(s)');
+    expect(systemComments.some((comment) => comment.bodyMd.includes('Null dereference'))).toBe(false);
 
     const cycles = await testDb
       .select()
@@ -2592,5 +2598,163 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     expect(after.scopeVersion).toBe(repurposed.scopeVersion);
     expect(after.title).toBe('Repurposed draft');
     expect((await reviewRow(row!.id)).state).toBe('cancelled');
+  });
+  describe('GitHub review publishing', () => {
+    function fakeGithub(impl?: () => Promise<{ id: number; htmlUrl: string }>) {
+      const calls: Array<{
+        fullName: string;
+        number: number;
+        input: { commitId: string; event: string; body: string; comments: unknown[] };
+      }> = [];
+      return {
+        calls,
+        client: {
+          async createPullRequestReview(
+            fullName: string,
+            number: number,
+            input: { commitId: string; event: string; body: string; comments: unknown[] },
+          ) {
+            calls.push({ fullName, number, input });
+            return impl ? impl() : { id: 4_100_000_000 + calls.length, htmlUrl: `https://github.com/${fullName}/pull/${String(number)}#pullrequestreview-1` };
+          },
+        },
+      };
+    }
+
+    async function decide(
+      s: Awaited<ReturnType<typeof setup>>,
+      verdict: ReviewVerdict,
+      deliveriesDeps?: Parameters<typeof createDeliveriesService>[1],
+      findings: Array<{ criterionId?: string; path?: string; line?: number; message: string }> = [],
+    ) {
+      await s.submitWork();
+      const [row] = await testDb.select().from(reviewRequestsTable);
+      const reviewIssue = await issueRow(row!.reviewIssueId);
+      await submitVerdict({
+        reviewerOwner: s.reviewer.owner,
+        reviewerAgentId: s.reviewer.agent.id,
+        reviewKey: reviewIssue.key,
+        verdict,
+        findings,
+        deliveriesDeps,
+      });
+      return row!;
+    }
+
+    it('posts a changes_requested verdict once with inline comments, and replays never repost', async () => {
+      const github = fakeGithub();
+      const s = await setup({ requiresIndependentReview: true });
+      const row = await decide(s, 'changes_requested', { githubClient: github.client }, [
+        { criterionId: 'c1', path: 'src/fix.ts', line: 12, message: 'Null dereference on empty filter set' },
+        { path: 'src/other.ts', message: 'No line known' },
+      ]);
+
+      expect(github.calls).toHaveLength(1);
+      const call = github.calls[0]!;
+      expect(call).toMatchObject({ fullName: 'owner/repo-a', number: 11 });
+      expect(call.input.commitId).toBe(HEAD_A);
+      expect(call.input.event).toBe('REQUEST_CHANGES');
+      expect(call.input.body).toContain(s.issue.key);
+      expect(call.input.body).toContain('src/other.ts: No line known');
+      expect(call.input.comments).toEqual([
+        { path: 'src/fix.ts', line: 12, body: '[c1] Null dereference on empty filter set' },
+      ]);
+
+      const posted = await reviewRow(row.id);
+      expect(posted.githubReviewId).toBe(4_100_000_001);
+      expect(posted.githubReviewUrl).toContain('/pull/11');
+
+      const reviewComments = await testDb
+        .select()
+        .from(commentsTable)
+        .where(and(eq(commentsTable.issueId, s.issue.id), eq(commentsTable.authorKind, 'system')));
+      expect(reviewComments.filter((c) => c.bodyMd.startsWith('Independent review (delivery'))).toHaveLength(1);
+
+      // A second reconcile pass finds nothing to post.
+      const retry = await createReviewPublishingService(testDb, {
+        githubClient: github.client,
+      }).publishPendingForProject(s.project.id);
+      expect(retry).toEqual({ scanned: 0, posted: 0 });
+      expect(await createReviewPublishingService(testDb, { githubClient: github.client }).publish(row.id)).toBe(
+        'skipped',
+      );
+      expect(github.calls).toHaveLength(1);
+    });
+
+    it('posts APPROVE for a pass and COMMENT for an inconclusive verdict', async () => {
+      const passGithub = fakeGithub();
+      const pass = await setup({ requiresIndependentReview: true });
+      await decide(pass, 'pass', { githubClient: passGithub.client });
+      expect(passGithub.calls.map((c) => c.input.event)).toEqual(['APPROVE']);
+
+      await truncateAll(testDb);
+      await setupSession();
+      const inconclusiveGithub = fakeGithub();
+      const inconclusive = await setup({ requiresIndependentReview: true });
+      await decide(inconclusive, 'inconclusive', { githubClient: inconclusiveGithub.client });
+      expect(inconclusiveGithub.calls.map((c) => c.input.event)).toEqual(['COMMENT']);
+    });
+
+    it('keeps the verdict and leaves github_review_id null without a client, then converges on reconcile', async () => {
+      const s = await setup({ requiresIndependentReview: true });
+      const row = await decide(s, 'changes_requested', undefined, [
+        { criterionId: 'c1', path: 'src/fix.ts', line: 3, message: 'Broken' },
+      ]);
+      const decided = await reviewRow(row.id);
+      expect(decided.state).toBe('decided');
+      expect(decided.verdict).toBe('changes_requested');
+      expect(decided.githubReviewId).toBeNull();
+      expect(decided.githubReviewUrl).toBeNull();
+
+      // A failing post is retried by the explicit reconcile path.
+      let failing = true;
+      const github = fakeGithub(async () => {
+        if (failing) throw new Error('GitHub is down');
+        return { id: 77, htmlUrl: 'https://github.com/owner/repo-a/pull/11#pullrequestreview-77' };
+      });
+      const publishing = createReviewPublishingService(testDb, { githubClient: github.client });
+      expect(await publishing.publish(row.id)).toBe('failed');
+      expect((await reviewRow(row.id)).githubReviewId).toBeNull();
+      expect((await reviewRow(row.id)).verdict).toBe('changes_requested');
+
+      failing = false;
+      expect(await publishing.publishPendingForProject(s.project.id)).toEqual({ scanned: 1, posted: 1 });
+      expect((await reviewRow(row.id)).githubReviewId).toBe(77);
+      expect(await publishing.publishPendingForProject(s.project.id)).toEqual({ scanned: 0, posted: 0 });
+    });
+
+    it('carries the findings and the GitHub review link into the repair order prompt', async () => {
+      const github = fakeGithub();
+      const s = await setup({ requiresIndependentReview: true });
+      await decide(s, 'changes_requested', { githubClient: github.client }, [
+        { criterionId: 'c1', path: 'src/fix.ts', line: 12, message: 'Null dereference on empty filter set' },
+      ]);
+
+      const acquired = await createWorkQueueService(testDb).acquire(s.implementer.owner, {
+        agentId: s.implementer.agent.id,
+        issueKey: s.issue.key,
+        requestId: randomUUID(),
+      });
+      const prompt = acquired.work!.prompt;
+      expect(prompt).toContain('Independent review requested changes');
+      expect(prompt).toContain('src/fix.ts:12: Null dereference on empty filter set');
+      expect(prompt).toContain('https://github.com/owner/repo-a/pull/11#pullrequestreview-1');
+      expect(prompt).toContain('do not open a new one');
+    });
+
+    it('sends the source issue key with review work', async () => {
+      const s = await setup({ requiresIndependentReview: true });
+      await s.submitWork();
+      const [row] = await testDb.select().from(reviewRequestsTable);
+      const reviewIssue = await issueRow(row!.reviewIssueId);
+      const acquired = await createWorkQueueService(testDb).acquire(s.reviewer.owner, {
+        agentId: s.reviewer.agent.id,
+        issueKey: reviewIssue.key,
+        requestId: randomUUID(),
+      });
+      expect(acquired.work?.kind).toBe('review');
+      expect(acquired.work?.sourceIssueKey).toBe(s.issue.key);
+      expect(s.work.sourceIssueKey ?? null).toBeNull();
+    });
   });
 });

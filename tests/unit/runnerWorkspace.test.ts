@@ -743,3 +743,112 @@ describe('prepareWorkspace: per-run detached checkouts (review and refine)', () 
     expect(await readdir(outside)).toHaveLength(0);
   });
 });
+
+describe('prepareWorkspace: review checkout in the source issue workspace', () => {
+  const reviewIn = (root: string, extra: Partial<PrepareWorkspaceOptions> = {}) =>
+    reviewOpts(root, { sourceIssueKey: 'IS-12', ...extra });
+
+  it('provisions a detached checkout at issues/<sourceKey>/.review/<repo> and keeps it after cleanup', async () => {
+    const repo = await makeRepo('review-source');
+    const root = await managedRoot();
+    const prepared = await prepareWorkspace(
+      work(88, [repoRef(7, 'app', repo.headSha)], 'IS-99'),
+      [{ id: 7, path: repo.source, expectedRemote: repo.origin }],
+      reviewIn(root),
+    );
+
+    expect(prepared.cwd).toBe(
+      join(await realpath(root), 'projects', SLUG, 'issues', 'IS-12', '.review', 'app'),
+    );
+    expect(prepared.persistent).toBe(true);
+    expect(await currentHead(prepared.cwd)).toBe(repo.headSha);
+    expect(await git(prepared.cwd, 'branch', '--show-current')).toBe('');
+    expect(await worktreeList(await durablePath(root))).toContain(prepared.cwd);
+
+    const result = await prepared.cleanup();
+    expect(result).toEqual({ removedPaths: [], retainedPaths: [] });
+    await expect(lstat(prepared.cwd)).resolves.toBeTruthy();
+    await expect(lstat(join(root, 'projects', SLUG, 'runs'))).rejects.toThrow();
+  });
+
+  it('reuses the same checkout for two reviews at different revisions', async () => {
+    const repo = await makeRepo('review-reuse');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(
+      work(90, [repoRef(7, 'app', repo.headSha)]),
+      mappings,
+      reviewIn(root),
+    );
+    await first.cleanup();
+
+    await writeFile(join(repo.source, 'later.txt'), 'later\n');
+    const laterSha = await commitAll(repo.source, 'later');
+
+    const second = await prepareWorkspace(
+      work(91, [repoRef(7, 'app', laterSha)]),
+      mappings,
+      reviewIn(root),
+    );
+    expect(second.cwd).toBe(first.cwd);
+    expect(await currentHead(second.cwd)).toBe(laterSha);
+    expect(second.revisions[7]).toBe(laterSha);
+    const checkouts = (await worktreeList(await durablePath(root)))
+      .split('\n')
+      .filter((line) => line.includes('.review'));
+    expect(checkouts).toHaveLength(1);
+  });
+
+  it('blocks a dirty review checkout without resetting it', async () => {
+    const repo = await makeRepo('review-dirty');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(
+      work(92, [repoRef(7, 'app', repo.headSha)]),
+      mappings,
+      reviewIn(root),
+    );
+    await writeFile(join(first.cwd, 'file.txt'), 'edited by a stray process\n');
+
+    const err = await prepareWorkspace(
+      work(93, [repoRef(7, 'app', repo.headSha)]),
+      mappings,
+      reviewIn(root),
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(WorkspaceSetupError);
+    expect((err as WorkspaceSetupError).repositoryId).toBe(7);
+    expect(await readFile(join(first.cwd, 'file.txt'), 'utf8')).toBe('edited by a stray process\n');
+  });
+
+  it('blocks a review checkout that is not a worktree of the durable clone', async () => {
+    const repo = await makeRepo('review-foreign');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(
+      work(94, [repoRef(7, 'app', repo.headSha)]),
+      mappings,
+      reviewIn(root),
+    );
+    await rm(first.cwd, { recursive: true, force: true });
+    await mkdir(first.cwd);
+    await gitInit(first.cwd);
+
+    const err = await prepareWorkspace(
+      work(95, [repoRef(7, 'app', repo.headSha)]),
+      mappings,
+      reviewIn(root),
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(WorkspaceSetupError);
+  });
+
+  it('refuses an unsafe source issue key', async () => {
+    const repo = await makeRepo('review-badkey');
+    const root = await managedRoot();
+    const err = await prepareWorkspace(
+      work(96, [repoRef(7, 'app', repo.headSha)]),
+      [{ id: 7, path: repo.source, expectedRemote: repo.origin }],
+      reviewIn(root, { sourceIssueKey: '../x' }),
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(WorkspaceSetupError);
+  });
+});

@@ -93,9 +93,14 @@ and a QA finding that is a product decision rather than a defect.
 
 ## 2. Review on GitHub
 
-- Review becomes a `review` order on the source issue. No separate review
-  issue. The distinct-agent and distinct-token rules, the revision digest and
-  the `changes_requested` cap stay.
+- The review record keeps its existing review issue and `review` order (a
+  full move onto the source issue was rejected during slice 2 as a large,
+  risky refactor of review invariants for little user value). Instead the
+  review runs inside the source issue's workspace: the review payload
+  carries `sourceIssueKey`, and the runner provisions a detached checkout of
+  the delivered head at `issues/<sourceKey>/.review/<repoSlug>/`, re-pointed
+  for every review. The distinct-agent and distinct-token rules, the
+  revision digest and the `changes_requested` cap stay.
 - The reviewer verdict JSON gains an optional `line` per finding.
 - After the verdict is recorded, the server posts it once per revision digest
   as a GitHub pull request review through the GitHub App:
