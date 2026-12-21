@@ -213,16 +213,13 @@ describe('HttpMcpClient', () => {
     );
   }
 
-  it('sends bearer-authenticated tools/call requests to /mcp and parses structured content', async () => {
-    const payload = capablePayload();
-    const { fetchFn, requests } = fakeFetch((body) => toolResultResponse(payload, body.id));
+  it('sends bearer-authenticated requests to /mcp', async () => {
+    const { fetchFn, requests } = fakeFetch((body) => toolResultResponse(capablePayload(), body.id));
     const client = new HttpMcpClient({ baseUrl: 'http://board.test:8787/', token, fetchFn });
 
-    await expect(client.getCapabilities()).resolves.toEqual(payload);
+    await client.getCapabilities();
     expect(requests[0]!.url).toBe('http://board.test:8787/mcp');
     expect(requests[0]!.headers.authorization).toBe(`Bearer ${token}`);
-    expect(requests[0]!.body.method).toBe('tools/call');
-    expect(requests[0]!.body.params).toEqual({ name: 'get_capabilities', arguments: {} });
   });
 
   it('parses SSE-framed JSON-RPC responses', async () => {
@@ -258,6 +255,15 @@ describe('HttpMcpClient', () => {
     const client = new HttpMcpClient({ baseUrl: 'http://board.test', token, fetchFn });
     await expect(client.listTools()).resolves.toEqual(CAPABLE_TOOLS);
     expect(requests[0]!.body.method).toBe('tools/list');
+  });
+
+  it('getCapabilities calls get_capabilities and returns the validated payload', async () => {
+    const payload = capablePayload();
+    const { fetchFn, requests } = fakeFetch((body) => toolResultResponse(payload, body.id));
+    const client = new HttpMcpClient({ baseUrl: 'http://board.test', token, fetchFn });
+    await expect(client.getCapabilities()).resolves.toEqual(payload);
+    expect(requests[0]!.body.method).toBe('tools/call');
+    expect(requests[0]!.body.params).toEqual({ name: 'get_capabilities', arguments: {} });
   });
 
   it('getCapabilities rejects a malformed payload missing features/tools', async () => {
