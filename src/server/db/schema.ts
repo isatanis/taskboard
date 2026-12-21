@@ -285,6 +285,10 @@ export const issues = pgTable(
     // Stable branch every implement/repair attempt of this issue pushes to.
     // Assigned once at the first implement acquisition, never changed.
     workBranch: text('work_branch'),
+    // Set once a refine proposal is applied (or when a proposal creates the
+    // issue as a child); auto-queue implements only refined issues in
+    // factory projects. Never writable through generic patch schemas.
+    refinedAt: timestamp('refined_at', { withTimezone: true }),
     ...timestamps,
   },
   (table) => [
@@ -1094,10 +1098,13 @@ export const projectFactoryProfiles = pgTable('project_factory_profiles', {
       implementer: string[];
       reviewer: string[];
       qa: string[];
+      refine?: string[];
+      fix?: string[];
     }>()
     .notNull(),
   defaultStartMode: startModeEnum('default_start_mode').notNull().default('autonomous'),
   defaultModelPolicy: jsonb('default_model_policy').$type<ModelPolicy>(),
+  refineModelPolicy: jsonb('refine_model_policy').$type<ModelPolicy>(),
   cycleCap: integer('cycle_cap').notNull().default(5),
   wallTimeCapMs: integer('wall_time_cap_ms'),
   requiresIndependentReview: boolean('requires_independent_review').notNull().default(true),

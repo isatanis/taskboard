@@ -150,6 +150,7 @@ function factoryProfileOut(row: FactoryProfileRow): ProjectFactoryProfile {
     roleSkillIds: row.roleSkillIds,
     defaultStartMode: row.defaultStartMode,
     defaultModelPolicy: row.defaultModelPolicy ?? null,
+    refineModelPolicy: row.refineModelPolicy ?? null,
     cycleCap: row.cycleCap,
     wallTimeCapMs: row.wallTimeCapMs,
     requiresIndependentReview: row.requiresIndependentReview,

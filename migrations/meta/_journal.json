@@ -176,6 +176,13 @@
       "when": 1797821101573,
       "tag": "0024_famous_ultragirl",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1797822884029,
+      "tag": "0025_daily_prism",
+      "breakpoints": true
     }
   ]
 }

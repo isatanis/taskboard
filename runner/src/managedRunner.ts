@@ -1176,7 +1176,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
               'skill materialization requires a provisioned workspace',
             );
           }
-          // `<workspace dir>/.skills/<role>` sits beside the worktrees, outside
+          // `<workspace dir>/.skills/<stage>` sits beside the worktrees, outside
           // every git tree, and is rebuilt from scratch on each run.
           const skillsRoot = join(workspace.dir, '.skills');
           const destDir = join(skillsRoot, skillAppendixIndex.role);

@@ -4,6 +4,7 @@ import {
   activities,
   comments,
   issues,
+  projectFactoryProfiles,
   projectRepositories,
   projects,
   repositories,
@@ -11,6 +12,7 @@ import {
   workProposals,
 } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
+import { applyRefineBlock, mergeAcceptanceCriteria } from '../lib/refineMerge.js';
 import { assertValidParent, insertIssueTx } from './issues.js';
 import { autoQueueIssueTx } from './autoQueue.js';
 import { hasDependencyLink, insertIssueLinkTx } from './issueLinks.js';
@@ -140,6 +142,13 @@ export interface ProposalsService {
     requestId: string,
     input: { expectedScopeVersion: number; expectedRevision: number },
   ): Promise<ApplyProposalResult>;
+  /**
+   * System application of the proposal a refine delivery just recorded.
+   * Applies only an autonomous issue's proposal with no unresolved
+   * decisions and no apply blockers, in a project with a factory profile;
+   * anything else stays pending for the owner. Returns null when nothing was applied (including a replay).
+   */
+  autoApplyForDelivery(deliveryId: number): Promise<ApplyProposalResult | null>;
 }
 
 function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
@@ -251,15 +260,18 @@ function childAcceptanceCriteriaMd(child: WorkProposalChild): string | null {
 }
 
 /**
- * The acceptance-criteria text applying a proposal writes to the
- * source: the proposal criteria as bullets when non-empty; an empty
- * proposal criteria list leaves the source text untouched.
+ * The source text applying a proposal writes: the agent's scope block
+ * appended to the description, and missing proposed criteria appended as
+ * `(agent)` bullets after the owner's own criteria.
  */
-function sourceAcceptanceCriteriaMd(
+function sourceTextAfterApply(
   content: WorkProposalContent,
-  current: string | null,
-): string | null {
-  return content.criteria.length > 0 ? criteriaToMarkdown(content.criteria) : current;
+  source: Pick<IssueRow, 'descriptionMd' | 'acceptanceCriteriaMd'>,
+): { descriptionMd: string; acceptanceCriteriaMd: string | null } {
+  return {
+    descriptionMd: applyRefineBlock(source.descriptionMd, content),
+    acceptanceCriteriaMd: mergeAcceptanceCriteria(source.acceptanceCriteriaMd, content.criteria),
+  };
 }
 
 interface ApplyBlocker {
@@ -322,7 +334,7 @@ async function collectApplyBlockers(
       status: 409,
     });
   }
-  if (await hasDependencyLink(executor, source.id)) {
+  if (content.children.length > 0 && (await hasDependencyLink(executor, source.id))) {
     blockers.push({
       message: `Source issue ${source.key} is a dependency endpoint and cannot become a planning container; remove its scheduling dependency links before applying`,
       status: 409,
@@ -481,12 +493,13 @@ export function createProposalsService(
     status: string,
     payload: Record<string, unknown>,
     changed: boolean,
+    actor: 'user' | 'system' = 'user',
   ): Promise<void> {
     if (changed) return;
     await tx.insert(activities).values({
       issueId,
       kind: 'status_changed',
-      actorKind: 'user',
+      actorKind: actor,
       payload: { from: status, to: status, ...payload },
     });
   }
@@ -508,8 +521,8 @@ export function createProposalsService(
     if (!order) throw new ApiError(404, `Work order ${proposal.orderId} not found`);
 
     const content = proposal.content;
-    const nextDescription = content.objective;
-    const nextCriteria = sourceAcceptanceCriteriaMd(content, source.acceptanceCriteriaMd);
+    const { descriptionMd: nextDescription, acceptanceCriteriaMd: nextCriteria } =
+      sourceTextAfterApply(content, source);
     const blockers = await collectApplyBlockers(db, {
       proposal,
       source,
@@ -745,6 +758,211 @@ export function createProposalsService(
     return outcome.value;
   }
 
+  /**
+   * Shared by the owner apply and the automatic apply: the caller holds the
+   * proposal locks, has verified the pending state and found no blockers.
+   */
+  async function applyProposalCore(
+    tx: Executor,
+    args: {
+      proposal: ProposalRow;
+      source: IssueRow;
+      order: WorkOrderRow;
+      actor: 'user' | 'system';
+    },
+  ): Promise<ApplyProposalResult> {
+    const { proposal, source, order } = args;
+    const content = proposal.content;
+    const at = now();
+
+    // Finish the refinement order as superseded — applying is not
+    // acceptance, so no accepted fact is written. This also ends
+    // the live order that would otherwise bar the source from
+    // becoming a planning container below.
+    await tx
+      .update(workOrders)
+      .set({ state: 'superseded', endedAt: at, retryAt: null, holdReason: null })
+      .where(eq(workOrders.id, order.id));
+    await insertWorkEvent(tx, {
+      issueId: source.id,
+      orderId: order.id,
+      kind: 'order_superseded',
+      at,
+      actorKind: args.actor,
+      reason: 'proposal_applied',
+      fromState: order.state,
+      toState: 'superseded',
+    });
+
+    // The source returns as an updated, refined draft: the scope block
+    // is appended to the owner's description and missing criteria are
+    // appended as `(agent)` bullets. Description, criteria and the new
+    // child graph are scope facts, so the scope version advances
+    // exactly once here.
+    const next = sourceTextAfterApply(content, source);
+    await tx
+      .update(issues)
+      .set({
+        descriptionMd: next.descriptionMd,
+        acceptanceCriteriaMd: next.acceptanceCriteriaMd,
+        scopeVersion: source.scopeVersion + 1,
+        refinedAt: at,
+      })
+      .where(eq(issues.id, source.id));
+
+    const summaryLines = [
+      `Refinement proposal #${proposal.id} applied ${args.actor === 'user' ? 'by the owner' : 'automatically'}.`,
+      '',
+      `Objective: ${content.objective}`,
+    ];
+    if (content.nonGoals.length > 0) {
+      summaryLines.push('', 'Non-goals:', ...content.nonGoals.map((line) => `- ${line}`));
+    }
+    if (content.unresolvedDecisions.length > 0) {
+      summaryLines.push(
+        '',
+        'Unresolved decisions:',
+        ...content.unresolvedDecisions.map((line) => `- ${line}`),
+      );
+    }
+    if (content.testPlan.trim() !== '') {
+      summaryLines.push('', `Test plan: ${content.testPlan}`);
+    }
+    await tx.insert(comments).values({
+      issueId: source.id,
+      authorKind: args.actor,
+      bodyMd: summaryLines.join('\n'),
+    });
+
+    // Child drafts are created through the shared tx core
+    // (counter, activities, family bumps) under the validated
+    // parent; every check that can fail ran above, so a failure
+    // here still rolls the whole application back atomically.
+    const parent = await assertValidParent(tx, source.id, source.projectId);
+    const createdByLocalId = new Map<string, IssueRow>();
+    const childIds: number[] = [];
+    const childKeys: string[] = [];
+    for (const child of content.children) {
+      const inserted = await insertIssueTx(
+        tx,
+        {
+          projectId: source.projectId,
+          title: child.title,
+          descriptionMd: child.descriptionMd,
+          acceptanceCriteriaMd: childAcceptanceCriteriaMd(child),
+          repositoryIds: [...child.repositoryIds],
+          parent,
+          refinedAt: at,
+        },
+        undefined,
+        args.actor,
+      );
+      createdByLocalId.set(child.localId, inserted);
+      childIds.push(inserted.id);
+      childKeys.push(inserted.key);
+    }
+    for (const child of content.children) {
+      const target = createdByLocalId.get(child.localId)!;
+      for (const depLocalId of child.dependsOnLocalIds) {
+        const predecessor = createdByLocalId.get(depLocalId)!;
+        await insertIssueLinkTx(tx, {
+          sourceId: predecessor.id,
+          targetId: target.id,
+          kind: 'blocks',
+        });
+      }
+    }
+    for (const childId of childIds) {
+      await autoQueueIssueTx(tx, childId);
+    }
+
+    // Terminal writer (pending → applied); see rejectProposal for
+    // the shared pending-only guard invariant.
+    await tx
+      .update(workProposals)
+      .set({ state: 'applied', appliedChildIds: childIds, appliedAt: at })
+      .where(eq(workProposals.id, proposal.id));
+
+    await bumpContext(tx, source.id);
+    const result = await transitionIssue(tx, source, {
+      actor: { kind: args.actor },
+      cause: 'work_order',
+      toStatus: 'backlog',
+      toAssigneeKind: 'unassigned',
+      at,
+      statusPayloadExtra: {
+        workOrderId: order.id,
+        proposalId: proposal.id,
+        refinementApplied: true,
+        childKeys,
+      },
+    });
+    await recordFactIfNoop(
+      tx,
+      source.id,
+      source.status,
+      { workOrderId: order.id, proposalId: proposal.id, refinementApplied: true, childKeys },
+      result.changed,
+      args.actor,
+    );
+    if (childIds.length === 0) await autoQueueIssueTx(tx, source.id);
+    return {
+      proposalId: proposal.id,
+      state: 'applied' as const,
+      sourceIssueId: source.id,
+      sourceKey: source.key,
+      sourceScopeVersion: proposal.sourceScopeVersion + 1,
+      childIds,
+      childKeys,
+    };
+  }
+
+  async function runChildCreatedAutomations(childIds: number[]): Promise<void> {
+    if (childIds.length === 0) return;
+    const ctx = createAutomationRunContext();
+    for (const childId of childIds) {
+      try {
+        await automations.runForEvent({ type: 'issue_created', issueId: childId }, ctx);
+      } catch (err) {
+        console.error('Automation evaluation failed', err);
+      }
+    }
+  }
+
+  async function autoApplyForDelivery(deliveryId: number): Promise<ApplyProposalResult | null> {
+    const [row] = await db
+      .select({ id: workProposals.id })
+      .from(workProposals)
+      .where(eq(workProposals.deliveryId, deliveryId))
+      .limit(1);
+    if (!row) return null;
+    // The pending state under the proposal lock is the exactly-once guard:
+    // a second call finds it applied and does nothing. Receipts are not
+    // used because their owner keys are limited to users and tokens.
+    const applied = await db.transaction(async (tx) => {
+      const { proposal, source, order, project } = await lockProposalContext(tx, row.id);
+      if (proposal.state !== 'pending') return null;
+      if (source.startMode !== 'autonomous') return null;
+      const [profile] = await tx
+        .select({ projectId: projectFactoryProfiles.projectId })
+        .from(projectFactoryProfiles)
+        .where(eq(projectFactoryProfiles.projectId, project.id))
+        .limit(1);
+      if (!profile) return null;
+      if (proposal.content.unresolvedDecisions.length > 0) return null;
+      const blockers = await collectApplyBlockers(tx, {
+        proposal,
+        source,
+        order,
+        projectId: project.id,
+      });
+      if (blockers.length > 0) return null;
+      return applyProposalCore(tx, { proposal, source, order, actor: 'system' });
+    });
+    if (applied !== null) await runChildCreatedAutomations(applied.childIds);
+    return applied;
+  }
+
   async function applyProposal(
     proposalId: number,
     owner: string,
@@ -794,149 +1012,14 @@ export function createProposalsService(
         const first = blockers[0];
         if (first) throw new ApiError(first.status, first.message);
 
-        const content = proposal.content;
-        const at = now();
-
-        // Finish the refinement order as superseded — applying is not
-        // acceptance, so no accepted fact is written. This also ends
-        // the live order that would otherwise bar the source from
-        // becoming a planning container below.
-        await tx
-          .update(workOrders)
-          .set({ state: 'superseded', endedAt: at, retryAt: null, holdReason: null })
-          .where(eq(workOrders.id, order.id));
-        await insertWorkEvent(tx, {
-          issueId: source.id,
-          orderId: order.id,
-          kind: 'order_superseded',
-          at,
-          actorKind: 'user',
-          reason: 'proposal_applied',
-          fromState: order.state,
-          toState: 'superseded',
+        const applied = await applyProposalCore(tx, {
+          proposal,
+          source,
+          order,
+          actor: 'user',
         });
-
-        // The source returns as an updated draft: proposal objective
-        // becomes its description and its criteria replace the
-        // acceptance criteria (when any were proposed). Objective,
-        // criteria and the new child graph are scope facts, so the
-        // scope version advances exactly once here.
-        const nextCriteria = sourceAcceptanceCriteriaMd(content, source.acceptanceCriteriaMd);
-        await tx
-          .update(issues)
-          .set({
-            descriptionMd: content.objective,
-            acceptanceCriteriaMd: nextCriteria,
-            scopeVersion: source.scopeVersion + 1,
-          })
-          .where(eq(issues.id, source.id));
-
-        const summaryLines = [
-          `Refinement proposal #${proposal.id} applied by the owner.`,
-          '',
-          `Objective: ${content.objective}`,
-        ];
-        if (content.nonGoals.length > 0) {
-          summaryLines.push('', 'Non-goals:', ...content.nonGoals.map((line) => `- ${line}`));
-        }
-        if (content.unresolvedDecisions.length > 0) {
-          summaryLines.push(
-            '',
-            'Unresolved decisions:',
-            ...content.unresolvedDecisions.map((line) => `- ${line}`),
-          );
-        }
-        if (content.testPlan.trim() !== '') {
-          summaryLines.push('', `Test plan: ${content.testPlan}`);
-        }
-        await tx.insert(comments).values({
-          issueId: source.id,
-          authorKind: 'user',
-          bodyMd: summaryLines.join('\n'),
-        });
-
-        // Child drafts are created through the shared tx core
-        // (counter, activities, family bumps) under the validated
-        // parent; every check that can fail ran above, so a failure
-        // here still rolls the whole application back atomically.
-        const parent = await assertValidParent(tx, source.id, source.projectId);
-        const createdByLocalId = new Map<string, IssueRow>();
-        const childIds: number[] = [];
-        const childKeys: string[] = [];
-        for (const child of content.children) {
-          const inserted = await insertIssueTx(
-            tx,
-            {
-              projectId: source.projectId,
-              title: child.title,
-              descriptionMd: child.descriptionMd,
-              acceptanceCriteriaMd: childAcceptanceCriteriaMd(child),
-              repositoryIds: [...child.repositoryIds],
-              parent,
-            },
-            undefined,
-            'user',
-          );
-          createdByLocalId.set(child.localId, inserted);
-          childIds.push(inserted.id);
-          childKeys.push(inserted.key);
-        }
-        for (const child of content.children) {
-          const target = createdByLocalId.get(child.localId)!;
-          for (const depLocalId of child.dependsOnLocalIds) {
-            const predecessor = createdByLocalId.get(depLocalId)!;
-            await insertIssueLinkTx(tx, {
-              sourceId: predecessor.id,
-              targetId: target.id,
-              kind: 'blocks',
-            });
-          }
-        }
-        for (const childId of childIds) {
-          await autoQueueIssueTx(tx, childId);
-        }
-
-        // Terminal writer (pending → applied); see rejectProposal for
-        // the shared pending-only guard invariant.
-        await tx
-          .update(workProposals)
-          .set({ state: 'applied', appliedChildIds: childIds, appliedAt: at })
-          .where(eq(workProposals.id, proposalId));
-
-        await bumpContext(tx, source.id);
-        const result = await transitionIssue(tx, source, {
-          actor: { kind: 'user' },
-          cause: 'work_order',
-          toStatus: 'backlog',
-          toAssigneeKind: 'unassigned',
-          at,
-          statusPayloadExtra: {
-            workOrderId: order.id,
-            proposalId,
-            refinementApplied: true,
-            childKeys,
-          },
-        });
-        await recordFactIfNoop(
-          tx,
-          source.id,
-          source.status,
-          { workOrderId: order.id, proposalId, refinementApplied: true, childKeys },
-          result.changed,
-        );
-        createdChildIds = childIds;
-        return {
-          resultRef: `work_proposal:${proposalId}`,
-          value: {
-            proposalId,
-            state: 'applied' as const,
-            sourceIssueId: source.id,
-            sourceKey: source.key,
-            sourceScopeVersion: proposal.sourceScopeVersion + 1,
-            childIds,
-            childKeys,
-          },
-        };
+        createdChildIds = applied.childIds;
+        return { resultRef: `work_proposal:${proposalId}`, value: applied };
       },
       async (executor, resultRef) => {
         const record = await loadRecordByRef(executor, resultRef);
@@ -956,20 +1039,18 @@ export function createProposalsService(
     // post-commit (never on replay). In managed projects rules may
     // only label/prioritize/note — they can never approve or start
     // the drafts this application just created.
-    if (!outcome.replayed && createdChildIds.length > 0) {
-      const ctx = createAutomationRunContext();
-      for (const childId of createdChildIds) {
-        try {
-          await automations.runForEvent({ type: 'issue_created', issueId: childId }, ctx);
-        } catch (err) {
-          console.error('Automation evaluation failed', err);
-        }
-      }
-    }
+    if (!outcome.replayed) await runChildCreatedAutomations(createdChildIds);
     return outcome.value;
   }
 
-  return { getPreview, listForIssue, editProposal, rejectProposal, applyProposal };
+  return {
+    getPreview,
+    listForIssue,
+    editProposal,
+    rejectProposal,
+    applyProposal,
+    autoApplyForDelivery,
+  };
 }
 
 export type { WorkProposalState };
