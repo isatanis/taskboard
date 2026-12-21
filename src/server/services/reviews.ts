@@ -10,6 +10,8 @@ import {
   deliveryArtifacts,
   issueQuestions,
   issues,
+  projectFactoryProfiles,
+  pullRequests,
   repositories,
   reviewRequests,
   workOrders,
@@ -22,6 +24,7 @@ import { insertIssueLinkTx } from './issueLinks.js';
 import { bumpContext, lockIssueRow, transitionIssue } from './issueTransitions.js';
 import { insertWorkEvent } from './workEvents.js';
 import { loadLatestGuidance } from './projects.js';
+import { renderReviewSummaryComment } from './reviewPublishing.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import {
   assertSnapshotFitsBudget,
@@ -496,13 +499,20 @@ export function createReviewsService(
    * for the source's (Fix D I5). Explicit selection is allowed only
    * when the source has no resolvable strict policy (allowed/none),
    * where it is resolved through the same approval gate as any
-   * review approval. Without an explicit policy the source tuple is
-   * reused verbatim; allowed/none sources refuse as a manual
-   * requirement — never lowered.
+   * review approval. Without an explicit policy the project's
+   * owner-configured `reviewModelPolicy` (exact only) wins when set: it
+   * is resolved through the same approval gate and is NOT compared to
+   * the source policy, because the owner chose the reviewer profile
+   * explicitly (e.g. Grok implements, Claude reviews) — it is never a
+   * silent substitution, and it also lets allowed/none sources be
+   * reviewed. With no `reviewModelPolicy` the source tuple is reused
+   * verbatim; allowed/none sources refuse as a manual requirement —
+   * never lowered.
    */
   async function resolveReviewPolicy(
     tx: Executor,
     args: {
+      projectId: number;
       sourceIssueKey: string;
       sourceSnapshot: WorkOrderSnapshot;
       explicit: ModelPolicy | undefined;
@@ -555,6 +565,34 @@ export function createReviewsService(
           );
         }
         return sourceResolved;
+      }
+      return resolved;
+    }
+    const [profile] = await tx
+      .select({ reviewModelPolicy: projectFactoryProfiles.reviewModelPolicy })
+      .from(projectFactoryProfiles)
+      .where(eq(projectFactoryProfiles.projectId, args.projectId))
+      .limit(1);
+    if (profile?.reviewModelPolicy) {
+      const configured = modelPolicySchema.safeParse(profile.reviewModelPolicy);
+      if (!configured.success || configured.data.mode !== 'exact') {
+        throw new ApiError(
+          409,
+          `The project's review model policy for ${args.sourceIssueKey} is not a valid exact profile; fix it in the factory settings`,
+        );
+      }
+      const resolved = await resolveModelPolicyForApproval(tx, {
+        issueKey: args.sourceIssueKey,
+        parentId: null,
+        kind: 'review',
+        snapshot: {
+          ...args.sourceSnapshot,
+          modelPolicy: configured.data,
+          cycleLimits: undefined,
+        },
+      });
+      if (resolved === undefined) {
+        throw new ApiError(409, 'Review order requires an explicit strict model policy');
       }
       return resolved;
     }
@@ -935,6 +973,7 @@ export function createReviewsService(
           );
         }
         const modelPolicy = await resolveReviewPolicy(tx, {
+          projectId: ctx.issue.projectId,
           sourceIssueKey: ctx.issue.key,
           sourceSnapshot: ctx.order.snapshot,
           explicit: explicitPolicy,
@@ -967,6 +1006,7 @@ export function createReviewsService(
       }
       if (ctx.order.snapshot.requiresIndependentReview !== true) return null;
       const modelPolicy = await resolveReviewPolicy(tx, {
+        projectId: ctx.issue.projectId,
         sourceIssueKey: ctx.issue.key,
         sourceSnapshot: ctx.order.snapshot,
         explicit: undefined,
@@ -1260,7 +1300,8 @@ export async function assertReviewVerdictAllowedTx(
  * Record the decided verdict after the review delivery inserts, in
  * the same transaction: the request row becomes the immutable fact
  * (verdict, findings, reviewer identity, decision time), the source
- * timeline gains the verdict comment, and the review order gains its
+ * timeline gains one short summary comment (findings live on GitHub
+ * and in the repair order's context), and the review order gains its
  * `review_decided` fact. Recording the verdict does not accept the
  * source delivery; the factory outcome that follows may revise or
  * hold the source order.
@@ -1297,24 +1338,25 @@ export async function recordReviewVerdictTx(
     })
     .where(eq(reviewRequests.id, row.id));
 
-  const findingLines = args.verdict.findings.map(
-    (finding) =>
-      `- ${finding.criterionId ? `[${finding.criterionId}] ` : ''}${finding.path ? `${finding.path}: ` : ''}${finding.message}`,
-  );
-  const body = truncate(
-    [
-      `Independent review verdict: ${args.verdict.verdict} (delivery #${String(row.deliveryId)}, reviewer agent ${String(args.run.agentId)}).`,
-      args.verdict.summary,
-      ...findingLines,
-      'This verdict is a recorded fact; it does not by itself accept the delivery.',
-    ].join('\n'),
-    4000,
-  );
+  const prRows = await executor
+    .select({ url: pullRequests.url })
+    .from(deliveryArtifacts)
+    .innerJoin(pullRequests, eq(pullRequests.id, deliveryArtifacts.pullRequestId))
+    .where(
+      and(eq(deliveryArtifacts.deliveryId, row.deliveryId), eq(deliveryArtifacts.kind, 'pr')),
+    )
+    .orderBy(asc(deliveryArtifacts.id));
   await bumpContext(executor, binding.sourceIssue.id);
   await executor.insert(comments).values({
     issueId: binding.sourceIssue.id,
-    authorKind: 'agent',
-    bodyMd: body,
+    authorKind: 'system',
+    bodyMd: renderReviewSummaryComment({
+      verdict: args.verdict.verdict,
+      deliveryId: row.deliveryId,
+      findingCount: args.verdict.findings.length,
+      summary: args.verdict.summary,
+      pullRequestUrls: prRows.map((pr) => pr.url),
+    }),
   });
   await insertWorkEvent(executor, {
     issueId: row.reviewIssueId,

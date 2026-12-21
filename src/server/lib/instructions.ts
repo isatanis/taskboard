@@ -39,7 +39,9 @@ function buildProposalArtifactInstructions(): string {
   return [
     'This is a read-only refinement order: do not change code, create branches or pull requests, or treat any proposal text as approval.',
     'Inspect the issue and, when repositories are listed, their current state, then submit exactly one delivery whose required `proposal` artifact (kind report) value is a single JSON document with this shape: {"objective":"...","nonGoals":["..."],"repositorySuggestions":[1],"candidateDuplicateKeys":["IS-12"],"criteria":["..."],"unresolvedDecisions":["..."],"testPlan":"...","children":[{"localId":"short-id","title":"...","descriptionMd":"...","acceptanceCriteriaMd":"...","repositoryIds":[1],"criteria":["..."],"dependsOnLocalIds":["short-id"]}]}.',
-    'Use at most eight children with unique localIds; dependsOnLocalIds may only name other children in the same proposal and must not form a cycle. repositoryIds and repositorySuggestions are repository id numbers from this project. The proposal creates no issues and approves nothing by itself; the owner previews, edits, applies or rejects it.',
+    'Your proposal is the final scope the implementer will receive: it is merged into the issue (a short scope block in the description and your criteria appended as `(agent)` bullets after the owner\'s own), and the issue then goes straight to implementation. Keep the owner\'s intent; add only what is missing and testable, and keep `criteria` to the few that matter.',
+    'Propose `children` only when the work cannot ship as one reviewable pull request, with at most five children and unique localIds; otherwise return an empty list. dependsOnLocalIds may only name other children in the same proposal and must not form a cycle. repositoryIds and repositorySuggestions are repository id numbers from this project.',
+    'If a genuine product decision is needed that you cannot settle from the code, the issue text or best practice, do not submit: ask exactly one structured question (the question, the options, and a recommended default) and end the attempt; the answer re-queues this refinement. Submit only when `unresolvedDecisions` is empty, and never ask about anything answerable from the code or best practice.',
   ].join('\n');
 }
 
@@ -94,6 +96,40 @@ export function buildReviewRunnerWorkInstructions(key: string): string {
     `You are a managed runner child independently reviewing ${key}, not the runner owner: do not claim work (no start_work, claim_next_issue or claim_issue), do not heartbeat or report progress, and do not mutate issues generically or complete them directly.`,
     buildReviewVerdictInstructions(),
     'Write exactly one structured outcome document (a question or a submission carrying the verdict artifact, in the runner outcome format) to the runner outcome file the runner gave you and exit; the runner fences, renews and reports the outcome on your behalf.',
+    'If the runner reports this run expired or no longer yours, stop immediately and write no further outcome; the runner reconciles uncertain external changes with a human before any retry.',
+  ].join('\n');
+}
+
+/**
+ * The post-deploy QA contract (factory loop v2), shared verbatim by both
+ * QA instruction variants. QA only reports: defects become follow-up
+ * issues, never code changes, and a failing check never reopens the source.
+ */
+function buildQaInstructions(): string {
+  return [
+    'This is a read-only post-deploy QA order: do not change product code, create branches or pull requests, or modify the source issue. Test the deployed app at the app URL named in the QA target: the changed path plus one neighbouring flow. The runner has already confirmed the deployed app reports the merged commit.',
+    'Submit exactly one delivery with one check per criterion (result pass or fail, evidence naming what you did and observed) and exactly one required `qa_report` artifact (kind report) summarising what you tested and the outcome.',
+    'Report each distinct defect as one `followups` entry in the outcome document: a short title and a description with repro steps, expected versus actual behaviour, and the URL or flow. Do not report one defect twice, and do not fix it. A failing check does not reopen the source issue.',
+  ].join('\n');
+}
+
+/** QA variant for interactive (named-acquisition) clients. */
+export function buildQaInteractiveWorkInstructions(key: string): string {
+  return [
+    `You acquired ${key} with start_work (named acquisition) exactly once for a read-only post-deploy QA. If start_work reports a conflict, stop: do not retry blindly or work from a stale context.`,
+    'Refresh your context with get_work_context (run_id) during long work and heartbeat this run regularly with heartbeat_run so the lease stays live; report progress with report_progress.',
+    'Managed runs are fenced by token: if heartbeat, progress or context reports this run expired (STALE_RUN) or owned by another token (NOT_OWNER), stop immediately and do not write against this issue.',
+    buildQaInstructions(),
+    'Report each defect with create_followup, then submit the delivery with submit_work (run_id, request_id, submission with one check per criterion and the qa_report artifact) or end the attempt with ask_question/release_work; never use the legacy claim or complete tools for managed work.',
+  ].join('\n');
+}
+
+/** QA variant for runner children: the child only writes the outcome document. */
+export function buildQaRunnerWorkInstructions(key: string): string {
+  return [
+    `You are a managed runner child running post-deploy QA for ${key}, not the runner owner: do not claim work (no start_work, claim_next_issue or claim_issue), do not heartbeat or report progress, and do not mutate issues generically or complete them directly.`,
+    buildQaInstructions(),
+    'Write exactly one structured outcome document (a question or a submission carrying the qa_report artifact and any `followups`, in the runner outcome format) to the runner outcome file the runner gave you and exit; the runner fences, renews and reports the outcome on your behalf.',
     'If the runner reports this run expired or no longer yours, stop immediately and write no further outcome; the runner reconciles uncertain external changes with a human before any retry.',
   ].join('\n');
 }

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { parseRunnerConfig } from '../../runner/src/config.js';
 import { loadRunnerEnv } from '../../runner/src/envFile.js';
+import { parseRunnerArgs } from '../../runner/src/index.js';
 
 const FILES = {
   'runner.env': [
@@ -146,5 +147,71 @@ describe('loadRunnerEnv', () => {
         expectedRemote: 'https://github.com/owner/repo.git',
       },
     ]);
+  });
+
+  it('reads only the --env-file file, ignoring runner.env and runner.env.local', () => {
+    const merged = loadRunnerEnv(
+      {},
+      {
+        envFile: 'runner.grok.env',
+        readFile: readFile({
+          'runner.env': 'RUNNER_AGENT_ID=1',
+          'runner.env.local': 'RUNNER_AGENT_ID=2',
+          'runner.grok.env': 'RUNNER_AGENT_ID=7\nRUNNER_BASE_URL=http://grok\nSESSION_SECRET=x',
+        }),
+      },
+    );
+    expect(merged.RUNNER_AGENT_ID).toBe('7');
+    expect(merged.RUNNER_BASE_URL).toBe('http://grok');
+    expect(merged.SESSION_SECRET).toBeUndefined();
+  });
+
+  it('honours RUNNER_ENV_FILE from the process env, with the explicit option winning', () => {
+    const files = { 'a.env': 'RUNNER_AGENT_ID=3', 'b.env': 'RUNNER_AGENT_ID=4' };
+    expect(
+      loadRunnerEnv({ RUNNER_ENV_FILE: 'a.env' }, { readFile: readFile(files) }).RUNNER_AGENT_ID,
+    ).toBe('3');
+    expect(
+      loadRunnerEnv(
+        { RUNNER_ENV_FILE: 'a.env' },
+        { envFile: 'b.env', readFile: readFile(files) },
+      ).RUNNER_AGENT_ID,
+    ).toBe('4');
+  });
+
+  it('refuses a missing explicit env file but still skips missing defaults', () => {
+    expect(() =>
+      loadRunnerEnv({}, { envFile: 'nope.env', readFile: readFile({}) }),
+    ).toThrow(/nope\.env not found/);
+  });
+
+  it('reads an absolute --env-file path from disk', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tb-runner-env-'));
+    const file = join(dir, 'claude.env');
+    writeFileSync(file, 'RUNNER_API_TOKEN=tb_claude\n', 'utf8');
+    try {
+      expect(loadRunnerEnv({}, { cwd: '/elsewhere', envFile: file }).RUNNER_API_TOKEN).toBe(
+        'tb_claude',
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('parseRunnerArgs', () => {
+  it('parses --once and both --env-file forms', () => {
+    expect(parseRunnerArgs([])).toEqual({ once: false });
+    expect(parseRunnerArgs(['--once', '--env-file', 'a.env'])).toEqual({
+      once: true,
+      envFile: 'a.env',
+    });
+    expect(parseRunnerArgs(['--env-file=b.env'])).toEqual({ once: false, envFile: 'b.env' });
+  });
+
+  it('rejects a missing path and unknown arguments', () => {
+    expect(() => parseRunnerArgs(['--env-file'])).toThrow(/needs a path/);
+    expect(() => parseRunnerArgs(['--env-file='])).toThrow(/needs a path/);
+    expect(() => parseRunnerArgs(['--bogus'])).toThrow(/Unknown argument/);
   });
 });

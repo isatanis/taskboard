@@ -223,6 +223,11 @@ export const startModeSchema = z.enum(['human_gated', 'autonomous']);
 
 export const factoryRoleSchema = z.enum(['implementer', 'reviewer', 'qa']);
 
+// The stage a run belongs to selects its skill ids. `refine` and `fix` are
+// stages, not agent roles: they reuse the implementer agent role.
+export const skillStageSchema = z.enum(['refine', 'implementer', 'fix', 'reviewer', 'qa']);
+export type SkillStage = z.infer<typeof skillStageSchema>;
+
 export const createIssueRequestSchema = z.object({
   projectId: positiveIntSchema('Project id'),
   title: z.string().trim().min(1, 'Title is required'),
@@ -330,8 +335,10 @@ export const workOrderStateSchema = z.enum([
 // not acceptance). 7C adds `review` (an independent read-only verdict
 // order on a distinctive review issue — its delivery records a verdict,
 // never source acceptance; review orders are created only by the
-// reviews service, never by generic approval).
-export const workOrderKindSchema = z.enum(['implement', 'research', 'refine', 'review']);
+// reviews service, never by generic approval). `qa` is a read-only
+// post-deploy verification order on a QA issue, created only by the QA
+// service when an implement order is accepted.
+export const workOrderKindSchema = z.enum(['implement', 'research', 'refine', 'review', 'qa']);
 
 export const agentKindSchema = z.enum(['runner', 'interactive']);
 
@@ -542,6 +549,42 @@ export type CycleLimits = z.infer<typeof cycleLimitsSchema>;
 export const MAX_WORK_ORDER_CRITERIA = 32;
 export const MAX_WORK_ORDER_ARTIFACT_ROLES = 16;
 
+// Post-deploy QA (factory loop v2): `healthUrl` must answer GET with JSON
+// carrying the running `commit`; `appUrl` is what the QA child tests.
+export const MIN_DEPLOY_TIMEOUT_MS = 60_000;
+export const MAX_DEPLOY_TIMEOUT_MS = 3_600_000;
+export const DEFAULT_DEPLOY_TIMEOUT_MS = 900_000;
+export const qaProfileSchema = z.object({
+  healthUrl: z.url('QA health URL must be a valid URL'),
+  appUrl: z.url('QA app URL must be a valid URL'),
+  deployTimeoutMs: z
+    .number()
+    .int()
+    .min(MIN_DEPLOY_TIMEOUT_MS)
+    .max(MAX_DEPLOY_TIMEOUT_MS)
+    .default(DEFAULT_DEPLOY_TIMEOUT_MS),
+  notes: z.string().trim().max(2000).optional(),
+});
+export type QaProfile = z.infer<typeof qaProfileSchema>;
+
+// Snapshotted on a `qa` order: the merged commit(s) to wait for and where
+// to look. Secrets never appear here.
+export const qaTargetSchema = z.object({
+  sourceIssueKey: z.string().min(1),
+  mergeCommitShas: z
+    .array(
+      z.object({
+        repositoryId: positiveIntSchema('Repository id'),
+        sha: z.string().regex(/^[0-9a-fA-F]{7,64}$/),
+      }),
+    )
+    .min(1),
+  healthUrl: z.url(),
+  appUrl: z.url(),
+  deployTimeoutMs: z.number().int().min(MIN_DEPLOY_TIMEOUT_MS).max(MAX_DEPLOY_TIMEOUT_MS),
+});
+export type QaTarget = z.infer<typeof qaTargetSchema>;
+
 // The immutable snapshot captured at approval. Duplicate criterion ids,
 // duplicate artifact roles, and repository references outside
 // `allowedRepositoryIds` are rejected here so no stored snapshot can be
@@ -630,11 +673,15 @@ function createWorkOrderSnapshotSchema(capped: boolean) {
         implementer: z.array(z.string().trim().min(1)),
         reviewer: z.array(z.string().trim().min(1)),
         qa: z.array(z.string().trim().min(1)),
+        refine: z.array(z.string().trim().min(1)).optional(),
+        fix: z.array(z.string().trim().min(1)).optional(),
       })
       .optional(),
     // Always-on rule path captured at approval so a later profile edit
     // cannot change a live run. Optional so pre-factory snapshots parse.
     alwaysOnRulePath: z.string().trim().min(1).nullable().optional(),
+    // Post-deploy target of a `qa` order; absent on every other kind.
+    qaTarget: qaTargetSchema.optional(),
   })
   .superRefine((snapshot, ctx) => {
     const allowed = new Set(snapshot.allowedRepositoryIds);
@@ -804,6 +851,8 @@ const roleSkillIdsSchema = z.object({
   implementer: z.array(z.string().trim().min(1)),
   reviewer: z.array(z.string().trim().min(1)),
   qa: z.array(z.string().trim().min(1)),
+  refine: z.array(z.string().trim().min(1)).optional(),
+  fix: z.array(z.string().trim().min(1)).optional(),
 });
 
 export const upsertProjectFactoryProfileRequestSchema = z.object({
@@ -813,11 +862,20 @@ export const upsertProjectFactoryProfileRequestSchema = z.object({
   roleSkillIds: roleSkillIdsSchema,
   defaultStartMode: startModeSchema.optional(),
   defaultModelPolicy: modelPolicySchema.nullable().optional(),
+  refineModelPolicy: modelPolicySchema.nullable().optional(),
+  // A review order must name one exact profile (never an allowed list or
+  // inherit), so the owner-configured reviewer tuple is unambiguous.
+  reviewModelPolicy: modelPolicySchema
+    .refine((policy) => policy.mode === 'exact', {
+      message: 'Review model policy must be an exact profile (mode "exact")',
+    })
+    .nullable()
+    .optional(),
   cycleCap: z.number().int().min(1).max(20).optional(),
   wallTimeCapMs: z.number().int().positive().nullable().optional(),
   requiresIndependentReview: z.boolean().optional(),
   autoMerge: z.boolean().optional(),
-  qaProfile: z.unknown().nullable().optional(),
+  qaProfile: qaProfileSchema.nullable().optional(),
   // When true, a skillPinSha that does not match the pack's current pin
   // updates skill_packs.pin_sha as well as the profile pin.
   updatePackPin: z.boolean().optional(),
@@ -844,6 +902,8 @@ export const projectFactoryProfileSchema = z.object({
   roleSkillIds: roleSkillIdsSchema,
   defaultStartMode: startModeSchema,
   defaultModelPolicy: modelPolicySchema.nullable(),
+  refineModelPolicy: modelPolicySchema.nullable(),
+  reviewModelPolicy: modelPolicySchema.nullable(),
   cycleCap: z.number().int().min(1).max(20),
   wallTimeCapMs: z.number().int().positive().nullable(),
   requiresIndependentReview: z.boolean(),
@@ -980,10 +1040,19 @@ export const workSchema = z.object({
   requiredModelProfile: modelProfileTupleSchema.nullable().optional(),
   cycleLimits: cycleLimitsSchema.nullable().optional(),
   projectSlug: z.string().trim().min(1).optional(),
+  // Stable per-issue branch for implement/research work; null for
+  // read-only review and refine orders.
+  workBranch: z.string().min(1).nullable().optional(),
+  // Key of the issue under review (review orders only): the runner
+  // checks the delivered head out inside that issue's workspace tree.
+  sourceIssueKey: z.string().min(1).nullable().optional(),
+  // Deployed-app target of a `qa` order: the runner waits for the app to
+  // report the merge commit before it spawns the QA child.
+  qaTarget: qaTargetSchema.nullable().optional(),
   factoryRole: factoryRoleSchema.nullable().optional(),
   skillIndex: z
     .object({
-      role: factoryRoleSchema,
+      role: skillStageSchema,
       alwaysOnRulePath: z.string().nullable(),
       skillIds: z.array(z.string()),
       pinSha: z.string().nullable(),
@@ -1016,12 +1085,14 @@ export const progressRunResponseSchema = z.object({
 });
 
 // Bounded reason code on release: `voluntary` gives work back without a
-// failure; `invalid_result`/`workspace_uncertain` are nonretryable
-// failures; `crash`/`timeout` are retryable runner failures.
+// failure; `invalid_result`/`workspace_uncertain`/`deploy_not_observed`
+// are nonretryable failures; `crash`/`timeout` are retryable runner
+// failures.
 export const releaseReasonSchema = z.enum([
   'voluntary',
   'invalid_result',
   'workspace_uncertain',
+  'deploy_not_observed',
   'crash',
   'timeout',
 ]);
@@ -2502,6 +2573,9 @@ export const reviewFindingSchema = z
   .object({
     criterionId: z.string().trim().min(1, 'Finding criterion id is required').max(64).optional(),
     path: z.string().trim().min(1, 'Finding path is required').max(500).optional(),
+    // Line in the reviewed head revision; lets the GitHub review anchor
+    // the finding inline. Ignored without a path.
+    line: z.number().int().positive().optional(),
     message: z.string().trim().min(1, 'Finding message is required').max(2000),
   })
   .superRefine((finding, ctx) => {

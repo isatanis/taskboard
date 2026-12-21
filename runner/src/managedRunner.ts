@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, realpath, rm, rmdir } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
-import type { RunnerConfig } from './config.js';
+import { isAbsolute, join, resolve, sep } from 'node:path';
+import { RUNNER_DEFAULTS, type RunnerConfig } from './config.js';
 import {
   buildOutcomeInstructions,
   readOutcomeFile,
@@ -25,7 +25,10 @@ import {
   type ManagedTaskboardClient,
   type ManagedWorkPayload,
 } from './taskboardClient.js';
+import { waitForDeploy, type DeployWaitOptions } from './deployWait.js';
+import { createUsageWindow, usageFilePath, type UsageWindow } from './usageWindow.js';
 import {
+  cleanupIssueWorkspace as defaultCleanupIssueWorkspace,
   prepareWorkspace as defaultPrepareWorkspace,
   isSafeProjectSlug,
   WorkspaceSetupError,
@@ -91,6 +94,10 @@ export interface ManagedRunnerDeps {
   homeDir?: string;
   cwd?: string;
   prepareWorkspace?: typeof defaultPrepareWorkspace;
+  /** Removes the finished issue's workspace after a QA submission (tests inject). */
+  cleanupIssueWorkspace?: typeof defaultCleanupIssueWorkspace;
+  /** Health-URL fetch for the QA deploy wait (tests inject; default global fetch). */
+  fetchFn?: DeployWaitOptions['fetchFn'];
   materializeSkills?: (input: MaterializeSkillsInput) => Promise<MaterializeSkillsResult>;
   /**
    * Optional submit-adapter override (tests). Absent = the client's real
@@ -124,6 +131,11 @@ export interface ManagedPollSummary {
    * discarded with the terminal outcome.
    */
   unsubmittedFollowups: string[];
+  /** True when the usage cap stopped claiming at the end of this cycle. */
+  usagePaused: boolean;
+  /** Run starts inside the usage window, or null when no cap is configured. */
+  usageStarts: number | null;
+  usageMaxRuns: number | null;
 }
 
 export interface ManagedRunner {
@@ -201,7 +213,14 @@ function emptyEntry(): EntryResult {
 }
 
 function emptySummary(): ManagedPollSummary {
-  return { claimed: 0, duplicateRejected: 0, ...emptyEntry() };
+  return {
+    claimed: 0,
+    duplicateRejected: 0,
+    ...emptyEntry(),
+    usagePaused: false,
+    usageStarts: null,
+    usageMaxRuns: null,
+  };
 }
 
 /**
@@ -235,6 +254,8 @@ const LEASE_LOST_CODES = new Set(['STALE_RUN', 'NOT_OWNER', 'SCOPE_CHANGED', 'NO
 
 /** Wake-hint server cap (7D): a single wait never exceeds 15 seconds. */
 export const WAIT_FOR_WORK_MAX_TIMEOUT_MS = 15_000;
+/** A usage pause re-checks at least this often instead of sleeping the whole window. */
+export const USAGE_PAUSE_MAX_SLEEP_MS = 5 * 60_000;
 /** Headroom kept between the server-side wait and the client deadline. */
 const WAIT_TRANSPORT_BUFFER_MS = 5_000;
 
@@ -349,21 +370,13 @@ function validManagedWork(work: ManagedWorkPayload): boolean {
   );
 }
 
-function isInsidePath(child: string, parent: string): boolean {
-  return child === parent || child.startsWith(parent + sep);
+/** Review, refine and QA orders are read-only and carry no work branch. */
+function usesWorkBranch(kind: string | undefined): boolean {
+  return kind !== 'review' && kind !== 'refine' && kind !== 'qa';
 }
 
-/**
- * Skill copies belong in the run directory beside the worktrees, never
- * inside a git worktree. Single-repo `cwd` is the worktree; repo-less
- * `cwd` is the research directory; multi-repo `cwd` is the run directory.
- */
-function skillCopyRunDir(
-  cwd: string,
-  pathsByRepositoryId: Record<number, string>,
-): string {
-  if (Object.keys(pathsByRepositoryId).length > 1) return cwd;
-  return dirname(cwd);
+function isInsidePath(child: string, parent: string): boolean {
+  return child === parent || child.startsWith(parent + sep);
 }
 
 type DispatchResult<T> =
@@ -395,6 +408,9 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
   const agentId = deps.agentId ?? config.managedAgentId;
   const projectKey = deps.projectKey ?? config.managedProjectKey;
   const prepareFn = deps.prepareWorkspace ?? defaultPrepareWorkspace;
+  const cleanupIssueFn = deps.cleanupIssueWorkspace ?? defaultCleanupIssueWorkspace;
+  const fetchFn: DeployWaitOptions['fetchFn'] =
+    deps.fetchFn ?? ((url, init) => fetch(url, { signal: init.signal }));
   const materializeFn = deps.materializeSkills ?? defaultMaterializeSkills;
   const random = deps.random ?? Math.random;
   const uuid = deps.uuid ?? randomUUID;
@@ -416,6 +432,27 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
     config.managedOutcomeRoot ??
     join(config.managedWorkspaceRoot ?? join(tmpdir(), 'taskboard-managed'), '.outcomes');
   const capacity = Math.max(1, config.maxConcurrent || 1);
+  const usage: UsageWindow | null =
+    config.maxRunsPerWindow !== undefined && agentId !== undefined
+      ? createUsageWindow({
+          file: usageFilePath(
+            ((): string => {
+              const rootRaw = expandHome(
+                config.managedWorkspaceRoot ?? join(tmpdir(), 'taskboard-managed'),
+                deps.homeDir ?? homedir(),
+              );
+              return isAbsolute(rootRaw) ? rootRaw : resolve(cwdBase, rootRaw);
+            })(),
+            agentId,
+          ),
+          maxRuns: config.maxRunsPerWindow,
+          windowMs: config.usageWindowMs ?? RUNNER_DEFAULTS.usageWindowMs,
+          now: now(),
+          logger,
+        })
+      : null;
+  const usageRecorded = new Set<number>();
+  let usagePauseLoggedFor: number | null = null;
 
   const inFlight = new Map<number, Promise<EntryResult>>();
   const seenRunIds = new Set<number>();
@@ -609,6 +646,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       dispatchKind: null,
       finished: false,
     };
+    let qaSubmitted = false;
     let workspace: PreparedWorkspace | null = null;
     let outcomeDir: string | null = null;
     let resultPath: string | null = null;
@@ -806,6 +844,46 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       // Renewal starts at acquisition, covering workspace setup below.
       scheduleRenewal(control);
 
+      // --- QA deploy wait: never test (or spawn) before the deployed app
+      // reports the merged commit. Lease renewal keeps running meanwhile.
+      if (claimedWork.kind === 'qa') {
+        const target = claimedWork.qaTarget ?? null;
+        if (target === null) {
+          logger.error(`run ${control.runId}: QA work carries no qaTarget; holding as invalid_result`);
+          await dispatchRelease('invalid_result', false, () => {
+            entry.invalidResult++;
+          });
+          return entry;
+        }
+        logger.info(
+          `run ${control.runId}: waiting up to ${Math.round(target.deployTimeoutMs / 1000)}s for ${target.healthUrl} to report the merged commit`,
+        );
+        const waited = await waitForDeploy({
+          healthUrl: target.healthUrl,
+          targetShas: target.mergeCommitShas.map((entryItem) => entryItem.sha),
+          timeoutMs: target.deployTimeoutMs,
+          fetchFn,
+          now,
+          sleep,
+          shouldStop: () => control.leaseLost,
+        });
+        if (control.leaseLost || waited.status === 'aborted') {
+          entry.lostLease = 1;
+          logger.error(`run ${control.runId}: lease lost during the deploy wait; not spawning`);
+          return entry;
+        }
+        if (waited.status === 'timeout') {
+          logger.error(
+            `run ${control.runId}: deployed app never reported the merged commit within the timeout (last reported: ${waited.lastObserved ?? 'none'}); releasing as deploy_not_observed, no child spawned`,
+          );
+          await dispatchRelease('deploy_not_observed', false, () => {
+            entry.failed++;
+          });
+          return entry;
+        }
+        logger.info(`run ${control.runId}: deployed app reports ${waited.commit}; starting QA`);
+      }
+
       // --- Workspace (3B) before any spawn ---------------------------------
       // Resume refs (5C): the full work context carries known-good
       // commits from earlier deliveries; fetch it once here and pass
@@ -821,14 +899,26 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         resumeRefs = undefined;
       }
       try {
+        if (usesWorkBranch(claimedWork.kind) && !claimedWork.workBranch) {
+          throw new WorkspaceSetupError(
+            'managed work carries no workBranch; refusing to provision a branch-less workspace for code-changing work',
+          );
+        }
         workspace = await prepareFn(claimedWork, config.repositories, {
           root: config.managedWorkspaceRoot,
           homeDir: deps.homeDir,
           cwd: deps.cwd,
-          // Review runs (7C) inspect the exact delivered revision in
-          // a detached, branch-less checkout — read-only by
-          // construction on the runner side too.
-          readOnly: claimedWork.kind === 'review',
+          // Implement work reuses the issue's durable workspace on its
+          // stable branch. Review orders reuse a detached read-only checkout
+          // in the source issue's tree; refine orders get a per-run one.
+          workBranch: claimedWork.workBranch ?? null,
+          // Review orders check the delivered head out inside the source
+          // issue's workspace tree instead of a throwaway run directory.
+          sourceIssueKey:
+            claimedWork.kind === 'review' || claimedWork.kind === 'qa'
+              ? (claimedWork.sourceIssueKey ?? null)
+              : null,
+          checkoutKind: claimedWork.kind === 'qa' ? 'qa' : 'review',
           ...(claimedWork.projectSlug !== undefined
             ? { projectSlug: claimedWork.projectSlug }
             : {}),
@@ -849,7 +939,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
             `run ${control.runId}: workspace setup retained path(s): ${retained.join(', ')}`,
           );
         }
-        if (setupErr?.code === 'WORKSPACE_HELD' || retained.length > 0 || setupErr === null) {
+        if (retained.length > 0 || setupErr === null) {
           // Uncertain local state (or an untyped failure): hold for a
           // human instead of retrying into a possibly dirty checkout.
           await dispatchRelease('workspace_uncertain', false);
@@ -865,7 +955,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
             client.askRunQuestion(control.runId, requestId, {
               questionMd: `Runner cannot start an agent session: managed workspace provisioning failed${repoNote} before any child started (WORKSPACE_SETUP_BLOCKED). Fix the local runner workspace mapping or checkout on the runner machine, then answer this question.`,
               recommendedDefaultMd:
-                'Recheck: verify the local repository mapping and sync state on the runner machine, then answer; the next attempt provisions a fresh workspace.',
+                'Recheck: verify the local repository mapping and sync state on the runner machine, then answer; the next attempt retries workspace setup (an existing issue workspace is reused).',
               handoffMd:
                 'Runner workspace setup was blocked before any child process started; no work was attempted in this run.',
             }),
@@ -1033,16 +1123,14 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         return entry;
       }
 
+      const workBranch = usesWorkBranch(freshWork.kind) ? (freshWork.workBranch ?? null) : null;
       const appendixEntries = [...freshWork.repositories]
         .sort((a, b) => a.id - b.id)
         .map((repo) => ({
           repositoryId: repo.id,
           slug: repo.slug,
           path: workspace!.pathsByRepositoryId[repo.id]!,
-          branch:
-            freshWork.kind === 'review'
-              ? '(detached read-only checkout, no branch)'
-              : `${freshWork.issueKey}-r${freshWork.runId}-${repo.id}`,
+          branch: workBranch ?? '(detached read-only checkout, no branch)',
           revision: workspace!.revisions[repo.id] ?? repo.baseSha ?? '',
         }));
       let skillAppendixIndex = freshWork.skillIndex ?? claimedWork.skillIndex ?? null;
@@ -1059,7 +1147,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
               questionMd:
                 'Runner cannot start an agent session: managed workspace provisioning failed before any child started (WORKSPACE_SETUP_BLOCKED). Fix the local runner workspace mapping or checkout on the runner machine, then answer this question.',
               recommendedDefaultMd:
-                'Recheck: set RUNNER_SKILL_PACK_GIT_URL to the skill pack git URL on the runner machine, then answer; the next attempt provisions a fresh workspace.',
+                'Recheck: set RUNNER_SKILL_PACK_GIT_URL to the skill pack git URL on the runner machine, then answer; the next attempt retries workspace setup (an existing issue workspace is reused).',
               handoffMd:
                 'Runner workspace setup was blocked before any child process started; no work was attempted in this run.',
             }),
@@ -1079,7 +1167,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
               questionMd:
                 'Runner cannot start an agent session: managed workspace provisioning failed before any child started (WORKSPACE_SETUP_BLOCKED). Fix the local runner workspace mapping or checkout on the runner machine, then answer this question.',
               recommendedDefaultMd:
-                'Recheck: pin the project skill pack to a commit SHA, then answer; the next attempt provisions a fresh workspace.',
+                'Recheck: pin the project skill pack to a commit SHA, then answer; the next attempt retries workspace setup (an existing issue workspace is reused).',
               handoffMd:
                 'Runner skill materialization was blocked before any child process started; no work was attempted in this run.',
             }),
@@ -1094,7 +1182,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           const rootInput = config.managedWorkspaceRoot?.trim();
           if (!rootInput) {
             throw new WorkspaceSetupError(
-              'no managed workspace root configured: set RUNNER_MANAGED_WORKSPACE_ROOT to a dedicated local directory for per-run worktrees',
+              'no managed workspace root configured: set RUNNER_MANAGED_WORKSPACE_ROOT to a dedicated local directory for managed workspaces',
             );
           }
           const rootRaw = expandHome(rootInput, homeDir);
@@ -1124,8 +1212,10 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
               'skill materialization requires a provisioned workspace',
             );
           }
-          const runDir = skillCopyRunDir(workspace.cwd, workspace.pathsByRepositoryId);
-          const destDir = join(runDir, 'skills');
+          // `<workspace dir>/.skills/<stage>` sits beside the worktrees, outside
+          // every git tree, and is rebuilt from scratch on each run.
+          const skillsRoot = join(workspace.dir, '.skills');
+          const destDir = join(skillsRoot, skillAppendixIndex.role);
           for (const worktree of Object.values(workspace.pathsByRepositoryId)) {
             const worktreeAbs = resolve(worktree);
             const destAbs = resolve(destDir);
@@ -1135,8 +1225,9 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
               );
             }
           }
-          skillRunDir = runDir;
-          skillDestDir = destDir;
+          skillRunDir = workspace.dir;
+          skillDestDir = skillsRoot;
+          await rm(skillsRoot, { recursive: true, force: true });
           const skills = await materializeFn({
             gitUrl,
             pinSha: skillAppendixIndex.pinSha,
@@ -1165,7 +1256,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
                 questionMd:
                   'Runner cannot start an agent session: managed workspace provisioning failed before any child started (WORKSPACE_SETUP_BLOCKED). Fix the local runner workspace mapping or checkout on the runner machine, then answer this question.',
                 recommendedDefaultMd:
-                  'Recheck: verify the skill pack URL, pin SHA, and selected skills on the runner machine, then answer; the next attempt provisions a fresh workspace.',
+                  'Recheck: verify the skill pack URL, pin SHA, and selected skills on the runner machine, then answer; the next attempt retries workspace setup (an existing issue workspace is reused).',
                 handoffMd:
                   'Runner skill materialization was blocked before any child process started; no work was attempted in this run.',
               }),
@@ -1179,7 +1270,8 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       }
 
       const workspacePrompt = withWorkspaceAppendix(freshWork.prompt, appendixEntries, {
-        continuedFromPrevious: workspace?.continuedFromPrevious === true,
+        workBranch,
+        notes: workspace.notes,
       });
       const prompt = `${
         skillAppendixIndex
@@ -1213,6 +1305,10 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           : config.runTimeoutMs;
 
       entry.spawned = 1;
+      if (usage !== null) {
+        usageRecorded.add(control.runId);
+        usage.record(now());
+      }
       const outcome: SpawnOutcome = await spawner.spawn({
         commandTemplate: config.agentCommand,
         prompt,
@@ -1313,6 +1409,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       );
       applyDispatch(result, () => {
         entry.submitted++;
+        if (claimedWork.kind === 'qa') qaSubmitted = true;
       });
       return entry;
     } catch (err) {
@@ -1327,12 +1424,15 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       if (workspace) {
         try {
           const cleanup = await workspace.cleanup();
+          if (workspace.persistent) {
+            logger.info(`run ${control.runId}: issue workspace kept for the next attempt at ${workspace.dir}`);
+          }
           if (cleanup.retainedPaths.length > 0) {
             entry.retainedWorkspacePaths.push(...cleanup.retainedPaths);
             logger.warn(
               `run ${control.runId}: retained workspace path(s) for recovery: ${cleanup.retainedPaths.join(', ')}`,
             );
-          } else if (skillDestDir) {
+          } else if (skillDestDir && !workspace.persistent) {
             // Clean worktrees are gone; leftover skill copies would keep
             // the run directory from being removed.
             await rm(skillDestDir, { recursive: true, force: true }).catch(() => undefined);
@@ -1345,6 +1445,37 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           logger.error(
             `run ${control.runId}: workspace cleanup uncertain; retained at ${workspace.cwd}`,
           );
+        }
+      }
+      // QA is the last stage of the source issue: once its outcome is
+      // recorded, remove the whole issue workspace under the safe rules
+      // (clean + pushed/merged only; anything else is retained and reported).
+      if (qaSubmitted) {
+        const sourceKey = claimedWork.qaTarget?.sourceIssueKey ?? claimedWork.sourceIssueKey ?? null;
+        const slug = claimedWork.projectSlug?.trim() ?? '';
+        if (sourceKey !== null && slug !== '') {
+          try {
+            const cleaned = await cleanupIssueFn({
+              root: config.managedWorkspaceRoot,
+              homeDir: deps.homeDir,
+              cwd: deps.cwd,
+              projectSlug: slug,
+              issueKey: sourceKey,
+            });
+            if (cleaned.removedPaths.length > 0) {
+              logger.info(
+                `run ${control.runId}: removed ${sourceKey} workspace worktree(s): ${cleaned.removedPaths.join(', ')}`,
+              );
+            }
+            if (cleaned.retainedPaths.length > 0) {
+              entry.retainedWorkspacePaths.push(...cleaned.retainedPaths);
+              logger.warn(
+                `run ${control.runId}: retained ${sourceKey} workspace path(s) (dirty, unpushed or unverified): ${cleaned.retainedPaths.join(', ')}`,
+              );
+            }
+          } catch {
+            logger.error(`run ${control.runId}: ${sourceKey} workspace cleanup failed; left in place`);
+          }
         }
       }
       // The outcome file is private per-run output: remove best-effort
@@ -1428,6 +1559,32 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
     return agentId === undefined || !Number.isInteger(agentId) || agentId < 1;
   }
 
+  /**
+   * Usage cap gate. Claimed runs that have not spawned yet count against
+   * the cap so concurrent claims cannot overshoot it. `resumeAt` is set
+   * only when recorded starts alone fill the window.
+   */
+  function usageGate(): { paused: boolean; resumeAt: number | null } {
+    if (usage === null) return { paused: false, resumeAt: null };
+    const at = now();
+    const starts = usage.count(at);
+    const unrecorded = [...inFlight.keys()].filter((id) => !usageRecorded.has(id)).length;
+    if (starts + unrecorded < usage.maxRuns) return { paused: false, resumeAt: null };
+    return {
+      paused: true,
+      resumeAt: starts >= usage.maxRuns ? usage.oldestExpiresAt(at) : null,
+    };
+  }
+
+  function logUsagePause(resumeAt: number | null): void {
+    if (resumeAt === null) return;
+    if (usagePauseLoggedFor === resumeAt) return;
+    usagePauseLoggedFor = resumeAt;
+    logger.warn(
+      `usage cap reached (${usage!.maxRuns} runs per ${usage!.windowMs} ms); not claiming work until ${new Date(resumeAt).toISOString()}`,
+    );
+  }
+
   async function pollOnce(): Promise<ManagedPollSummary> {
     const summary = emptySummary();
     if (cycling) return summary;
@@ -1450,6 +1607,12 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         }
       }
       while (!stopped && inFlight.size < capacity) {
+        const gate = usageGate();
+        if (gate.paused) {
+          logUsagePause(gate.resumeAt);
+          break;
+        }
+        usagePauseLoggedFor = null;
         const claim = await claimOnce();
         if (claim.kind === 'error') {
           summary.errors++;
@@ -1502,6 +1665,11 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       }
       return summary;
     } finally {
+      if (usage !== null) {
+        summary.usagePaused = usageGate().paused;
+        summary.usageStarts = usage.count(now());
+        summary.usageMaxRuns = usage.maxRuns;
+      }
       cycling = false;
     }
   }
@@ -1617,7 +1785,20 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           }
         }
         let fillWaitMs: number | null = null;
+        let usageWaitMs: number | null = null;
         while (!stopped && inFlight.size < capacity) {
+          const gate = usageGate();
+          if (gate.paused) {
+            logUsagePause(gate.resumeAt);
+            if (gate.resumeAt !== null) {
+              usageWaitMs = Math.min(
+                Math.max(gate.resumeAt - now(), 1_000),
+                USAGE_PAUSE_MAX_SLEEP_MS,
+              );
+            }
+            break;
+          }
+          usagePauseLoggedFor = null;
           const claim = await claimOnce();
           if (claim.kind === 'error') {
             logger.error(
@@ -1646,6 +1827,12 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           launch(claim.work);
         }
         if (stopped) break;
+        if (usageWaitMs !== null) {
+          const waits: Array<Promise<unknown>> = [waitOrStop(usageWaitMs)];
+          if (inFlight.size > 0) waits.push(Promise.race([...inFlight.values()]));
+          await Promise.race(waits);
+          continue;
+        }
         if (fillWaitMs !== null) {
           // Idle phase after an empty claim (7D): the fallback deadline
           // is the server's retry-after plus jitter from that claim.

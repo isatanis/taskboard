@@ -1,9 +1,10 @@
 import { eq } from 'drizzle-orm';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import type { AuthEnv } from '../auth/middleware.js';
 import { issues, repositories } from '../db/schema.js';
-import { verifyGithubSignature } from '../github/client.js';
+import { verifyGithubSignature, type GitHubAppClient } from '../github/client.js';
 import { classifyPrIssueKeys } from '../lib/prLink.js';
+import { createFactoryMergeService } from '../services/factoryMerge.js';
 import { createProjectsService } from '../services/projects.js';
 import { createPullRequestsService } from '../services/pullRequests.js';
 import { createReconcileDeliveryService } from '../services/reconcileDelivery.js';
@@ -26,15 +27,42 @@ function stringOrNull(value: unknown): string | null {
 }
 
 /**
- * GitHub `pull_request` webhook. Mounted outside `/api/v1` (no session or
+ * GitHub `pull_request` and `check_suite` webhook. Mounted outside `/api/v1` (no session or
  * CSRF): authenticity comes solely from the HMAC signature over the raw
  * body, which is read before any JSON parsing. An unconfigured secret fails
  * closed (401) rather than accepting unsigned deliveries.
  */
 export function createWebhookRoutes(
   githubWebhookSecret: string | undefined,
+  githubClient: GitHubAppClient | null = null,
 ): Hono<AuthEnv> {
   const routes = new Hono<AuthEnv>();
+
+  // A completed check suite re-evaluates the submitted deliveries that claim
+  // its head SHA: merge when the gate holds, repair when CI failed. Failures
+  // are logged; the reconcile sweep converges anything missed.
+  async function handleCheckSuite(c: Context<AuthEnv>, payload: Record<string, unknown>) {
+    if (payload.action !== 'completed') return c.body(null, 204);
+    const suite = payload.check_suite;
+    const repository = payload.repository;
+    const headSha = isRecord(suite) ? stringOrNull(suite.head_sha) : null;
+    const githubRepoId = isRecord(repository) ? repository.id : undefined;
+    if (
+      headSha === null ||
+      typeof githubRepoId !== 'number' ||
+      !Number.isInteger(githubRepoId) ||
+      githubRepoId <= 0
+    ) {
+      return c.body(null, 204);
+    }
+    const db = c.get('db');
+    if (!db) return c.json({ error: 'Internal server error' }, 500);
+    await createFactoryMergeService(db, { githubClient }).handleCheckSuiteCompleted({
+      githubRepoId,
+      headSha,
+    });
+    return c.json({ ok: true });
+  }
 
   routes.post('/', async (c) => {
     // Stream-count the body (never clone a whole unbounded body into memory
@@ -75,7 +103,8 @@ export function createWebhookRoutes(
       return c.json({ error: 'Invalid signature' }, 401);
     }
 
-    if (c.req.header('x-github-event') !== 'pull_request') {
+    const event = c.req.header('x-github-event');
+    if (event !== 'pull_request' && event !== 'check_suite') {
       return c.body(null, 204);
     }
 
@@ -86,6 +115,10 @@ export function createWebhookRoutes(
       return c.body(null, 204);
     }
     if (!isRecord(payload)) return c.body(null, 204);
+
+    if (event === 'check_suite') {
+      return handleCheckSuite(c, payload);
+    }
 
     const action = payload.action;
     if (typeof action !== 'string' || !HANDLED_ACTIONS.has(action)) {
@@ -134,8 +167,9 @@ export function createWebhookRoutes(
     const branch = stringOrNull(head.ref);
     // Immutable source identity for the verified merge observation
     // (4B): the PR's head SHA at merge time — never the merge commit
-    // SHA, which lives elsewhere in the payload and is ignored here.
+    // SHA, which is stored separately as the QA deploy target.
     const headSha = stringOrNull(head.sha) ?? '';
+    const mergeCommitSha = stringOrNull(prPayload.merge_commit_sha);
     const user = isRecord(prPayload.user) ? prPayload.user : {};
     const authorLogin = stringOrNull(user.login);
 
@@ -192,6 +226,7 @@ export function createWebhookRoutes(
         headSha,
         observedAt: new Date(),
       });
+      await prService.recordMergeCommitSha(pr.id, mergeCommitSha);
     }
 
     if (!staleAfterMerge) {

@@ -1,0 +1,1 @@
+ALTER TABLE "project_factory_profiles" ADD COLUMN "review_model_policy" jsonb;

@@ -6,9 +6,11 @@ import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   WorkspaceSetupError,
+  cleanupIssueWorkspace,
+  isSafeWorkBranch,
   prepareWorkspace,
   type ManagedWork,
-  type RunnerRepositoryMapping,
+  type PrepareWorkspaceOptions,
 } from '../../runner/src/workspace.js';
 
 const exec = promisify(execFile);
@@ -96,99 +98,472 @@ async function worktreeList(source: string): Promise<string> {
   return git(source, 'worktree', 'list', '--porcelain');
 }
 
-describe('prepareWorkspace', () => {
-  it('provisions two concurrent runs in one repo without touching the primary checkout', async () => {
-    const repo = await makeRepo('concurrent');
+const SLUG = 'taskboard';
+const BRANCH = 'IS-12-fix-login';
+
+function issueOpts(root: string, extra: Partial<PrepareWorkspaceOptions> = {}): PrepareWorkspaceOptions {
+  return { root, projectSlug: SLUG, workBranch: BRANCH, ...extra };
+}
+
+function reviewOpts(root: string, extra: Partial<PrepareWorkspaceOptions> = {}): PrepareWorkspaceOptions {
+  return { root, projectSlug: SLUG, ...extra };
+}
+
+async function durablePath(root: string, repoDir = 'app'): Promise<string> {
+  return join(await realpath(root), 'projects', SLUG, 'repos', repoDir);
+}
+
+async function commitAll(cwd: string, message: string): Promise<string> {
+  await git(cwd, 'config', 'user.email', 'test@example.invalid');
+  await git(cwd, 'config', 'user.name', 'Test');
+  await git(cwd, 'add', '.');
+  await git(cwd, '-c', 'commit.gpgsign=false', 'commit', '-m', message);
+  return currentHead(cwd);
+}
+
+/** Pushes a commit onto `branch` of the bare origin from a throwaway clone. */
+async function pushRemoteCommit(
+  repo: FixtureRepo,
+  branch: string,
+  file: string,
+  content: string,
+  from = 'main',
+): Promise<string> {
+  const base = await mkdtemp(join(tmpdir(), 'tb-3b-pusher-'));
+  cleanups.push(() => rm(base, { recursive: true, force: true }));
+  const clone = join(base, 'clone');
+  await exec('git', ['clone', repo.origin, clone]);
+  const remoteHas = await git(clone, 'ls-remote', '--heads', 'origin', branch);
+  await git(clone, 'checkout', '-B', branch, remoteHas === '' ? from : `origin/${branch}`);
+  await writeFile(join(clone, file), content);
+  const sha = await commitAll(clone, `remote ${file}`);
+  await git(clone, 'push', 'origin', branch);
+  return sha;
+}
+
+describe('isSafeWorkBranch', () => {
+  it('accepts server-style branches and rejects unsafe ref components', () => {
+    expect(isSafeWorkBranch('IS-12-fix-login')).toBe(true);
+    expect(isSafeWorkBranch('TB-3-work')).toBe(true);
+    for (const bad of ['', '-x', 'a/b', 'a..b', 'a b', 'a.lock', 'a.', 'a@{b', 'a~b', 'a:b', '.hidden']) {
+      expect(isSafeWorkBranch(bad), bad).toBe(false);
+    }
+  });
+});
+
+describe('prepareWorkspace: issue workspace', () => {
+  it('creates <root>/projects/<slug>/issues/<KEY>/<repo> on the work branch and never touches the operator checkout', async () => {
+    const repo = await makeRepo('issue-create');
     const root = await managedRoot();
-    const mappings: RunnerRepositoryMapping[] = [
-      { id: 7, path: repo.source, expectedRemote: repo.origin },
-    ];
     const before = await currentHead(repo.source);
 
-    const [first, second] = await Promise.all([
-      prepareWorkspace(work(41, [repoRef(7, 'app')]), mappings, { root }),
-      prepareWorkspace(work(42, [repoRef(7, 'app')]), mappings, { root }),
-    ]);
+    const prepared = await prepareWorkspace(
+      work(81, [repoRef(7, 'app')]),
+      [{ id: 7, path: repo.source, expectedRemote: repo.origin }],
+      issueOpts(root),
+    );
 
-    expect(first.cwd).not.toBe(second.cwd);
-    expect(first.cwd).not.toBe(repo.source);
-    expect(second.cwd).not.toBe(repo.source);
-    expect(await currentHead(first.cwd)).toBe(repo.headSha);
-    expect(await currentHead(second.cwd)).toBe(repo.headSha);
-    expect(first.revisions[7]).toBe(repo.headSha);
-    expect(first.pathsByRepositoryId[7]).toBe(first.cwd);
-    expect(await currentHead(repo.source)).toBe(before);
-    // The primary working copy still sits on its original branch.
-    expect(await git(repo.source, 'branch', '--show-current')).toBe('main');
-
-    await first.cleanup();
-    await second.cleanup();
-    expect(await worktreeList(repo.source)).toContain(repo.source);
+    const issueDir = join(await realpath(root), 'projects', SLUG, 'issues', 'IS-12');
+    expect(prepared.cwd).toBe(join(issueDir, 'app'));
+    expect(prepared.dir).toBe(issueDir);
+    expect(prepared.persistent).toBe(true);
+    expect(await git(prepared.cwd, 'branch', '--show-current')).toBe(BRANCH);
+    expect(await currentHead(prepared.cwd)).toBe(repo.headSha);
+    expect(prepared.revisions[7]).toBe(repo.headSha);
+    expect(prepared.notes).toEqual([]);
+    // A worktree of the durable clone, never of the operator checkout.
+    const durable = await durablePath(root);
+    expect(await worktreeList(durable)).toContain(prepared.cwd);
     expect((await worktreeList(repo.source)).match(/worktree /g)).toHaveLength(1);
+    expect(await currentHead(repo.source)).toBe(before);
+    expect(await git(repo.source, 'branch', '--list', BRANCH)).toBe('');
+    expect(await git(durable, 'remote', 'get-url', 'origin')).toBe(repo.origin);
   });
 
-  it('does not include a dirty primary workspace in the fresh worktree', async () => {
-    const repo = await makeRepo('dirty');
-    const root = await managedRoot();
-    await writeFile(join(repo.source, 'file.txt'), 'uncommitted\n');
-    await writeFile(join(repo.source, 'scratch.txt'), 'uncommitted\n');
-
-    const prepared = await prepareWorkspace(work(43, [repoRef(7, 'app')]), [
-      { id: 7, path: repo.source, expectedRemote: repo.origin },
-    ], { root });
-
-    expect(await readFile(join(prepared.cwd, 'file.txt'), 'utf8')).toBe('base\n');
-    await expect(readFile(join(prepared.cwd, 'scratch.txt'), 'utf8')).rejects.toThrow();
-    // The operator's uncommitted work is untouched in the primary checkout.
-    expect(await readFile(join(repo.source, 'file.txt'), 'utf8')).toBe('uncommitted\n');
-    await prepared.cleanup();
-  });
-
-  it('resolves an explicit baseSha and refuses an unknown SHA before creating anything', async () => {
-    const repo = await makeRepo('sha');
+  it('reuses the same directory across attempts and keeps uncommitted and unpushed work', async () => {
+    const repo = await makeRepo('issue-reuse');
     const root = await managedRoot();
     const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
 
-    const prepared = await prepareWorkspace(
-      work(44, [repoRef(7, 'app', repo.headSha)]),
-      mappings,
-      { root },
-    );
-    expect(prepared.revisions[7]).toBe(repo.headSha);
-    await prepared.cleanup();
+    const first = await prepareWorkspace(work(81, [repoRef(7, 'app')]), mappings, issueOpts(root));
+    await writeFile(join(first.cwd, 'committed.txt'), 'kept commit\n');
+    const committedSha = await commitAll(first.cwd, 'wip');
+    await writeFile(join(first.cwd, 'unsaved.txt'), 'only here\n');
+    await writeFile(join(first.cwd, 'file.txt'), 'edited\n');
+    const cleanup = await first.cleanup();
+    expect(cleanup).toEqual({ removedPaths: [], retainedPaths: [] });
 
-    const unknown = 'f'.repeat(40);
-    const err = await prepareWorkspace(work(45, [repoRef(7, 'app', unknown)]), mappings, {
-      root,
-    }).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(WorkspaceSetupError);
-    expect((err as WorkspaceSetupError).code).toBe('WORKSPACE_SETUP_BLOCKED');
-    expect((err as WorkspaceSetupError).repositoryId).toBe(7);
+    // Later attempt (crash retry or repair cycle): new run id, same issue.
+    const second = await prepareWorkspace(work(95, [repoRef(7, 'app')]), mappings, issueOpts(root));
+    expect(second.cwd).toBe(first.cwd);
+    expect(await git(second.cwd, 'branch', '--show-current')).toBe(BRANCH);
+    expect(await currentHead(second.cwd)).toBe(committedSha);
+    expect(await readFile(join(second.cwd, 'unsaved.txt'), 'utf8')).toBe('only here\n');
+    expect(await readFile(join(second.cwd, 'file.txt'), 'utf8')).toBe('edited\n');
+    expect(second.notes).toEqual([]);
+    // One issue, one workspace: no per-run directories are created.
+    expect(await readdir(join(await realpath(root), 'projects', SLUG))).toEqual(['issues', 'repos']);
+  });
+
+  it('starts from origin/<workBranch> when the branch already exists on the remote', async () => {
+    const repo = await makeRepo('issue-remote-branch');
+    const root = await managedRoot();
+    const remoteSha = await pushRemoteCommit(repo, BRANCH, 'remote.txt', 'from remote\n');
+
+    const prepared = await prepareWorkspace(
+      work(81, [repoRef(7, 'app')]),
+      [{ id: 7, path: repo.source, expectedRemote: repo.origin }],
+      issueOpts(root),
+    );
+
+    expect(await git(prepared.cwd, 'branch', '--show-current')).toBe(BRANCH);
+    expect(await currentHead(prepared.cwd)).toBe(remoteSha);
+    expect(await readFile(join(prepared.cwd, 'remote.txt'), 'utf8')).toBe('from remote\n');
+  });
+
+  it('fast-forwards a reused branch that is strictly behind the remote', async () => {
+    const repo = await makeRepo('issue-ff');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(work(81, [repoRef(7, 'app')]), mappings, issueOpts(root));
+    await writeFile(join(first.cwd, 'scratch.txt'), 'uncommitted\n');
+
+    const remoteSha = await pushRemoteCommit(repo, BRANCH, 'review-fix.txt', 'pushed elsewhere\n');
+    const second = await prepareWorkspace(work(82, [repoRef(7, 'app')]), mappings, issueOpts(root));
+
+    expect(second.cwd).toBe(first.cwd);
+    expect(await currentHead(second.cwd)).toBe(remoteSha);
+    expect(await readFile(join(second.cwd, 'review-fix.txt'), 'utf8')).toBe('pushed elsewhere\n');
+    expect(await readFile(join(second.cwd, 'scratch.txt'), 'utf8')).toBe('uncommitted\n');
+    expect(second.notes).toEqual([]);
+  });
+
+  it('never resets a diverged local branch and tells the agent about it', async () => {
+    const repo = await makeRepo('issue-diverged');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(work(81, [repoRef(7, 'app')]), mappings, issueOpts(root));
+    await writeFile(join(first.cwd, 'local.txt'), 'local only\n');
+    const localSha = await commitAll(first.cwd, 'local work');
+    await pushRemoteCommit(repo, BRANCH, 'remote.txt', 'remote only\n');
+
+    const second = await prepareWorkspace(work(82, [repoRef(7, 'app')]), mappings, issueOpts(root));
+
+    expect(await currentHead(second.cwd)).toBe(localSha);
+    expect(await readFile(join(second.cwd, 'local.txt'), 'utf8')).toBe('local only\n');
+    await expect(readFile(join(second.cwd, 'remote.txt'), 'utf8')).rejects.toThrow();
+    expect(second.notes).toHaveLength(1);
+    expect(second.notes[0]).toMatch(/diverged from origin\/IS-12-fix-login/);
+  });
+
+  it('keeps local work and reports a note when the remote is unreachable on reuse', async () => {
+    const repo = await makeRepo('issue-offline');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(work(81, [repoRef(7, 'app')]), mappings, issueOpts(root));
+    await writeFile(join(first.cwd, 'unsaved.txt'), 'only here\n');
+    // Same identity, unreachable location: move the bare origin away.
+    await rm(repo.origin, { recursive: true, force: true });
+
+    const second = await prepareWorkspace(work(82, [repoRef(7, 'app')]), mappings, issueOpts(root));
+    expect(await readFile(join(second.cwd, 'unsaved.txt'), 'utf8')).toBe('only here\n');
+    expect(second.notes[0]).toMatch(/git fetch origin failed/);
+  });
+
+  it('blocks when a reused directory is on another branch or is not this clone\'s worktree', async () => {
+    const repo = await makeRepo('issue-wrong');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(work(81, [repoRef(7, 'app')]), mappings, issueOpts(root));
+
+    await git(first.cwd, 'checkout', '-b', 'something-else');
+    const wrongBranch = await prepareWorkspace(work(82, [repoRef(7, 'app')]), mappings, issueOpts(root)).catch(
+      (e: unknown) => e,
+    );
+    expect(wrongBranch).toBeInstanceOf(WorkspaceSetupError);
+    expect((wrongBranch as WorkspaceSetupError).code).toBe('WORKSPACE_SETUP_BLOCKED');
+    expect((wrongBranch as Error).message).toContain('something-else');
+
+    // A foreign repository sitting where the worktree should be.
+    await rm(first.cwd, { recursive: true, force: true });
+    await mkdir(first.cwd);
+    await gitInit(first.cwd);
+    const foreign = await prepareWorkspace(work(83, [repoRef(7, 'app')]), mappings, issueOpts(root)).catch(
+      (e: unknown) => e,
+    );
+    expect(foreign).toBeInstanceOf(WorkspaceSetupError);
+    expect((foreign as Error).message).toMatch(/not a worktree of the durable clone/);
+    expect(await readdir(first.cwd)).toContain('.git');
+  });
+
+  it('re-attaches an existing local branch when its worktree directory was deleted', async () => {
+    const repo = await makeRepo('issue-reattach');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(work(81, [repoRef(7, 'app')]), mappings, issueOpts(root));
+    await writeFile(join(first.cwd, 'saved.txt'), 'in a commit\n');
+    const sha = await commitAll(first.cwd, 'saved');
+    await rm(first.cwd, { recursive: true, force: true });
+
+    const second = await prepareWorkspace(work(82, [repoRef(7, 'app')]), mappings, issueOpts(root));
+    expect(await currentHead(second.cwd)).toBe(sha);
+    expect(await git(second.cwd, 'branch', '--show-current')).toBe(BRANCH);
+  });
+
+  it('clones the durable repository from expectedRemote when no path is mapped', async () => {
+    const repo = await makeRepo('issue-no-path');
+    const root = await managedRoot();
+
+    const prepared = await prepareWorkspace(
+      work(81, [repoRef(7, 'app')]),
+      [{ id: 7, expectedRemote: repo.origin }],
+      issueOpts(root),
+    );
+
+    const durable = await durablePath(root);
+    expect(await git(durable, 'remote', 'get-url', 'origin')).toBe(repo.origin);
+    expect(await git(prepared.cwd, 'branch', '--show-current')).toBe(BRANCH);
+    expect(await currentHead(prepared.cwd)).toBe(repo.headSha);
+    expect(await worktreeList(durable)).toContain(prepared.cwd);
+
+    // An explicit base SHA resolves in the clone as well.
+    const pinned = await prepareWorkspace(
+      work(82, [repoRef(7, 'app', repo.headSha)], 'IS-13'),
+      [{ id: 7, expectedRemote: repo.origin }],
+      issueOpts(root, { workBranch: 'IS-13-other' }),
+    );
+    expect(await currentHead(pinned.cwd)).toBe(repo.headSha);
+  });
+
+  it('blocks a clone-from-remote with an unknown base SHA or an unreachable remote', async () => {
+    const repo = await makeRepo('issue-no-path-bad');
+    const root = await managedRoot();
+    const unknown = await prepareWorkspace(
+      work(81, [repoRef(7, 'app', 'f'.repeat(40))]),
+      [{ id: 7, expectedRemote: repo.origin }],
+      issueOpts(root),
+    ).catch((e: unknown) => e);
+    expect(unknown).toBeInstanceOf(WorkspaceSetupError);
+    expect((unknown as WorkspaceSetupError).repositoryId).toBe(7);
+
+    const missing = await prepareWorkspace(
+      work(82, [repoRef(8, 'lib')]),
+      [{ id: 8, expectedRemote: join(repo.origin, 'does-not-exist.git') }],
+      issueOpts(root),
+    ).catch((e: unknown) => e);
+    expect(missing).toBeInstanceOf(WorkspaceSetupError);
+    expect((missing as WorkspaceSetupError).repositoryId).toBe(8);
+  });
+
+  it('starts a new issue workspace from a known-good commit that exists only on the durable clone', async () => {
+    const repo = await makeRepo('issue-known-good');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(work(81, [repoRef(7, 'app')]), mappings, issueOpts(root));
+    await writeFile(join(first.cwd, 'handoff.txt'), 'saved\n');
+    const handoffSha = await commitAll(first.cwd, 'handoff');
+
+    const other = await prepareWorkspace(
+      work(82, [repoRef(7, 'app')], 'IS-13'),
+      mappings,
+      issueOpts(root, { workBranch: 'IS-13-next', resume: [{ repositoryId: 7, sha: handoffSha }] }),
+    );
+    expect(await currentHead(other.cwd)).toBe(handoffSha);
+    expect(await git(other.cwd, 'branch', '--show-current')).toBe('IS-13-next');
+
+    const bad = await prepareWorkspace(
+      work(83, [repoRef(7, 'app')], 'IS-14'),
+      mappings,
+      issueOpts(root, { workBranch: 'IS-14-x', resume: [{ repositoryId: 7, sha: 'e'.repeat(40) }] }),
+    ).catch((e: unknown) => e);
+    expect(bad).toBeInstanceOf(WorkspaceSetupError);
+  });
+
+  it('keeps multi-repo worktrees side by side under one issue directory', async () => {
+    const first = await makeRepo('issue-multi-a');
+    const second = await makeRepo('issue-multi-b');
+    const root = await managedRoot();
+    const prepared = await prepareWorkspace(
+      work(81, [repoRef(7, 'app'), repoRef(8, 'lib')]),
+      [
+        { id: 7, path: first.source, expectedRemote: first.origin },
+        { id: 8, expectedRemote: second.origin },
+      ],
+      issueOpts(root),
+    );
+    const issueDir = join(await realpath(root), 'projects', SLUG, 'issues', 'IS-12');
+    expect(prepared.cwd).toBe(issueDir);
+    expect(prepared.pathsByRepositoryId[7]).toBe(join(issueDir, 'app'));
+    expect(prepared.pathsByRepositoryId[8]).toBe(join(issueDir, 'lib'));
+    expect(await git(prepared.pathsByRepositoryId[8]!, 'branch', '--show-current')).toBe(BRANCH);
+  });
+
+  it('gives repo-less work a persistent research directory', async () => {
+    const root = await managedRoot();
+    const first = await prepareWorkspace(work(81, []), [], issueOpts(root));
+    expect(first.cwd).toBe(join(await realpath(root), 'projects', SLUG, 'issues', 'IS-12', 'research'));
+    await writeFile(join(first.cwd, 'notes.md'), 'draft\n');
+    expect(await first.cleanup()).toEqual({ removedPaths: [], retainedPaths: [] });
+
+    const second = await prepareWorkspace(work(82, []), [], issueOpts(root));
+    expect(second.cwd).toBe(first.cwd);
+    expect(await readFile(join(second.cwd, 'notes.md'), 'utf8')).toBe('draft\n');
+  });
+
+  it('refuses an unsafe work branch, a missing projectSlug, and an unsafe projectSlug', async () => {
+    const repo = await makeRepo('issue-bad-input');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+
+    for (const bad of [issueOpts(root, { workBranch: '../x' }), { root, workBranch: BRANCH }, issueOpts(root, { projectSlug: '../escape' })]) {
+      const err = await prepareWorkspace(work(81, [repoRef(7, 'app')]), mappings, bad).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(WorkspaceSetupError);
+      expect((err as WorkspaceSetupError).code).toBe('WORKSPACE_SETUP_BLOCKED');
+    }
     expect(await readdir(root)).toHaveLength(0);
   });
 
+  it('does not create project directories through a projects symlink outside the managed root', async () => {
+    const repo = await makeRepo('projects-symlink');
+    const root = await managedRoot();
+    const outside = await mkdtemp(join(tmpdir(), 'tb-3b-projects-outside-'));
+    cleanups.push(() => rm(outside, { recursive: true, force: true }));
+    await symlink(outside, join(root, 'projects'), 'dir');
+
+    const err = await prepareWorkspace(
+      work(84, [repoRef(7, 'app')]),
+      [{ id: 7, path: repo.source, expectedRemote: repo.origin }],
+      issueOpts(root),
+    ).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(WorkspaceSetupError);
+    expect(await readdir(outside)).toHaveLength(0);
+  });
+
+  it('refuses a symlinked issue directory escaping the managed root', async () => {
+    const repo = await makeRepo('issue-symlink');
+    const root = await managedRoot();
+    const outside = await mkdtemp(join(tmpdir(), 'tb-3b-outside-'));
+    cleanups.push(() => rm(outside, { recursive: true, force: true }));
+    const issuesDir = join(root, 'projects', SLUG, 'issues');
+    await mkdir(issuesDir, { recursive: true });
+    await symlink(outside, join(issuesDir, 'IS-12'), 'dir');
+
+    const err = await prepareWorkspace(
+      work(55, [repoRef(7, 'app')]),
+      [{ id: 7, path: repo.source, expectedRemote: repo.origin }],
+      issueOpts(root),
+    ).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(WorkspaceSetupError);
+    expect(await readdir(outside)).toHaveLength(0);
+  });
+});
+
+describe('prepareWorkspace: mapping and identity validation', () => {
   it('refuses the wrong repository (remote identity mismatch)', async () => {
     const repo = await makeRepo('wrong');
     const other = await makeRepo('wrong-other');
     const root = await managedRoot();
 
-    const err = await prepareWorkspace(work(46, [repoRef(7, 'app')]), [
-      { id: 7, path: repo.source, expectedRemote: other.origin },
-    ], { root }).catch((e: unknown) => e);
+    const err = await prepareWorkspace(
+      work(46, [repoRef(7, 'app')]),
+      [{ id: 7, path: repo.source, expectedRemote: other.origin }],
+      issueOpts(root),
+    ).catch((e: unknown) => e);
 
     expect(err).toBeInstanceOf(WorkspaceSetupError);
     expect((err as Error).message).toContain('remote');
     expect(await readdir(root)).toHaveLength(0);
   });
 
+  it('refuses a durable clone whose origin no longer matches the mapping', async () => {
+    const repo = await makeRepo('durable-wrong');
+    const other = await makeRepo('durable-wrong-other');
+    const root = await managedRoot();
+    await prepareWorkspace(
+      work(46, [repoRef(7, 'app')]),
+      [{ id: 7, expectedRemote: repo.origin }],
+      issueOpts(root),
+    );
+    const err = await prepareWorkspace(
+      work(47, [repoRef(7, 'app')], 'IS-13'),
+      [{ id: 7, expectedRemote: other.origin }],
+      issueOpts(root, { workBranch: 'IS-13-x' }),
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(WorkspaceSetupError);
+    expect((err as Error).message).toContain('remote origin');
+  });
+
   it('returns a typed setup block when a repository has no local mapping', async () => {
     const root = await managedRoot();
-    const err = await prepareWorkspace(work(47, [repoRef(7, 'app')]), [], { root }).catch(
+    const err = await prepareWorkspace(work(47, [repoRef(7, 'app')]), [], issueOpts(root)).catch(
       (e: unknown) => e,
     );
     expect(err).toBeInstanceOf(WorkspaceSetupError);
     expect((err as WorkspaceSetupError).code).toBe('WORKSPACE_SETUP_BLOCKED');
     expect((err as WorkspaceSetupError).repositoryId).toBe(7);
+    expect(await readdir(root)).toHaveLength(0);
+  });
+
+  it('refuses overlapping or duplicate mapping destinations', async () => {
+    const repo = await makeRepo('overlap');
+    const root = await managedRoot();
+    const err = await prepareWorkspace(
+      work(54, [repoRef(7, 'app'), repoRef(8, 'app-clone')]),
+      [
+        { id: 7, path: repo.source, expectedRemote: repo.origin },
+        { id: 8, path: repo.source, expectedRemote: repo.origin },
+      ],
+      issueOpts(root),
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(WorkspaceSetupError);
+    expect(await readdir(root)).toHaveLength(0);
+  });
+
+  it('refuses a managed root inside a mapped source checkout (bidirectional overlap)', async () => {
+    const repo = await makeRepo('root-inside');
+    const err = await prepareWorkspace(
+      work(62, [repoRef(7, 'app')]),
+      [{ id: 7, path: repo.source, expectedRemote: repo.origin }],
+      issueOpts(join(repo.source, 'tb-runs')),
+    ).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(WorkspaceSetupError);
+    expect((err as WorkspaceSetupError).repositoryId).toBe(7);
+    expect((err as Error).message).toMatch(/inside/);
+  });
+
+  it('typed-blocks invalid ids, undefined baseSha, and unsafe default branch names', async () => {
+    const repo = await makeRepo('minors');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+
+    const badId = await prepareWorkspace(
+      work(63, [{ id: 0, slug: 'app', defaultBranch: 'main', baseSha: null }]),
+      mappings,
+      issueOpts(root),
+    ).catch((e: unknown) => e);
+    expect(badId).toBeInstanceOf(WorkspaceSetupError);
+    expect((badId as Error).message).toMatch(/positive integer/);
+
+    const undefinedSha = await prepareWorkspace(
+      work(64, [{ ...repoRef(7, 'app'), baseSha: undefined as unknown as null }]),
+      mappings,
+      issueOpts(root),
+    ).catch((e: unknown) => e);
+    expect(undefinedSha).toBeInstanceOf(WorkspaceSetupError);
+    expect((undefinedSha as Error).message).toContain('baseSha');
+
+    for (const defaultBranch of ['a@{b', 'a~b', 'a:b', 'a/', 'a.lock']) {
+      const err = await prepareWorkspace(
+        work(65, [{ ...repoRef(7, 'app'), defaultBranch }]),
+        mappings,
+        issueOpts(root),
+      ).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(WorkspaceSetupError);
+      expect((err as Error).message).toContain('not a usable branch name');
+    }
     expect(await readdir(root)).toHaveLength(0);
   });
 
@@ -202,375 +577,84 @@ describe('prepareWorkspace', () => {
     await git(source, 'config', 'user.email', 'test@example.invalid');
     await git(source, 'config', 'user.name', 'Test');
     await writeFile(join(source, 'file.txt'), 'base\n');
-    await git(source, 'add', '.');
-    await git(source, '-c', 'commit.gpgsign=false', 'commit', '-m', 'base');
+    await commitAll(source, 'base');
     const root = await managedRoot();
 
-    const err = await prepareWorkspace(work(48, [repoRef(7, 'app')]), [
-      { id: 7, path: source, expectedRemote: 'origin-that-does-not-exist' },
-    ], { root }).catch((e: unknown) => e);
-
-    expect(err).toBeInstanceOf(WorkspaceSetupError);
-    expect((err as Error).message).toMatch(/sync|remote-tracking/i);
-    expect(await readdir(root)).toHaveLength(0);
-  });
-
-  it('unwinds clean worktrees from earlier repositories on a multi-repo partial failure', async () => {
-    const first = await makeRepo('multi-a');
-    const second = await makeRepo('multi-b');
-    const root = await managedRoot();
-    // Pre-create the second repo's run branch so its `worktree add -b` fails.
-    await git(second.source, 'branch', 'IS-12-r49-8', second.headSha);
-
+    // Review path: the local checkout must prove its remote-tracking default.
     const err = await prepareWorkspace(
-      work(49, [repoRef(7, 'app'), repoRef(8, 'lib')]),
-      [
-        { id: 7, path: first.source, expectedRemote: first.origin },
-        { id: 8, path: second.source, expectedRemote: second.origin },
-      ],
-      { root },
+      work(48, [repoRef(7, 'app')]),
+      [{ id: 7, path: source, expectedRemote: 'origin-that-does-not-exist' }],
+      reviewOpts(root),
     ).catch((e: unknown) => e);
 
     expect(err).toBeInstanceOf(WorkspaceSetupError);
-    expect((err as WorkspaceSetupError).repositoryId).toBe(8);
-    // First repo's worktree was unwound (clean). The failed candidate's
-    // pre-existing branch is residue and must be reported, never silent —
-    // and never force-deleted.
-    expect((await worktreeList(first.source)).match(/worktree /g)).toHaveLength(1);
-    expect((err as WorkspaceSetupError).removedPaths).toHaveLength(1);
-    expect((err as WorkspaceSetupError).retainedPaths).toEqual([
-      join(await realpath(root), 'run-49-IS-12', '8-lib'),
-    ]);
-    expect(await git(second.source, 'branch', '--list', 'IS-12-r49-8')).toContain('IS-12-r49-8');
+    expect((err as Error).message).toMatch(/sync|remote-tracking|remote/i);
+  });
+});
+
+describe('prepareWorkspace: per-run detached checkouts (review and refine)', () => {
+  it('checks out detached at the exact revision under projects/<slug>/runs with no branch', async () => {
+    const repo = await makeRepo('review');
+    const root = await managedRoot();
+    const prepared = await prepareWorkspace(
+      work(87, [repoRef(7, 'app', repo.headSha)]),
+      [{ id: 7, path: repo.source, expectedRemote: repo.origin }],
+      reviewOpts(root),
+    );
+
+    expect(prepared.persistent).toBe(false);
+    expect(prepared.cwd).toContain(join('projects', SLUG, 'runs', 'IS-12-r87'));
+    expect(await currentHead(prepared.cwd)).toBe(repo.headSha);
+    expect(await git(prepared.cwd, 'branch', '--show-current')).toBe('');
+    expect(prepared.revisions[7]).toBe(repo.headSha);
+    const durable = await durablePath(root);
+    expect(await git(durable, 'branch', '--list')).not.toContain('IS-12');
+    expect(await worktreeList(durable)).toContain(prepared.cwd);
+
+    const result = await prepared.cleanup();
+    expect(result.removedPaths).toEqual([prepared.cwd]);
+    expect(result.retainedPaths).toEqual([]);
+    await expect(lstat(prepared.cwd)).rejects.toThrow();
+    await expect(lstat(prepared.dir)).rejects.toThrow();
   });
 
-  it('resumes from a verified handoff commit on a fresh branch', async () => {
-    const repo = await makeRepo('resume');
+  it('refuses an unknown base SHA before creating a run directory', async () => {
+    const repo = await makeRepo('review-sha');
     const root = await managedRoot();
-    // Simulate the previous attempt's committed handoff on its run branch.
-    await git(repo.source, 'checkout', '-b', 'IS-12-r50-7');
-    await writeFile(join(repo.source, 'handoff.txt'), 'saved\n');
-    await git(repo.source, 'add', '.');
-    await git(repo.source, '-c', 'commit.gpgsign=false', 'commit', '-m', 'handoff');
-    const handoffSha = await currentHead(repo.source);
-    await git(repo.source, 'checkout', 'main');
-
-    const prepared = await prepareWorkspace(work(51, [repoRef(7, 'app')]), [
-      { id: 7, path: repo.source, expectedRemote: repo.origin },
-    ], { root, resume: [{ repositoryId: 7, sha: handoffSha, branch: 'IS-12-r50-7' }] });
-
-    expect(prepared.revisions[7]).toBe(handoffSha);
-    expect(await currentHead(prepared.cwd)).toBe(handoffSha);
-    expect(await git(prepared.cwd, 'branch', '--show-current')).toBe('IS-12-r51-7');
-    await prepared.cleanup();
-  });
-
-  it('refuses a resume SHA that does not belong to the expected repository', async () => {
-    const repo = await makeRepo('resume-bad');
-    const root = await managedRoot();
-    const err = await prepareWorkspace(work(52, [repoRef(7, 'app')]), [
-      { id: 7, path: repo.source, expectedRemote: repo.origin },
-    ], { root, resume: [{ repositoryId: 7, sha: 'e'.repeat(40) }] }).catch((e: unknown) => e);
+    const err = await prepareWorkspace(
+      work(45, [repoRef(7, 'app', 'f'.repeat(40))]),
+      [{ id: 7, path: repo.source, expectedRemote: repo.origin }],
+      reviewOpts(root),
+    ).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(WorkspaceSetupError);
-    expect(await readdir(root)).toHaveLength(0);
+    expect((err as WorkspaceSetupError).repositoryId).toBe(7);
+    await expect(readdir(join(root, 'projects', SLUG, 'runs'))).resolves.toEqual([]);
   });
 
   it('retains a dirty worktree on cleanup and reports its recovery location', async () => {
-    const repo = await makeRepo('retain');
+    const repo = await makeRepo('review-retain');
     const root = await managedRoot();
-    const prepared = await prepareWorkspace(work(53, [repoRef(7, 'app')]), [
-      { id: 7, path: repo.source, expectedRemote: repo.origin },
-    ], { root });
+    const prepared = await prepareWorkspace(
+      work(53, [repoRef(7, 'app')]),
+      [{ id: 7, path: repo.source, expectedRemote: repo.origin }],
+      reviewOpts(root),
+    );
     await writeFile(join(prepared.cwd, 'wip.txt'), 'unsaved\n');
 
     const result = await prepared.cleanup();
     expect(result.retainedPaths).toEqual([prepared.cwd]);
     expect(result.removedPaths).toEqual([]);
     await expect(readFile(join(prepared.cwd, 'wip.txt'), 'utf8')).resolves.toBe('unsaved\n');
-    // Branch is never force-deleted either.
-    expect(await git(repo.source, 'branch', '--list', 'IS-12-r53-7')).toContain('IS-12-r53-7');
-  });
-
-  it('refuses overlapping or duplicate mapping destinations', async () => {
-    const repo = await makeRepo('overlap');
-    const root = await managedRoot();
-    const err = await prepareWorkspace(
-      work(54, [repoRef(7, 'app'), repoRef(8, 'app-clone')]),
-      [
-        { id: 7, path: repo.source, expectedRemote: repo.origin },
-        { id: 8, path: repo.source, expectedRemote: repo.origin },
-      ],
-      { root },
-    ).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(WorkspaceSetupError);
-    expect(await readdir(root)).toHaveLength(0);
-  });
-
-  it('refuses a symlinked run directory escaping the managed root', async () => {
-    const repo = await makeRepo('escape');
-    const root = await managedRoot();
-    const outside = await mkdtemp(join(tmpdir(), 'tb-3b-outside-'));
-    cleanups.push(() => rm(outside, { recursive: true, force: true }));
-    await symlink(outside, join(root, 'run-55-IS-12'), 'dir');
-
-    const err = await prepareWorkspace(work(55, [repoRef(7, 'app')]), [
-      { id: 7, path: repo.source, expectedRemote: repo.origin },
-    ], { root }).catch((e: unknown) => e);
-
-    expect(err).toBeInstanceOf(WorkspaceSetupError);
-    expect(await readdir(outside)).toHaveLength(0);
-  });
-
-  it('carries uncommitted retained work even when resume names the previous worktree', async () => {
-    const repo = await makeRepo('held');
-    const root = await managedRoot();
-    const first = await prepareWorkspace(work(57, [repoRef(7, 'app')]), [
-      { id: 7, path: repo.source, expectedRemote: repo.origin },
-    ], { root });
-    await writeFile(join(first.cwd, 'unsaved.txt'), 'only here\n');
-
-    const retry = await prepareWorkspace(work(58, [repoRef(7, 'app')]), [
-      { id: 7, path: repo.source, expectedRemote: repo.origin },
-    ], {
-      root,
-      resume: [{ repositoryId: 7, sha: repo.headSha, previousWorktreePath: first.cwd }],
-    });
-
-    expect(await readFile(join(retry.cwd, 'unsaved.txt'), 'utf8')).toBe('only here\n');
-    expect(retry.continuedFromPrevious).toBe(true);
-    const result = await first.cleanup();
-    expect(result.retainedPaths).toEqual([first.cwd]);
-    await retry.cleanup();
-  });
-
-  it('carries uncommitted work from a retained previous run into the retry worktree', async () => {
-    const repo = await makeRepo('carry');
-    const root = await managedRoot();
-    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
-    const first = await prepareWorkspace(work(71, [repoRef(7, 'app')]), mappings, { root });
-    await writeFile(join(first.cwd, 'file.txt'), 'continued\n');
-    await writeFile(join(first.cwd, 'unsaved.txt'), 'only here\n');
-    const retained = await first.cleanup();
-    expect(retained.retainedPaths).toEqual([first.cwd]);
-
-    const retry = await prepareWorkspace(work(72, [repoRef(7, 'app')]), mappings, { root });
-    expect(retry.cwd).not.toBe(first.cwd);
-    expect(await readFile(join(retry.cwd, 'file.txt'), 'utf8')).toBe('continued\n');
-    expect(await readFile(join(retry.cwd, 'unsaved.txt'), 'utf8')).toBe('only here\n');
-    expect(retry.continuedFromPrevious).toBe(true);
-    expect(await readFile(join(first.cwd, 'unsaved.txt'), 'utf8')).toBe('only here\n');
-    await retry.cleanup();
-  });
-
-  it('carries an unpushed commit from the previous run into the retry worktree', async () => {
-    const repo = await makeRepo('carry-commit');
-    const root = await managedRoot();
-    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
-    const first = await prepareWorkspace(work(73, [repoRef(7, 'app')]), mappings, { root });
-    await writeFile(join(first.cwd, 'file.txt'), 'committed locally\n');
-    await git(first.cwd, 'add', 'file.txt');
-    await git(first.cwd, '-c', 'commit.gpgsign=false', 'commit', '-m', 'wip');
-    const localSha = await currentHead(first.cwd);
-    const retained = await first.cleanup();
-    expect(retained.retainedPaths).toEqual([first.cwd]);
-
-    const retry = await prepareWorkspace(work(74, [repoRef(7, 'app')]), mappings, { root });
-    expect(await currentHead(retry.cwd)).toBe(localSha);
-    expect(await readFile(join(retry.cwd, 'file.txt'), 'utf8')).toBe('committed locally\n');
-    expect(retry.revisions[7]).toBe(localSha);
-    expect(retry.continuedFromPrevious).toBe(true);
-    await retry.cleanup();
-  });
-
-  it('does not carry retained work from a different issue key', async () => {
-    const repo = await makeRepo('other-issue');
-    const root = await managedRoot();
-    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
-    const first = await prepareWorkspace(work(75, [repoRef(7, 'app')], 'IS-12'), mappings, { root });
-    await writeFile(join(first.cwd, 'unsaved.txt'), 'other issue\n');
-    await first.cleanup();
-
-    const other = await prepareWorkspace(work(76, [repoRef(7, 'app')], 'IS-13'), mappings, { root });
-    await expect(readFile(join(other.cwd, 'unsaved.txt'), 'utf8')).rejects.toThrow();
-    expect(other.continuedFromPrevious).toBe(false);
-    await other.cleanup();
-  });
-
-  it('carries retained project-layout work into the next run directory', async () => {
-    const repo = await makeRepo('project-carry');
-    const root = await managedRoot();
-    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
-    const first = await prepareWorkspace(work(77, [repoRef(7, 'app')]), mappings, {
-      root,
-      projectSlug: 'taskboard',
-    });
-    await writeFile(join(first.cwd, 'unsaved.txt'), 'project layout\n');
-    await first.cleanup();
-
-    const retry = await prepareWorkspace(work(78, [repoRef(7, 'app')]), mappings, {
-      root,
-      projectSlug: 'taskboard',
-    });
-    expect(retry.cwd).toContain(join('runs', 'IS-12-r78'));
-    expect(await readFile(join(retry.cwd, 'unsaved.txt'), 'utf8')).toBe('project layout\n');
-    expect(retry.continuedFromPrevious).toBe(true);
-    await retry.cleanup();
-  });
-
-  it('carries nested leftover files from the previous run into the retry worktree', async () => {
-    const repo = await makeRepo('carry-nested');
-    await mkdir(join(repo.source, 'src'));
-    await writeFile(join(repo.source, 'src', 'app.ts'), 'export const n = 1;\n');
-    await git(repo.source, 'add', 'src/app.ts');
-    await git(repo.source, '-c', 'commit.gpgsign=false', 'commit', '-m', 'nested');
-    await git(repo.source, 'push', 'origin', 'main');
-
-    const root = await managedRoot();
-    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
-    const first = await prepareWorkspace(work(90, [repoRef(7, 'app')]), mappings, { root });
-    await writeFile(join(first.cwd, 'src', 'app.ts'), 'export const n = 2;\n');
-    await mkdir(join(first.cwd, 'notes'));
-    await writeFile(join(first.cwd, 'notes', 'file.txt'), 'nested leftover\n');
-    await first.cleanup();
-
-    const retry = await prepareWorkspace(work(91, [repoRef(7, 'app')]), mappings, { root });
-    expect(await readFile(join(retry.cwd, 'src', 'app.ts'), 'utf8')).toBe('export const n = 2;\n');
-    expect(await readFile(join(retry.cwd, 'notes', 'file.txt'), 'utf8')).toBe('nested leftover\n');
-    expect(await readFile(join(retry.cwd, 'file.txt'), 'utf8')).toBe('base\n');
-    expect(retry.continuedFromPrevious).toBe(true);
-    await retry.cleanup();
-  });
-
-  it('carries a nested deletion from the previous run into the retry worktree', async () => {
-    const repo = await makeRepo('carry-nested-del');
-    await mkdir(join(repo.source, 'src'));
-    await writeFile(join(repo.source, 'src', 'app.ts'), 'export const n = 1;\n');
-    await git(repo.source, 'add', 'src/app.ts');
-    await git(repo.source, '-c', 'commit.gpgsign=false', 'commit', '-m', 'nested');
-    await git(repo.source, 'push', 'origin', 'main');
-
-    const root = await managedRoot();
-    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
-    const first = await prepareWorkspace(work(92, [repoRef(7, 'app')]), mappings, { root });
-    await rm(join(first.cwd, 'src', 'app.ts'));
-    await first.cleanup();
-
-    const retry = await prepareWorkspace(work(93, [repoRef(7, 'app')]), mappings, { root });
-    await expect(readFile(join(retry.cwd, 'src', 'app.ts'), 'utf8')).rejects.toThrow();
-    expect(retry.continuedFromPrevious).toBe(true);
-    await retry.cleanup();
-  });
-
-  it('does not let a failed research carry hide the complete previous research directory', async () => {
-    const root = await managedRoot();
-    const first = await prepareWorkspace(work(94, []), [], { root });
-    await writeFile(join(first.cwd, 'notes.md'), 'complete research\n');
-    await symlink(join(first.cwd, 'notes.md'), join(first.cwd, 'link.md'));
-    await first.cleanup();
-
-    const failed = await prepareWorkspace(work(95, []), [], { root }).catch((e: unknown) => e);
-    expect(failed).toBeInstanceOf(WorkspaceSetupError);
-    expect((failed as WorkspaceSetupError).code).toBe('WORKSPACE_HELD');
-
-    const later = await prepareWorkspace(work(96, []), [], { root }).catch((e: unknown) => e);
-    expect(later).toBeInstanceOf(WorkspaceSetupError);
-    expect((later as WorkspaceSetupError).code).toBe('WORKSPACE_HELD');
-    expect(await readFile(join(first.cwd, 'notes.md'), 'utf8')).toBe('complete research\n');
-  });
-
-  it('does not follow a retry-worktree symlink when the previous attempt replaced it with a file', async () => {
-    const repo = await makeRepo('carry-dest-symlink');
-    const outside = await mkdtemp(join(tmpdir(), 'tb-3b-carry-outside-'));
-    cleanups.push(() => rm(outside, { recursive: true, force: true }));
-    const outsideFile = join(outside, 'secret.txt');
-    await writeFile(outsideFile, 'keep-outside\n');
-    await symlink(outsideFile, join(repo.source, 'link.txt'));
-    await git(repo.source, 'add', 'link.txt');
-    await git(repo.source, '-c', 'commit.gpgsign=false', 'commit', '-m', 'symlink');
-    await git(repo.source, 'push', 'origin', 'main');
-
-    const root = await managedRoot();
-    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
-    const first = await prepareWorkspace(work(81, [repoRef(7, 'app')]), mappings, { root });
-    await rm(join(first.cwd, 'link.txt'));
-    await writeFile(join(first.cwd, 'link.txt'), 'from-implementer\n');
-    await first.cleanup();
-
-    const retry = await prepareWorkspace(work(82, [repoRef(7, 'app')]), mappings, { root });
-    expect(await readFile(outsideFile, 'utf8')).toBe('keep-outside\n');
-    expect((await lstat(join(retry.cwd, 'link.txt'))).isSymbolicLink()).toBe(false);
-    expect(await readFile(join(retry.cwd, 'link.txt'), 'utf8')).toBe('from-implementer\n');
-    expect(retry.continuedFromPrevious).toBe(true);
-    await retry.cleanup();
-  });
-
-  it('does not treat a half-copied failed retry as the next attempt source', async () => {
-    const repo = await makeRepo('carry-half');
-    const root = await managedRoot();
-    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
-    const first = await prepareWorkspace(work(83, [repoRef(7, 'app')]), mappings, { root });
-    await writeFile(join(first.cwd, 'aaa-complete.txt'), 'complete-a\n');
-    await writeFile(join(first.cwd, 'mmm-also.txt'), 'complete-m\n');
-    await symlink(join(first.cwd, 'aaa-complete.txt'), join(first.cwd, 'zzz-link'));
-    await first.cleanup();
-
-    const failed = await prepareWorkspace(work(84, [repoRef(7, 'app')]), mappings, { root }).catch(
-      (e: unknown) => e,
-    );
-    expect(failed).toBeInstanceOf(WorkspaceSetupError);
-    expect((failed as WorkspaceSetupError).code).toBe('WORKSPACE_HELD');
-
-    const later = await prepareWorkspace(work(85, [repoRef(7, 'app')]), mappings, { root }).catch(
-      (e: unknown) => e,
-    );
-    expect(later).toBeInstanceOf(WorkspaceSetupError);
-    expect((later as WorkspaceSetupError).code).toBe('WORKSPACE_HELD');
-    expect(await readFile(join(first.cwd, 'aaa-complete.txt'), 'utf8')).toBe('complete-a\n');
-    expect(await readFile(join(first.cwd, 'mmm-also.txt'), 'utf8')).toBe('complete-m\n');
-  });
-
-  it('retains a retry worktree that only carried an unpushed commit', async () => {
-    const repo = await makeRepo('carry-retain');
-    const root = await managedRoot();
-    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
-    const first = await prepareWorkspace(work(86, [repoRef(7, 'app')]), mappings, { root });
-    await writeFile(join(first.cwd, 'file.txt'), 'committed locally\n');
-    await git(first.cwd, 'add', 'file.txt');
-    await git(first.cwd, '-c', 'commit.gpgsign=false', 'commit', '-m', 'wip');
-    const localSha = await currentHead(first.cwd);
-    await first.cleanup();
-
-    const retry = await prepareWorkspace(work(87, [repoRef(7, 'app')]), mappings, { root });
-    expect(await currentHead(retry.cwd)).toBe(localSha);
-    const cleaned = await retry.cleanup();
-    expect(cleaned.retainedPaths).toEqual([retry.cwd]);
-    expect(cleaned.removedPaths).toEqual([]);
-    expect(await currentHead(retry.cwd)).toBe(localSha);
-  });
-
-  it('does not carry implementer leftovers into a read-only retry', async () => {
-    const repo = await makeRepo('carry-readonly');
-    const root = await managedRoot();
-    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
-    const first = await prepareWorkspace(work(88, [repoRef(7, 'app')]), mappings, { root });
-    await writeFile(join(first.cwd, 'unsaved.txt'), 'implementer dirt\n');
-    await first.cleanup();
-
-    const review = await prepareWorkspace(work(89, [repoRef(7, 'app')]), mappings, {
-      root,
-      readOnly: true,
-    });
-    await expect(readFile(join(review.cwd, 'unsaved.txt'), 'utf8')).rejects.toThrow();
-    expect(review.continuedFromPrevious).toBe(false);
-    await review.cleanup();
   });
 
   it('retains (never removes) a worktree destination swapped for a symlink before cleanup', async () => {
     const repo = await makeRepo('symlink-swap');
     const root = await managedRoot();
-    const prepared = await prepareWorkspace(work(61, [repoRef(7, 'app')]), [
-      { id: 7, path: repo.source, expectedRemote: repo.origin },
-    ], { root });
+    const prepared = await prepareWorkspace(
+      work(61, [repoRef(7, 'app')]),
+      [{ id: 7, path: repo.source, expectedRemote: repo.origin }],
+      reviewOpts(root),
+    );
 
     const outside = await mkdtemp(join(tmpdir(), 'tb-3b-swap-target-'));
     cleanups.push(() => rm(outside, { recursive: true, force: true }));
@@ -585,251 +669,303 @@ describe('prepareWorkspace', () => {
     expect(await readFile(join(outside, 'sentinel.txt'), 'utf8')).toBe('keep\n');
   });
 
-  it('refuses a managed root inside a mapped source checkout (bidirectional overlap)', async () => {
-    const repo = await makeRepo('root-inside');
-    const rootInside = join(repo.source, 'tb-runs');
-    const err = await prepareWorkspace(work(62, [repoRef(7, 'app')]), [
-      { id: 7, path: repo.source, expectedRemote: repo.origin },
-    ], { root: rootInside }).catch((e: unknown) => e);
-
-    expect(err).toBeInstanceOf(WorkspaceSetupError);
-    expect((err as WorkspaceSetupError).code).toBe('WORKSPACE_SETUP_BLOCKED');
-    expect((err as WorkspaceSetupError).repositoryId).toBe(7);
-    expect((err as Error).message).toMatch(/inside/);
-  });
-
-  it('typed-blocks invalid ids, undefined baseSha, and unsafe default branch names', async () => {
-    const repo = await makeRepo('minors');
+  it('does not see implementer leftovers: the review checkout is a fresh detached tree', async () => {
+    const repo = await makeRepo('review-fresh');
     const root = await managedRoot();
     const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const impl = await prepareWorkspace(work(88, [repoRef(7, 'app')]), mappings, issueOpts(root));
+    await writeFile(join(impl.cwd, 'unsaved.txt'), 'implementer dirt\n');
 
-    const badId = await prepareWorkspace(
-      work(63, [{ id: 0, slug: 'app', defaultBranch: 'main', baseSha: null }]),
-      mappings,
-      { root },
-    ).catch((e: unknown) => e);
-    expect(badId).toBeInstanceOf(WorkspaceSetupError);
-    expect((badId as Error).message).toMatch(/positive integer/);
-
-    const undefinedSha = await prepareWorkspace(
-      work(64, [{ ...repoRef(7, 'app'), baseSha: undefined as unknown as null }]),
-      mappings,
-      { root },
-    ).catch((e: unknown) => e);
-    expect(undefinedSha).toBeInstanceOf(WorkspaceSetupError);
-    expect((undefinedSha as Error).message).toContain('baseSha');
-
-    for (const defaultBranch of ['a@{b', 'a~b', 'a:b', 'a/', 'a.lock']) {
-      const err = await prepareWorkspace(
-        work(65, [{ ...repoRef(7, 'app'), defaultBranch }]),
-        mappings,
-        { root },
-      ).catch((e: unknown) => e);
-      expect(err).toBeInstanceOf(WorkspaceSetupError);
-      expect((err as Error).message).toContain('not a usable branch name');
-    }
-  });
-
-  it('read-only provisioning (7C reviews) checks out detached at the exact revision with no branch', async () => {
-    const repo = await makeRepo('readonly');
-    const root = await managedRoot();
-    const prepared = await prepareWorkspace(
-      work(71, [repoRef(7, 'app', repo.headSha)]),
-      [{ id: 7, path: repo.source, expectedRemote: repo.origin }],
-      { root, readOnly: true },
-    );
-
-    expect(await currentHead(prepared.cwd)).toBe(repo.headSha);
-    // Detached HEAD: no current branch, and no run branch was created.
-    expect(await git(prepared.cwd, 'branch', '--show-current')).toBe('');
-    expect(await git(repo.source, 'branch', '--list')).not.toContain('IS-12-r71-7');
-    expect(prepared.revisions[7]).toBe(repo.headSha);
-
-    await prepared.cleanup();
-    expect(await worktreeList(repo.source)).toContain(repo.source);
-    expect((await worktreeList(repo.source)).match(/worktree /g)).toHaveLength(1);
-  });
-
-  it('creates an empty directory for repo-less work', async () => {
-    const root = await managedRoot();
-    const prepared = await prepareWorkspace(work(56, []), [], { root });
-    expect(prepared.pathsByRepositoryId).toEqual({});
-    expect(prepared.revisions).toEqual({});
-    expect(prepared.cwd.startsWith(await realpath(root))).toBe(true);
-    expect(await readdir(prepared.cwd)).toEqual([]);
-    await prepared.cleanup();
-  });
-
-  it('creates the run under the project workspace', async () => {
-    const repo = await makeRepo('project-layout');
-    const root = await managedRoot();
-    const mappings: RunnerRepositoryMapping[] = [
-      { id: 7, path: repo.source, expectedRemote: repo.origin },
-    ];
-    const before = await currentHead(repo.source);
-
-    const prepared = await prepareWorkspace(work(81, [repoRef(7, 'app')]), mappings, {
-      root,
-      projectSlug: 'taskboard',
-    });
-
-    expect(prepared.cwd.startsWith(join(await realpath(root), 'projects', 'taskboard', 'runs'))).toBe(
-      true,
-    );
-    expect(prepared.cwd).toContain(join('runs', 'IS-12-r81'));
-    expect(await currentHead(repo.source)).toBe(before);
-    expect(await git(repo.source, 'branch', '--show-current')).toBe('main');
-    expect((await worktreeList(repo.source)).match(/worktree /g)).toHaveLength(1);
-
-    const durable = join(await realpath(root), 'projects', 'taskboard', 'repos', 'app');
-    expect(await git(durable, 'rev-parse', '--is-inside-work-tree')).toBe('true');
-    expect(await git(durable, 'remote', 'get-url', 'origin')).toBe(repo.origin);
-    expect(await worktreeList(durable)).toContain(prepared.cwd);
-    expect(await git(durable, 'branch', '--list', 'IS-12-r81-7')).toContain('IS-12-r81-7');
-    await prepared.cleanup();
-  });
-
-  it('provisions a project review worktree from the durable clone', async () => {
-    const repo = await makeRepo('project-readonly');
-    const root = await managedRoot();
-    const prepared = await prepareWorkspace(work(87, [repoRef(7, 'app', repo.headSha)]), [
-      { id: 7, path: repo.source, expectedRemote: repo.origin },
-    ], { root, projectSlug: 'taskboard', readOnly: true });
-
-    const durable = join(await realpath(root), 'projects', 'taskboard', 'repos', 'app');
-    expect(await currentHead(prepared.cwd)).toBe(repo.headSha);
-    expect(await git(prepared.cwd, 'branch', '--show-current')).toBe('');
-    expect(await git(durable, 'branch', '--list')).not.toContain('IS-12-r87-7');
-    expect(await git(repo.source, 'branch', '--list')).not.toContain('IS-12-r87-7');
-    expect((await worktreeList(repo.source)).match(/worktree /g)).toHaveLength(1);
-    expect(await worktreeList(durable)).toContain(prepared.cwd);
-    await prepared.cleanup();
-  });
-
-  it('resumes a project handoff that exists only on the durable clone', async () => {
-    const repo = await makeRepo('project-resume');
-    const root = await managedRoot();
-    const mappings: RunnerRepositoryMapping[] = [
-      { id: 7, path: repo.source, expectedRemote: repo.origin },
-    ];
-    const first = await prepareWorkspace(work(88, [repoRef(7, 'app')]), mappings, {
-      root,
-      projectSlug: 'taskboard',
-    });
-    await git(first.cwd, 'config', 'user.email', 'test@example.invalid');
-    await git(first.cwd, 'config', 'user.name', 'Test');
-    await writeFile(join(first.cwd, 'handoff.txt'), 'saved\n');
-    await git(first.cwd, 'add', '.');
-    await git(first.cwd, '-c', 'commit.gpgsign=false', 'commit', '-m', 'handoff');
-    const handoffSha = await currentHead(first.cwd);
-    const branch = await git(first.cwd, 'branch', '--show-current');
-    await first.cleanup();
-
-    expect(await git(repo.source, 'cat-file', '-t', handoffSha).catch(() => 'missing')).toBe(
-      'missing',
-    );
-
-    const resumed = await prepareWorkspace(work(89, [repoRef(7, 'app')]), mappings, {
-      root,
-      projectSlug: 'taskboard',
-      resume: [{ repositoryId: 7, sha: handoffSha, branch }],
-    });
-    expect(resumed.revisions[7]).toBe(handoffSha);
-    expect(await currentHead(resumed.cwd)).toBe(handoffSha);
-    expect(await readFile(join(resumed.cwd, 'handoff.txt'), 'utf8')).toBe('saved\n');
-    expect((await worktreeList(repo.source)).match(/worktree /g)).toHaveLength(1);
-    await resumed.cleanup();
+    const review = await prepareWorkspace(work(89, [repoRef(7, 'app')]), mappings, reviewOpts(root));
+    await expect(readFile(join(review.cwd, 'unsaved.txt'), 'utf8')).rejects.toThrow();
+    expect(review.cwd).not.toBe(impl.cwd);
+    await review.cleanup();
+    // The implementer's workspace is untouched.
+    expect(await readFile(join(impl.cwd, 'unsaved.txt'), 'utf8')).toBe('implementer dirt\n');
   });
 
   it('fetches a newer mapped revision into an existing durable clone', async () => {
     const repo = await makeRepo('durable-fetch');
     const root = await managedRoot();
-    const mappings: RunnerRepositoryMapping[] = [
-      { id: 7, path: repo.source, expectedRemote: repo.origin },
-    ];
-    const first = await prepareWorkspace(work(90, [repoRef(7, 'app')]), mappings, {
-      root,
-      projectSlug: 'taskboard',
-    });
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(work(90, [repoRef(7, 'app')]), mappings, reviewOpts(root));
     await first.cleanup();
 
     await writeFile(join(repo.source, 'later.txt'), 'later\n');
-    await git(repo.source, 'add', '.');
-    await git(repo.source, '-c', 'commit.gpgsign=false', 'commit', '-m', 'later');
+    const laterSha = await commitAll(repo.source, 'later');
     await git(repo.source, 'push', 'origin', 'main');
     await git(repo.source, 'fetch', 'origin');
-    const laterSha = await currentHead(repo.source);
 
-    const second = await prepareWorkspace(work(91, [repoRef(7, 'app')]), mappings, {
-      root,
-      projectSlug: 'taskboard',
-    });
-    const durable = join(await realpath(root), 'projects', 'taskboard', 'repos', 'app');
+    const second = await prepareWorkspace(work(91, [repoRef(7, 'app')]), mappings, reviewOpts(root));
     expect(second.revisions[7]).toBe(laterSha);
-    expect(await currentHead(second.cwd)).toBe(laterSha);
-    expect(await git(durable, 'cat-file', '-t', laterSha)).toBe('commit');
-    expect((await worktreeList(repo.source)).match(/worktree /g)).toHaveLength(1);
+    expect(await git(await durablePath(root), 'cat-file', '-t', laterSha)).toBe('commit');
     await second.cleanup();
   });
 
-  it('reuses the durable project clone as the worktree fetch source', async () => {
-    const repo = await makeRepo('durable-reuse');
+  it('resolves the default branch from the remote when no path is mapped', async () => {
+    const repo = await makeRepo('review-no-path');
     const root = await managedRoot();
-    const mappings: RunnerRepositoryMapping[] = [
-      { id: 7, path: repo.source, expectedRemote: repo.origin },
-    ];
-    const first = await prepareWorkspace(work(85, [repoRef(7, 'app')]), mappings, {
-      root,
-      projectSlug: 'taskboard',
-    });
-    await first.cleanup();
-    const durable = join(await realpath(root), 'projects', 'taskboard', 'repos', 'app');
-    const durableHead = await currentHead(durable);
-
-    const second = await prepareWorkspace(work(86, [repoRef(7, 'app')]), mappings, {
-      root,
-      projectSlug: 'taskboard',
-    });
-    expect(await currentHead(durable)).toBe(durableHead);
-    expect(await worktreeList(durable)).toContain(second.cwd);
-    expect((await worktreeList(repo.source)).match(/worktree /g)).toHaveLength(1);
-    await second.cleanup();
-  });
-
-  it('keeps the legacy run directory when projectSlug is absent', async () => {
-    const repo = await makeRepo('legacy-layout');
-    const root = await managedRoot();
-    const prepared = await prepareWorkspace(work(82, [repoRef(7, 'app')]), [
-      { id: 7, path: repo.source, expectedRemote: repo.origin },
-    ], { root });
-    expect(prepared.cwd.startsWith(join(await realpath(root), 'run-82-IS-12'))).toBe(true);
+    const prepared = await prepareWorkspace(
+      work(92, [repoRef(7, 'app')]),
+      [{ id: 7, expectedRemote: repo.origin }],
+      reviewOpts(root),
+    );
+    expect(await currentHead(prepared.cwd)).toBe(repo.headSha);
     await prepared.cleanup();
   });
 
-  it('refuses an unsafe projectSlug before creating a workspace', async () => {
-    const repo = await makeRepo('bad-slug');
+  it('creates an empty research directory for repo-less review work and removes it on cleanup', async () => {
     const root = await managedRoot();
-    const err = await prepareWorkspace(work(83, [repoRef(7, 'app')]), [
-      { id: 7, path: repo.source, expectedRemote: repo.origin },
-    ], { root, projectSlug: '../escape' }).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(WorkspaceSetupError);
-    expect((err as WorkspaceSetupError).code).toBe('WORKSPACE_SETUP_BLOCKED');
-    expect(await readdir(root)).toHaveLength(0);
+    const prepared = await prepareWorkspace(work(56, []), [], reviewOpts(root));
+    expect(prepared.pathsByRepositoryId).toEqual({});
+    expect(prepared.revisions).toEqual({});
+    expect(prepared.cwd).toContain(join('runs', 'IS-12-r56', 'research'));
+    expect(await readdir(prepared.cwd)).toEqual([]);
+    await prepared.cleanup();
+    await expect(lstat(prepared.dir)).rejects.toThrow();
   });
 
-  it('does not create project directories through a projects symlink outside the managed root', async () => {
-    const repo = await makeRepo('projects-symlink');
+  it('refuses a symlinked run directory escaping the managed root', async () => {
+    const repo = await makeRepo('escape');
     const root = await managedRoot();
-    const outside = await mkdtemp(join(tmpdir(), 'tb-3b-projects-outside-'));
+    const outside = await mkdtemp(join(tmpdir(), 'tb-3b-outside-'));
     cleanups.push(() => rm(outside, { recursive: true, force: true }));
-    await symlink(outside, join(root, 'projects'), 'dir');
+    const runsDir = join(root, 'projects', SLUG, 'runs');
+    await mkdir(runsDir, { recursive: true });
+    await symlink(outside, join(runsDir, 'IS-12-r55'), 'dir');
 
-    const err = await prepareWorkspace(work(84, [repoRef(7, 'app')]), [
-      { id: 7, path: repo.source, expectedRemote: repo.origin },
-    ], { root, projectSlug: 'taskboard' }).catch((e: unknown) => e);
+    const err = await prepareWorkspace(
+      work(55, [repoRef(7, 'app')]),
+      [{ id: 7, path: repo.source, expectedRemote: repo.origin }],
+      reviewOpts(root),
+    ).catch((e: unknown) => e);
 
     expect(err).toBeInstanceOf(WorkspaceSetupError);
-    expect((err as WorkspaceSetupError).code).toBe('WORKSPACE_SETUP_BLOCKED');
     expect(await readdir(outside)).toHaveLength(0);
+  });
+});
+
+describe('prepareWorkspace: review checkout in the source issue workspace', () => {
+  const reviewIn = (root: string, extra: Partial<PrepareWorkspaceOptions> = {}) =>
+    reviewOpts(root, { sourceIssueKey: 'IS-12', ...extra });
+
+  it('provisions a detached checkout at issues/<sourceKey>/.review/<repo> and keeps it after cleanup', async () => {
+    const repo = await makeRepo('review-source');
+    const root = await managedRoot();
+    const prepared = await prepareWorkspace(
+      work(88, [repoRef(7, 'app', repo.headSha)], 'IS-99'),
+      [{ id: 7, path: repo.source, expectedRemote: repo.origin }],
+      reviewIn(root),
+    );
+
+    expect(prepared.cwd).toBe(
+      join(await realpath(root), 'projects', SLUG, 'issues', 'IS-12', '.review', 'app'),
+    );
+    expect(prepared.persistent).toBe(true);
+    expect(await currentHead(prepared.cwd)).toBe(repo.headSha);
+    expect(await git(prepared.cwd, 'branch', '--show-current')).toBe('');
+    expect(await worktreeList(await durablePath(root))).toContain(prepared.cwd);
+
+    const result = await prepared.cleanup();
+    expect(result).toEqual({ removedPaths: [], retainedPaths: [] });
+    await expect(lstat(prepared.cwd)).resolves.toBeTruthy();
+    await expect(lstat(join(root, 'projects', SLUG, 'runs'))).rejects.toThrow();
+  });
+
+  it('reuses the same checkout for two reviews at different revisions', async () => {
+    const repo = await makeRepo('review-reuse');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(
+      work(90, [repoRef(7, 'app', repo.headSha)]),
+      mappings,
+      reviewIn(root),
+    );
+    await first.cleanup();
+
+    await writeFile(join(repo.source, 'later.txt'), 'later\n');
+    const laterSha = await commitAll(repo.source, 'later');
+
+    const second = await prepareWorkspace(
+      work(91, [repoRef(7, 'app', laterSha)]),
+      mappings,
+      reviewIn(root),
+    );
+    expect(second.cwd).toBe(first.cwd);
+    expect(await currentHead(second.cwd)).toBe(laterSha);
+    expect(second.revisions[7]).toBe(laterSha);
+    const checkouts = (await worktreeList(await durablePath(root)))
+      .split('\n')
+      .filter((line) => line.includes('.review'));
+    expect(checkouts).toHaveLength(1);
+  });
+
+  it('blocks a dirty review checkout without resetting it', async () => {
+    const repo = await makeRepo('review-dirty');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(
+      work(92, [repoRef(7, 'app', repo.headSha)]),
+      mappings,
+      reviewIn(root),
+    );
+    await writeFile(join(first.cwd, 'file.txt'), 'edited by a stray process\n');
+
+    const err = await prepareWorkspace(
+      work(93, [repoRef(7, 'app', repo.headSha)]),
+      mappings,
+      reviewIn(root),
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(WorkspaceSetupError);
+    expect((err as WorkspaceSetupError).repositoryId).toBe(7);
+    expect(await readFile(join(first.cwd, 'file.txt'), 'utf8')).toBe('edited by a stray process\n');
+  });
+
+  it('blocks a review checkout that is not a worktree of the durable clone', async () => {
+    const repo = await makeRepo('review-foreign');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const first = await prepareWorkspace(
+      work(94, [repoRef(7, 'app', repo.headSha)]),
+      mappings,
+      reviewIn(root),
+    );
+    await rm(first.cwd, { recursive: true, force: true });
+    await mkdir(first.cwd);
+    await gitInit(first.cwd);
+
+    const err = await prepareWorkspace(
+      work(95, [repoRef(7, 'app', repo.headSha)]),
+      mappings,
+      reviewIn(root),
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(WorkspaceSetupError);
+  });
+
+  it('refuses an unsafe source issue key', async () => {
+    const repo = await makeRepo('review-badkey');
+    const root = await managedRoot();
+    const err = await prepareWorkspace(
+      work(96, [repoRef(7, 'app', repo.headSha)]),
+      [{ id: 7, path: repo.source, expectedRemote: repo.origin }],
+      reviewIn(root, { sourceIssueKey: '../x' }),
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(WorkspaceSetupError);
+  });
+});
+
+describe('prepareWorkspace: QA checkout in the source issue workspace', () => {
+  const qaIn = (root: string, extra: Partial<PrepareWorkspaceOptions> = {}) =>
+    reviewOpts(root, { sourceIssueKey: 'IS-12', checkoutKind: 'qa', ...extra });
+
+  it('checks out a merge commit that only exists on the remote at issues/<sourceKey>/.qa/<repo> and reuses it', async () => {
+    const repo = await makeRepo('qa-source');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const mergeSha = await pushRemoteCommit(repo, 'main', 'merged.txt', 'merged\n');
+
+    const first = await prepareWorkspace(
+      work(120, [repoRef(7, 'app', mergeSha)], 'IS-99'),
+      mappings,
+      qaIn(root),
+    );
+    expect(first.cwd).toBe(
+      join(await realpath(root), 'projects', SLUG, 'issues', 'IS-12', '.qa', 'app'),
+    );
+    expect(first.persistent).toBe(true);
+    expect(await currentHead(first.cwd)).toBe(mergeSha);
+    expect(await git(first.cwd, 'branch', '--show-current')).toBe('');
+    expect(await first.cleanup()).toEqual({ removedPaths: [], retainedPaths: [] });
+
+    const laterSha = await pushRemoteCommit(repo, 'main', 'later.txt', 'later\n');
+    const second = await prepareWorkspace(
+      work(121, [repoRef(7, 'app', laterSha)], 'IS-99'),
+      mappings,
+      qaIn(root),
+    );
+    expect(second.cwd).toBe(first.cwd);
+    expect(await currentHead(second.cwd)).toBe(laterSha);
+    const checkouts = (await worktreeList(await durablePath(root)))
+      .split('\n')
+      .filter((line) => line.includes('.qa'));
+    expect(checkouts).toHaveLength(1);
+  });
+
+  it('blocks when the merge commit is not on the remote', async () => {
+    const repo = await makeRepo('qa-missing');
+    const root = await managedRoot();
+    const err = await prepareWorkspace(
+      work(122, [repoRef(7, 'app', 'f'.repeat(40))]),
+      [{ id: 7, path: repo.source, expectedRemote: repo.origin }],
+      qaIn(root),
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(WorkspaceSetupError);
+  });
+});
+
+describe('cleanupIssueWorkspace', () => {
+  async function provisionAll(label: string) {
+    const repo = await makeRepo(label);
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const impl = await prepareWorkspace(
+      work(130, [repoRef(7, 'app', repo.headSha)]),
+      mappings,
+      issueOpts(root),
+    );
+    await writeFile(join(impl.cwd, 'feature.txt'), 'feature\n');
+    await commitAll(impl.cwd, 'feature');
+    await git(impl.cwd, 'push', 'origin', BRANCH);
+    const mergeSha = await pushRemoteCommit(repo, 'main', 'merged.txt', 'merged\n');
+    const review = await prepareWorkspace(
+      work(131, [repoRef(7, 'app', repo.headSha)], 'IS-98'),
+      mappings,
+      reviewOpts(root, { sourceIssueKey: 'IS-12' }),
+    );
+    const qa = await prepareWorkspace(
+      work(132, [repoRef(7, 'app', mergeSha)], 'IS-99'),
+      mappings,
+      reviewOpts(root, { sourceIssueKey: 'IS-12', checkoutKind: 'qa' }),
+    );
+    await mkdir(join(qa.dir, '.skills', 'qa'), { recursive: true });
+    return { root, impl, review, qa };
+  }
+
+  it('removes clean pushed worktrees, the review and QA checkouts, and the issue directory', async () => {
+    const { root, impl, review, qa } = await provisionAll('cleanup-clean');
+    const result = await cleanupIssueWorkspace({ root, projectSlug: SLUG, issueKey: 'IS-12' });
+    expect(result.retainedPaths).toEqual([]);
+    expect([...result.removedPaths].sort()).toEqual([impl.cwd, review.cwd, qa.cwd].sort());
+    await expect(lstat(join(await realpath(root), 'projects', SLUG, 'issues', 'IS-12'))).rejects.toThrow();
+    expect(await worktreeList(await durablePath(root))).not.toContain('IS-12');
+  });
+
+  it('retains a dirty worktree and leaves the issue directory in place', async () => {
+    const { root, impl, review, qa } = await provisionAll('cleanup-dirty');
+    await writeFile(join(impl.cwd, 'unsaved.txt'), 'wip\n');
+    const result = await cleanupIssueWorkspace({ root, projectSlug: SLUG, issueKey: 'IS-12' });
+    expect(result.retainedPaths).toEqual([impl.cwd]);
+    expect([...result.removedPaths].sort()).toEqual([review.cwd, qa.cwd].sort());
+    expect(await readFile(join(impl.cwd, 'unsaved.txt'), 'utf8')).toBe('wip\n');
+  });
+
+  it('retains a worktree whose commits are not on any remote', async () => {
+    const { root, impl } = await provisionAll('cleanup-unpushed');
+    await writeFile(join(impl.cwd, 'local.txt'), 'local\n');
+    await commitAll(impl.cwd, 'unpushed');
+    const result = await cleanupIssueWorkspace({ root, projectSlug: SLUG, issueKey: 'IS-12' });
+    expect(result.retainedPaths).toEqual([impl.cwd]);
+  });
+
+  it('does nothing for an unknown issue or an unsafe key', async () => {
+    const root = await managedRoot();
+    expect(await cleanupIssueWorkspace({ root, projectSlug: SLUG, issueKey: 'IS-77' })).toEqual({
+      removedPaths: [],
+      retainedPaths: [],
+    });
+    expect(await cleanupIssueWorkspace({ root, projectSlug: SLUG, issueKey: '../x' })).toEqual({
+      removedPaths: [],
+      retainedPaths: [],
+    });
   });
 });

@@ -28,11 +28,14 @@ import {
   buildInteractiveWorkInstructions,
   buildRefineInteractiveWorkInstructions,
   buildRefineRunnerWorkInstructions,
+  buildQaInteractiveWorkInstructions,
+  buildQaRunnerWorkInstructions,
   buildReviewInteractiveWorkInstructions,
   buildReviewRunnerWorkInstructions,
   buildRunnerWorkInstructions,
 } from '../lib/instructions.js';
 import { buildDefaultWorkSnapshot } from '../lib/defaultWorkSnapshot.js';
+import { deriveWorkBranch } from '../lib/workBranch.js';
 import { loadLatestGuidance } from './projects.js';
 import { bumpContext, bumpQueueRevision, lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
@@ -510,6 +513,11 @@ export function assertSnapshotFitsBudget(args: {
           utf8ByteLength(buildReviewRunnerWorkInstructions(args.issueKey)),
           utf8ByteLength(buildReviewInteractiveWorkInstructions(args.issueKey)),
         )
+      : args.kind === 'qa'
+        ? Math.max(
+            utf8ByteLength(buildQaRunnerWorkInstructions(args.issueKey)),
+            utf8ByteLength(buildQaInteractiveWorkInstructions(args.issueKey)),
+          )
       : args.kind === 'refine'
         ? Math.max(
             utf8ByteLength(buildRefineRunnerWorkInstructions(args.issueKey)),
@@ -521,7 +529,7 @@ export function assertSnapshotFitsBudget(args: {
           );
   const skeletonBytes =
     utf8ByteLength(
-      `Approved scope for ${args.issueKey}\nObjective: \n${args.snapshot.description ? 'Description: \n' : ''}Criteria:\nRequired artifacts:\nIssue ${args.issueKey}: ${args.issueTitle}\nStatus: in_progress | Priority: none\nRepositories:\nInstructions:\nWork only in the repositories listed above; create a branch named ${args.issueKey}-<slug> in each repository you change and mention ${args.issueKey} in the PR description.\n`,
+      `Approved scope for ${args.issueKey}\nObjective: \n${args.snapshot.description ? 'Description: \n' : ''}Criteria:\nRequired artifacts:\nIssue ${args.issueKey}: ${args.issueTitle}\nStatus: in_progress | Priority: none\nRepositories:\nInstructions:\nWork only in the repositories listed above; use exactly the branch ${deriveWorkBranch(args.issueKey, args.issueTitle)} in each repository you change. If a pull request for that branch already exists, push to it and do not open another; otherwise open one. Mention ${args.issueKey} in the PR description.\n`,
     ) +
     args.repositoryLinesBytes +
     instructionsBytes +
@@ -905,6 +913,12 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
       throw new ApiError(
         409,
         'Review orders are created by an independent review request on a submitted delivery, not by generic approval',
+      );
+    }
+    if (explicitKind === 'qa') {
+      throw new ApiError(
+        409,
+        'QA orders are created by the server when an implement order is accepted, not by generic approval',
       );
     }
 
@@ -1440,6 +1454,12 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
             'A revision cannot approve a review order; independent reviews are requested on a submitted delivery',
           );
         }
+        if (order.kind === 'qa' || resolvedKind === 'qa') {
+          throw new ApiError(
+            409,
+            'QA orders are created by the server and cannot be revised; QA defects become follow-up issues',
+          );
+        }
         if (input.expectedScopeVersion !== issue.scopeVersion) {
           throw new ApiError(
             409,
@@ -1791,8 +1811,9 @@ export async function holdSourceOrderTx(
 
 /**
  * Factory repair revision: copy the live snapshot, supersede the
- * submitted source order, queue a replacement, and write findings as
- * a system comment. Does not go through the human owner receipt path
+ * submitted source order, and queue a replacement. The findings are not
+ * copied anywhere: the replacement's context reads them from the decided
+ * review request. Does not go through the human owner receipt path
  * and does not accept the delivery. A second call for an already
  * superseded source is a no-op so the same review cannot mint two
  * replacements.
@@ -1800,12 +1821,7 @@ export async function holdSourceOrderTx(
 export async function reviseFromFactoryTx(
   tx: Executor,
   sourceOrderId: number,
-  feedbackMd: string,
 ): Promise<WorkOrder | null> {
-  const trimmed = feedbackMd.trim();
-  if (trimmed === '') {
-    throw new ApiError(400, 'Revision feedback is required');
-  }
   const { issue, order, project } = await lockWorkOrderContext(tx, sourceOrderId);
   if (order.state === 'superseded') return null;
   if (project.executionMode === 'legacy') {
@@ -1820,7 +1836,7 @@ export async function reviseFromFactoryTx(
       `Work order ${sourceOrderId} is ${order.state}; only a submitted delivery can be revised`,
     );
   }
-  if (order.kind === 'review' || order.kind === 'refine') {
+  if (order.kind === 'review' || order.kind === 'refine' || order.kind === 'qa') {
     throw new ApiError(
       409,
       `Work order ${sourceOrderId} is a ${order.kind} order and cannot be factory-revised`,
@@ -1833,11 +1849,6 @@ export async function reviseFromFactoryTx(
     .update(workOrders)
     .set({ state: 'superseded', endedAt: at, retryAt: null, holdReason: null })
     .where(eq(workOrders.id, sourceOrderId));
-  await tx.insert(comments).values({
-    issueId: issue.id,
-    authorKind: 'system',
-    bodyMd: trimmed,
-  });
 
   const snapshot: WorkOrderSnapshot = { ...order.snapshot };
   let replacement: WorkOrder;

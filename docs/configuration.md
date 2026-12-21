@@ -18,6 +18,7 @@ These are the only variables `parseEnv` reads. Other names in the environment ar
 | `GITHUB_APP_ID` | No | Unset | Server | GitHub App id. Empty or whitespace counts as unset. Both this and `GITHUB_APP_PRIVATE_KEY` must be set or the GitHub client stays unconfigured. |
 | `GITHUB_APP_PRIVATE_KEY` | No | Unset | Server | PEM private key. A real multi-line PEM works. A one-line value with newlines escaped as the two characters `\` and `n` also works; the client turns those into newlines. Empty counts as unset. |
 | `GITHUB_WEBHOOK_SECRET` | No | Unset | Server | HMAC secret for `POST /webhooks/github`. Empty counts as unset. When unset, every delivery is rejected with `401` before the body is parsed as JSON. |
+| `SOURCE_COMMIT` | No | Unset (`commit: null`) | Server | The commit this build runs, reported as `commit` by `GET /healthz`. Post-deploy QA polls it to see when a deploy is live. Coolify provides `SOURCE_COMMIT` as a predefined variable and Compose passes it to the app container; set it by hand only outside Coolify. Empty counts as unset. |
 | `TASKBOARD_WAIT_FOR_WORK_ENABLED` | No | Unset (off) | Server | Opt-in wake hints (7D). Only the exact value `true` enables the bounded `wait_for_work` long poll and its `wait_for_work` capability advertisement; empty/unset keeps the default polling-only behavior. See [Managed agents (MCP)](mcp.md) and [Agent runner](runner.md). |
 
 `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` configure the Octokit app client (installation listing and pull-request lookups). `GITHUB_WEBHOOK_SECRET` is independent: it only verifies webhook signatures. Enabling the integration means setting all three. See [GitHub integration](github-integration.md).
@@ -48,7 +49,7 @@ When you set `DATABASE_URL` yourself (no Compose), percent-encode any reserved c
 
 ## Agent runner variables
 
-The standalone runner (`runner/`) reads `RUNNER_*` keys from `runner.env`, then `runner.env.local`, in its working directory. A non-blank process value overrides the file. Any other key in those files is ignored, so a server secret pasted there never reaches the runner or an agent. The server does not read `runner.env`, and the runner does not read `.env`. Copy [`runner.env.example`](../runner.env.example) to `runner.env` (gitignored) on the machine that runs the runner.
+The standalone runner (`runner/`) reads `RUNNER_*` keys from `runner.env`, then `runner.env.local`, in its working directory, or only from the file named by `--env-file <path>` (or `RUNNER_ENV_FILE` in the process environment; the flag wins), which lets two runners share one checkout with different files. A non-blank process value overrides the file. Any other key in those files is ignored, so a server secret pasted there never reaches the runner or an agent. The server does not read `runner.env`, and the runner does not read `.env`. Copy [`runner.env.example`](../runner.env.example) to `runner.env` (gitignored) on the machine that runs the runner.
 
 | Variable | Required? | Default | Notes |
 |---|---|---|---|
@@ -62,7 +63,7 @@ The standalone runner (`runner/`) reads `RUNNER_*` keys from `runner.env`, then 
 | `RUNNER_WORKSPACE_ROOT` | No | Runner's working directory | Base for relative `folder_hint`s and the workspace fallback folder. |
 | `RUNNER_MODE` | No | `managed` | Managed supervisor for queued backlog work. `legacy` refuses to start. Invalid values fail runner config parsing. `--once` is a real execution cycle, never a dry run. See [Agent runner](runner.md#managed-supervisor-and-child-outcome-protocol). |
 | `RUNNER_MANAGED_WORKSPACE_ROOT` | No (managed runs require it) | None | Dedicated local root under which per-run managed worktrees are created (never a checkout you work in). Managed provisioning refuses to start without it. See [Agent runner](runner.md#managed-workspaces). |
-| `RUNNER_REPOSITORIES` | No (managed runs require a mapping per repository) | `[]` | JSON array of `{id, path, expectedRemote}` mapping server repository ids to local checkouts. Malformed JSON, duplicate ids, or repeated paths fail runner config parsing. See [Agent runner](runner.md#managed-workspaces). |
+| `RUNNER_REPOSITORIES` | No (managed runs require a mapping per repository) | `[]` | JSON array of `{id, path?, expectedRemote}` mapping server repository ids to the expected `origin` URL and, optionally, a local checkout the durable clone is seeded from. Omit `path` to clone `expectedRemote` instead (for a server with no operator checkout). Malformed JSON, duplicate ids, a non-string or blank `path`, or repeated paths fail runner config parsing. See [Agent runner](runner.md#managed-workspaces). |
 | `RUNNER_AGENT_ID` | Yes | None | Managed agent profile id (registered under Settings → Managed agents for the runner token) sent on managed `claim_next_issue`. Config parsing refuses a missing id. See [Agent runner](runner.md#managed-supervisor-and-child-outcome-protocol). |
 | `RUNNER_PROJECT_KEY` | No | None | Optional project-key scope for managed claims. |
 | `RUNNER_OUTCOME_ROOT` | No | Managed root's `.outcomes/` | Root for per-run private outcome directories (`TASKBOARD_RESULT_PATH`). |
@@ -73,6 +74,8 @@ The standalone runner (`runner/`) reads `RUNNER_*` keys from `runner.env`, then 
 | `RUNNER_MODEL` | With `RUNNER_MODEL_PROFILE_ID` + `RUNNER_MODEL_PROVIDER` | None | Exact model/version the agent command runs. An alias or unknown model is not evidence of equivalence. |
 | `RUNNER_MODEL_REASONING_EFFORT` | No | None | Reasoning setting of the local profile, where the provider supports one. |
 | `RUNNER_SKILL_PACK_GIT_URL` | When claimed work carries a `skillIndex` | None | Git URL of the skill pack this machine clones for factory runs. Set it to the same URL registered for that pack (`https://` or `git@` on the server). Unused for managed work with no skill index; the supervisor refuses to spawn if a skill index is present and this is unset, or if the index pin SHA is missing. Skills are never copied into `~/.cursor/skills` or `~/.claude/skills`. See [Agent runner](runner.md#project-workspaces-and-skill-packs). |
+| `RUNNER_MAX_RUNS_PER_WINDOW` | No | None (no cap) | Positive integer. At most this many run starts (spawned children only) per sliding `RUNNER_USAGE_WINDOW_MS`; when full the runner stops claiming until the oldest start ages out, and never switches model. Requires `RUNNER_MANAGED_WORKSPACE_ROOT`: the count is persisted in `<root>/.usage/<agentId>.json` so a restart does not reset it. |
+| `RUNNER_USAGE_WINDOW_MS` | No | `18000000` (5 h) | Sliding window for `RUNNER_MAX_RUNS_PER_WINDOW`. Minimum `60000`. |
 | `RUNNER_MAX_RETRIES` | No | `3` | Consecutive crash/timeout attempts before retrying stops. |
 | `RUNNER_RETRY_BACKOFF_MS` / `RUNNER_RETRY_MAX_BACKOFF_MS` | No | `60000` / `900000` | Exponential retry backoff and its cap. |
 

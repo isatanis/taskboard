@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+  bigint,
   boolean,
   check,
   foreignKey,
@@ -115,6 +116,7 @@ export const workOrderKindEnum = pgEnum('work_order_kind', [
   'research',
   'refine',
   'review',
+  'qa',
 ]);
 
 export const agentKindEnum = pgEnum('agent_kind', ['runner', 'interactive']);
@@ -280,6 +282,13 @@ export const issues = pgTable(
     scopeVersion: integer('scope_version').notNull().default(1),
     contextVersion: integer('context_version').notNull().default(1),
     startMode: startModeEnum('start_mode').notNull().default('autonomous'),
+    // Stable branch every implement/repair attempt of this issue pushes to.
+    // Assigned once at the first implement acquisition, never changed.
+    workBranch: text('work_branch'),
+    // Set once a refine proposal is applied (or when a proposal creates the
+    // issue as a child); auto-queue implements only refined issues in
+    // factory projects. Never writable through generic patch schemas.
+    refinedAt: timestamp('refined_at', { withTimezone: true }),
     ...timestamps,
   },
   (table) => [
@@ -316,6 +325,9 @@ export const pullRequests = pgTable(
     state: prStateEnum('state').notNull().default('open'),
     branch: text('branch'),
     authorLogin: text('author_login'),
+    // `pull_request.merge_commit_sha` from the merged webhook; used only as
+    // the QA deploy target. The merge observation keeps the head SHA.
+    mergeCommitSha: text('merge_commit_sha'),
     ...timestamps,
   },
   (table) => [
@@ -778,6 +790,10 @@ export const reviewRequests = pgTable(
     findings: jsonb('findings').$type<ReviewFinding[]>().notNull().default(sql`'[]'::jsonb`),
     authorization: reviewAuthorizationEnum('authorization').notNull(),
     decidedAt: timestamp('decided_at', { withTimezone: true }),
+    // The GitHub pull request review that published this verdict; set once
+    // (guarded by IS NULL) so a retry never posts it twice.
+    githubReviewId: bigint('github_review_id', { mode: 'number' }),
+    githubReviewUrl: text('github_review_url'),
     ...timestamps,
   },
   (table) => [
@@ -1051,6 +1067,25 @@ export const skillPacks = pgTable('skill_packs', {
   ...timestamps,
 });
 
+// One QA issue per accepted implement order. The unique source order is the
+// exactly-once guard for QA creation.
+export const qaRequests = pgTable('qa_requests', {
+  id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+  sourceOrderId: integer('source_order_id')
+    .notNull()
+    .unique()
+    .references(() => workOrders.id, { onDelete: 'cascade' }),
+  sourceIssueId: integer('source_issue_id')
+    .notNull()
+    .references(() => issues.id, { onDelete: 'cascade' }),
+  qaIssueId: integer('qa_issue_id')
+    .notNull()
+    .unique()
+    .references(() => issues.id, { onDelete: 'cascade' }),
+  qaOrderId: integer('qa_order_id').references(() => workOrders.id, { onDelete: 'set null' }),
+  ...timestamps,
+});
+
 export const projectFactoryProfiles = pgTable('project_factory_profiles', {
   projectId: integer('project_id')
     .primaryKey()
@@ -1063,10 +1098,14 @@ export const projectFactoryProfiles = pgTable('project_factory_profiles', {
       implementer: string[];
       reviewer: string[];
       qa: string[];
+      refine?: string[];
+      fix?: string[];
     }>()
     .notNull(),
   defaultStartMode: startModeEnum('default_start_mode').notNull().default('autonomous'),
   defaultModelPolicy: jsonb('default_model_policy').$type<ModelPolicy>(),
+  refineModelPolicy: jsonb('refine_model_policy').$type<ModelPolicy>(),
+  reviewModelPolicy: jsonb('review_model_policy').$type<ModelPolicy>(),
   cycleCap: integer('cycle_cap').notNull().default(5),
   wallTimeCapMs: integer('wall_time_cap_ms'),
   requiresIndependentReview: boolean('requires_independent_review').notNull().default(true),
@@ -1089,6 +1128,12 @@ export const factoryCycles = pgTable(
       onDelete: 'set null',
     }),
     state: text('state').notNull(),
+    /** What triggered the repair: a review verdict, failing CI, or a merge conflict. */
+    kind: text('kind').notNull().default('review'),
+    /** Claimed head SHA the CI/conflict repair was raised for. */
+    headSha: text('head_sha'),
+    /** Prompt text of a CI/conflict repair; review repairs read the review request. */
+    repairFindings: jsonb('repair_findings').$type<string[]>().notNull().default([]),
     ...timestamps,
   },
   (table) => [
@@ -1097,5 +1142,28 @@ export const factoryCycles = pgTable(
       table.scopeVersion,
       table.cycleNumber,
     ),
+    uniqueIndex('factory_cycles_delivery_head_unique')
+      .on(table.deliveryId, table.headSha)
+      .where(sql`${table.headSha} IS NOT NULL`),
+  ],
+);
+
+// One row per merge attempt for a pull request head. The unique key is the
+// idempotency guard: a head is claimed once before the GitHub call, so
+// concurrent triggers and redelivered webhooks never merge twice.
+export const pullRequestMergeRequests = pgTable(
+  'pull_request_merge_requests',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    pullRequestId: integer('pull_request_id')
+      .notNull()
+      .references(() => pullRequests.id, { onDelete: 'cascade' }),
+    headSha: text('head_sha').notNull(),
+    outcome: text('outcome').notNull(),
+    errorClass: text('error_class'),
+    ...timestamps,
+  },
+  (table) => [
+    unique('pull_request_merge_requests_pr_head_unique').on(table.pullRequestId, table.headSha),
   ],
 );

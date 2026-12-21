@@ -7,6 +7,7 @@ import {
   comments,
   deliveries,
   deliveryArtifacts,
+  factoryCycles,
   issues,
   issueDecisions,
   issueLinks,
@@ -16,9 +17,12 @@ import {
   projects,
   pullRequests,
   repositories,
+  reviewRequests,
+  workEvents,
   workOrders,
 } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
+import type { ReviewFinding } from '../../shared/contracts.js';
 import {
   assemblePromptSections,
   ContextBudgetExceededError,
@@ -31,11 +35,14 @@ import {
   buildInteractiveWorkInstructions,
   buildRefineInteractiveWorkInstructions,
   buildRefineRunnerWorkInstructions,
+  buildQaInteractiveWorkInstructions,
+  buildQaRunnerWorkInstructions,
   buildReviewInteractiveWorkInstructions,
   buildReviewRunnerWorkInstructions,
   buildRunnerWorkInstructions,
 } from '../lib/instructions.js';
 import { countSubIssues } from '../lib/subIssues.js';
+import { deriveWorkBranch, kindUsesWorkBranch } from '../lib/workBranch.js';
 import {
   requiredTupleForRun,
   resolveRequiredProfileId,
@@ -53,6 +60,7 @@ import {
   type IssueStatus,
   type PullRequestResponse,
   type FactoryRole,
+  type SkillStage,
   type Work,
   type WorkContextDecision,
   type WorkContextDependency,
@@ -100,9 +108,31 @@ function firstIssueMessage(errorObj: { issues: { message: string }[] }): string 
 }
 
 /**
- * Skill index for a live run: role from the acquiring agent, skill ids
- * and pin from the order snapshot so a later profile edit cannot change
- * in-flight work. `alwaysOnRulePath` prefers the snapshotted path;
+ * The skill stage of a run: the order kind decides, and an implement
+ * order that carries repair feedback (review, CI or conflict) is a fix.
+ */
+export function skillStageFor(kind: WorkOrderKind, hasRepairFeedback: boolean): SkillStage {
+  if (kind === 'refine') return 'refine';
+  if (kind === 'review') return 'reviewer';
+  if (kind === 'qa') return 'qa';
+  return hasRepairFeedback ? 'fix' : 'implementer';
+}
+
+export function skillIdsForStage(
+  ids: WorkOrderSnapshot['roleSkillIds'],
+  stage: SkillStage,
+): string[] {
+  const own = ids?.[stage] ?? [];
+  const resolved = stage === 'fix' && own.length === 0 ? (ids?.implementer ?? []) : own;
+  return [...resolved];
+}
+
+/**
+ * Skill index for a live run: stage from the order, skill ids and pin
+ * from the order snapshot so a later profile edit cannot change in-flight
+ * work. An agent without a factory role gets one only when the snapshot
+ * carries a pin or skill ids. A fix stage without
+ * its own skill ids uses the implementer's. `alwaysOnRulePath` prefers the snapshotted path;
  * pre-factory snapshots that already carry a pin fall back to the live
  * project profile once.
  */
@@ -110,9 +140,13 @@ async function skillIndexForWork(
   executor: Executor,
   projectId: number,
   factoryRole: FactoryRole | null,
+  stage: SkillStage,
   snapshot: WorkOrderSnapshot,
 ): Promise<Work['skillIndex']> {
-  if (factoryRole === null) return null;
+  const snapshotHasSkills =
+    snapshot.skillPin != null ||
+    Object.values(snapshot.roleSkillIds ?? {}).some((ids) => ids.length > 0);
+  if (factoryRole === null && !snapshotHasSkills) return null;
   let alwaysOnRulePath = snapshot.alwaysOnRulePath ?? null;
   if (snapshot.alwaysOnRulePath === undefined && snapshot.skillPin != null) {
     const [profile] = await executor
@@ -123,9 +157,9 @@ async function skillIndexForWork(
     alwaysOnRulePath = profile?.alwaysOnRulePath ?? null;
   }
   return {
-    role: factoryRole,
+    role: stage,
     alwaysOnRulePath,
-    skillIds: [...(snapshot.roleSkillIds?.[factoryRole] ?? [])],
+    skillIds: skillIdsForStage(snapshot.roleSkillIds, stage),
     pinSha: snapshot.skillPin?.sha ?? null,
   };
 }
@@ -198,7 +232,7 @@ async function loadKnownGoodCommits(
 }
 
 interface MandatorySectionInputs {
-  issue: Pick<(typeof issues.$inferSelect), 'key' | 'title' | 'priority'>;
+  issue: Pick<(typeof issues.$inferSelect), 'key' | 'title' | 'priority' | 'workBranch'>;
   /**
    * The status rendered into the mandatory Status line. Callers must
    * state it explicitly: acquisition transitions `todo` ->
@@ -257,6 +291,9 @@ function buildMandatorySections(inputs: MandatorySectionInputs): {
     instructions,
     kind,
   } = inputs;
+  // Unassigned only on the budget probe, which runs before the first
+  // acquisition stores the branch; the derived name is the same bytes.
+  const workBranch = issue.workBranch ?? deriveWorkBranch(issue.key, issue.title);
   const exclusions = snapshot.exclusions ?? [];
   const decisionCoreTexts: string[] = [];
   const sections: PromptSection[] = [];
@@ -425,9 +462,11 @@ function buildMandatorySections(inputs: MandatorySectionInputs): {
         text:
           kind === 'review'
             ? `This independent review order is read-only for ${issue.key}: inspect the exact delivered revision named above; do not change code, create branches or pull requests, modify the delivery, or accept the source.`
+            : kind === 'qa'
+              ? `This QA order is read-only for ${issue.key}: test the deployed app; do not change code, create branches or pull requests, or modify the source issue.`
             : kind === 'refine'
               ? `This refinement order is read-only for ${issue.key}: inspect only; do not change code, create branches or pull requests.`
-              : `Work only in the repositories listed above; create a branch named ${issue.key}-<slug> in each repository you change and mention ${issue.key} in the PR description.`,
+              : `Work only in the repositories listed above; use exactly the branch ${workBranch} in each repository you change. If a pull request for that branch already exists, push to it and do not open another; otherwise open one. Mention ${issue.key} in the PR description.`,
         mandatory: true,
       },
       { text: instructions, mandatory: true },
@@ -557,15 +596,19 @@ export async function probeMandatoryContextBudget(
   const runnerInstructions =
     order.kind === 'review'
       ? buildReviewRunnerWorkInstructions(issue.key)
-      : order.kind === 'refine'
-        ? buildRefineRunnerWorkInstructions(issue.key)
-        : buildRunnerWorkInstructions(issue.key);
+      : order.kind === 'qa'
+        ? buildQaRunnerWorkInstructions(issue.key)
+        : order.kind === 'refine'
+          ? buildRefineRunnerWorkInstructions(issue.key)
+          : buildRunnerWorkInstructions(issue.key);
   const interactiveInstructions =
     order.kind === 'review'
       ? buildReviewInteractiveWorkInstructions(issue.key)
-      : order.kind === 'refine'
-        ? buildRefineInteractiveWorkInstructions(issue.key)
-        : buildInteractiveWorkInstructions(issue.key);
+      : order.kind === 'qa'
+        ? buildQaInteractiveWorkInstructions(issue.key)
+        : order.kind === 'refine'
+          ? buildRefineInteractiveWorkInstructions(issue.key)
+          : buildInteractiveWorkInstructions(issue.key);
   const instructions =
     utf8ByteLength(runnerInstructions) >= utf8ByteLength(interactiveInstructions)
       ? runnerInstructions
@@ -636,6 +679,81 @@ export async function probeMandatoryContextBudget(
  * locks already held) so the snapshot is consistent with the
  * `contextVersion` read beside it.
  */
+interface RepairFeedback {
+  kind: 'review' | 'ci' | 'conflict';
+  /** GitHub review link (review repairs only). */
+  reviewUrl: string | null;
+  /** Head SHA the CI/conflict repair was raised for. */
+  headSha: string | null;
+  lines: string[];
+}
+
+function formatReviewFinding(finding: ReviewFinding): string {
+  return `- ${finding.criterionId ? `[${finding.criterionId}] ` : ''}${finding.path ? `${finding.path}${finding.line !== undefined ? `:${String(finding.line)}` : ''}: ` : ''}${finding.message}`;
+}
+
+/**
+ * Why this order was queued as a repair of its superseded source order:
+ * the findings of the decided review, or the failing CI checks / merge
+ * conflict recorded on the factory cycle. Optional, budget-bounded prompt
+ * content: the visible issue comment is only a short summary.
+ */
+async function loadRepairFeedback(
+  executor: Executor,
+  orderId: number,
+): Promise<RepairFeedback | null> {
+  const [review] = await executor
+    .select({
+      findings: reviewRequests.findings,
+      reviewUrl: reviewRequests.githubReviewUrl,
+    })
+    .from(workEvents)
+    .innerJoin(reviewRequests, eq(reviewRequests.sourceOrderId, workEvents.supersedesOrderId))
+    .where(
+      and(
+        eq(workEvents.orderId, orderId),
+        eq(workEvents.kind, 'order_approved'),
+        eq(reviewRequests.state, 'decided'),
+        eq(reviewRequests.verdict, 'changes_requested'),
+      ),
+    )
+    .orderBy(desc(reviewRequests.decidedAt))
+    .limit(1);
+  if (review) {
+    return {
+      kind: 'review',
+      reviewUrl: review.reviewUrl,
+      headSha: null,
+      lines: review.findings.map(formatReviewFinding),
+    };
+  }
+  const [cycle] = await executor
+    .select({
+      kind: factoryCycles.kind,
+      headSha: factoryCycles.headSha,
+      findings: factoryCycles.repairFindings,
+    })
+    .from(workEvents)
+    .innerJoin(deliveries, eq(deliveries.orderId, workEvents.supersedesOrderId))
+    .innerJoin(factoryCycles, eq(factoryCycles.deliveryId, deliveries.id))
+    .where(
+      and(
+        eq(workEvents.orderId, orderId),
+        eq(workEvents.kind, 'order_approved'),
+        inArray(factoryCycles.kind, ['ci', 'conflict']),
+      ),
+    )
+    .orderBy(desc(factoryCycles.id))
+    .limit(1);
+  if (!cycle) return null;
+  return {
+    kind: cycle.kind === 'conflict' ? 'conflict' : 'ci',
+    reviewUrl: null,
+    headSha: cycle.headSha,
+    lines: cycle.findings.map((line) => `- ${line}`),
+  };
+}
+
 export async function buildWorkContext(
   executor: Executor,
   orderId: number,
@@ -685,13 +803,38 @@ export async function buildWorkContext(
     .from(projects)
     .where(eq(projects.id, issue.projectId))
     .limit(1);
+  let sourceIssueKey: string | null = null;
+  if (order.kind === 'review') {
+    const [source] = await executor
+      .select({ key: issues.key })
+      .from(reviewRequests)
+      .innerJoin(issues, eq(issues.id, reviewRequests.sourceIssueId))
+      .where(eq(reviewRequests.reviewOrderId, order.id))
+      .limit(1);
+    sourceIssueKey = source?.key ?? null;
+  }
+  if (order.kind === 'qa') sourceIssueKey = snapshot.qaTarget?.sourceIssueKey ?? null;
+  const repairFeedback =
+    order.kind === 'review' || order.kind === 'refine' || order.kind === 'qa'
+      ? null
+      : await loadRepairFeedback(executor, order.id);
   const factoryRole = agentRow?.factoryRole ?? null;
-  const skillIndex = await skillIndexForWork(executor, issue.projectId, factoryRole, snapshot);
+  const skillIndex = await skillIndexForWork(
+    executor,
+    issue.projectId,
+    factoryRole,
+    skillStageFor(order.kind, repairFeedback !== null),
+    snapshot,
+  );
   const instructions =
     order.kind === 'review'
       ? agentRow?.kind === 'runner'
         ? buildReviewRunnerWorkInstructions(issue.key)
         : buildReviewInteractiveWorkInstructions(issue.key)
+      : order.kind === 'qa'
+        ? agentRow?.kind === 'runner'
+          ? buildQaRunnerWorkInstructions(issue.key)
+          : buildQaInteractiveWorkInstructions(issue.key)
       : order.kind === 'refine'
         ? agentRow?.kind === 'runner'
           ? buildRefineRunnerWorkInstructions(issue.key)
@@ -904,6 +1047,31 @@ export async function buildWorkContext(
   const decisionCoreTexts = mandatory.decisionCoreTexts;
   const sections: PromptSection[] = [...mandatory.sections];
 
+  if (repairFeedback !== null) {
+    const branch = issue.workBranch ?? deriveWorkBranch(issue.key, issue.title);
+    const sha7 = repairFeedback.headSha?.slice(0, 7) ?? '';
+    const title =
+      repairFeedback.kind === 'ci'
+        ? `CI failures on ${sha7}:`
+        : repairFeedback.kind === 'conflict'
+          ? 'Merge conflict:'
+          : `Independent review requested changes${repairFeedback.reviewUrl !== null ? ` (GitHub review: ${repairFeedback.reviewUrl})` : ''}:`;
+    const instruction =
+      repairFeedback.kind === 'conflict'
+        ? `Push to ${branch}: do not open a new pull request.`
+        : `Fix these on ${branch}: push to the existing pull request and do not open a new one.${repairFeedback.kind === 'review' ? ' Replying to the GitHub comments is optional.' : ''}`;
+    sections.push({
+      id: 'repair-feedback',
+      order: 14,
+      priority: 10,
+      title,
+      items: [
+        { text: instruction, priority: -1 },
+        ...repairFeedback.lines.map((line, index) => ({ text: line, priority: index })),
+      ],
+    });
+  }
+
   sections.push({
     id: 'issue-description',
     order: 15,
@@ -1068,6 +1236,11 @@ export async function buildWorkContext(
       ),
       cycleLimits: snapshot.cycleLimits ?? null,
       projectSlug: project?.slug,
+      sourceIssueKey,
+      qaTarget: order.kind === 'qa' ? (snapshot.qaTarget ?? null) : null,
+      workBranch: kindUsesWorkBranch(order.kind)
+        ? (issue.workBranch ?? deriveWorkBranch(issue.key, issue.title))
+        : null,
       factoryRole,
       skillIndex,
     },

@@ -167,8 +167,11 @@ function makeRunner(spawner: RecordingSpawner, agentId: number, folder: string, 
       }
       return {
         cwd: folder,
+        dir: root,
         pathsByRepositoryId,
         revisions,
+        persistent: false,
+        notes: [],
         cleanup: async () => ({ removedPaths: [cwd], retainedPaths: [] }),
       };
     },

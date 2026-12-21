@@ -31,6 +31,8 @@ export interface AppDeps {
   // poll and its capability advertisement. Default off; index.ts maps
   // TASKBOARD_WAIT_FOR_WORK_ENABLED=true onto it.
   waitForWorkEnabled?: boolean;
+  // Commit this build runs, reported on /healthz (`SOURCE_COMMIT`).
+  sourceCommit?: string;
   // Absolute path to the built SPA (`dist/web`). When set, the app serves
   // static assets plus an index.html fallback for page routes. `index.ts`
   // derives the default from `import.meta.url` (never `process.cwd()`), so
@@ -81,7 +83,7 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
     await next();
   });
 
-  app.get('/healthz', (c) => c.json({ status: 'ok' }));
+  app.get('/healthz', (c) => c.json({ status: 'ok', commit: deps.sourceCommit ?? null }));
 
   // Pre-session entry points (setup/login) are registered BEFORE
   // csrfProtection so they are exempt from the double-submit check by
@@ -104,11 +106,11 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
   // Human work controls (4C): session + CSRF surface for managed-mode
   // activation and delivery decisions. Registered after csrfProtection
   // like every other /api/v1 route above; never move it above that line.
-  app.route('/api/v1/work', createWorkRoutes());
+  app.route('/api/v1/work', createWorkRoutes(githubClient));
 
   // Authenticated by HMAC signature, not session/CSRF: mounted outside
   // `/api/v1` so the CSRF middleware above never applies to it.
-  app.route('/webhooks/github', createWebhookRoutes(deps.githubWebhookSecret));
+  app.route('/webhooks/github', createWebhookRoutes(deps.githubWebhookSecret, githubClient));
 
   // Bearer-token guard for the MCP endpoint. Registered outside
   // `/api/v1/*` on purpose: it requires neither a session cookie nor

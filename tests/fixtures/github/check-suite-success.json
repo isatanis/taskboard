@@ -1,0 +1,15 @@
+{
+  "action": "completed",
+  "check_suite": {
+    "id": 9001,
+    "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "head_branch": "IS-1-managed-task",
+    "status": "completed",
+    "conclusion": "success",
+    "pull_requests": [{ "number": 11 }]
+  },
+  "repository": {
+    "id": 111001,
+    "full_name": "owner/repo-a"
+  }
+}

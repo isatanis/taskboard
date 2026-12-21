@@ -31,7 +31,11 @@ A first-time browser visit and `/setup` are covered in [Getting started](getting
 
 ## Health check
 
-`GET /healthz` returns `200` and `{"status":"ok"}`. That is the path the image `HEALTHCHECK` polls (`wget` against `http://127.0.0.1:$PORT/healthz` inside the container).
+`GET /healthz` returns `200` and `{"status":"ok","commit":<sha or null>}`. That is the path the image `HEALTHCHECK` polls (`wget` against `http://127.0.0.1:$PORT/healthz` inside the container). `commit` is the `SOURCE_COMMIT` environment variable (`null` when unset); see [Post-deploy QA](#post-deploy-qa-and-the-health-url).
+
+## Post-deploy QA and the health URL
+
+When a project's factory settings carry a QA health URL and app URL, the factory waits for the deployed app to report the merged commit before it tests it. **Your app must expose the commit it runs on the health URL**: `GET <healthUrl>` answers `200` with JSON `{"commit":"<full or 7+ character sha>"}`. This is the only per-project app change; no Coolify API token or webhook is used. In Coolify the value comes from the predefined `SOURCE_COMMIT` variable, which you pass to the app process (verify it is available to the application at runtime: Compose passes it through as in this repository's `docker-compose.yml`, and a plain Dockerfile application needs it as an `ENV`/build argument). Taskboard does this itself, so a Taskboard project can QA Taskboard changes by using `https://<domain>/healthz` as the health URL. If the commit never matches within the deploy timeout, the QA order is held as `deploy_not_observed`; see [Runner](runner.md#troubleshooting).
 
 ## Coolify deploy
 
@@ -47,6 +51,7 @@ A first-time browser visit and `/setup` are covered in [Getting started](getting
    | `PORT` | Optional; default `8787` (the container port Coolify routes to). |
    | `DATABASE_URL` | Do **not** set it. Compose builds `postgres://<POSTGRES_USER>:<POSTGRES_PASSWORD>@db:5432/<POSTGRES_DB>` pointing at the `db` service. Set `DATABASE_URL` directly only when running the server outside Compose. |
    | `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET` | Optional; set all three to enable the GitHub integration (step 4). The private key may be a PEM with newlines escaped as literal `\n`. Leave all three empty to run without GitHub. |
+   | `SOURCE_COMMIT` | Optional. Coolify provides it automatically as a predefined variable; Compose passes it to the app container and `GET /healthz` reports it as `commit`. Leave it alone unless you deploy outside Coolify. |
    | `TASKBOARD_WAIT_FOR_WORK_ENABLED` | Optional hints-only long-poll wake-up (see [Runner](runner.md)). Exact value `true` enables it; anything else (including empty) keeps it off. Compose passes it through to the app container. |
 
 3. **Attach the domain (TLS via Coolify).** Assign your domain to the `app` service in Coolify and let Coolify terminate TLS (Let's Encrypt is automatic). Only the `app` service is exposed; `db` publishes no port. The default `ports:` publish is loopback-only (`127.0.0.1:${PORT:-8787}:...`); if Coolify routes by container port/domain, remove `ports:` from the `app` service and rely on `expose:`/domain routing to the container port (the note above) — the app itself still listens on `PORT` inside the container.
@@ -54,13 +59,13 @@ A first-time browser visit and `/setup` are covered in [Getting started](getting
 4. **Create and register the GitHub App** (only for the GitHub integration; skip this if you leave the `GITHUB_*` variables empty). Behavior of linking and `onPrMerged` is documented in [GitHub integration](github-integration.md).
 
    - On GitHub: **Settings → Developer settings → GitHub Apps → New GitHub App**. Set the homepage URL to `https://<domain>`.
-   - **Webhook:** set the webhook URL to `https://<domain>/webhooks/github` and the webhook secret to the same value as `GITHUB_WEBHOOK_SECRET` in Coolify; subscribe to the **Pull requests** (`pull_request`) event only.
-   - **Permissions (minimal):** Repository permissions → **Metadata: Read** (GitHub marks this required) and **Pull requests: Read**. Nothing else.
+   - **Webhook:** set the webhook URL to `https://<domain>/webhooks/github` and the webhook secret to the same value as `GITHUB_WEBHOOK_SECRET` in Coolify; subscribe to the **Pull request** (`pull_request`) and **Check suite** (`check_suite`) events.
+   - **Permissions (minimal):** Repository permissions → **Metadata: Read** (GitHub marks this required) and **Pull requests: Read**. Nothing else for linking only. For independent-review posting and the factory merge also grant **Pull requests: Read and write**, **Contents: Read and write** (required to merge through the API), **Checks: Read**, and **Commit statuses: Read**. See [GitHub integration](github-integration.md#merge-and-ci-repair).
    - **Generate a private key** (`.pem` download), then set `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, and `GITHUB_WEBHOOK_SECRET` in Coolify env. The private key and webhook secret live only in Coolify env — never in the repo.
    - **Install the app** on the account or organization and select the repositories Taskboard should see. Installations then show up under **Settings → GitHub App** in the UI.
    - **Test the webhook:** open (or redeliver the `pull_request` event for) a real pull request whose branch, title, or body mentions an issue key (for example branch `IS-15-fix-auth`). GitHub's delivery log should show `200`, and the pull request appears linked on that issue. An unsigned or wrongly signed delivery is rejected with `401` before the body is parsed as JSON. Redelivering the same merged event is safe — the merge records once — and a late, older open/synchronize delivery after a merge is ignored. Merged deliveries also store a verified merge observation (the PR head SHA) automatically for managed delivery reconciliation; no extra webhook setup or operator action is needed beyond the steps above, and the migration carrying it applies on boot like every other migration. See [GitHub integration](github-integration.md).
 
-5. **First check after deploy** (at the real domain): `curl https://<domain>/healthz` returns `200` and `{"status":"ok"}`. Open `https://<domain>/`. `/setup` creates the first account. Log in, create an MCP token under **Settings → MCP tokens**, and put it in your Cursor or Claude Code MCP client config ([MCP](mcp.md) — never commit that config). Confirm the client lists the tools. Register a repository and open an issue's context if you use agents.
+5. **First check after deploy** (at the real domain): `curl https://<domain>/healthz` returns `200` and `{"status":"ok","commit":"<deployed sha>"}`. Open `https://<domain>/`. `/setup` creates the first account. Log in, create an MCP token under **Settings → MCP tokens**, and put it in your Cursor or Claude Code MCP client config ([MCP](mcp.md) — never commit that config). Confirm the client lists the tools. Register a repository and open an issue's context if you use agents.
 
 6. **Backups (optional).** Schedule Postgres backups for the `db` service using Coolify's database backup scheduling. The data lives in the `pgdata` volume. `docker compose down -v`, or redeploying onto a fresh volume, deletes it.
 
@@ -71,7 +76,7 @@ A first-time browser visit and `/setup` are covered in [Getting started](getting
 Use this after a deploy. Nothing here is pre-checked.
 
 - [ ] Image build succeeds and both containers become healthy. The app waits until `db` is healthy, then applies migrations on boot.
-- [ ] `GET /healthz` returns `200` and `{"status":"ok"}`. The SPA is served at `/`.
+- [ ] `GET /healthz` returns `200` and `{"status":"ok","commit":…}`. The SPA is served at `/`.
 - [ ] With an empty database, opening the app leads to `/setup`. Creating the account and logging in works.
 - [ ] A token created under **Settings → MCP tokens** authenticates `POST /mcp`. The client lists the tools. The plaintext token was copied at creation; the config that holds it is not committed. See [MCP](mcp.md).
 - [ ] If GitHub is enabled: a signed `pull_request` delivery returns `200` and `{"ok":true}`, and a pull request that mentions an issue key is linked on that issue. An unsigned or wrong-secret delivery returns `401`. See [GitHub integration](github-integration.md).

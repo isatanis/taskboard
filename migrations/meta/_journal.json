@@ -148,6 +148,48 @@
       "when": 1797765494574,
       "tag": "0020_illegal_tyrannus",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1797815379550,
+      "tag": "0021_ordinary_solo",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1797817733413,
+      "tag": "0022_skinny_runaways",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1797819690363,
+      "tag": "0023_sparkling_tusk",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1797821101573,
+      "tag": "0024_famous_ultragirl",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1797822884029,
+      "tag": "0025_daily_prism",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1797837652171,
+      "tag": "0026_quick_spyke",
+      "breakpoints": true
     }
   ]
 }

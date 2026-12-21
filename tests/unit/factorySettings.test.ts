@@ -37,6 +37,8 @@ function profile(over: Partial<ProjectFactoryProfile> = {}): ProjectFactoryProfi
     },
     defaultStartMode: 'autonomous',
     defaultModelPolicy: null,
+    refineModelPolicy: null,
+    reviewModelPolicy: null,
     cycleCap: 5,
     wallTimeCapMs: null,
     requiresIndependentReview: true,
@@ -222,7 +224,7 @@ describe('buildRegisterSkillPackPayload', () => {
 });
 
 describe('buildFactoryProfilePayload', () => {
-  it('sends role skill ids, cycle cap, and default start mode without autoMerge', () => {
+  it('sends role skill ids, cycle cap, default start mode, and autoMerge', () => {
     const form = factoryWorkspaceFormFromProfile(profile());
     const result = buildFactoryProfilePayload(form, [PACK]);
     expect(result.ok).toBe(true);
@@ -234,15 +236,48 @@ describe('buildFactoryProfilePayload', () => {
         implementer: ['pre-pr-gate'],
         reviewer: ['team-pr-review'],
         qa: [],
+        refine: [],
+        fix: [],
       },
       defaultStartMode: 'autonomous',
       cycleCap: 5,
       alwaysOnRulePath: null,
       requiresIndependentReview: true,
+      autoMerge: true,
+      qaProfile: null,
       defaultModelPolicy: null,
+      refineModelPolicy: null,
+      reviewModelPolicy: null,
     });
-    expect(result.payload.autoMerge).toBeUndefined();
     expect(result.payload.updatePackPin).toBeUndefined();
+  });
+
+  it('builds, round-trips and validates the post-deploy QA profile', () => {
+    const form = factoryWorkspaceFormFromProfile(profile());
+    form.qaHealthUrl = 'https://app.example.com/healthz';
+    form.qaAppUrl = 'https://app.example.com';
+    form.qaDeployTimeoutMinutes = '10';
+    form.qaNotes = 'Log in as the demo user';
+    const built = buildFactoryProfilePayload(form, [PACK]);
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+    expect(built.payload.qaProfile).toEqual({
+      healthUrl: 'https://app.example.com/healthz',
+      appUrl: 'https://app.example.com',
+      deployTimeoutMs: 600_000,
+      notes: 'Log in as the demo user',
+    });
+    const again = factoryWorkspaceFormFromProfile(
+      profile({ qaProfile: built.payload.qaProfile }),
+    );
+    expect(again.qaHealthUrl).toBe('https://app.example.com/healthz');
+    expect(again.qaDeployTimeoutMinutes).toBe('10');
+
+    form.qaAppUrl = '';
+    expect(buildFactoryProfilePayload(form, [PACK]).ok).toBe(false);
+    form.qaAppUrl = 'https://app.example.com';
+    form.qaDeployTimeoutMinutes = '0';
+    expect(buildFactoryProfilePayload(form, [PACK]).ok).toBe(false);
   });
 
   it('keeps a stored non-exact default model policy when the exact fields stay empty', () => {
@@ -367,12 +402,86 @@ describe('buildFactoryProfilePayload', () => {
     expect(result.payload).toEqual({
       skillPackId: null,
       skillPinSha: null,
-      roleSkillIds: { implementer: [], reviewer: [], qa: [] },
+      roleSkillIds: { implementer: [], reviewer: [], qa: [], refine: [], fix: [] },
       defaultStartMode: 'autonomous',
       cycleCap: 5,
       alwaysOnRulePath: null,
       requiresIndependentReview: true,
+      autoMerge: true,
+      qaProfile: null,
       defaultModelPolicy: null,
+      refineModelPolicy: null,
+      reviewModelPolicy: null,
     });
+  });
+
+  it('round-trips the refine model policy and stage skill ids', () => {
+    const form = factoryWorkspaceFormFromProfile(profile());
+    form.refineSkillIds = 'grilling, domain-modeling';
+    form.fixSkillIds = 'own-pr-shepherd';
+    form.refineModelProfileId = 'claude-opus';
+    form.refineModelProvider = 'anthropic';
+    form.refineModel = 'claude-opus-5';
+    const built = buildFactoryProfilePayload(form, [PACK]);
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+    expect(built.payload.roleSkillIds).toMatchObject({
+      refine: ['grilling', 'domain-modeling'],
+      fix: ['own-pr-shepherd'],
+    });
+    expect(built.payload.refineModelPolicy).toEqual({
+      mode: 'exact',
+      profileId: 'claude-opus',
+      provider: 'anthropic',
+      model: 'claude-opus-5',
+    });
+    const again = factoryWorkspaceFormFromProfile(
+      profile({
+        refineModelPolicy: built.payload.refineModelPolicy ?? null,
+        roleSkillIds: { ...profile().roleSkillIds, ...built.payload.roleSkillIds },
+      }),
+    );
+    expect(again.refineModel).toBe('claude-opus-5');
+    expect(again.refineSkillIds).toBe('grilling, domain-modeling');
+
+    form.refineModel = '';
+    const partial = buildFactoryProfilePayload(form, [PACK]);
+    expect(partial.ok).toBe(false);
+    if (!partial.ok) expect(partial.error).toContain('refine model policy');
+  });
+
+  it('round-trips the review model policy and refuses a partial tuple', () => {
+    const form = factoryWorkspaceFormFromProfile(profile());
+    form.reviewModelProfileId = 'claude-opus-review';
+    form.reviewModelProvider = 'anthropic';
+    form.reviewModel = 'claude-opus-5';
+    form.reviewModelReasoningEffort = 'high';
+    const built = buildFactoryProfilePayload(form, [PACK]);
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+    expect(built.payload.reviewModelPolicy).toEqual({
+      mode: 'exact',
+      profileId: 'claude-opus-review',
+      provider: 'anthropic',
+      model: 'claude-opus-5',
+      reasoningEffort: 'high',
+    });
+    expect(built.payload.refineModelPolicy).toBeNull();
+    const again = factoryWorkspaceFormFromProfile(
+      profile({ reviewModelPolicy: built.payload.reviewModelPolicy ?? null }),
+    );
+    expect(again.reviewModelProfileId).toBe('claude-opus-review');
+    expect(again.reviewModel).toBe('claude-opus-5');
+    expect(again.reviewModelReasoningEffort).toBe('high');
+
+    form.reviewModel = '';
+    const partial = buildFactoryProfilePayload(form, [PACK]);
+    expect(partial.ok).toBe(false);
+    if (!partial.ok) expect(partial.error).toContain('review model policy');
+
+    const cleared = factoryWorkspaceFormFromProfile(profile());
+    const clearedBuilt = buildFactoryProfilePayload(cleared, [PACK]);
+    expect(clearedBuilt.ok).toBe(true);
+    if (clearedBuilt.ok) expect(clearedBuilt.payload.reviewModelPolicy).toBeNull();
   });
 });

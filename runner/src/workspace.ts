@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { copyFile, cp, lstat, mkdir, readdir, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, realpath, rmdir, rm, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -7,22 +7,38 @@ import type { RunnerRepositoryMapping } from './config.js';
 import { expandHome, slugifyRepoName } from './prompt.js';
 
 /**
- * Managed workspace provisioning (Taskboard packet 3B).
+ * Managed workspace provisioning.
  *
- * One run = one isolated directory under a dedicated local root, with one
- * `git worktree` per repository created from an immutable recorded
- * revision. The operator's primary checkout is never checked out, switched,
- * or cleaned: provisioning only reads it. When `projectSlug` is set, a
- * durable clone under `projects/<slug>/repos/<repoSlug>/` is the worktree
- * fetch source; otherwise worktrees are added from the mapped checkout.
- * Worktrees isolate files, **not** OS permissions — the agent still runs
- * with the operator's ordinary user rights.
+ * Implement/research work gets one durable workspace per issue,
+ * `<root>/projects/<projectSlug>/issues/<issueKey>/`, holding one
+ * `git worktree` per repository on the issue's stable `workBranch`. Every
+ * attempt of the issue (first run, repair after review, crash retry) reuses
+ * it, so an interrupted run resumes in place with its uncommitted files and
+ * every repair pushes to the same branch and pull request. Review and
+ * refine orders (no `workBranch`) still get a per-run directory,
+ * `<root>/projects/<projectSlug>/runs/<issueKey>-r<runId>/`, with detached
+ * worktrees at an exact revision and no branch. A review order that names its
+ * source issue instead gets a runner-owned, read-only detached checkout
+ * inside the source issue's tree,
+ * `issues/<sourceKey>/.review/<repoSlug>/`, re-pointed to the delivered
+ * head for every review. A QA order gets the same kind of checkout at
+ * `issues/<sourceKey>/.qa/<repoSlug>/`, pinned to the merge commit. Neither
+ * is removed by `cleanup()`; `cleanupIssueWorkspace` removes the whole issue
+ * tree once QA has reported.
+ *
+ * Worktrees are added from a durable clone under
+ * `projects/<slug>/repos/<repoSlug>/`. The clone is seeded from the operator
+ * checkout in `RUNNER_REPOSITORIES` when a `path` is mapped, otherwise
+ * cloned from the expected remote. The operator's primary checkout is never
+ * checked out, switched, or cleaned: provisioning only reads it. Worktrees
+ * isolate files, **not** OS permissions — the agent still runs with the
+ * operator's ordinary user rights.
  *
  * Identity comes from the local allowlist (`RUNNER_REPOSITORIES`: server
- * repository id → checkout path + expected `origin`), never from a display
- * name and never from a server-supplied folder. A missing mapping, a wrong
- * remote, an unknown SHA, or unverifiable remote state is a typed setup
- * block raised before any child process could start.
+ * repository id → expected `origin`, optional checkout path), never from a
+ * display name and never from a server-supplied folder. A missing mapping, a
+ * wrong remote, an unknown SHA, or unverifiable remote state is a typed
+ * setup block raised before any child process could start.
  *
  * This module is standalone runner code: stdlib `child_process` git via
  * argv only (never a shell), and no import from `src/server`.
@@ -50,17 +66,12 @@ export interface ManagedWork {
 
 export interface ResumeRef {
   repositoryId: number;
-  /** Handoff commit recorded by the previous attempt. */
-  sha: string;
-  /** Previous attempt's run branch, when the handoff named one. */
-  branch?: string;
   /**
-   * Retained worktree of the previous attempt, when its work was never
-   * saved anywhere else. An unreadable retained worktree holds
-   * provisioning; leftover files are copied into the retry when the
-   * previous run directory is still present.
+   * Known-good commit from an earlier delivery. Used as the start point
+   * only when a repository workspace has to be created from scratch and
+   * the work branch does not exist on the remote.
    */
-  previousWorktreePath?: string;
+  sha: string;
 }
 
 export interface PrepareWorkspaceOptions {
@@ -69,20 +80,28 @@ export interface PrepareWorkspaceOptions {
   homeDir?: string;
   cwd?: string;
   resume?: ResumeRef[];
-  /**
-   * Detached, branch-less provisioning (7C review runs): each
-   * repository is checked out detached at its exact revision and the
-   * runner creates/deletes no branch. The checkout is a normal
-   * working tree (not an immutable filesystem) — this is provisioning
-   * discipline, not a write barrier against a same-user child.
-   */
-  readOnly?: boolean;
-  /**
-   * When set, the run directory is
-   * `<root>/projects/<projectSlug>/runs/<issueKey>-r<runId>/`.
-   * Absent keeps the legacy `run-<runId>-<issueKey>` layout.
-   */
+  /** Owning project slug; required — every managed work payload carries one. */
   projectSlug?: string;
+  /**
+   * Stable per-issue branch. Present: provision (or reuse) the issue
+   * workspace on this branch. Absent (review/refine orders): provision a
+   * per-run directory with detached, branch-less worktrees — a normal
+   * working tree, not an immutable filesystem, so this is provisioning
+   * discipline rather than a write barrier against a same-user child.
+   */
+  workBranch?: string | null;
+  /**
+   * Key of the issue under review. With no `workBranch`, the review
+   * checkout is provisioned (and reused) at
+   * `issues/<sourceIssueKey>/.review/<repoSlug>/`.
+   */
+  sourceIssueKey?: string | null;
+  /**
+   * Which read-only checkout a `sourceIssueKey` run gets: `review` (the
+   * delivered head, `.review/`) or `qa` (the merge commit, `.qa/`).
+   * Defaults to `review`.
+   */
+  checkoutKind?: 'review' | 'qa';
 }
 
 export interface CleanupResult {
@@ -92,17 +111,21 @@ export interface CleanupResult {
 }
 
 export interface PreparedWorkspace {
-  /** Spawn directory: the single worktree, the run directory, or the empty research dir. */
+  /** Spawn directory: the single worktree, the workspace directory, or the empty research dir. */
   cwd: string;
+  /** Directory that holds the repository worktrees (never inside a git tree). */
+  dir: string;
   pathsByRepositoryId: Record<number, string>;
-  /** Recorded immutable revision per repository id. */
+  /** Checked-out revision per repository id. */
   revisions: Record<number, string>;
-  /** True when this run inherited files or commits from a retained previous attempt. */
-  continuedFromPrevious?: boolean;
+  /** True for the issue workspace, which `cleanup()` never removes. */
+  persistent: boolean;
+  /** Facts about reused workspaces the agent should know (e.g. a diverged local branch). */
+  notes: string[];
   cleanup(): Promise<CleanupResult>;
 }
 
-export type WorkspaceSetupErrorCode = 'WORKSPACE_SETUP_BLOCKED' | 'WORKSPACE_HELD';
+export type WorkspaceSetupErrorCode = 'WORKSPACE_SETUP_BLOCKED';
 
 /**
  * Typed setup block: raised before any child starts when local provisioning
@@ -118,7 +141,6 @@ export class WorkspaceSetupError extends Error {
   constructor(
     message: string,
     init: {
-      code?: WorkspaceSetupErrorCode;
       repositoryId?: number;
       removedPaths?: string[];
       retainedPaths?: string[];
@@ -126,7 +148,7 @@ export class WorkspaceSetupError extends Error {
   ) {
     super(message);
     this.name = 'WorkspaceSetupError';
-    this.code = init.code ?? 'WORKSPACE_SETUP_BLOCKED';
+    this.code = 'WORKSPACE_SETUP_BLOCKED';
     this.repositoryId = init.repositoryId;
     this.removedPaths = init.removedPaths ?? [];
     this.retainedPaths = init.retainedPaths ?? [];
@@ -162,6 +184,10 @@ async function gitMaybe(cwd: string, args: string[]): Promise<string | null> {
   }
 }
 
+async function gitSucceeds(cwd: string, args: string[]): Promise<boolean> {
+  return (await gitMaybe(cwd, args)) !== null;
+}
+
 /** Trailing-slash / `.git` differences must not read as a different remote. */
 function normalizeRemote(remote: string): string {
   let value = remote.trim();
@@ -176,9 +202,10 @@ function isInside(child: string, parent: string): boolean {
 
 /**
  * Per-repository creation guards, acquired in sorted canonical-path order
- * so concurrent runs in the same runner process serialize worktree creation
- * per source checkout without deadlocking on multi-repo runs. Guards cover
- * creation only — two runs still work in parallel once provisioned.
+ * so concurrent runs in the same runner process serialize clone, fetch and
+ * worktree creation per durable clone without deadlocking on multi-repo
+ * runs. Guards cover creation only — two runs still work in parallel once
+ * provisioned.
  */
 const creationGuards = new Map<string, Promise<void>>();
 
@@ -199,32 +226,50 @@ async function acquireGuard(key: string): Promise<() => void> {
 
 interface RepoPlan {
   repo: ManagedWorkRepository;
-  /** Operator checkout used for identity. Worktrees are added from `source`. */
-  mappedSource: string;
+  /** Operator checkout the durable clone is seeded from, when one is mapped. */
+  mappedSource?: string;
   expectedRemote: string;
-  source: string;
+  /** Durable clone, set once it exists. */
+  durable: string;
   revision: string;
-  resumeBranch?: string;
 }
 
 interface CreatedWorktree {
   repositoryId: number;
   source: string;
   dest: string;
-  branch: string;
   revision: string;
 }
 
 const ISSUE_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
-export const PROJECT_SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const PROJECT_SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const WORK_BRANCH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const HEX_SHA_PATTERN = /^[0-9a-f]{4,64}$/i;
+
+export function isSafeIssueKey(key: string): boolean {
+  return ISSUE_KEY_PATTERN.test(key);
+}
 
 export function isSafeProjectSlug(slug: string): boolean {
   return PROJECT_SLUG_PATTERN.test(slug);
 }
 
+/** A single git ref component: no slash, `..`, or lock suffix, never option-like. */
+export function isSafeWorkBranch(branch: string): boolean {
+  return (
+    WORK_BRANCH_PATTERN.test(branch) &&
+    !branch.includes('..') &&
+    !branch.endsWith('.') &&
+    !branch.endsWith('.lock')
+  );
+}
+
 function block(message: string, repositoryId?: number): WorkspaceSetupError {
   return new WorkspaceSetupError(message, { repositoryId });
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 /**
@@ -274,7 +319,7 @@ function durableRepoDirName(repo: ManagedWorkRepository): string {
 }
 
 async function ensureDurableClone(
-  mappedSource: string,
+  mappedSource: string | undefined,
   dest: string,
   expectedRemote: string,
   root: string,
@@ -283,10 +328,15 @@ async function ensureDurableClone(
   const before = await inspectManagedDir(dest, root, 'durable repository clone');
   if (before === 'missing') {
     try {
-      await git(dirname(dest), ['clone', '--no-hardlinks', mappedSource, dest]);
+      await git(dirname(dest), [
+        'clone',
+        ...(mappedSource === undefined ? [] : ['--no-hardlinks']),
+        mappedSource ?? expectedRemote,
+        dest,
+      ]);
     } catch (err) {
       throw block(
-        `failed to create durable clone for repository ${repositoryId} at ${dest}: ${err instanceof Error ? err.message : String(err)}`,
+        `failed to create durable clone for repository ${repositoryId} at ${dest}: ${errorText(err)}`,
         repositoryId,
       );
     }
@@ -319,12 +369,12 @@ async function ensureDurableClone(
 
 async function fetchRevisionIntoDurable(
   durable: string,
-  mappedSource: string,
+  mappedSource: string | undefined,
   sha: string,
 ): Promise<void> {
   const have = await gitMaybe(durable, ['rev-parse', '--verify', `${sha}^{commit}`]);
   if (have !== null && have !== '') return;
-  await git(durable, ['fetch', '--no-tags', mappedSource, sha]);
+  await git(durable, ['fetch', '--no-tags', mappedSource ?? 'origin', sha]);
 }
 
 async function verifyCommit(source: string, sha: string): Promise<string> {
@@ -338,12 +388,154 @@ async function verifyCommit(source: string, sha: string): Promise<string> {
   return resolved;
 }
 
+function isUsableBranchName(branch: string): boolean {
+  return !(
+    branch === '' ||
+    branch.startsWith('-') ||
+    branch.includes('..') ||
+    branch.includes('@{') ||
+    branch.includes('~') ||
+    branch.includes(':') ||
+    branch.endsWith('/') ||
+    branch.endsWith('.lock') ||
+    /\s/.test(branch)
+  );
+}
+
 /**
- * Containment revalidation for cleanup: the recorded destination must still
- * be a real directory (never a symlink) strictly inside this run's directory
- * AND still registered as a worktree of the source repository. Anything else
- * (symlink swap, moved/replaced directory, deregistered worktree) retains
- * the path instead of letting status/remove act on an unverified location.
+ * Pure payload checks, run before anything is created: a missing `baseSha`
+ * field or an unusable default branch name must block without touching disk.
+ */
+function validateBaseSpec(plan: RepoPlan, hasResume: boolean): void {
+  if (hasResume) return;
+  const { repo } = plan;
+  if (repo.baseSha === undefined || (repo.baseSha !== null && typeof repo.baseSha !== 'string')) {
+    throw block(
+      `repository ${repo.id} baseSha is missing or not a string (expected a commit SHA or null); refusing to guess a base revision`,
+      repo.id,
+    );
+  }
+  if (repo.baseSha === null && !isUsableBranchName(repo.defaultBranch.trim())) {
+    throw block(
+      `repository ${repo.id} default branch "${repo.defaultBranch}" is not a usable branch name`,
+      repo.id,
+    );
+  }
+}
+
+/**
+ * Resolves the immutable start revision for a repository and makes sure
+ * the durable clone has it: a known-good commit, else the approved base SHA,
+ * else the remote-tracking default branch — never the operator's HEAD.
+ */
+async function resolveStartRevision(plan: RepoPlan, resumeSha: string | undefined): Promise<string> {
+  const { repo, mappedSource, durable } = plan;
+  if (resumeSha !== undefined) {
+    if (!HEX_SHA_PATTERN.test(resumeSha.trim())) {
+      throw block(
+        `handoff SHA for repository ${repo.id} cannot be used: "${resumeSha}" is not a commit SHA`,
+        repo.id,
+      );
+    }
+    try {
+      await fetchRevisionIntoDurable(durable, mappedSource, resumeSha.trim());
+    } catch (err) {
+      throw block(
+        `handoff SHA for repository ${repo.id} cannot be fetched: ${errorText(err)}`,
+        repo.id,
+      );
+    }
+    try {
+      return await verifyCommit(durable, resumeSha);
+    } catch (err) {
+      throw block(
+        `handoff SHA for repository ${repo.id} cannot be used: ${errorText(err)}`,
+        repo.id,
+      );
+    }
+  }
+  let sha: string;
+  if (repo.baseSha !== null) {
+    if (mappedSource !== undefined) {
+      try {
+        sha = await verifyCommit(mappedSource, repo.baseSha);
+      } catch (err) {
+        throw block(
+          `base SHA for repository ${repo.id} cannot be used: ${errorText(err)}; sync the local checkout with the expected remote before retrying`,
+          repo.id,
+        );
+      }
+    } else {
+      sha = repo.baseSha;
+    }
+  } else {
+    const branch = repo.defaultBranch.trim();
+    if (mappedSource !== undefined) {
+      const resolved = await gitMaybe(mappedSource, [
+        'rev-parse',
+        '--verify',
+        `refs/remotes/origin/${branch}^{commit}`,
+      ]);
+      if (resolved === null || resolved === '') {
+        throw block(
+          `cannot verify remote-tracking branch origin/${branch} for repository ${repo.id} in ${mappedSource}; require a local sync (git fetch origin ${branch}) before retrying — refusing to fall back to the current HEAD`,
+          repo.id,
+        );
+      }
+      sha = resolved;
+    } else {
+      try {
+        await git(durable, [
+          'fetch',
+          '--no-tags',
+          'origin',
+          `+refs/heads/${branch}:refs/remotes/origin/${branch}`,
+        ]);
+      } catch (err) {
+        throw block(
+          `cannot fetch origin/${branch} for repository ${repo.id}: ${errorText(err)}`,
+          repo.id,
+        );
+      }
+      const resolved = await gitMaybe(durable, [
+        'rev-parse',
+        '--verify',
+        `refs/remotes/origin/${branch}^{commit}`,
+      ]);
+      if (resolved === null || resolved === '') {
+        throw block(
+          `cannot verify remote-tracking branch origin/${branch} for repository ${repo.id} after fetching it from the remote`,
+          repo.id,
+        );
+      }
+      sha = resolved;
+    }
+  }
+  try {
+    await fetchRevisionIntoDurable(durable, mappedSource, sha);
+  } catch (err) {
+    throw block(
+      `revision ${sha} for repository ${repo.id} cannot be fetched into the durable clone: ${errorText(err)}`,
+      repo.id,
+    );
+  }
+  try {
+    return await verifyCommit(durable, sha);
+  } catch (err) {
+    throw block(
+      `revision ${sha} for repository ${repo.id} is missing from the durable clone: ${errorText(err)}`,
+      repo.id,
+    );
+  }
+}
+
+/**
+ * Containment revalidation for per-run cleanup: the recorded destination
+ * must still be a real directory (never a symlink) strictly inside this
+ * run's directory AND still registered as a worktree of the source
+ * repository. Anything else (symlink swap, moved/replaced directory,
+ * deregistered worktree) retains the path instead of letting status/remove
+ * act on an unverified location.
  */
 async function isVerifiedWorktree(
   item: CreatedWorktree,
@@ -414,243 +606,222 @@ async function cleanupWorktrees(
       continue;
     }
     removedPaths.push(item.dest);
-    // Plain `-d` only: a branch git refuses to delete stays for the operator.
-    // Read-only (detached) worktrees recorded no branch to delete.
-    if (item.branch !== '') {
-      await gitMaybe(item.source, ['branch', '-d', item.branch]);
-    }
   }
   // Remove the run directory only once it is actually empty (never forced).
   await rmdir(runDir).catch(() => undefined);
   return { removedPaths, retainedPaths };
 }
 
-function isSafeRelativePath(rel: string): boolean {
-  if (rel === '' || isAbsolute(rel)) return false;
-  return !rel.split(/[\\/]/).includes('..');
+async function branchExists(durable: string, ref: string): Promise<boolean> {
+  return gitSucceeds(durable, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
 }
 
-async function containedExistingDir(path: string, root: string): Promise<string | null> {
-  const lst = await lstat(path).catch(() => null);
-  if (!lst || lst.isSymbolicLink() || !lst.isDirectory()) return null;
-  const canon = await realpath(path).catch(() => null);
-  if (!canon || canon === root || !isInside(canon, root)) return null;
-  return canon;
-}
-
-async function findPreviousRunDir(
-  work: ManagedWork,
-  root: string,
-  runDir: string,
-  projectSlug: string | undefined,
+/**
+ * Brings a reused (or re-attached) issue worktree up to date with the
+ * remote without ever discarding local work: a strictly-behind branch
+ * fast-forwards, a diverged or ahead one is left alone, and uncommitted
+ * files are never touched. Returns a note for the agent when the local
+ * branch could not simply be advanced.
+ */
+async function syncWorkBranch(
+  plan: RepoPlan,
+  dest: string,
+  workBranch: string,
 ): Promise<string | null> {
-  const parent = dirname(runDir);
-  const parentLst = await lstat(parent).catch(() => null);
-  if (!parentLst || parentLst.isSymbolicLink() || !parentLst.isDirectory()) return null;
-  const parentCanon = await realpath(parent).catch(() => null);
-  if (parentCanon === null || (parentCanon !== root && !isInside(parentCanon, root))) return null;
-  const entries = await readdir(parentCanon).catch(() => null);
-  if (entries === null) return null;
-  const pattern = projectSlug
-    ? new RegExp(`^${work.issueKey}-r(\\d+)$`)
-    : new RegExp(`^run-(\\d+)-${work.issueKey}$`);
-  let bestId = 0;
-  let bestPath: string | null = null;
-  for (const name of entries) {
-    const match = pattern.exec(name);
-    if (!match) continue;
-    const id = Number(match[1]);
-    if (!Number.isInteger(id) || id < 1 || id >= work.runId || id <= bestId) continue;
-    const candidate = await containedExistingDir(join(parentCanon, name), root);
-    if (candidate === null) continue;
-    const incomplete = await lstat(join(candidate, '.carry-incomplete')).catch(() => null);
-    if (incomplete) continue;
-    bestId = id;
-    bestPath = candidate;
+  const remoteRef = `refs/remotes/origin/${workBranch}`;
+  if (!(await branchExists(dest, remoteRef))) return null;
+  const local = await gitMaybe(dest, ['rev-parse', 'HEAD']);
+  const remote = await gitMaybe(dest, ['rev-parse', remoteRef]);
+  if (local === null || remote === null || local === remote) return null;
+  if (await gitSucceeds(dest, ['merge-base', '--is-ancestor', remote, local])) {
+    return null; // Local is ahead of the remote: unpushed commits, nothing to pull.
   }
-  return bestPath;
+  const label = `repository ${plan.repo.id} (${plan.repo.slug})`;
+  if (await gitSucceeds(dest, ['merge-base', '--is-ancestor', local, remote])) {
+    if (await gitSucceeds(dest, ['merge', '--ff-only', remoteRef])) return null;
+    return `${label}: local branch ${workBranch} is behind origin/${workBranch}, but fast-forwarding would overwrite uncommitted changes; it was left as is.`;
+  }
+  return `${label}: local branch ${workBranch} has diverged from origin/${workBranch}; it was left untouched (never reset). Reconcile it deliberately, for example by rebasing or merging origin/${workBranch}.`;
 }
 
-async function worktreeHasCarryableWork(prevDest: string, newHead: string): Promise<boolean> {
-  const status = await gitMaybe(prevDest, ['status', '--porcelain']);
-  if (status === null) return true;
-  if (status !== '') return true;
-  const prevHead = await gitMaybe(prevDest, ['rev-parse', 'HEAD']);
-  return prevHead !== null && prevHead !== newHead;
-}
-
-async function prepareDestPath(newDest: string, rel: string): Promise<string> {
-  if (!isSafeRelativePath(rel)) {
-    throw new Error(`refusing to write unsafe path "${rel}" in the retry worktree`);
-  }
-  const destRoot = await realpath(newDest);
-  const parts = rel.split(/[\\/]/).filter((part) => part !== '' && part !== '.');
-  if (parts.length === 0 || parts.includes('..')) {
-    throw new Error(`refusing to write unsafe path "${rel}" in the retry worktree`);
-  }
-  let current = destRoot;
-  for (let i = 0; i < parts.length - 1; i += 1) {
-    current = join(current, parts[i]!);
-    const lst = await lstat(current).catch((err: NodeJS.ErrnoException) => {
-      if (err?.code === 'ENOENT') return null;
-      throw err;
-    });
-    if (lst === null) {
-      await mkdir(current);
-      continue;
-    }
-    if (lst.isSymbolicLink() || !lst.isDirectory()) {
-      throw new Error(`retry worktree path "${rel}" crosses a symlink or non-directory; refusing to copy`);
-    }
-    const canon = await realpath(current);
-    if (!isInside(canon, destRoot) || canon === destRoot) {
-      throw new Error(`retry worktree path "${rel}" escapes the retry worktree; refusing to copy`);
-    }
-  }
-  return join(destRoot, ...parts);
-}
-
-async function removeDestPath(to: string): Promise<void> {
-  const lst = await lstat(to).catch(() => null);
-  if (!lst) return;
-  // Unlink a symlink itself; never recurse through it into the target.
+/**
+ * Proves an existing directory is a real worktree of the durable clone,
+ * strictly inside `parentCanon`; anything else is a typed block rather than
+ * a directory the agent could silently corrupt.
+ */
+async function verifyWorktreeOfDurable(
+  plan: RepoPlan,
+  dest: string,
+  parentCanon: string,
+  label: string,
+): Promise<string> {
+  const id = plan.repo.id;
+  const lst = await lstat(dest);
   if (lst.isSymbolicLink() || !lst.isDirectory()) {
-    await rm(to, { force: true });
-    return;
+    throw block(`${label} path ${dest} for repository ${id} is a symlink or not a directory`, id);
   }
-  await rm(to, { recursive: true, force: true });
-}
-
-async function assertSourceParents(prevDest: string, rel: string): Promise<string> {
-  const srcRoot = await realpath(prevDest);
-  const parts = rel.split(/[\\/]/).filter((part) => part !== '' && part !== '.');
-  if (parts.length === 0 || parts.includes('..')) {
-    throw new Error(`refusing to copy unsafe path "${rel}" from the previous worktree`);
+  const destCanon = await realpath(dest);
+  if (destCanon === parentCanon || !isInside(destCanon, parentCanon)) {
+    throw block(`${label} path ${dest} for repository ${id} escapes its parent directory`, id);
   }
-  let current = srcRoot;
-  for (let i = 0; i < parts.length - 1; i += 1) {
-    current = join(current, parts[i]!);
-    const lst = await lstat(current).catch((err: NodeJS.ErrnoException) => {
-      if (err?.code === 'ENOENT') return null;
-      throw err;
-    });
-    if (lst === null) break;
-    if (lst.isSymbolicLink() || !lst.isDirectory()) {
-      throw new Error(`previous worktree path "${rel}" crosses a symlink or non-directory; refusing to copy`);
-    }
-    const canon = await realpath(current);
-    if (!isInside(canon, srcRoot) || canon === srcRoot) {
-      throw new Error(`previous worktree path "${rel}" escapes the previous worktree; refusing to copy`);
-    }
+  const toplevel = await gitMaybe(destCanon, ['rev-parse', '--show-toplevel']);
+  const toplevelCanon = toplevel === null ? null : await realpath(toplevel).catch(() => toplevel);
+  if (toplevelCanon !== destCanon) {
+    throw block(`${label} path ${destCanon} for repository ${id} is not a git worktree root`, id);
   }
-  return join(srcRoot, ...parts);
-}
-
-async function copyRelativePath(prevDest: string, newDest: string, rel: string): Promise<void> {
-  if (!isSafeRelativePath(rel)) {
-    throw new Error(`refusing to copy unsafe path "${rel}" from the previous worktree`);
-  }
-  const from = await assertSourceParents(prevDest, rel);
-  const to = await prepareDestPath(newDest, rel);
-  const lst = await lstat(from).catch(() => null);
-  if (lst === null) {
-    await removeDestPath(to);
-    return;
-  }
-  if (lst.isSymbolicLink()) {
-    throw new Error(`previous worktree path "${rel}" is a symlink; refusing to copy it`);
-  }
-  await removeDestPath(to);
-  if (lst.isDirectory()) {
-    await cp(from, to, { recursive: true, dereference: false });
-    return;
-  }
-  await copyFile(from, to);
-}
-
-async function carryWorkingTree(prevDest: string, newDest: string): Promise<void> {
-  const diff = await git(prevDest, ['diff', '--name-status', '-z', 'HEAD']);
-  const parts = diff === '' ? [] : diff.split('\0').filter((part) => part !== '');
-  for (let i = 0; i < parts.length; ) {
-    const status = parts[i++] ?? '';
-    if (status.startsWith('R') || status.startsWith('C')) {
-      const fromRel = parts[i++] ?? '';
-      const toRel = parts[i++] ?? '';
-      if (status.startsWith('R') && isSafeRelativePath(fromRel)) {
-        await removeDestPath(await prepareDestPath(newDest, fromRel));
-      }
-      await copyRelativePath(prevDest, newDest, toRel);
-      continue;
-    }
-    const rel = parts[i++] ?? '';
-    if (status.startsWith('D')) {
-      await removeDestPath(await prepareDestPath(newDest, rel));
-      continue;
-    }
-    await copyRelativePath(prevDest, newDest, rel);
-  }
-  const untracked = await git(prevDest, ['ls-files', '--others', '--exclude-standard', '-z']);
-  for (const rel of untracked === '' ? [] : untracked.split('\0').filter((part) => part !== '')) {
-    await copyRelativePath(prevDest, newDest, rel);
-  }
-}
-
-async function carryRepoFromPrevious(
-  prevDest: string,
-  newItem: CreatedWorktree,
-  root: string,
-): Promise<boolean> {
-  const prevCanon = await containedExistingDir(prevDest, root);
-  if (prevCanon === null) return false;
-  const newHead = await git(newItem.dest, ['rev-parse', 'HEAD']);
-  if (!(await worktreeHasCarryableWork(prevCanon, newHead))) return false;
-  const prevHead = await gitMaybe(prevCanon, ['rev-parse', 'HEAD']);
-  if (prevHead === null) {
-    throw new WorkspaceSetupError(
-      `previous work for repository ${newItem.repositoryId} is unreadable in the retained worktree at ${prevCanon}`,
-      { code: 'WORKSPACE_HELD', repositoryId: newItem.repositoryId, retainedPaths: [prevCanon] },
+  const commonDir = await gitMaybe(destCanon, ['rev-parse', '--git-common-dir']);
+  const commonCanon =
+    commonDir === null ? null : await realpath(resolve(destCanon, commonDir)).catch(() => null);
+  const durableGit = await realpath(join(plan.durable, '.git')).catch(() => null);
+  if (commonCanon === null || durableGit === null || commonCanon !== durableGit) {
+    throw block(
+      `${label} path ${destCanon} for repository ${id} is not a worktree of the durable clone ${plan.durable}`,
+      id,
     );
+  }
+  return destCanon;
+}
+
+/** An existing issue worktree must also be on the expected branch before reuse. */
+async function verifyReusableWorktree(
+  plan: RepoPlan,
+  dest: string,
+  issueDirCanon: string,
+  workBranch: string,
+): Promise<string> {
+  const destCanon = await verifyWorktreeOfDurable(plan, dest, issueDirCanon, 'issue workspace');
+  const current = await gitMaybe(destCanon, ['branch', '--show-current']);
+  if (current !== workBranch) {
+    throw block(
+      `issue workspace ${destCanon} for repository ${plan.repo.id} is on ${current === null || current === '' ? 'a detached HEAD' : `branch "${current}"`}, expected "${workBranch}"; check out ${workBranch} there or remove the directory, then retry`,
+      plan.repo.id,
+    );
+  }
+  return destCanon;
+}
+
+/**
+ * The delivered head of a review: already in the durable clone when the
+ * implementer's worktree produced it, otherwise fetched like any base SHA.
+ */
+async function resolveReviewRevision(plan: RepoPlan): Promise<string> {
+  const sha = plan.repo.baseSha?.trim() ?? null;
+  if (sha !== null && HEX_SHA_PATTERN.test(sha)) {
+    const have = await gitMaybe(plan.durable, ['rev-parse', '--verify', `${sha}^{commit}`]);
+    if (have !== null && have !== '') return have;
+  }
+  return resolveStartRevision(plan, undefined);
+}
+
+/**
+ * The merge commit a QA run tests. Squash merges are not in the durable
+ * clone until the next fetch, so fetch the remote before giving up.
+ */
+async function resolveQaRevision(plan: RepoPlan): Promise<string> {
+  const id = plan.repo.id;
+  const sha = plan.repo.baseSha?.trim() ?? '';
+  if (!HEX_SHA_PATTERN.test(sha)) {
+    throw block(`QA merge commit for repository ${id} is missing or not a commit SHA`, id);
+  }
+  const lookup = () => gitMaybe(plan.durable, ['rev-parse', '--verify', `${sha}^{commit}`]);
+  let have = await lookup();
+  if (have === null || have === '') {
+    try {
+      await git(plan.durable, ['fetch', '--no-tags', 'origin']);
+    } catch (err) {
+      throw block(
+        `cannot fetch origin for repository ${id} to find merge commit ${sha}: ${errorText(err)}`,
+        id,
+      );
+    }
+    have = await lookup();
+  }
+  if (have === null || have === '') {
+    throw block(`merge commit ${sha} for repository ${id} is not on the remote`, id);
+  }
+  return have;
+}
+
+/**
+ * Re-points the runner-owned review or QA checkout at its revision. The
+ * checkout is detached and read-only by contract, so after proving it is
+ * clean a plain detached checkout is safe; a dirty tree is never reset or
+ * stashed.
+ */
+async function provisionDetachedCheckout(
+  plan: RepoPlan,
+  dest: string,
+  parentCanon: string,
+  checkoutKind: 'review' | 'qa',
+): Promise<string> {
+  const id = plan.repo.id;
+  const label = `${checkoutKind} checkout`;
+  const revision =
+    checkoutKind === 'qa' ? await resolveQaRevision(plan) : await resolveReviewRevision(plan);
+  plan.revision = revision;
+  const exists = await lstat(dest).catch(() => null);
+  if (exists) {
+    const canon = await verifyWorktreeOfDurable(plan, dest, parentCanon, label);
+    const status = await gitMaybe(canon, ['status', '--porcelain']);
+    if (status === null || status !== '') {
+      throw block(
+        `${label} ${canon} for repository ${id} has uncommitted changes; the runner never resets it. Clean or remove that directory, then retry`,
+        id,
+      );
+    }
+    try {
+      await git(canon, ['checkout', '--detach', revision]);
+    } catch (err) {
+      throw block(
+        `failed to check out ${revision} in the ${label} ${canon} for repository ${id}: ${errorText(err)}`,
+        id,
+      );
+    }
+    return canon;
+  }
+  await gitMaybe(plan.durable, ['worktree', 'prune']);
+  try {
+    await git(plan.durable, ['worktree', 'add', '--detach', dest, revision]);
+  } catch (err) {
+    await rm(dest, { recursive: true, force: true }).catch(() => undefined);
+    await gitMaybe(plan.durable, ['worktree', 'prune']);
+    throw block(
+      `failed to create the ${label} for repository ${id} from ${plan.durable}: ${errorText(err)}`,
+      id,
+    );
+  }
+  return realpath(dest);
+}
+
+async function createIssueWorktree(
+  plan: RepoPlan,
+  dest: string,
+  workBranch: string,
+  resumeSha: string | undefined,
+): Promise<void> {
+  const id = plan.repo.id;
+  // A leftover registration for a deleted directory would make git refuse
+  // to reuse the branch; pruning only drops records of missing directories.
+  await gitMaybe(plan.durable, ['worktree', 'prune']);
+  let args: string[];
+  if (await branchExists(plan.durable, `refs/heads/${workBranch}`)) {
+    args = ['worktree', 'add', dest, workBranch];
+  } else if (await branchExists(plan.durable, `refs/remotes/origin/${workBranch}`)) {
+    args = ['worktree', 'add', '-b', workBranch, dest, `origin/${workBranch}`];
+  } else {
+    plan.revision = await resolveStartRevision(plan, resumeSha);
+    args = ['worktree', 'add', '-b', workBranch, dest, plan.revision];
   }
   try {
-    if (prevHead !== newHead) {
-      await git(newItem.dest, ['fetch', '--no-tags', prevCanon, 'HEAD']);
-      await git(newItem.dest, ['reset', '--hard', 'FETCH_HEAD']);
-    }
-    await carryWorkingTree(prevCanon, newItem.dest);
+    await git(plan.durable, args);
   } catch (err) {
-    if (err instanceof WorkspaceSetupError) throw err;
-    throw new WorkspaceSetupError(
-      `previous work for repository ${newItem.repositoryId} could not be copied from ${prevCanon}: ${err instanceof Error ? err.message : String(err)}`,
-      { code: 'WORKSPACE_HELD', repositoryId: newItem.repositoryId, retainedPaths: [prevCanon] },
+    await rm(dest, { recursive: true, force: true }).catch(() => undefined);
+    await gitMaybe(plan.durable, ['worktree', 'prune']);
+    throw block(
+      `failed to create the ${workBranch} worktree for repository ${id} from ${plan.durable}: ${errorText(err)}`,
+      id,
     );
   }
-  return true;
-}
-
-async function restoreProvisionedWorktree(item: CreatedWorktree): Promise<void> {
-  const lst = await lstat(item.dest).catch(() => null);
-  if (!lst || lst.isSymbolicLink() || !lst.isDirectory()) return;
-  await git(item.dest, ['reset', '--hard', item.revision]);
-  await git(item.dest, ['clean', '-fd']);
-}
-
-async function carryResearchFromPrevious(prevRunDir: string, researchDir: string, root: string): Promise<boolean> {
-  const prevResearch = await containedExistingDir(join(prevRunDir, 'research'), root);
-  if (prevResearch === null) return false;
-  const entries = await readdir(prevResearch);
-  if (entries.length === 0) return false;
-  try {
-    for (const name of entries) {
-      if (!isSafeRelativePath(name)) continue;
-      await copyRelativePath(prevResearch, researchDir, name);
-    }
-  } catch (err) {
-    throw new WorkspaceSetupError(
-      `previous research work could not be copied from ${prevResearch}: ${err instanceof Error ? err.message : String(err)}`,
-      { code: 'WORKSPACE_HELD', retainedPaths: [prevResearch] },
-    );
-  }
-  return true;
 }
 
 export async function prepareWorkspace(
@@ -669,7 +840,7 @@ export async function prepareWorkspace(
   const rootInput = options.root?.trim();
   if (!rootInput) {
     throw block(
-      'no managed workspace root configured: set RUNNER_MANAGED_WORKSPACE_ROOT to a dedicated local directory for per-run worktrees',
+      'no managed workspace root configured: set RUNNER_MANAGED_WORKSPACE_ROOT to a dedicated local directory for managed workspaces',
     );
   }
   const rootRaw = expandHome(rootInput, homeDir);
@@ -678,39 +849,24 @@ export async function prepareWorkspace(
   const root = await realpath(rootAbs);
 
   const projectSlug = options.projectSlug?.trim();
-  let runDir: string;
-  let reposDir: string | undefined;
-  if (projectSlug) {
-    if (!isSafeProjectSlug(projectSlug)) {
-      throw block(
-        `managed work projectSlug "${projectSlug}" is not a safe directory component`,
-      );
-    }
-    // Prove each durable component stays inside the managed root before
-    // mkdir: a symlink at `projects` or `projects/<slug>` must not create
-    // directories at the target (including an operator checkout).
-    const projectsRoot = await ensureContainedDir(join(root, 'projects'), root, 'projects directory');
-    const projectRoot = await ensureContainedDir(
-      join(projectsRoot, projectSlug),
-      root,
-      'project directory',
-    );
-    reposDir = await ensureContainedDir(join(projectRoot, 'repos'), root, 'project repos directory');
-    const runsRoot = await ensureContainedDir(join(projectRoot, 'runs'), root, 'project runs directory');
-    runDir = join(runsRoot, `${work.issueKey}-r${work.runId}`);
-  } else {
-    runDir = join(root, `run-${work.runId}-${work.issueKey}`);
+  if (!projectSlug) {
+    throw block('managed work carries no projectSlug; the server always sends one, so refusing to guess a workspace location');
   }
-  try {
-    const existing = await lstat(runDir);
-    if (existing.isSymbolicLink()) {
-      throw block(`run directory ${runDir} is a symlink escaping the managed root; refusing to use it`);
-    }
-    throw block(`run directory ${runDir} already exists; one run gets exactly one workspace, never a shared one`);
-  } catch (err) {
-    if (err instanceof WorkspaceSetupError) throw err;
-    // ENOENT is the expected path: the directory is created below.
+  if (!isSafeProjectSlug(projectSlug)) {
+    throw block(`managed work projectSlug "${projectSlug}" is not a safe directory component`);
   }
+  const workBranch = options.workBranch ?? null;
+  if (workBranch !== null && !isSafeWorkBranch(workBranch)) {
+    throw block(`work branch "${workBranch}" is not a safe git ref component`);
+  }
+
+  const sourceIssueKey = options.sourceIssueKey?.trim() || null;
+  if (sourceIssueKey !== null && !ISSUE_KEY_PATTERN.test(sourceIssueKey)) {
+    throw block(`review source issue key "${sourceIssueKey}" is not a safe directory component`);
+  }
+  const reviewMode = workBranch === null && sourceIssueKey !== null;
+  const checkoutKind = options.checkoutKind ?? 'review';
+  const checkoutDirName = checkoutKind === 'qa' ? '.qa' : '.review';
 
   // --- Validate the mapping allowlist against the work scope ---------------
   const mappingById = new Map<number, RunnerRepositoryMapping>();
@@ -740,6 +896,7 @@ export async function prepareWorkspace(
     seenRepoIds.add(repo.id);
   }
 
+  const resumeById = new Map((options.resume ?? []).map((r) => [r.repositoryId, r.sha]));
   const sortedRepos = [...work.repositories].sort((a, b) => a.id - b.id);
   const sources: string[] = [];
   const plans: RepoPlan[] = [];
@@ -752,455 +909,297 @@ export async function prepareWorkspace(
         repo.id,
       );
     }
-    const expanded = expandHome(mapping.path.trim(), homeDir);
-    const abs = isAbsolute(expanded) ? expanded : resolve(cwdBase, expanded);
-    let source: string;
-    try {
-      source = await realpath(abs);
-    } catch {
-      throw block(`mapped checkout for repository ${repo.id} does not exist at ${abs}`, repo.id);
-    }
-    const info = await stat(source).catch(() => null);
-    if (!info?.isDirectory()) {
-      throw block(`mapped checkout for repository ${repo.id} at ${source} is not a directory`, repo.id);
-    }
-    if (isInside(source, root)) {
-      throw block(
-        `mapped checkout for repository ${repo.id} at ${source} is inside the managed workspace root; map a primary checkout instead`,
-        repo.id,
-      );
-    }
-    // Bidirectional: a managed root inside (or equal to) a source checkout
-    // would let run directories land in the operator's working tree, and
-    // source-overlap checks below could not see the nesting (both canonical).
-    if (isInside(root, source)) {
-      throw block(
-        `managed workspace root ${root} is inside the mapped checkout for repository ${repo.id} at ${source}; configure a dedicated root outside every mapped checkout`,
-        repo.id,
-      );
-    }
-    for (const other of sources) {
-      if (isInside(source, other) || isInside(other, source)) {
+    let source: string | undefined;
+    if (mapping.path !== undefined) {
+      const expanded = expandHome(mapping.path.trim(), homeDir);
+      const abs = isAbsolute(expanded) ? expanded : resolve(cwdBase, expanded);
+      try {
+        source = await realpath(abs);
+      } catch {
+        throw block(`mapped checkout for repository ${repo.id} does not exist at ${abs}`, repo.id);
+      }
+      const info = await stat(source).catch(() => null);
+      if (!info?.isDirectory()) {
+        throw block(`mapped checkout for repository ${repo.id} at ${source} is not a directory`, repo.id);
+      }
+      if (isInside(source, root)) {
         throw block(
-          `mapped checkouts for this run overlap (${source} vs ${other}); destinations must be non-overlapping`,
+          `mapped checkout for repository ${repo.id} at ${source} is inside the managed workspace root; map a primary checkout instead`,
+          repo.id,
+        );
+      }
+      // Bidirectional: a managed root inside (or equal to) a source checkout
+      // would let workspaces land in the operator's working tree, and
+      // source-overlap checks below could not see the nesting (both canonical).
+      if (isInside(root, source)) {
+        throw block(
+          `managed workspace root ${root} is inside the mapped checkout for repository ${repo.id} at ${source}; configure a dedicated root outside every mapped checkout`,
+          repo.id,
+        );
+      }
+      for (const other of sources) {
+        if (isInside(source, other) || isInside(other, source)) {
+          throw block(
+            `mapped checkouts for this run overlap (${source} vs ${other}); destinations must be non-overlapping`,
+            repo.id,
+          );
+        }
+      }
+      sources.push(source);
+
+      // Git identity: the mapped path must be a checkout top level whose
+      // origin is the expected remote. This is what makes it *this* repo.
+      const toplevel = await gitMaybe(source, ['rev-parse', '--show-toplevel']);
+      if (toplevel === null) {
+        throw block(`mapped checkout for repository ${repo.id} at ${source} is not a git working tree`, repo.id);
+      }
+      const toplevelCanon = await realpath(toplevel).catch(() => toplevel);
+      if (toplevelCanon !== source) {
+        throw block(
+          `mapped checkout for repository ${repo.id} resolves to ${toplevelCanon}, not ${source}; it is not the expected checkout top level`,
+          repo.id,
+        );
+      }
+      const bare = await gitMaybe(source, ['rev-parse', '--is-bare-repository']);
+      if (bare !== 'false') {
+        throw block(`mapped checkout for repository ${repo.id} at ${source} is a bare repository; map a working-tree checkout`, repo.id);
+      }
+      const origin = await gitMaybe(source, ['remote', 'get-url', 'origin']);
+      if (origin === null || origin === '') {
+        throw block(
+          `repository ${repo.id} checkout at ${source} has no origin remote, so its remote-tracking default branch cannot be verified; run a local sync (git fetch/pull against the expected remote) before retrying`,
+          repo.id,
+        );
+      }
+      if (normalizeRemote(origin) !== normalizeRemote(mapping.expectedRemote)) {
+        throw block(
+          `repository ${repo.id} checkout at ${source} has remote origin "${origin}", expected "${mapping.expectedRemote}"; refusing to provision the wrong repository (remote identity mismatch)`,
           repo.id,
         );
       }
     }
-    sources.push(source);
-
-    // Git identity: the mapped path must be a checkout top level whose
-    // origin is the expected remote. This is what makes it *this* repo.
-    const toplevel = await gitMaybe(source, ['rev-parse', '--show-toplevel']);
-    if (toplevel === null) {
-      throw block(`mapped checkout for repository ${repo.id} at ${source} is not a git working tree`, repo.id);
-    }
-    const toplevelCanon = await realpath(toplevel).catch(() => toplevel);
-    if (toplevelCanon !== source) {
-      throw block(
-        `mapped checkout for repository ${repo.id} resolves to ${toplevelCanon}, not ${source}; it is not the expected checkout top level`,
-        repo.id,
-      );
-    }
-    const bare = await gitMaybe(source, ['rev-parse', '--is-bare-repository']);
-    if (bare !== 'false') {
-      throw block(`mapped checkout for repository ${repo.id} at ${source} is a bare repository; map a working-tree checkout`, repo.id);
-    }
-    const origin = await gitMaybe(source, ['remote', 'get-url', 'origin']);
-    if (origin === null || origin === '') {
-      throw block(
-        `repository ${repo.id} checkout at ${source} has no origin remote, so its remote-tracking default branch cannot be verified; run a local sync (git fetch/pull against the expected remote) before retrying`,
-        repo.id,
-      );
-    }
-    if (normalizeRemote(origin) !== normalizeRemote(mapping.expectedRemote)) {
-      throw block(
-        `repository ${repo.id} checkout at ${source} has remote origin "${origin}", expected "${mapping.expectedRemote}"; refusing to provision the wrong repository (remote identity mismatch)`,
-        repo.id,
-      );
-    }
-    plans.push({
+    const plan: RepoPlan = {
       repo,
-      mappedSource: source,
+      ...(source !== undefined ? { mappedSource: source } : {}),
       expectedRemote: mapping.expectedRemote,
-      source,
+      durable: '',
       revision: '',
-    });
+    };
+    validateBaseSpec(plan, resumeById.has(repo.id));
+    plans.push(plan);
   }
 
-  if (reposDir !== undefined) {
-    const seenDurable = new Map<string, number>();
-    for (const plan of plans) {
-      const name = durableRepoDirName(plan.repo);
-      const prior = seenDurable.get(name);
-      if (prior !== undefined) {
-        throw block(
-          `repositories ${prior} and ${plan.repo.id} resolve to the same durable clone directory "${name}"`,
-          plan.repo.id,
-        );
-      }
-      seenDurable.set(name, plan.repo.id);
-    }
-  }
-
-  // --- Resolve every immutable revision before creating anything -----------
-  const resumeById = new Map((options.resume ?? []).map((r) => [r.repositoryId, r]));
+  const seenDurable = new Map<string, number>();
   for (const plan of plans) {
-    const { repo, source } = plan;
-    const resume = resumeById.get(repo.id);
-    if (resume) {
-      if (resume.previousWorktreePath) {
-        const prev = resume.previousWorktreePath;
-        const prevStatus = await gitMaybe(prev, ['status', '--porcelain']);
-        if (prevStatus === null) {
-          throw new WorkspaceSetupError(
-            `previous work for repository ${repo.id} is unreadable in the retained worktree at ${prev}`,
-            { code: 'WORKSPACE_HELD', repositoryId: repo.id, retainedPaths: [prev] },
-          );
-        }
-      }
-      if (reposDir !== undefined) {
-        // Project runs keep handoff commits on the durable clone. The
-        // mapped checkout may not have that SHA; finalize after fetch.
-        plan.revision = resume.sha;
-        plan.resumeBranch = resume.branch;
-        continue;
-      }
-      try {
-        plan.revision = await verifyCommit(source, resume.sha);
-      } catch (err) {
-        throw block(
-          `handoff SHA for repository ${repo.id} cannot be used: ${err instanceof Error ? err.message : String(err)}`,
-          repo.id,
-        );
-      }
-      if (resume.branch) {
-        const branchTip = await gitMaybe(source, ['rev-parse', '--verify', `refs/heads/${resume.branch}^{commit}`]);
-        if (branchTip === null) {
-          throw block(
-            `handoff branch "${resume.branch}" for repository ${repo.id} does not exist in the expected repository`,
-            repo.id,
-          );
-        }
-        if (branchTip !== plan.revision) {
-          throw block(
-            `handoff branch "${resume.branch}" for repository ${repo.id} points at ${branchTip}, not the handoff SHA ${plan.revision}`,
-            repo.id,
-          );
-        }
-      }
-      continue;
-    }
-    if (repo.baseSha === undefined || (repo.baseSha !== null && typeof repo.baseSha !== 'string')) {
+    const name = durableRepoDirName(plan.repo);
+    const prior = seenDurable.get(name);
+    if (prior !== undefined) {
       throw block(
-        `repository ${repo.id} baseSha is missing or not a string (expected a commit SHA or null); refusing to guess a base revision`,
-        repo.id,
+        `repositories ${prior} and ${plan.repo.id} resolve to the same durable clone directory "${name}"`,
+        plan.repo.id,
       );
     }
-    if (repo.baseSha !== null) {
-      try {
-        plan.revision = await verifyCommit(source, repo.baseSha);
-      } catch (err) {
-        throw block(
-          `base SHA for repository ${repo.id} cannot be used: ${err instanceof Error ? err.message : String(err)}; sync the local checkout with the expected remote before retrying`,
-          repo.id,
-        );
-      }
-      continue;
-    }
-    // No specific SHA: the configured remote-tracking default branch. Never
-    // the developer's current HEAD, and never a silent branch switch.
-    const branch = repo.defaultBranch.trim();
-    if (
-      branch === '' ||
-      branch.startsWith('-') ||
-      branch.includes('..') ||
-      branch.includes('@{') ||
-      branch.includes('~') ||
-      branch.includes(':') ||
-      branch.endsWith('/') ||
-      branch.endsWith('.lock') ||
-      /\s/.test(branch)
-    ) {
-      throw block(`repository ${repo.id} default branch "${repo.defaultBranch}" is not a usable branch name`, repo.id);
-    }
-    const resolved = await gitMaybe(source, ['rev-parse', '--verify', `refs/remotes/origin/${branch}^{commit}`]);
-    if (resolved === null || resolved === '') {
-      throw block(
-        `cannot verify remote-tracking branch origin/${branch} for repository ${repo.id} in ${source}; require a local sync (git fetch origin ${branch}) before retrying — refusing to fall back to the current HEAD`,
-        repo.id,
-      );
-    }
-    plan.revision = resolved;
+    seenDurable.set(name, plan.repo.id);
   }
 
-  // --- Create per-run worktrees under creation guards -----------------------
-  const durableGuardKeys =
-    reposDir === undefined
-      ? []
-      : plans.map((plan) => join(reposDir, durableRepoDirName(plan.repo))).sort();
-  const guardKeys = [...new Set(reposDir === undefined ? plans.map((p) => p.source) : durableGuardKeys)];
+  // --- Directories: prove each durable component stays inside the root ------
+  // before mkdir, so a symlink at `projects` or `projects/<slug>` can never
+  // create directories at its target (including an operator checkout).
+  const projectsRoot = await ensureContainedDir(join(root, 'projects'), root, 'projects directory');
+  const projectRoot = await ensureContainedDir(join(projectsRoot, projectSlug), root, 'project directory');
+  const reposDir = await ensureContainedDir(join(projectRoot, 'repos'), root, 'project repos directory');
+  const issueMode = workBranch !== null;
+  const parentDir = await ensureContainedDir(
+    join(projectRoot, issueMode || reviewMode ? 'issues' : 'runs'),
+    root,
+    issueMode || reviewMode ? 'project issues directory' : 'project runs directory',
+  );
+  let workDir: string;
+  if (reviewMode) {
+    const sourceDir = await ensureContainedDir(
+      join(parentDir, sourceIssueKey as string),
+      root,
+      'source issue directory',
+    );
+    workDir = join(sourceDir, checkoutDirName);
+    await ensureContainedDir(workDir, root, `${checkoutKind} checkout directory`);
+  } else if (issueMode) {
+    workDir = join(parentDir, work.issueKey);
+    // Reused across attempts, so an existing directory is expected.
+    await ensureContainedDir(workDir, root, 'issue workspace directory');
+  } else {
+    workDir = join(parentDir, `${work.issueKey}-r${work.runId}`);
+    const existing = await lstat(workDir).catch(() => null);
+    if (existing?.isSymbolicLink()) {
+      throw block(`run directory ${workDir} is a symlink escaping the managed root; refusing to use it`);
+    }
+    if (existing) {
+      throw block(`run directory ${workDir} already exists; one run gets exactly one workspace, never a shared one`);
+    }
+  }
+
+  // --- Create or reuse worktrees under creation guards ----------------------
+  const guardKeys = [...new Set(plans.map((plan) => join(reposDir, durableRepoDirName(plan.repo))))].sort();
   const releases: Array<() => void> = [];
   const created: CreatedWorktree[] = [];
+  const pathsByRepositoryId: Record<number, string> = {};
+  const notes: string[] = [];
+  let workDirCanon = '';
   let researchDir: string | undefined;
   try {
     for (const key of guardKeys) releases.push(await acquireGuard(key));
-    if (reposDir !== undefined) {
+    for (const plan of plans) {
+      plan.durable = await ensureDurableClone(
+        plan.mappedSource,
+        join(reposDir, durableRepoDirName(plan.repo)),
+        plan.expectedRemote,
+        root,
+        plan.repo.id,
+      );
+    }
+
+    if (issueMode) {
+      workDirCanon = await realpath(workDir);
       for (const plan of plans) {
-        const durable = await ensureDurableClone(
-          plan.mappedSource,
-          join(reposDir, durableRepoDirName(plan.repo)),
-          plan.expectedRemote,
-          root,
-          plan.repo.id,
+        const dest = join(workDirCanon, durableRepoDirName(plan.repo));
+        const exists = await lstat(dest).catch(() => null);
+        let fetchError: string | null = null;
+        try {
+          // Pruning drops remote-tracking refs inherited from the operator
+          // checkout that the real remote does not have.
+          await git(plan.durable, ['fetch', '--no-tags', '--prune', 'origin']);
+        } catch (err) {
+          fetchError = errorText(err);
+        }
+        if (exists) {
+          // Resume in place: the worktree keeps its uncommitted files, and an
+          // unreachable remote must not stop a retry that needs no network.
+          const canon = await verifyReusableWorktree(plan, dest, workDirCanon, workBranch);
+          if (fetchError !== null) {
+            notes.push(
+              `repository ${plan.repo.id} (${plan.repo.slug}): git fetch origin failed, so the remote state of ${workBranch} is unverified.`,
+            );
+          }
+          const note = await syncWorkBranch(plan, canon, workBranch);
+          if (note !== null) notes.push(note);
+          pathsByRepositoryId[plan.repo.id] = canon;
+        } else {
+          if (fetchError !== null) {
+            throw block(
+              `cannot fetch origin for repository ${plan.repo.id} before creating ${workBranch}: ${fetchError}`,
+              plan.repo.id,
+            );
+          }
+          await createIssueWorktree(plan, dest, workBranch, resumeById.get(plan.repo.id));
+          const canon = await realpath(dest);
+          const note = await syncWorkBranch(plan, canon, workBranch);
+          if (note !== null) notes.push(note);
+          pathsByRepositoryId[plan.repo.id] = canon;
+        }
+      }
+      if (plans.length === 0) {
+        researchDir = join(workDirCanon, 'research');
+        await mkdir(researchDir, { recursive: true });
+      }
+    } else if (reviewMode) {
+      workDirCanon = await realpath(workDir);
+      for (const plan of plans) {
+        pathsByRepositoryId[plan.repo.id] = await provisionDetachedCheckout(
+          plan,
+          join(workDirCanon, durableRepoDirName(plan.repo)),
+          workDirCanon,
+          checkoutKind,
         );
-        const resume = resumeById.get(plan.repo.id);
-        if (resume) {
-          if (!HEX_SHA_PATTERN.test(resume.sha.trim())) {
-            throw block(
-              `handoff SHA for repository ${plan.repo.id} cannot be used: "${resume.sha}" is not a commit SHA`,
-              plan.repo.id,
-            );
-          }
-          try {
-            await fetchRevisionIntoDurable(durable, plan.mappedSource, resume.sha.trim());
-          } catch (err) {
-            throw block(
-              `handoff SHA for repository ${plan.repo.id} cannot be fetched: ${err instanceof Error ? err.message : String(err)}`,
-              plan.repo.id,
-            );
-          }
-          try {
-            plan.revision = await verifyCommit(durable, resume.sha);
-          } catch (err) {
-            throw block(
-              `handoff SHA for repository ${plan.repo.id} cannot be used: ${err instanceof Error ? err.message : String(err)}`,
-              plan.repo.id,
-            );
-          }
-          if (plan.resumeBranch) {
-            let branchTip = await gitMaybe(durable, [
-              'rev-parse',
-              '--verify',
-              `refs/heads/${plan.resumeBranch}^{commit}`,
-            ]);
-            if (branchTip === null) {
-              try {
-                await git(durable, [
-                  'fetch',
-                  '--no-tags',
-                  plan.mappedSource,
-                  `refs/heads/${plan.resumeBranch}:refs/heads/${plan.resumeBranch}`,
-                ]);
-              } catch (err) {
-                throw block(
-                  `handoff branch "${plan.resumeBranch}" for repository ${plan.repo.id} cannot be fetched: ${err instanceof Error ? err.message : String(err)}`,
-                  plan.repo.id,
-                );
-              }
-              branchTip = await gitMaybe(durable, [
-                'rev-parse',
-                '--verify',
-                `refs/heads/${plan.resumeBranch}^{commit}`,
-              ]);
-            }
-            if (branchTip === null) {
-              throw block(
-                `handoff branch "${plan.resumeBranch}" for repository ${plan.repo.id} does not exist in the expected repository`,
-                plan.repo.id,
-              );
-            }
-            if (branchTip !== plan.revision) {
-              throw block(
-                `handoff branch "${plan.resumeBranch}" for repository ${plan.repo.id} points at ${branchTip}, not the handoff SHA ${plan.revision}`,
-                plan.repo.id,
-              );
-            }
-          }
+      }
+      if (plans.length === 0) {
+        researchDir = join(workDirCanon, 'research');
+        await mkdir(researchDir, { recursive: true });
+      }
+    } else {
+      // Resolve every immutable revision before creating any worktree.
+      for (const plan of plans) {
+        plan.revision = await resolveStartRevision(plan, resumeById.get(plan.repo.id));
+      }
+      await mkdir(workDir);
+      workDirCanon = await realpath(workDir);
+      if (!isInside(workDirCanon, root) || workDirCanon === root) {
+        throw block(`run directory ${workDir} escapes the managed root ${root}; refusing to continue`);
+      }
+      for (const plan of plans) {
+        const dest = join(workDir, durableRepoDirName(plan.repo));
+        // Candidate recorded BEFORE the call, so any residue it leaves behind
+        // (partial directory) is owned and reported.
+        const candidate: CreatedWorktree = {
+          repositoryId: plan.repo.id,
+          source: plan.durable,
+          dest,
+          revision: plan.revision,
+        };
+        // Recheck immediately before `worktree add`: the run dir must not
+        // have been swapped for a symlink and the destination must be free.
+        const runDirStat = await lstat(workDir).catch(() => null);
+        const runDirNow = await realpath(workDir).catch(() => null);
+        const destStat = await lstat(dest).catch(() => null);
+        let failure: string | null = null;
+        if (!runDirStat || runDirStat.isSymbolicLink() || runDirNow !== workDirCanon) {
+          failure = `run directory ${workDir} changed during provisioning (symlink or moved); refusing to create repository ${plan.repo.id} worktree`;
+        } else if (destStat !== null) {
+          failure = `destination ${dest} for repository ${plan.repo.id} already exists; refusing to create a worktree over it`;
         } else {
           try {
-            await fetchRevisionIntoDurable(durable, plan.mappedSource, plan.revision);
+            await git(plan.durable, ['worktree', 'add', '--detach', dest, plan.revision]);
           } catch (err) {
-            throw block(
-              `revision ${plan.revision} for repository ${plan.repo.id} cannot be fetched into the durable clone: ${err instanceof Error ? err.message : String(err)}`,
-              plan.repo.id,
-            );
-          }
-          try {
-            plan.revision = await verifyCommit(durable, plan.revision);
-          } catch (err) {
-            throw block(
-              `revision ${plan.revision} for repository ${plan.repo.id} is missing from the durable clone: ${err instanceof Error ? err.message : String(err)}`,
-              plan.repo.id,
-            );
+            failure = `failed to create worktree for repository ${plan.repo.id} from ${plan.durable}: ${errorText(err)}`;
           }
         }
-        plan.source = durable;
+        if (failure !== null) {
+          // Unwind this attempt's earlier worktrees and report the failed
+          // candidate's partial directory, never leaving silent residue.
+          const report = await cleanupWorktrees(created, workDir);
+          const retainedPaths = [...report.retainedPaths];
+          if (await lstat(dest).then(() => true, () => false)) retainedPaths.push(dest);
+          throw new WorkspaceSetupError(failure, {
+            repositoryId: plan.repo.id,
+            removedPaths: report.removedPaths,
+            retainedPaths,
+          });
+        }
+        created.push(candidate);
+        pathsByRepositoryId[plan.repo.id] = dest;
       }
-    }
-    await mkdir(runDir);
-    const runDirCanon = await realpath(runDir);
-    if (!isInside(runDirCanon, root) || runDirCanon === root) {
-      throw block(`run directory ${runDir} escapes the managed root ${root}; refusing to continue`);
-    }
-    // Unwinds this attempt's earlier worktrees and probes the failed
-    // candidate: a partially created destination or branch must be reported
-    // in retainedPaths, never left as silent residue.
-    const unwindForFailure = async (
-      plan: RepoPlan,
-      candidate: CreatedWorktree,
-      message: string,
-    ): Promise<WorkspaceSetupError> => {
-      const report = await cleanupWorktrees(created, runDir);
-      const retainedPaths = [...report.retainedPaths];
-      const destExists = await lstat(candidate.dest)
-        .then(() => true)
-        .catch(() => false);
-      const branchExists =
-        candidate.branch !== '' &&
-        !destExists &&
-        (await gitMaybe(plan.source, [
-          'rev-parse',
-          '--verify',
-          `refs/heads/${candidate.branch}^{commit}`,
-        ])) !== null;
-      if ((destExists || branchExists) && !retainedPaths.includes(candidate.dest)) {
-        retainedPaths.push(candidate.dest);
+      if (plans.length === 0) {
+        researchDir = join(workDir, 'research');
+        await mkdir(researchDir);
       }
-      return new WorkspaceSetupError(message, {
-        repositoryId: plan.repo.id,
-        removedPaths: report.removedPaths,
-        retainedPaths,
-      });
-    };
-    for (const plan of plans) {
-      const slugPart = slugifyRepoName(plan.repo.slug) || `repo-${plan.repo.id}`;
-      const dest = join(runDir, `${plan.repo.id}-${slugPart}`);
-      // Read-only review provisioning (7C) checks out detached at the
-      // exact revision and creates no branch at all.
-      const branch = options.readOnly ? '' : `${work.issueKey}-r${work.runId}-${plan.repo.id}`;
-      // Candidate recorded BEFORE the call, so any residue it leaves behind
-      // (partial directory, created branch) is owned and reported.
-      const candidate: CreatedWorktree = {
-        repositoryId: plan.repo.id,
-        source: plan.source,
-        dest,
-        branch,
-        revision: plan.revision,
-      };
-      // Explicit containment recheck immediately before `worktree add`:
-      // the run dir must not have been swapped for a symlink, the
-      // destination must not pre-exist, and the source must still resolve
-      // to the canonical checkout validated above.
-      const runDirStat = await lstat(runDir).catch(() => null);
-      const runDirNow = await realpath(runDir).catch(() => null);
-      const sourceNow = await realpath(plan.source).catch(() => null);
-      const destStat = await lstat(dest).catch(() => null);
-      if (!runDirStat || runDirStat.isSymbolicLink() || runDirNow !== runDirCanon) {
-        throw await unwindForFailure(
-          plan,
-          candidate,
-          `run directory ${runDir} changed during provisioning (symlink or moved); refusing to create repository ${plan.repo.id} worktree`,
-        );
-      }
-      if (sourceNow !== plan.source) {
-        throw await unwindForFailure(
-          plan,
-          candidate,
-          `mapped checkout for repository ${plan.repo.id} changed during provisioning (${plan.source} → ${String(sourceNow)}); refusing to continue`,
-        );
-      }
-      if (destStat !== null) {
-        throw await unwindForFailure(
-          plan,
-          candidate,
-          `destination ${dest} for repository ${plan.repo.id} already exists; refusing to create a worktree over it`,
-        );
-      }
-      try {
-        await git(
-          plan.source,
-          options.readOnly
-            ? ['worktree', 'add', '--detach', dest, plan.revision]
-            : ['worktree', 'add', '-b', branch, dest, plan.revision],
-        );
-      } catch (err) {
-        throw await unwindForFailure(
-          plan,
-          candidate,
-          `failed to create worktree for repository ${plan.repo.id} from ${plan.source}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-      // Recorded before the next repository is touched, so unwind knows
-      // exactly which directories this attempt owns.
-      created.push(candidate);
-    }
-    if (plans.length === 0) {
-      researchDir = join(runDir, 'research');
-      await mkdir(researchDir);
     }
   } finally {
     for (const release of releases.reverse()) release();
   }
 
-  let continuedFromPrevious = false;
-  if (!options.readOnly) {
-    const previousRunDir = await findPreviousRunDir(work, root, runDir, projectSlug);
-    if (previousRunDir !== null) {
-      try {
-        if (plans.length === 0 && researchDir !== undefined) {
-          continuedFromPrevious = await carryResearchFromPrevious(previousRunDir, researchDir, root);
-        } else {
-          for (const item of created) {
-            const repo = plans.find((plan) => plan.repo.id === item.repositoryId)?.repo;
-            const slugPart = repo ? slugifyRepoName(repo.slug) || `repo-${repo.id}` : `repo-${item.repositoryId}`;
-            const carried = await carryRepoFromPrevious(
-              join(previousRunDir, `${item.repositoryId}-${slugPart}`),
-              item,
-              root,
-            );
-            continuedFromPrevious = continuedFromPrevious || carried;
-          }
-        }
-      } catch (err) {
-        for (const item of created) {
-          await restoreProvisionedWorktree(item).catch(() => undefined);
-        }
-        if (researchDir !== undefined) {
-          await rm(researchDir, { recursive: true, force: true }).catch(() => undefined);
-        }
-        const report = await cleanupWorktrees(created, runDir);
-        const leftover = await lstat(runDir).catch(() => null);
-        if (report.retainedPaths.length > 0 || leftover !== null) {
-          await writeFile(join(runDir, '.carry-incomplete'), '1\n').catch(() => undefined);
-        }
-        throw err;
-      }
-    }
-  }
-
-  const pathsByRepositoryId: Record<number, string> = {};
   const revisions: Record<number, string> = {};
-  for (const item of created) {
-    pathsByRepositoryId[item.repositoryId] = item.dest;
-    revisions[item.repositoryId] = await git(item.dest, ['rev-parse', 'HEAD']);
+  for (const plan of plans) {
+    revisions[plan.repo.id] = await git(pathsByRepositoryId[plan.repo.id]!, ['rev-parse', 'HEAD']);
   }
   const cwd =
     plans.length === 0
       ? (researchDir as string)
       : plans.length === 1
-        ? created[0].dest
-        : runDir;
+        ? pathsByRepositoryId[plans[0]!.repo.id]!
+        : workDirCanon;
 
   let cleanedUp = false;
   return {
     cwd,
+    dir: workDirCanon,
     pathsByRepositoryId,
     revisions,
-    continuedFromPrevious,
+    persistent: issueMode || reviewMode,
+    notes,
     async cleanup(): Promise<CleanupResult> {
       if (cleanedUp) return { removedPaths: [], retainedPaths: [] };
       cleanedUp = true;
+      // The issue workspace and the review checkout are reused by the next run.
+      if (issueMode || reviewMode) return { removedPaths: [], retainedPaths: [] };
       if (plans.length === 0) {
         const entries = await readdir(cwd).catch(() => null);
         if (entries === null) return { removedPaths: [], retainedPaths: [] };
@@ -1208,10 +1207,116 @@ export async function prepareWorkspace(
           return { removedPaths: [], retainedPaths: [cwd] };
         }
         await rmdir(cwd).catch(() => undefined);
-        await rmdir(runDir).catch(() => undefined);
+        await rmdir(workDir).catch(() => undefined);
         return { removedPaths: [cwd], retainedPaths: [] };
       }
-      return cleanupWorktrees(created, runDir);
+      return cleanupWorktrees(created, workDir);
     },
   };
+}
+
+export interface CleanupIssueWorkspaceOptions {
+  root?: string;
+  homeDir?: string;
+  cwd?: string;
+  projectSlug: string;
+  issueKey: string;
+}
+
+/**
+ * Removes a finished issue's whole workspace tree
+ * (`issues/<issueKey>/`: the branch worktrees, `.review/` and `.qa/`
+ * checkouts, and runner-owned `.skills`). Never forced: a worktree is
+ * removed only when it is a verified worktree of a durable clone under this
+ * managed root, its tree is clean, and its HEAD is contained in a remote
+ * ref (pushed or merged). Everything else is retained and reported, and the
+ * tree is left in place around it.
+ */
+export async function cleanupIssueWorkspace(
+  options: CleanupIssueWorkspaceOptions,
+): Promise<CleanupResult> {
+  const result: CleanupResult = { removedPaths: [], retainedPaths: [] };
+  const rootInput = options.root?.trim();
+  if (!rootInput) return result;
+  if (!isSafeProjectSlug(options.projectSlug) || !ISSUE_KEY_PATTERN.test(options.issueKey)) {
+    return result;
+  }
+  const homeDir = options.homeDir ?? homedir();
+  const rootRaw = expandHome(rootInput, homeDir);
+  const rootAbs = isAbsolute(rootRaw) ? rootRaw : resolve(options.cwd ?? process.cwd(), rootRaw);
+  const root = await realpath(rootAbs).catch(() => null);
+  if (root === null) return result;
+
+  const projectDir = join(root, 'projects', options.projectSlug);
+  const issueDir = join(projectDir, 'issues', options.issueKey);
+  const issueLst = await lstat(issueDir).catch(() => null);
+  if (!issueLst) return result;
+  if (issueLst.isSymbolicLink() || !issueLst.isDirectory()) {
+    result.retainedPaths.push(issueDir);
+    return result;
+  }
+  const issueCanon = await realpath(issueDir);
+  const reposDir = await realpath(join(projectDir, 'repos')).catch(() => null);
+  if (reposDir === null || !isInside(issueCanon, root) || issueCanon === root) {
+    result.retainedPaths.push(issueDir);
+    return result;
+  }
+
+  const worktreeDirs: string[] = [];
+  const extras: string[] = [];
+  const groups = [issueCanon, join(issueCanon, '.review'), join(issueCanon, '.qa')];
+  for (const group of groups) {
+    const entries = await readdir(group, { withFileTypes: true }).catch(() => null);
+    if (entries === null) continue;
+    for (const entry of entries) {
+      const path = join(group, entry.name);
+      const owned = group === issueCanon ? ['.review', '.qa', '.skills', 'research'] : ['.skills'];
+      if (owned.includes(entry.name)) continue;
+      const gitFile = await lstat(join(path, '.git')).catch(() => null);
+      if (entry.isDirectory() && gitFile?.isFile()) worktreeDirs.push(path);
+      else extras.push(path);
+    }
+  }
+
+  const fetched = new Set<string>();
+  for (const dest of worktreeDirs) {
+    const common = await gitMaybe(dest, ['rev-parse', '--git-common-dir']);
+    const durable = common === null || common === '' ? null : dirname(resolve(dest, common));
+    const durableCanon = durable === null ? null : await realpath(durable).catch(() => null);
+    if (durableCanon === null || !isInside(durableCanon, reposDir) || durableCanon === reposDir) {
+      result.retainedPaths.push(dest);
+      continue;
+    }
+    if (!fetched.has(durableCanon)) {
+      fetched.add(durableCanon);
+      await gitMaybe(durableCanon, ['fetch', '--no-tags', 'origin']);
+    }
+    const status = await gitMaybe(dest, ['status', '--porcelain']);
+    const head = await gitMaybe(dest, ['rev-parse', 'HEAD']);
+    const remotes = head === null ? null : await gitMaybe(durableCanon, ['branch', '-r', '--contains', head]);
+    if (status === null || status !== '' || remotes === null || remotes === '') {
+      result.retainedPaths.push(dest);
+      continue;
+    }
+    if ((await gitMaybe(durableCanon, ['worktree', 'remove', dest])) === null) {
+      result.retainedPaths.push(dest);
+      continue;
+    }
+    result.removedPaths.push(dest);
+  }
+  result.retainedPaths.push(...extras);
+
+  if (result.retainedPaths.length === 0) {
+    for (const leftover of [join(issueCanon, '.skills'), join(issueCanon, '.review', '.skills'), join(issueCanon, '.qa', '.skills')]) {
+      const lst = await lstat(leftover).catch(() => null);
+      if (lst && !lst.isSymbolicLink() && lst.isDirectory()) {
+        await rm(leftover, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+    await rmdir(join(issueCanon, 'research')).catch(() => undefined);
+    await rmdir(join(issueCanon, '.review')).catch(() => undefined);
+    await rmdir(join(issueCanon, '.qa')).catch(() => undefined);
+    await rmdir(issueCanon).catch(() => undefined);
+  }
+  return result;
 }

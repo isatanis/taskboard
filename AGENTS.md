@@ -222,7 +222,16 @@ Product detail lives in `docs/mcp.md`, `docs/runner.md`, and
 - Strict model profiles match field-by-field. Never substitute or
   downgrade a required profile. Factory roles gate acquisition:
   `reviewer` takes only `review` orders, `implementer` does not take
-  `review` orders, `qa` takes none until `qa` orders exist.
+  `review` or `qa` orders, `qa` takes only `qa` orders, and an unset role
+  takes any kind the registered model profile's `allowedKinds` allows
+  (including `review` and `qa`; the distinct-agent review rule still
+  applies). The recommended setup is two runners with the role unset: a
+  Claude agent (`refine` + `review`) and a Grok agent (`implement` +
+  `research` + `qa`). The skill index follows the order's stage whenever
+  the snapshot carries skills, with or without a role. `qa` orders are created
+  only by the server when an implement order is accepted; the runner waits
+  for the deployed app to report the merge commit before it spawns, and a
+  timeout releases `deploy_not_observed` (non-retryable).
 - Independent review is read-only, bound to a revision digest, and must
   come from a different registered agent. A pass meets only that gate.
 - The runner verifies `get_capabilities` (including `managed_v2`) before

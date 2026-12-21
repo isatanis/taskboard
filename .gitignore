@@ -7,6 +7,7 @@ dist-runner/
 # Local runner config. May contain a tb_ token. runner.env.example stays tracked.
 runner.env
 runner.env.local
+runner.*.env
 *.log
 .DS_Store
 .worktrees/

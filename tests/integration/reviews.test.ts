@@ -28,11 +28,13 @@ import { createIssuesService } from '../../src/server/services/issues.js';
 import { createSkillPacksService } from '../../src/server/services/skillPacks.js';
 import { createReconcileDeliveryService } from '../../src/server/services/reconcileDelivery.js';
 import { createReviewsService } from '../../src/server/services/reviews.js';
+import { createReviewPublishingService } from '../../src/server/services/reviewPublishing.js';
 import { createRunsService } from '../../src/server/services/runs.js';
 import { createWorkOverviewService } from '../../src/server/services/workOverview.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
 import { createWorkQueueService } from '../../src/server/services/workQueue.js';
 import { ApiError } from '../../src/server/lib/errors.js';
+import { deriveWorkBranch } from '../../src/server/lib/workBranch.js';
 import { buildOutcomeInstructions } from '../../runner/src/outcome.js';
 import { hashToken } from '../../src/server/auth/tokens.js';
 import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
@@ -335,7 +337,19 @@ async function setup(opts: SetupOptions = {}) {
     );
   }
 
-  return { project: project!, repo: repo!, issue, order, snapshot, implementer, reviewer, queue, work, submitWork };
+  return {
+    project: project!,
+    repo: repo!,
+    issue,
+    order,
+    snapshot,
+    implementer,
+    reviewer,
+    queue,
+    work,
+    submitWork,
+    seedAgentRow,
+  };
 }
 
 async function submitVerdict(opts: {
@@ -343,8 +357,9 @@ async function submitVerdict(opts: {
   reviewerAgentId: number;
   reviewKey: string;
   verdict: ReviewVerdict;
-  findings?: Array<{ criterionId?: string; path?: string; message: string }>;
+  findings?: Array<{ criterionId?: string; path?: string; line?: number; message: string }>;
   requestId?: string;
+  deliveriesDeps?: Parameters<typeof createDeliveriesService>[1];
 }) {
   const queue = createWorkQueueService(testDb);
   const acquired = await queue.acquire(opts.reviewerOwner, {
@@ -354,7 +369,7 @@ async function submitVerdict(opts: {
   });
   expect(acquired.work).not.toBeNull();
   const work = acquired.work!;
-  const submitted = await createDeliveriesService(testDb).submit(
+  const submitted = await createDeliveriesService(testDb, opts.deliveriesDeps).submit(
     opts.reviewerOwner,
     { runId: work.runId, requestId: opts.requestId ?? randomUUID() },
     {
@@ -804,6 +819,32 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     expect(acquired.work?.skillIndex?.role).toBe('reviewer');
   });
 
+  it('a null-role reviewer whose profile allows refine and review acquires the review and gets its skills', async () => {
+    const s = await setup({ requiresIndependentReview: true, withFactoryProfile: true });
+    await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+    await createAgentsService(testDb).updateAgent(s.reviewer.agent.id, {
+      modelProfile: { ...PROFILE_REVIEWER, allowedKinds: ['refine', 'review'] },
+    });
+    const [reviewerRow] = await testDb
+      .select()
+      .from(agentsTable)
+      .where(eq(agentsTable.id, s.reviewer.agent.id));
+    expect(reviewerRow!.factoryRole).toBeNull();
+
+    const acquired = await s.queue.acquire(s.reviewer.owner, {
+      agentId: s.reviewer.agent.id,
+      issueKey: reviewIssue.key,
+      requestId: randomUUID(),
+    });
+    expect(acquired.work?.kind).toBe('review');
+    expect(acquired.work?.skillIndex).toMatchObject({
+      role: 'reviewer',
+      skillIds: ['team-pr-review'],
+    });
+  });
+
   it('a reviewer whose profile excludes the review kind never receives the work and manual requirement is shown', async () => {
     const s = await setup({ requiresIndependentReview: true });
     await s.submitWork();
@@ -924,9 +965,13 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
       .select()
       .from(commentsTable)
       .where(and(eq(commentsTable.issueId, s.issue.id), eq(commentsTable.authorKind, 'system')));
-    expect(systemComments.some((comment) => comment.bodyMd.includes('Null dereference on empty filter set'))).toBe(
-      true,
+    // One short summary: the findings stay out of the visible timeline.
+    const reviewComments = systemComments.filter((comment) =>
+      comment.bodyMd.startsWith('Independent review (delivery'),
     );
+    expect(reviewComments).toHaveLength(1);
+    expect(reviewComments[0]!.bodyMd).toContain('changes_requested, 1 finding(s)');
+    expect(systemComments.some((comment) => comment.bodyMd.includes('Null dereference'))).toBe(false);
 
     const cycles = await testDb
       .select()
@@ -1004,6 +1049,44 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     expect(ownerReplacement.state).toBe('queued');
     expect(ownerReplacement.id).not.toBe(replacement.id);
     expect((await orderRow(replacement.id)).state).toBe('superseded');
+  });
+
+  it('assigns workBranch once and keeps it through an automatic revision and the next acquisition', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    const expected = deriveWorkBranch(s.issue.key, 'Managed task');
+    expect(expected).toBe(`${s.issue.key}-managed-task`);
+    expect(s.work.workBranch).toBe(expected);
+    expect((await issueRow(s.issue.id)).workBranch).toBe(expected);
+    expect(s.work.prompt).toContain(`use exactly the branch ${expected} in each repository you change`);
+
+    await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+    const review = await submitVerdict({
+      reviewerOwner: s.reviewer.owner,
+      reviewerAgentId: s.reviewer.agent.id,
+      reviewKey: reviewIssue.key,
+      verdict: 'changes_requested',
+      findings: [{ criterionId: 'c1', path: 'src/fix.ts', message: 'Null dereference' }],
+    });
+    // Review work is read-only and never carries a branch.
+    expect(review.work.workBranch).toBeNull();
+    expect((await issueRow(reviewIssue.id)).workBranch).toBeNull();
+
+    // The title changing later must not rename the branch of a live PR.
+    await testDb.update(issuesTable).set({ title: 'Completely different title' }).where(eq(issuesTable.id, s.issue.id));
+    const replacement = (
+      await testDb.select().from(workOrdersTable).where(eq(workOrdersTable.issueId, s.issue.id))
+    ).find((order) => order.state === 'queued')!;
+    const second = await s.queue.acquire(s.implementer.owner, {
+      agentId: s.implementer.agent.id,
+      issueKey: s.issue.key,
+      requestId: randomUUID(),
+    });
+    expect(second.work?.orderId).toBe(replacement.id);
+    expect(second.work?.workBranch).toBe(expected);
+    expect(second.work?.prompt).toContain(`use exactly the branch ${expected} in each repository you change`);
+    expect((await issueRow(s.issue.id)).workBranch).toBe(expected);
   });
 
   it('five changes_requested cycles hold the fifth source order at factory_cycle_cap', async () => {
@@ -1866,6 +1949,136 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     });
   });
 
+  describe('project reviewModelPolicy', () => {
+    const PROFILE_CLAUDE: AgentModelProfile = {
+      profileId: 'profile-claude',
+      provider: 'anthropic',
+      model: 'claude-opus-5',
+      reasoningEffort: 'high',
+      allowedKinds: ['refine', 'review'],
+      pricingSupported: true,
+    };
+    const EXACT_CLAUDE = {
+      mode: 'exact' as const,
+      profileId: 'profile-claude',
+      provider: 'anthropic',
+      model: 'claude-opus-5',
+      reasoningEffort: 'high',
+      pricingSupported: true,
+    };
+
+    async function setReviewPolicy(projectId: number, policy: typeof EXACT_CLAUDE | null) {
+      await createFactoryProfilesService(testDb).upsert(projectId, {
+        roleSkillIds: { implementer: [], reviewer: [], qa: [] },
+        reviewModelPolicy: policy,
+      });
+    }
+
+    it('auto-created review snapshots the configured Claude tuple; only the Claude agent can acquire it', async () => {
+      const s = await setup({ requiresIndependentReview: true });
+      const claude = await s.seedAgentRow('Claude reviewer', PROFILE_CLAUDE);
+      await setReviewPolicy(s.project.id, EXACT_CLAUDE);
+      await s.submitWork();
+
+      const [row] = await testDb.select().from(reviewRequestsTable);
+      expect(row!.state).toBe('pending');
+      const reviewOrder = await orderRow(row!.reviewOrderId!);
+      expect(reviewOrder.snapshot.modelPolicy).toMatchObject({
+        mode: 'exact',
+        profileId: 'profile-claude',
+        provider: 'anthropic',
+        model: 'claude-opus-5',
+      });
+      const reviewIssue = await issueRow(row!.reviewIssueId);
+
+      await expectApiError(
+        s.queue.acquire(s.implementer.owner, {
+          agentId: s.implementer.agent.id,
+          issueKey: reviewIssue.key,
+          requestId: randomUUID(),
+        }),
+        409,
+      );
+      // The grok-style source tuple (profile-A) is not the review tuple either.
+      await expectApiError(
+        s.queue.acquire(s.reviewer.owner, {
+          agentId: s.reviewer.agent.id,
+          issueKey: reviewIssue.key,
+          requestId: randomUUID(),
+        }),
+        409,
+      );
+      const acquired = await s.queue.acquire(claude.owner, {
+        agentId: claude.agent.id,
+        issueKey: reviewIssue.key,
+        requestId: randomUUID(),
+      });
+      expect(acquired.work).not.toBeNull();
+    });
+
+    it('lets a source with an allowed policy be reviewed when reviewModelPolicy is set', async () => {
+      const s = await setup({
+        requiresIndependentReview: false,
+        modelPolicy: { mode: 'allowed', profileIds: ['profile-A'] },
+      });
+      await s.seedAgentRow('Claude reviewer', PROFILE_CLAUDE);
+      const submitted = await s.submitWork();
+      const reviews = createReviewsService(testDb);
+
+      await expectApiError(
+        reviews.requestReview(submitted.deliveryId, ownerKey, randomUUID(), {}),
+        409,
+      );
+      await setReviewPolicy(s.project.id, EXACT_CLAUDE);
+      const created = await reviews.requestReview(submitted.deliveryId, ownerKey, randomUUID(), {});
+      expect(created.state).toBe('pending');
+      const reviewOrder = await orderRow(created.reviewOrderId!);
+      expect(reviewOrder.snapshot.modelPolicy).toMatchObject({
+        mode: 'exact',
+        profileId: 'profile-claude',
+      });
+    });
+
+    it('an unresolvable id-only reviewModelPolicy fails the same approval gate; clearing restores source reuse', async () => {
+      const s = await setup({ requiresIndependentReview: false });
+      const submitted = await s.submitWork();
+      const reviews = createReviewsService(testDb);
+
+      // An id-only policy no agent registers cannot be resolved (a tuple is
+      // never guessed), exactly as for any other review approval.
+      await createFactoryProfilesService(testDb).upsert(s.project.id, {
+        roleSkillIds: { implementer: [], reviewer: [], qa: [] },
+        reviewModelPolicy: { mode: 'exact', profileId: 'profile-claude' },
+      });
+      await expectApiError(
+        reviews.requestReview(submitted.deliveryId, ownerKey, randomUUID(), {}),
+        409,
+      );
+      expect(await testDb.select().from(reviewRequestsTable)).toHaveLength(0);
+
+      await setReviewPolicy(s.project.id, null);
+      const created = await reviews.requestReview(submitted.deliveryId, ownerKey, randomUUID(), {});
+      const reviewOrder = await orderRow(created.reviewOrderId!);
+      expect(reviewOrder.snapshot.modelPolicy).toMatchObject({
+        mode: 'exact',
+        profileId: 'profile-A',
+      });
+    });
+
+    it('an explicit policy still must equal the source policy even when reviewModelPolicy is set', async () => {
+      const s = await setup({ requiresIndependentReview: false });
+      await s.seedAgentRow('Claude reviewer', PROFILE_CLAUDE);
+      await setReviewPolicy(s.project.id, EXACT_CLAUDE);
+      const submitted = await s.submitWork();
+      await expectApiError(
+        createReviewsService(testDb).requestReview(submitted.deliveryId, ownerKey, randomUUID(), {
+          modelPolicy: EXACT_CLAUDE,
+        }),
+        409,
+      );
+    });
+  });
+
   // Fix D I9: cancelling a review withdraws only OPEN questions and
   // ends waiting_answer runs too; answered Q&A history is preserved.
   it('I9: cancelReview preserves answered questions, withdraws open ones, and ends a waiting_answer run', async () => {
@@ -2553,5 +2766,163 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     expect(after.scopeVersion).toBe(repurposed.scopeVersion);
     expect(after.title).toBe('Repurposed draft');
     expect((await reviewRow(row!.id)).state).toBe('cancelled');
+  });
+  describe('GitHub review publishing', () => {
+    function fakeGithub(impl?: () => Promise<{ id: number; htmlUrl: string }>) {
+      const calls: Array<{
+        fullName: string;
+        number: number;
+        input: { commitId: string; event: string; body: string; comments: unknown[] };
+      }> = [];
+      return {
+        calls,
+        client: {
+          async createPullRequestReview(
+            fullName: string,
+            number: number,
+            input: { commitId: string; event: string; body: string; comments: unknown[] },
+          ) {
+            calls.push({ fullName, number, input });
+            return impl ? impl() : { id: 4_100_000_000 + calls.length, htmlUrl: `https://github.com/${fullName}/pull/${String(number)}#pullrequestreview-1` };
+          },
+        },
+      };
+    }
+
+    async function decide(
+      s: Awaited<ReturnType<typeof setup>>,
+      verdict: ReviewVerdict,
+      deliveriesDeps?: Parameters<typeof createDeliveriesService>[1],
+      findings: Array<{ criterionId?: string; path?: string; line?: number; message: string }> = [],
+    ) {
+      await s.submitWork();
+      const [row] = await testDb.select().from(reviewRequestsTable);
+      const reviewIssue = await issueRow(row!.reviewIssueId);
+      await submitVerdict({
+        reviewerOwner: s.reviewer.owner,
+        reviewerAgentId: s.reviewer.agent.id,
+        reviewKey: reviewIssue.key,
+        verdict,
+        findings,
+        deliveriesDeps,
+      });
+      return row!;
+    }
+
+    it('posts a changes_requested verdict once with inline comments, and replays never repost', async () => {
+      const github = fakeGithub();
+      const s = await setup({ requiresIndependentReview: true });
+      const row = await decide(s, 'changes_requested', { githubClient: github.client }, [
+        { criterionId: 'c1', path: 'src/fix.ts', line: 12, message: 'Null dereference on empty filter set' },
+        { path: 'src/other.ts', message: 'No line known' },
+      ]);
+
+      expect(github.calls).toHaveLength(1);
+      const call = github.calls[0]!;
+      expect(call).toMatchObject({ fullName: 'owner/repo-a', number: 11 });
+      expect(call.input.commitId).toBe(HEAD_A);
+      expect(call.input.event).toBe('REQUEST_CHANGES');
+      expect(call.input.body).toContain(s.issue.key);
+      expect(call.input.body).toContain('src/other.ts: No line known');
+      expect(call.input.comments).toEqual([
+        { path: 'src/fix.ts', line: 12, body: '[c1] Null dereference on empty filter set' },
+      ]);
+
+      const posted = await reviewRow(row.id);
+      expect(posted.githubReviewId).toBe(4_100_000_001);
+      expect(posted.githubReviewUrl).toContain('/pull/11');
+
+      const reviewComments = await testDb
+        .select()
+        .from(commentsTable)
+        .where(and(eq(commentsTable.issueId, s.issue.id), eq(commentsTable.authorKind, 'system')));
+      expect(reviewComments.filter((c) => c.bodyMd.startsWith('Independent review (delivery'))).toHaveLength(1);
+
+      // A second reconcile pass finds nothing to post.
+      const retry = await createReviewPublishingService(testDb, {
+        githubClient: github.client,
+      }).publishPendingForProject(s.project.id);
+      expect(retry).toEqual({ scanned: 0, posted: 0 });
+      expect(await createReviewPublishingService(testDb, { githubClient: github.client }).publish(row.id)).toBe(
+        'skipped',
+      );
+      expect(github.calls).toHaveLength(1);
+    });
+
+    it('posts APPROVE for a pass and COMMENT for an inconclusive verdict', async () => {
+      const passGithub = fakeGithub();
+      const pass = await setup({ requiresIndependentReview: true });
+      await decide(pass, 'pass', { githubClient: passGithub.client });
+      expect(passGithub.calls.map((c) => c.input.event)).toEqual(['APPROVE']);
+
+      await truncateAll(testDb);
+      await setupSession();
+      const inconclusiveGithub = fakeGithub();
+      const inconclusive = await setup({ requiresIndependentReview: true });
+      await decide(inconclusive, 'inconclusive', { githubClient: inconclusiveGithub.client });
+      expect(inconclusiveGithub.calls.map((c) => c.input.event)).toEqual(['COMMENT']);
+    });
+
+    it('keeps the verdict and leaves github_review_id null without a client, then converges on reconcile', async () => {
+      const s = await setup({ requiresIndependentReview: true });
+      const row = await decide(s, 'changes_requested', undefined, [
+        { criterionId: 'c1', path: 'src/fix.ts', line: 3, message: 'Broken' },
+      ]);
+      const decided = await reviewRow(row.id);
+      expect(decided.state).toBe('decided');
+      expect(decided.verdict).toBe('changes_requested');
+      expect(decided.githubReviewId).toBeNull();
+      expect(decided.githubReviewUrl).toBeNull();
+
+      // A failing post is retried by the explicit reconcile path.
+      let failing = true;
+      const github = fakeGithub(async () => {
+        if (failing) throw new Error('GitHub is down');
+        return { id: 77, htmlUrl: 'https://github.com/owner/repo-a/pull/11#pullrequestreview-77' };
+      });
+      const publishing = createReviewPublishingService(testDb, { githubClient: github.client });
+      expect(await publishing.publish(row.id)).toBe('failed');
+      expect((await reviewRow(row.id)).githubReviewId).toBeNull();
+      expect((await reviewRow(row.id)).verdict).toBe('changes_requested');
+
+      failing = false;
+      expect(await publishing.publishPendingForProject(s.project.id)).toEqual({ scanned: 1, posted: 1 });
+      expect((await reviewRow(row.id)).githubReviewId).toBe(77);
+      expect(await publishing.publishPendingForProject(s.project.id)).toEqual({ scanned: 0, posted: 0 });
+    });
+
+    it('carries the findings and the GitHub review link into the repair order prompt', async () => {
+      const github = fakeGithub();
+      const s = await setup({ requiresIndependentReview: true });
+      await decide(s, 'changes_requested', { githubClient: github.client }, [
+        { criterionId: 'c1', path: 'src/fix.ts', line: 12, message: 'Null dereference on empty filter set' },
+      ]);
+
+      const acquired = await createWorkQueueService(testDb).acquire(s.implementer.owner, {
+        agentId: s.implementer.agent.id,
+        issueKey: s.issue.key,
+        requestId: randomUUID(),
+      });
+      const prompt = acquired.work!.prompt;
+      expect(prompt).toContain('Independent review requested changes');
+      expect(prompt).toContain('src/fix.ts:12: Null dereference on empty filter set');
+      expect(prompt).toContain('https://github.com/owner/repo-a/pull/11#pullrequestreview-1');
+      expect(prompt).toContain('do not open a new one');
+    });
+
+    it('sends the source issue key with review work', async () => {
+      const s = await setup({ requiresIndependentReview: true });
+      await s.submitWork();
+      const [row] = await testDb.select().from(reviewRequestsTable);
+      const reviewIssue = await issueRow(row!.reviewIssueId);
+      const acquired = await createWorkQueueService(testDb).acquire(s.reviewer.owner, {
+        agentId: s.reviewer.agent.id,
+        issueKey: reviewIssue.key,
+        requestId: randomUUID(),
+      });
+      expect(acquired.work?.kind).toBe('review');
+      expect(acquired.work?.sourceIssueKey).toBe(s.issue.key);
+      expect(s.work.sourceIssueKey ?? null).toBeNull();
+    });
   });
 });

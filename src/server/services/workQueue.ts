@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import {
   agentRuns,
@@ -14,6 +14,7 @@ import {
 } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
 import { lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
+import { deriveWorkBranch, kindUsesWorkBranch } from '../lib/workBranch.js';
 import { buildWorkContext, probeMandatoryContextBudget } from './workContext.js';
 import { lockWorkOrderContext } from './workOrders.js';
 import {
@@ -995,6 +996,15 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
               .update(agents)
               .set({ lastSeenAt: at })
               .where(eq(agents.id, agent.id));
+            // One issue, one branch: assigned at the first implement-like
+            // acquisition under the issue lock and never rewritten, so
+            // every later repair or retry reuses the same branch and PR.
+            if (kindUsesWorkBranch(order.kind) && issue.workBranch === null) {
+              await tx
+                .update(issues)
+                .set({ workBranch: deriveWorkBranch(issue.key, issue.title) })
+                .where(and(eq(issues.id, issue.id), isNull(issues.workBranch)));
+            }
 
             // Final readiness check after the projection writes.
             const [orderCheck] = await tx

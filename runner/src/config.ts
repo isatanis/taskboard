@@ -44,14 +44,14 @@ export interface RunnerConfig {
   /** Base folder for the slug fallback when a repository has no folder hint. */
   workspaceRoot?: string;
   /**
-   * Dedicated local root under which managed per-run worktrees are created
+   * Dedicated local root under which managed issue workspaces and per-run checkouts are created
    * (see `workspace.ts`). Never a checkout the operator works in directly.
    */
   managedWorkspaceRoot?: string;
   /**
    * Local repository allowlist for managed runs (`RUNNER_REPOSITORIES`):
-   * server repository id → operator checkout path + expected `origin`.
-   * Managed provisioning refuses a work repository with no mapping
+   * server repository id → optional operator checkout path + expected
+   * `origin`. Managed provisioning refuses a work repository with no mapping
    * (typed setup block) instead of guessing.
    */
   repositories: RunnerRepositoryMapping[];
@@ -92,6 +92,12 @@ export interface RunnerConfig {
    * this is unset, the supervisor refuses to spawn.
    */
   skillPackGitUrl?: string;
+  /**
+   * Usage cap (`RUNNER_MAX_RUNS_PER_WINDOW`): at most this many run starts
+   * per sliding `usageWindowMs`. Unset means no cap.
+   */
+  maxRunsPerWindow?: number;
+  usageWindowMs?: number;
 }
 
 function parseModelProfile(
@@ -134,7 +140,11 @@ function parseModelProfile(
  */
 export interface RunnerRepositoryMapping {
   id: number;
-  path: string;
+  /**
+   * Operator checkout the durable clone is seeded from. Absent means the
+   * durable clone is created by `git clone <expectedRemote>`.
+   */
+  path?: string;
   expectedRemote: string;
 }
 
@@ -156,6 +166,7 @@ export const RUNNER_DEFAULTS = {
   retryBackoffMs: 60_000,
   retryMaxBackoffMs: 15 * 60_000,
   killGraceMs: 5_000,
+  usageWindowMs: 5 * 60 * 60_000,
 } as const;
 
 function clean(value: string | undefined): string | undefined {
@@ -206,7 +217,7 @@ function normalizeBaseUrl(raw: string): string {
 }
 
 /**
- * Parses `RUNNER_REPOSITORIES` (a JSON array of `{id, path, expectedRemote}`).
+ * Parses `RUNNER_REPOSITORIES` (a JSON array of `{id, path?, expectedRemote}`).
  * Shape and uniqueness are enforced here; canonical-path, overlap, and git
  * identity checks happen in `workspace.ts` before any worktree is created.
  */
@@ -220,12 +231,12 @@ export function parseRepositoryMappings(
     parsed = JSON.parse(text);
   } catch {
     throw new RunnerConfigError(
-      'RUNNER_REPOSITORIES must be a JSON array of {id, path, expectedRemote} objects',
+      'RUNNER_REPOSITORIES must be a JSON array of {id, path?, expectedRemote} objects',
     );
   }
   if (!Array.isArray(parsed)) {
     throw new RunnerConfigError(
-      'RUNNER_REPOSITORIES must be a JSON array of {id, path, expectedRemote} objects',
+      'RUNNER_REPOSITORIES must be a JSON array of {id, path?, expectedRemote} objects',
     );
   }
   const mappings: RunnerRepositoryMapping[] = [];
@@ -234,29 +245,37 @@ export function parseRepositoryMappings(
   for (const entry of parsed) {
     const candidate = entry as Partial<RunnerRepositoryMapping> | null;
     const id = candidate?.id;
-    const path = typeof candidate?.path === 'string' ? candidate.path.trim() : '';
+    const rawPath = candidate?.path;
+    // A present-but-blank path is a typo, not "clone from the remote".
+    if (rawPath !== undefined && (typeof rawPath !== 'string' || rawPath.trim() === '')) {
+      throw new RunnerConfigError(
+        'RUNNER_REPOSITORIES entry path must be a non-empty string when present',
+      );
+    }
+    const path = rawPath?.trim();
     const expectedRemote =
       typeof candidate?.expectedRemote === 'string' ? candidate.expectedRemote.trim() : '';
     if (
       typeof id !== 'number' ||
       !Number.isInteger(id) ||
       id < 1 ||
-      path === '' ||
       expectedRemote === ''
     ) {
       throw new RunnerConfigError(
-        'RUNNER_REPOSITORIES entries must carry a positive integer id, a non-empty path, and a non-empty expectedRemote',
+        'RUNNER_REPOSITORIES entries must carry a positive integer id and a non-empty expectedRemote (path is optional)',
       );
     }
     if (seenIds.has(id)) {
       throw new RunnerConfigError(`RUNNER_REPOSITORIES has a duplicate repository id ${id}`);
     }
-    if (seenPaths.has(path)) {
-      throw new RunnerConfigError(`RUNNER_REPOSITORIES repeats the checkout path "${path}"`);
+    if (path !== undefined) {
+      if (seenPaths.has(path)) {
+        throw new RunnerConfigError(`RUNNER_REPOSITORIES repeats the checkout path "${path}"`);
+      }
+      seenPaths.add(path);
     }
     seenIds.add(id);
-    seenPaths.add(path);
-    mappings.push({ id, path, expectedRemote });
+    mappings.push({ id, ...(path !== undefined ? { path } : {}), expectedRemote });
   }
   return mappings;
 }
@@ -315,6 +334,17 @@ export function parseRunnerConfig(
     );
   }
 
+  const maxRunsPerWindow =
+    clean(env.RUNNER_MAX_RUNS_PER_WINDOW) === undefined
+      ? undefined
+      : intEnv(env, 'RUNNER_MAX_RUNS_PER_WINDOW', 0, { min: 1 });
+  const managedWorkspaceRoot = clean(env.RUNNER_MANAGED_WORKSPACE_ROOT);
+  if (maxRunsPerWindow !== undefined && managedWorkspaceRoot === undefined) {
+    throw new RunnerConfigError(
+      'RUNNER_MAX_RUNS_PER_WINDOW requires RUNNER_MANAGED_WORKSPACE_ROOT: the usage window is persisted under it so a restart does not reset the cap',
+    );
+  }
+
   return {
     mode,
     baseUrl: normalizeBaseUrl(clean(env.RUNNER_BASE_URL) ?? RUNNER_DEFAULTS.baseUrl),
@@ -331,7 +361,7 @@ export function parseRunnerConfig(
       min: 1_000,
     }),
     workspaceRoot: clean(env.RUNNER_WORKSPACE_ROOT),
-    managedWorkspaceRoot: clean(env.RUNNER_MANAGED_WORKSPACE_ROOT),
+    managedWorkspaceRoot,
     repositories: parseRepositoryMappings(env.RUNNER_REPOSITORIES),
     maxRetries: intEnv(env, 'RUNNER_MAX_RETRIES', RUNNER_DEFAULTS.maxRetries, { min: 1 }),
     retryBackoffMs: intEnv(
@@ -364,5 +394,9 @@ export function parseRunnerConfig(
     ),
     modelProfile: parseModelProfile(env),
     skillPackGitUrl: clean(env.RUNNER_SKILL_PACK_GIT_URL),
+    ...(maxRunsPerWindow !== undefined ? { maxRunsPerWindow } : {}),
+    usageWindowMs: intEnv(env, 'RUNNER_USAGE_WINDOW_MS', RUNNER_DEFAULTS.usageWindowMs, {
+      min: 60_000,
+    }),
   };
 }
