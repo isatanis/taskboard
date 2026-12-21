@@ -22,15 +22,25 @@ export const WORK_STATE_LABELS: Record<WorkOrderState, string> = {
   cancelled: 'Cancelled',
 };
 
-/** The one blocker that leaves the owner nothing to do but wait. */
+/** Evidence is complete and passing; only a verified merge is missing. */
 export function awaitsVerifiedMergeOnly(acceptBlockedReasons: readonly string[]): boolean {
   return acceptBlockedReasons.length === 1 && acceptBlockedReasons[0] === 'required_pr_unverified';
 }
 
 /**
- * Fact chip for a submitted order. It only asks for the owner when the server
- * offers them something to decide; otherwise it names the wait, or says nothing
- * because the delivery section already shows what is wrong.
+ * Note shown instead of the blocked-evidence error while only the merge is
+ * missing. The client cannot tell whether Taskboard will auto-merge, or whether
+ * the pull request was closed or merged at another commit, so it claims neither.
+ */
+export function mergeWaitNote(acceptBlockedReasons: readonly string[]): string | null {
+  if (!awaitsVerifiedMergeOnly(acceptBlockedReasons)) return null;
+  return 'The pull request must be merged before this can be accepted (required_pr_unverified). Merging it is up to you unless Taskboard auto-merges it. If it is already merged or closed and this still shows, revise with feedback.';
+}
+
+/**
+ * Fact chip for a submitted order. It asks for a review only when the server
+ * offers the owner something to decide; otherwise it names the merge wait, or
+ * says nothing because the delivery section already shows what is wrong.
  */
 export function submittedChipLabel(input: {
   kind: WorkOrderKind;

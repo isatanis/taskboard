@@ -8,7 +8,7 @@ import { api, ApiError } from '../api/client.js';
 import { dispatchInboxChanged } from '../lib/inboxEvents.js';
 import { registeredReviewProfiles, reviewRequestSelection } from '../lib/reviewRequest.js';
 import {
-  awaitsVerifiedMergeOnly,
+  mergeWaitNote,
   submittedChipLabel,
   WORK_KIND_LABELS,
   WORK_STATE_LABELS,
@@ -268,6 +268,7 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
           acceptBlockedReasons: view.acceptBlockedReasons,
         })
       : null;
+  const mergeNote = mergeWaitNote(view.acceptBlockedReasons);
   const reviewProfiles = registeredReviewProfiles(agents);
   const reviewSelection = reviewRequestSelection({
     sourceModelPolicy: order?.snapshot.modelPolicy,
@@ -449,12 +450,8 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
               </li>
             ))}
           </ul>
-          {awaitsVerifiedMergeOnly(view.acceptBlockedReasons) ? (
-            <p className="state-message">
-              Acceptance waits on a verified merge of the pull request (
-              {view.acceptBlockedReasons.join(', ')}). Nothing is needed from you unless you want to
-              revise it.
-            </p>
+          {mergeNote !== null ? (
+            <p className="state-message">{mergeNote}</p>
           ) : view.acceptBlockedReasons.length > 0 ? (
             <p className="inline-error" role="alert">
               Acceptance is blocked by missing or mismatched evidence ({view.acceptBlockedReasons.join(', ')}).

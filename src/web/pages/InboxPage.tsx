@@ -10,6 +10,7 @@ import type {
 } from '../../shared/contracts.js';
 import { api, ApiError } from '../api/client.js';
 import { dispatchInboxChanged } from '../lib/inboxEvents.js';
+import { plainSnippet } from '../lib/inboxSnippet.js';
 import { statusLabel } from '../components/StatusPill.js';
 import WorkOverviewItemRow from '../components/WorkOverviewItem.js';
 
@@ -49,11 +50,6 @@ function kindLabel(item: InboxItemResponse): string {
     case 'issue_created':
       return 'Issue created by agent';
   }
-}
-
-/** Snippets are cut from Markdown source; drop the marks a two-line preview cannot render. */
-function plainSnippet(snippet: string): string {
-  return snippet.replace(/(^|\s)#{1,6}\s+/g, '$1').replace(/\*\*|`/g, '');
 }
 
 function itemKey(item: InboxItemResponse): string {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { workOrderKindSchema, workOrderStateSchema } from '../../src/shared/contracts.js';
 import {
+  mergeWaitNote,
   submittedChipLabel,
   WORK_KIND_LABELS,
   WORK_STATE_LABELS,
@@ -28,6 +29,15 @@ describe('work labels', () => {
     expect(
       submittedChipLabel({ kind: 'review', canAccept: false, acceptBlockedReasons: [] }),
     ).toBeNull();
+  });
+
+  it('does not tell the owner that a merge wait needs nothing from them', () => {
+    const note = mergeWaitNote(['required_pr_unverified']);
+    expect(note).toContain('Merging it is up to you unless Taskboard auto-merges it');
+    expect(note).toContain('already merged or closed');
+    expect(note).not.toMatch(/nothing is needed/i);
+    expect(mergeWaitNote(['checks_not_passing', 'required_pr_unverified'])).toBeNull();
+    expect(mergeWaitNote([])).toBeNull();
   });
 
   it('names every work order state in operator wording', () => {
