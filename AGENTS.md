@@ -54,7 +54,10 @@ explicitly calls for one.
   (no Node/DOM APIs): the server tsconfig includes `src/shared` explicitly
   and the web bundle reaches it through imports.
 - `src/web/` — React SPA. `pages/`, `components/`, `lib/`, `api/client.ts`
-  (`api<T>()` fetch wrapper), single `styles.css`.
+  (`api<T>()` fetch wrapper), single `styles.css`. Production registers
+  the service worker from `pwa.ts`.
+- `public/` — PWA manifest, service worker, and icons. Vite copies this
+  directory into `dist/web` as-is.
 - `runner/` — standalone agent runner (`npm run runner`, own
   `runner/tsconfig.json`, built to `dist-runner/`). Polls `/mcp`, acquires
   managed work, and spawns agent CLIs. Imports nothing from `src/server`,
@@ -83,6 +86,7 @@ and the runner never reads `.env`.
 | Dev API server (watch, port 8787) | `npm run dev:server` |
 | Dev web app (Vite; proxies `/api`, `/mcp`, `/webhooks`, `/healthz` to 8787) | `npm run dev:web` |
 | Build (`dist/web` + `dist/server`) | `npm run build` |
+| PWA assets | `public/` is copied into `dist/web` by `vite build` |
 | Build runner (`dist-runner/`) | `npm run build:runner` |
 | Start built server | `npm start` |
 | Agent runner (reads `runner.env`; `-- --once` for one cycle) | `npm run runner` |
