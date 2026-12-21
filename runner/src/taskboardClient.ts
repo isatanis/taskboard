@@ -13,29 +13,7 @@ import { isSafeIssueKey, isSafeWorkBranch } from './workspace.js';
  * request, no session ids), so each tool call is an independent JSON-RPC
  * request — there is no `initialize` handshake or session to maintain.
  * This mirrors the proven call shape in `tests/integration/mcpTransport.test.ts`.
- *
- * Claim conflicts arrive as tool results, not HTTP status codes: the HTTP
- * exchange succeeds (200) with `result.isError: true` and the service
- * message ("Issue X cannot be claimed from status …"). The client maps
- * that (and a defensive HTTP 409) to {@link ClaimConflictError} so the
- * runner can skip a lost race without spawning an agent.
  */
-
-export interface CommentPayload {
-  id: number;
-  authorKind: string;
-  bodyMd: string;
-  createdAt: string;
-}
-
-export interface ContextRepositoryPayload {
-  id: number;
-  slug: string;
-  name: string;
-  githubFullName: string | null;
-  folderHint: string | null;
-  defaultBranch: string;
-}
 
 export interface CapabilitiesPayload {
   protocolVersion: number;
@@ -54,107 +32,6 @@ export interface QuestionPayload {
   answeredAt?: string | null;
   status?: string;
   [key: string]: unknown;
-}
-
-export interface IssueContextPayload {
-  issue: {
-    key: string;
-    title: string;
-    descriptionMd: string;
-    acceptanceCriteriaMd: string | null;
-    status: string;
-    priority: string;
-  };
-  repositories: ContextRepositoryPayload[];
-  pullRequests: Array<{ state: string; url: string; branch: string | null }>;
-  /** Open structured question, if any — the runner must not spawn while set. */
-  pendingQuestion?: QuestionPayload | null;
-  lastAnsweredQuestion?: QuestionPayload | null;
-  recentComments: CommentPayload[];
-  instruction: string;
-  /**
-   * The server-rendered handoff prompt (wire contract v1, required). The
-   * runner spawns agents with this string verbatim — it never re-renders
-   * a local copy. A server that omits it is too old for this runner.
-   */
-  prompt: string;
-}
-
-export interface IssueSummaryPayload {
-  id?: number;
-  key: string;
-  title: string;
-  status: string;
-  assigneeKind?: string;
-  priority?: string;
-  claimedAt?: string | null;
-  heartbeatAt?: string | null;
-  /**
-   * Owning project's execution mode when the server reports it (4C).
-   * The legacy runner skips anything but an explicit `legacy` value
-   * when present; older servers omit it and are treated as legacy
-   * (their lack of managed projects makes the distinction moot), with
-   * server-side managed guards as the backstop.
-   */
-  executionMode?: string;
-  [key: string]: unknown;
-}
-
-export type TimelineItemPayload =
-  | { kind: 'comment'; comment: CommentPayload }
-  | { kind: 'activity'; activity: Record<string, unknown> };
-
-export interface IssueDetailPayload extends IssueSummaryPayload {
-  timeline: TimelineItemPayload[];
-}
-
-export interface UpdateIssuePatch {
-  status?: string;
-  assigneeKind?: string;
-  /**
-   * Conditional release: send the exact `claimedAt` stamp from the claim
-   * being released. The server applies the release to `todo` only when
-   * the claim is unchanged; the runner never falls back to an
-   * unconditional patch after a refusal.
-   */
-  ifClaimedAt?: string;
-}
-
-/** The surface the runner core depends on. Tests inject a fake with this shape. */
-export interface TaskboardClient {
-  /** `tools/list` discovery: the tool names the server actually advertises. */
-  listTools(): Promise<string[]>;
-  /** `get_capabilities` (wire contract v1): protocol version, features, tools. */
-  getCapabilities(): Promise<CapabilitiesPayload>;
-  listIssues(filter: {
-    status?: string;
-    assigneeKind?: string;
-  }): Promise<IssueSummaryPayload[]>;
-  claimIssue(issueKey: string): Promise<IssueDetailPayload>;
-  getIssueContext(issueKey: string): Promise<IssueContextPayload>;
-  getIssue(issueKey: string): Promise<IssueDetailPayload>;
-  addComment(issueKey: string, bodyMd: string): Promise<CommentPayload>;
-  askQuestion(
-    issueKey: string,
-    input: {
-      questionMd: string;
-      options?: string[];
-      recommendedDefaultMd?: string | null;
-    },
-  ): Promise<QuestionPayload>;
-  updateIssue(issueKey: string, patch: UpdateIssuePatch): Promise<IssueDetailPayload>;
-}
-
-export class ClaimConflictError extends Error {
-  readonly code = 'CLAIM_CONFLICT';
-
-  constructor(
-    readonly issueKey: string,
-    message: string,
-  ) {
-    super(message);
-    this.name = 'ClaimConflictError';
-  }
 }
 
 export class TaskboardToolError extends Error {
@@ -599,16 +476,6 @@ function validWorkPayload(value: unknown, tool: string): ManagedWorkPayload {
   return value as unknown as ManagedWorkPayload;
 }
 
-/** True for errors that mean "another runner won this issue; skip it". */
-export function isClaimConflict(err: unknown): boolean {
-  if (err instanceof ClaimConflictError) return true;
-  return (
-    typeof err === 'object' &&
-    err !== null &&
-    (err as { code?: unknown }).code === 'CLAIM_CONFLICT'
-  );
-}
-
 interface JsonRpcMessage {
   jsonrpc?: string;
   id?: number | string;
@@ -648,11 +515,11 @@ export interface HttpMcpClientOptions {
   baseUrl: string;
   token: string;
   fetchFn?: typeof fetch;
-  /** Per-request deadline; 0/unset disables (legacy default). */
+  /** Per-request deadline; 0/unset disables (default). */
   requestTimeoutMs?: number;
 }
 
-export class HttpMcpClient implements TaskboardClient, ManagedTaskboardClient {
+export class HttpMcpClient implements ManagedTaskboardClient {
   readonly #endpoint: string;
   readonly #token: string;
   readonly #fetchFn: typeof fetch;
@@ -664,26 +531,6 @@ export class HttpMcpClient implements TaskboardClient, ManagedTaskboardClient {
     this.#token = options.token;
     this.#fetchFn = options.fetchFn ?? fetch;
     this.#requestTimeoutMs = options.requestTimeoutMs ?? 0;
-  }
-
-  async listIssues(filter: {
-    status?: string;
-    assigneeKind?: string;
-  }): Promise<IssueSummaryPayload[]> {
-    const args: Record<string, unknown> = {};
-    if (filter.status !== undefined) args.status = filter.status;
-    if (filter.assigneeKind !== undefined) args.assignee_kind = filter.assigneeKind;
-    const structured = await this.callTool('list_issues', args);
-    const issues = structured.issues;
-    if (!Array.isArray(issues)) {
-      throw new TaskboardToolError('Malformed list_issues response: missing issues array');
-    }
-    return issues as IssueSummaryPayload[];
-  }
-
-  async claimIssue(issueKey: string): Promise<IssueDetailPayload> {
-    const structured = await this.callTool('claim_issue', { issue_key: issueKey }, issueKey);
-    return structured as unknown as IssueDetailPayload;
   }
 
   async listTools(): Promise<string[]> {
@@ -723,83 +570,6 @@ export class HttpMcpClient implements TaskboardClient, ManagedTaskboardClient {
       throw malformed('missing tools array');
     }
     return structured as unknown as CapabilitiesPayload;
-  }
-
-  async getIssueContext(issueKey: string): Promise<IssueContextPayload> {
-    const structured = await this.callTool('get_issue_context', { issue_key: issueKey });
-    // Wire contract v1: the server-rendered `prompt` is required. Validate
-    // the actual received fields here so an old server (or a truncated
-    // payload) fails loudly instead of the runner silently re-rendering a
-    // divergent local prompt.
-    if (typeof structured.prompt !== 'string' || structured.prompt.trim() === '') {
-      throw new TaskboardToolError(
-        'Malformed get_issue_context response: missing or empty prompt — the server is too old for this runner; upgrade the Taskboard server before running the runner',
-      );
-    }
-    const repositories = structured.repositories;
-    if (!Array.isArray(repositories)) {
-      throw new TaskboardToolError(
-        'Malformed get_issue_context response: missing repositories array',
-      );
-    }
-    for (const repo of repositories) {
-      const candidate = repo as { id?: unknown; slug?: unknown } | null;
-      if (
-        typeof candidate?.id !== 'number' ||
-        typeof candidate?.slug !== 'string' ||
-        candidate.slug.trim() === ''
-      ) {
-        throw new TaskboardToolError(
-          'Malformed get_issue_context response: repositories entries must carry a numeric id and a non-empty slug',
-        );
-      }
-    }
-    return structured as unknown as IssueContextPayload;
-  }
-
-  async getIssue(issueKey: string): Promise<IssueDetailPayload> {
-    const structured = await this.callTool('get_issue', { issue_key: issueKey });
-    return structured as unknown as IssueDetailPayload;
-  }
-
-  async addComment(issueKey: string, bodyMd: string): Promise<CommentPayload> {
-    const structured = await this.callTool('add_comment', {
-      issue_key: issueKey,
-      body_md: bodyMd,
-    });
-    return structured as unknown as CommentPayload;
-  }
-
-  async askQuestion(
-    issueKey: string,
-    input: {
-      questionMd: string;
-      options?: string[];
-      recommendedDefaultMd?: string | null;
-    },
-  ): Promise<QuestionPayload> {
-    const args: Record<string, unknown> = {
-      issue_key: issueKey,
-      question_md: input.questionMd,
-    };
-    if (input.options !== undefined) args.options = input.options;
-    if (input.recommendedDefaultMd !== undefined) {
-      args.recommended_default_md = input.recommendedDefaultMd;
-    }
-    const structured = await this.callTool('ask_question', args);
-    return structured as unknown as QuestionPayload;
-  }
-
-  async updateIssue(
-    issueKey: string,
-    patch: UpdateIssuePatch,
-  ): Promise<IssueDetailPayload> {
-    const args: Record<string, unknown> = { issue_key: issueKey };
-    if (patch.status !== undefined) args.status = patch.status;
-    if (patch.assigneeKind !== undefined) args.assignee_kind = patch.assigneeKind;
-    if (patch.ifClaimedAt !== undefined) args.if_claimed_at = patch.ifClaimedAt;
-    const structured = await this.callTool('update_issue', args);
-    return structured as unknown as IssueDetailPayload;
   }
 
   async claimNextIssue(input: {
@@ -1020,7 +790,6 @@ export class HttpMcpClient implements TaskboardClient, ManagedTaskboardClient {
   private async sendRpc(
     method: string,
     params: Record<string, unknown>,
-    claimKey?: string,
   ): Promise<JsonRpcResult> {
     const id = this.#nextId++;
     // The token is only ever placed in this header — never logged, never
@@ -1065,9 +834,6 @@ export class HttpMcpClient implements TaskboardClient, ManagedTaskboardClient {
           'Taskboard rejected the runner API token (unauthorized). Check RUNNER_API_TOKEN.',
         );
       }
-      if (res.status === 409 && claimKey !== undefined) {
-        throw new ClaimConflictError(claimKey, `Issue ${claimKey} cannot be claimed (HTTP 409)`);
-      }
       if (!res.ok) {
         const body = await res.text().catch(() => '');
         throw new TaskboardHttpError(
@@ -1092,16 +858,11 @@ export class HttpMcpClient implements TaskboardClient, ManagedTaskboardClient {
   private async callTool(
     name: string,
     args: Record<string, unknown>,
-    claimKey?: string,
   ): Promise<Record<string, unknown>> {
-    const result = await this.sendRpc('tools/call', { name, arguments: args }, claimKey);
+    const result = await this.sendRpc('tools/call', { name, arguments: args });
     const textContent = result.content?.[0]?.text ?? '';
     if (result.isError === true) {
-      // Service `ApiError`s surface this way over MCP. A claim refusal is
-      // the lost-race signal the runner waits for, so map it distinctly.
-      if (claimKey !== undefined && /cannot be claimed/i.test(textContent)) {
-        throw new ClaimConflictError(claimKey, textContent);
-      }
+      // Service `ApiError`s surface this way over MCP.
       const errorCode =
         typeof result._meta?.errorCode === 'string' && result._meta.errorCode !== ''
           ? result._meta.errorCode

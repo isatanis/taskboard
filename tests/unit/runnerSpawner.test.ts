@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildChildEnv } from '../../runner/src/runner.js';
+import { buildManagedChildEnv } from '../../runner/src/managedRunner.js';
 import {
   NodeAgentSpawner,
   parseCommandTemplate,
@@ -94,7 +94,7 @@ describe('NodeAgentSpawner (real child processes)', () => {
       issueKey: 'IS-1',
       folder: '/unused',
       cwd: process.cwd(),
-      env: buildChildEnv(process.env),
+      env: buildManagedChildEnv(process.env, {}),
       timeoutMs: 10_000,
       killGraceMs: 100,
       ...overrides,

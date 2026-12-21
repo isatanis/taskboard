@@ -1096,7 +1096,6 @@ describe('managed config additions', () => {
       RUNNER_AGENT_COMMAND: 'agent',
       RUNNER_AGENT_ID: '9',
     });
-    expect(managed.mode).toBe('managed');
     expect(managed.managedAgentId).toBe(9);
 
     expect(() =>

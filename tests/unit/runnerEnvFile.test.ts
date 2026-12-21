@@ -132,7 +132,6 @@ describe('loadRunnerEnv', () => {
     );
     expect(config.apiToken).toBe('tb_example');
     expect(config.agentCommand).toBe('claude -p "{prompt}"');
-    expect(config.mode).toBe('managed');
   });
 
   it('is enough for parseRunnerConfig when the shell has no runner variables', () => {

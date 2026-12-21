@@ -9,8 +9,6 @@
  * variable but never echo secret values.
  */
 
-export type RunnerMode = 'legacy' | 'managed';
-
 /**
  * This machine's verified local execution profile (7A): the exact
  * profile id, provider, and model/version the agent command runs,
@@ -26,12 +24,6 @@ export interface RunnerModelProfile {
 }
 
 export interface RunnerConfig {
-  /**
-   * Which supervisor this process runs: `managed` claims queued backlog
-   * work. Unset in hand-built configs means `managed`. `legacy` is
-   * refused at parse time.
-   */
-  mode?: RunnerMode;
   /** Taskboard origin, e.g. `http://localhost:8787` (no trailing slash). */
   baseUrl: string;
   /** Dedicated per-machine MCP API token (`tb_…`). Never logged. */
@@ -304,7 +296,6 @@ export function parseRunnerConfig(
   }
 
   const rawMode = clean(env.RUNNER_MODE);
-  let mode: RunnerMode = 'managed';
   if (rawMode !== undefined) {
     if (rawMode === 'legacy') {
       throw new RunnerConfigError(
@@ -316,7 +307,6 @@ export function parseRunnerConfig(
         `RUNNER_MODE must be "managed" (got "${rawMode}")`,
       );
     }
-    mode = rawMode;
   }
   const managedAgentId = ((): number | undefined => {
     const raw = clean(env.RUNNER_AGENT_ID);
@@ -328,7 +318,7 @@ export function parseRunnerConfig(
     }
     return Number(raw);
   })();
-  if (mode === 'managed' && managedAgentId === undefined) {
+  if (managedAgentId === undefined) {
     throw new RunnerConfigError(
       'RUNNER_AGENT_ID is required when RUNNER_MODE=managed: register an agent profile for the runner token (Settings → Agents) and set its id in runner.env or the process environment',
     );
@@ -346,7 +336,6 @@ export function parseRunnerConfig(
   }
 
   return {
-    mode,
     baseUrl: normalizeBaseUrl(clean(env.RUNNER_BASE_URL) ?? RUNNER_DEFAULTS.baseUrl),
     apiToken,
     agentCommand,

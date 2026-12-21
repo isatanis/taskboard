@@ -117,12 +117,12 @@ On each cycle the runner first verifies the server's capabilities (`tools/list` 
 | `RUNNER_MAX_CONCURRENT` | No | `1` | Parallel agent sessions per runner (1–16). |
 | `RUNNER_RUN_TIMEOUT_MS` | No | `1800000` (30 min) | Per-run timeout; SIGTERM, then SIGKILL after `RUNNER_KILL_GRACE_MS`. |
 | `RUNNER_KILL_GRACE_MS` | No | `5000` | Grace between SIGTERM and SIGKILL on timeout. |
-| `RUNNER_WORKSPACE_ROOT` | No | runner's working directory | Base for relative `folder_hint`s and the `<workspace>/<repo>` fallback when a repository has no hint. |
+| `RUNNER_WORKSPACE_ROOT` | No | runner's working directory | Accepted but unused since the legacy runner was removed. |
 | `RUNNER_MAX_RUNS_PER_WINDOW` | No | — (no cap) | At most this many run starts per `RUNNER_USAGE_WINDOW_MS`; the runner stops claiming while the window is full and never switches model. Requires `RUNNER_MANAGED_WORKSPACE_ROOT`. See [Agent runner](docs/runner.md#usage-cap). |
 | `RUNNER_USAGE_WINDOW_MS` | No | `18000000` (5 h) | Sliding window for the usage cap. Minimum `60000`. |
-| `RUNNER_MAX_RETRIES` | No | `3` | Consecutive crash/timeout attempts before the runner stops retrying an issue. |
-| `RUNNER_RETRY_BACKOFF_MS` | No | `60000` | First retry delay; doubles per failure. |
-| `RUNNER_RETRY_MAX_BACKOFF_MS` | No | `900000` (15 min) | Backoff cap. |
+| `RUNNER_MAX_RETRIES` | No | `3` | Accepted but unused since the legacy runner was removed. |
+| `RUNNER_RETRY_BACKOFF_MS` | No | `60000` | Accepted but unused since the legacy runner was removed. |
+| `RUNNER_RETRY_MAX_BACKOFF_MS` | No | `900000` (15 min) | Accepted but unused since the legacy runner was removed. |
 | `RUNNER_MODE` | No | `managed` | Runs the managed supervisor for queued backlog work. `legacy` refuses to start. `--once` is a real execution cycle, never a dry run. |
 | `RUNNER_AGENT_ID` | Yes | — | Managed agent profile id (Settings → Managed agents) sent on managed claims. |
 | `RUNNER_MODEL_PROFILE_ID` | With `RUNNER_MODEL_PROVIDER` + `RUNNER_MODEL` | — | This machine's verified local model profile id (all-or-nothing with provider + exact model; see [Agent runner](docs/runner.md#strict-model-profiles-7a)). |

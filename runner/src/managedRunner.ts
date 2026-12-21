@@ -944,9 +944,8 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           // human instead of retrying into a possibly dirty checkout.
           await dispatchRelease('workspace_uncertain', false);
         } else {
-          // Typed setup block (e.g. missing folder/mapping): the same
-          // structured-question path the legacy runner uses, but with
-          // no local paths sent to the server.
+          // Typed setup block (e.g. missing folder/mapping): ask a
+          // structured question, with no local paths sent to the server.
           const repoNote =
             setupErr.repositoryId !== undefined
               ? ` for repository ${setupErr.repositoryId}`
