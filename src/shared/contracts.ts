@@ -1423,12 +1423,9 @@ export const mcpUpdateIssueInputSchema = z.object({
   assignee_kind: assigneeKindSchema.optional(),
   // TB-3: a parent key attaches this issue as a sub-issue; null detaches it.
   parent_key: z.string().trim().min(1, 'Parent key is required').nullable().optional(),
-  // Conditional release (legacy runner retry): only with `status: 'todo'`
-  // and the exact `claimedAt` stamp from the claim being released. The
-  // server refuses (409) unless the locked issue is still `in_progress`,
-  // agent-assigned, stamped with this value, and has no open question,
-  // completion since the claim, or open PR. Not accepted by REST PATCH.
-  if_claimed_at: z.string().trim().min(1, 'if_claimed_at must be an ISO timestamp').optional(),
+  // Removed. Declared so the key is not stripped as unknown: the tool
+  // refuses any call that sends it.
+  if_claimed_at: z.unknown().optional(),
 });
 
 export const mcpAddCommentInputSchema = z.object({

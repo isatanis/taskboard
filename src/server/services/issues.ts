@@ -97,11 +97,6 @@ export interface UpdateIssuePatch {
   priority?: Priority;
   labels?: string[];
   assigneeKind?: AssigneeKind;
-  // Service-only conditional release (MCP `if_claimed_at`): ISO stamp of
-  // the claim being released. Stripped by `updateIssueRequestSchema`, so
-  // it is read off the raw patch like `actorKind` below. Only valid with
-  // `status: 'todo'`; see the conditional-release guard in `updateIssue`.
-  ifClaimedAt?: string | null;
   // TB-3: number attaches as a sub-issue of that parent; null detaches.
   parentId?: number | null;
   // Service-only (stripped by `updateIssueRequestSchema`): who is applying
@@ -482,7 +477,7 @@ function managedDenied(key: string, detail: string): ApiError {
   );
 }
 
-/** `findIssueById` under a row lock (conditional-release matching). */
+/** `findIssueById` under a row lock. */
 async function findIssueByIdLocked(tx: Executor, id: number): Promise<IssueRow> {
   const [row] = await tx.select().from(issues).where(eq(issues.id, id)).for('update').limit(1);
   if (!row) throw new ApiError(404, `Issue ${id} not found`);
@@ -851,87 +846,6 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     };
   }
 
-  /**
-   * Conditional release guard (legacy runner retry only): the patch may
-   * only set `status: 'todo'`, and only when the locked row is still the
-   * exact claim being released — `in_progress`, agent-assigned, matching
-   * claim stamp, no open question, no completion since the claim, and no
-   * open PR. Any mismatch leaves state untouched (409) for owner review;
-   * this is a cancellation guard, not proof of ownership.
-   */
-  async function assertConditionalRelease(
-    tx: Executor,
-    existing: IssueRow,
-    data: ReturnType<typeof updateIssueRequestSchema.parse>,
-    rawStamp: string | null,
-  ): Promise<void> {
-    const refused = (detail: string): ApiError =>
-      new ApiError(
-        409,
-        `Issue ${existing.key} conditional release refused: ${detail}; leave the issue for owner review`,
-      );
-    const otherFields = [
-      data.title !== undefined,
-      data.descriptionMd !== undefined,
-      data.acceptanceCriteriaMd !== undefined,
-      data.priority !== undefined,
-      data.labels !== undefined,
-      data.assigneeKind !== undefined,
-      data.parentId !== undefined,
-    ].some(Boolean);
-    if (data.status !== 'todo' || otherFields) {
-      throw new ApiError(
-        400,
-        'Conditional release (if_claimed_at) may only set status to todo',
-      );
-    }
-    if (rawStamp === null || rawStamp.trim() === '') throw refused('claim stamp is missing');
-    const stamp = new Date(rawStamp);
-    if (Number.isNaN(stamp.getTime())) {
-      throw new ApiError(400, 'if_claimed_at must be an ISO timestamp');
-    }
-    if (existing.status !== 'in_progress') {
-      throw refused(`status is ${existing.status}, not in_progress`);
-    }
-    if (existing.assigneeKind !== 'agent') {
-      throw refused(`assignee is ${existing.assigneeKind}, not agent`);
-    }
-    if (existing.claimedAt === null) throw refused('claim stamp is missing on the issue');
-    if (existing.claimedAt.getTime() !== stamp.getTime()) {
-      throw refused('claim stamp does not match the current claim');
-    }
-    const [openQuestion] = await tx
-      .select({ id: issueQuestions.id })
-      .from(issueQuestions)
-      .where(
-        and(eq(issueQuestions.issueId, existing.id), eq(issueQuestions.status, 'open')),
-      )
-      .for('update')
-      .limit(1);
-    if (openQuestion) throw refused('a question is open');
-    const [completion] = await tx
-      .select({ id: activities.id })
-      .from(activities)
-      .where(
-        and(
-          eq(activities.issueId, existing.id),
-          eq(activities.kind, 'agent_completed'),
-          sql`${activities.createdAt} >= ${existing.claimedAt}`,
-        ),
-      )
-      .limit(1);
-    if (completion) throw refused('the issue completed since the claim');
-    const [openPr] = await tx
-      .select({ id: pullRequests.id })
-      .from(issuePullRequests)
-      .innerJoin(pullRequests, eq(issuePullRequests.pullRequestId, pullRequests.id))
-      .where(
-        and(eq(issuePullRequests.issueId, existing.id), eq(pullRequests.state, 'open')),
-      )
-      .limit(1);
-    if (openPr) throw refused('an open PR is linked');
-  }
-
   async function updateIssue(
     id: number,
     patch: UpdateIssuePatch,
@@ -941,8 +855,6 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
     const data = parsed.data;
     const actorKind: AuthorKind = patch.actorKind ?? (actor !== undefined ? 'agent' : 'user');
-    // Read off the raw patch: the request schema strips `ifClaimedAt`.
-    const ifClaimedAtRaw = patch.ifClaimedAt;
 
     let beforeStatus: IssueStatus | undefined;
     let beforeAssigneeKind: AssigneeKind | undefined;
@@ -958,8 +870,8 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       // Managed guards (2B): while a live work order exists, protected
       // scope/status/assignment fields are frozen — priority and labels
       // stay editable. Without an order, managed issues still refuse
-      // completion-like moves and conditional release; scope edits bump
-      // scopeVersion below. Legacy projects are untouched by all of this.
+      // completion-like moves; scope edits bump scopeVersion below.
+      // Legacy projects are untouched by all of this.
       const mode = await loadExecutionMode(tx, existing.projectId);
       const managed = mode !== 'legacy';
       const liveOrder = managed ? await findLiveWorkOrder(tx, id) : undefined;
@@ -1015,12 +927,6 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
             );
           }
         }
-        if (!liveOrder && ifClaimedAtRaw !== undefined) {
-          throw managedDenied(existing.key, 'conditional release is a legacy-claim operation and is unavailable');
-        }
-      }
-      if (ifClaimedAtRaw !== undefined) {
-        await assertConditionalRelease(tx, existing, data, ifClaimedAtRaw);
       }
 
       const updates: Partial<IssueRow> = {};
