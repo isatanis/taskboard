@@ -280,6 +280,9 @@ export const issues = pgTable(
     scopeVersion: integer('scope_version').notNull().default(1),
     contextVersion: integer('context_version').notNull().default(1),
     startMode: startModeEnum('start_mode').notNull().default('autonomous'),
+    // Stable branch every implement/repair attempt of this issue pushes to.
+    // Assigned once at the first implement acquisition, never changed.
+    workBranch: text('work_branch'),
     ...timestamps,
   },
   (table) => [

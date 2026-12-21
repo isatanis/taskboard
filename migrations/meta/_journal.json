@@ -148,6 +148,13 @@
       "when": 1797765494574,
       "tag": "0020_illegal_tyrannus",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1797815379550,
+      "tag": "0021_ordinary_solo",
+      "breakpoints": true
     }
   ]
 }

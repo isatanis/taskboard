@@ -111,6 +111,7 @@ function work(runId: number, clock: FakeClock, over: Partial<ManagedWorkItem> = 
     contextVersion: 1,
     prompt: `Prompt for run ${runId}`,
     repositories: [],
+    workBranch: `IS-${runId}-work`,
     ...over,
   };
 }
@@ -399,8 +400,11 @@ function makeHarness(opts: {
     }
     return {
       cwd,
+      dir: dirname(cwd),
       pathsByRepositoryId,
       revisions,
+      persistent: false,
+      notes: [],
       cleanup: async () => {
         events.push(`cleanup:${w.runId}`);
         const result = opts.cleanupResult
@@ -701,8 +705,11 @@ describe('managed runner supervisor', () => {
     await h.clock.advance(16 * 60_000);
     releaseWorkspace({
       cwd: h.tempDir,
+      dir: h.tempDir,
       pathsByRepositoryId: {},
       revisions: {},
+      persistent: false,
+      notes: [],
       cleanup: async () => {
         cleaned = true;
         return { removedPaths: [h.tempDir], retainedPaths: [] };
@@ -879,11 +886,10 @@ describe('managed runner supervisor', () => {
     expect(h.client.releases).toHaveLength(0);
   });
 
-  it('held workspace (dirty retained previous work) -> release workspace_uncertain', async () => {
+  it('setup that leaves retained paths behind -> release workspace_uncertain', async () => {
     const h = harness({
       workspaceImpl: async () => {
-        throw new WorkspaceSetupError('previous work only in retained worktree', {
-          code: 'WORKSPACE_HELD',
+        throw new WorkspaceSetupError('workspace setup left a partial directory behind', {
           repositoryId: 7,
           retainedPaths: ['/tmp/retained-prev'],
         });
@@ -1225,6 +1231,21 @@ describe('HttpMcpClient managed methods (wire mapping + validation)', () => {
         requestId: 'req-bad-slug',
       }),
     ).rejects.toBeInstanceOf(TaskboardToolError);
+    for (const workBranch of ['', 'a/b', '../x', 'a b', 7]) {
+      await expect(
+        clientFor({ ...sampleWork, workBranch }).claimNextIssue({
+          agentId: 9,
+          requestId: 'req-bad-branch',
+        }),
+      ).rejects.toBeInstanceOf(TaskboardToolError);
+    }
+    for (const workBranch of ['IS-42-fix-login', null]) {
+      const acq = await clientFor({ ...sampleWork, workBranch }).claimNextIssue({
+        agentId: 9,
+        requestId: 'req-good-branch',
+      });
+      expect(acq.work?.workBranch).toBe(workBranch);
+    }
     await expect(
       clientFor({
         ...sampleWork,
@@ -1318,7 +1339,8 @@ describe('workspace appendix in the child prompt', () => {
     await flush();
     const req = h.spawner.requests[0]!;
     expect(req.prompt).toContain('repository 7 (app):');
-    expect(req.prompt).toContain('branch IS-42-r42-7');
+    expect(req.prompt).toContain('branch IS-42-work');
+    expect(req.prompt).toContain('previous attempt');
     expect(req.prompt).toContain('b'.repeat(40));
     h.spawner.resolveFor(42, { exitCode: 1 });
     await p;
@@ -1341,6 +1363,85 @@ describe('project workspace and skill materialization', () => {
     expect(h.workspaceOptions[0]?.projectSlug).toBe('taskboard');
     h.spawner.resolveFor(42, { exitCode: 1 });
     await p;
+  });
+
+  it('passes the stable workBranch for implement work and none for review or refine work', async () => {
+    const h = harness({ config: { maxConcurrent: 3 } });
+    const repositories = [{ id: 7, slug: 'app', defaultBranch: 'main', baseSha: null }];
+    h.client.claimQueue = [
+      work(42, h.clock, { projectSlug: 'taskboard', workBranch: 'IS-42-stable', repositories }),
+      work(43, h.clock, { projectSlug: 'taskboard', kind: 'review', workBranch: null, repositories }),
+      work(44, h.clock, { projectSlug: 'taskboard', kind: 'refine', workBranch: null, repositories }),
+    ];
+    const p = h.runner.pollOnce();
+    await flush();
+    expect(h.workspaceOptions.map((o) => o?.workBranch ?? null).sort()).toEqual([
+      'IS-42-stable',
+      null,
+      null,
+    ]);
+    const prompts = new Map(h.spawner.requests.map((r) => [r.runId, r.prompt]));
+    expect(prompts.get(42)).toContain('Stay on IS-42-stable');
+    expect(prompts.get(43)).toContain('detached read-only checkout');
+    expect(prompts.get(43)).not.toContain('previous attempt');
+    for (const id of [42, 43, 44]) h.spawner.resolveFor(id, { exitCode: 1 });
+    await p;
+  });
+
+  it('refuses to provision code-changing work that carries no workBranch', async () => {
+    const h = harness();
+    h.client.claimQueue = [work(42, h.clock, { projectSlug: 'taskboard', workBranch: null })];
+    const summary = await h.runner.pollOnce();
+    expect(h.workspaceCalls).toHaveLength(0);
+    expect(h.spawner.requests).toHaveLength(0);
+    expect(summary.setupBlocked).toBe(1);
+  });
+
+  it('keeps the persistent issue workspace and rebuilds its skill copy on every run', async () => {
+    const h = harness({
+      config: {
+        skillPackGitUrl: 'https://example.invalid/agent-skills.git',
+        managedWorkspaceRoot: '/tmp/tb-managed-root',
+      },
+      materializeSkills: async (input) => {
+        // The previous attempt's copy must be gone before materialization.
+        expect(existsSync(join(input.destDir, 'skills', 'stale.txt'))).toBe(false);
+        mkdirSync(join(input.destDir, 'skills', 'pre-pr-gate'), { recursive: true });
+        writeFileSync(join(input.destDir, 'skills', 'pre-pr-gate', 'SKILL.md'), '# pinned\n');
+        return { skillPaths: { 'pre-pr-gate': join(input.destDir, 'skills', 'pre-pr-gate') } };
+      },
+    });
+    const issueDir = join(h.tempDir, 'issues', 'IS-42');
+    const worktree = join(issueDir, 'app');
+    mkdirSync(worktree, { recursive: true });
+    mkdirSync(join(issueDir, '.skills', 'implementer', 'skills'), { recursive: true });
+    writeFileSync(join(issueDir, '.skills', 'implementer', 'skills', 'stale.txt'), 'old\n');
+    h.setWorkspaceImpl(async () => ({
+      cwd: worktree,
+      dir: issueDir,
+      persistent: true,
+      notes: ['repository 7 (app): local branch IS-42-work has diverged from origin/IS-42-work; it was left untouched (never reset).'],
+      pathsByRepositoryId: { 7: worktree },
+      revisions: { 7: 'b'.repeat(40) },
+      cleanup: async () => ({ removedPaths: [], retainedPaths: [] }),
+    }));
+    h.client.claimQueue = [
+      work(42, h.clock, {
+        projectSlug: 'taskboard',
+        factoryRole: 'implementer',
+        skillIndex,
+        repositories: [{ id: 7, slug: 'app', defaultBranch: 'main', baseSha: null }],
+      }),
+    ];
+    const p = h.runner.pollOnce();
+    await flush();
+    expect(h.skillCalls[0]!.destDir).toBe(join(issueDir, '.skills', 'implementer'));
+    expect(h.spawner.requests[0]!.prompt).toContain('Runner note: repository 7 (app): local branch IS-42-work has diverged');
+    h.spawner.resolveFor(42, { exitCode: 1 });
+    await p;
+    expect(existsSync(join(issueDir, '.skills', 'implementer', 'skills', 'pre-pr-gate', 'SKILL.md'))).toBe(true);
+    expect(existsSync(worktree)).toBe(true);
+    expect(h.logs.join('\n')).toContain(`issue workspace kept for the next attempt at ${issueDir}`);
   });
 
   it('refuses to spawn when skillIndex is present and the skill pack URL is unset', async () => {
@@ -1376,7 +1477,7 @@ describe('project workspace and skill materialization', () => {
       skillIds: ['pre-pr-gate'],
     });
     // Repo-less harness cwd is `<temp>/ws-run-42`; the run directory is its parent.
-    expect(h.skillCalls[0]!.destDir).toBe(join(h.tempDir, 'skills'));
+    expect(h.skillCalls[0]!.destDir).toBe(join(h.tempDir, '.skills', 'implementer'));
     expect(h.skillCalls[0]!.destDir).not.toContain(join('projects', 'taskboard', 'skills', skillIndex.pinSha));
     h.spawner.resolveFor(42, { exitCode: 1 });
     await p;
@@ -1394,6 +1495,9 @@ describe('project workspace and skill materialization', () => {
     mkdirSync(worktree, { recursive: true });
     h.setWorkspaceImpl(async () => ({
       cwd: worktree,
+      dir: runDir,
+      persistent: false,
+      notes: [],
       pathsByRepositoryId: { 7: worktree },
       revisions: { 7: 'b'.repeat(40) },
       cleanup: async () => ({ removedPaths: [worktree], retainedPaths: [] }),
@@ -1409,7 +1513,7 @@ describe('project workspace and skill materialization', () => {
     const p = h.runner.pollOnce();
     await flush();
     expect(h.skillCalls).toHaveLength(1);
-    expect(h.skillCalls[0]!.destDir).toBe(join(runDir, 'skills'));
+    expect(h.skillCalls[0]!.destDir).toBe(join(runDir, '.skills', 'implementer'));
     expect(
       h.skillCalls[0]!.destDir === worktree || h.skillCalls[0]!.destDir.startsWith(worktree + sep),
     ).toBe(false);
@@ -1431,6 +1535,9 @@ describe('project workspace and skill materialization', () => {
     mkdirSync(second, { recursive: true });
     h.setWorkspaceImpl(async () => ({
       cwd: runDir,
+      dir: runDir,
+      persistent: false,
+      notes: [],
       pathsByRepositoryId: { 7: first, 8: second },
       revisions: { 7: 'b'.repeat(40), 8: 'c'.repeat(40) },
       cleanup: async () => ({ removedPaths: [first, second], retainedPaths: [] }),
@@ -1449,7 +1556,7 @@ describe('project workspace and skill materialization', () => {
     const p = h.runner.pollOnce();
     await flush();
     expect(h.skillCalls).toHaveLength(1);
-    expect(h.skillCalls[0]!.destDir).toBe(join(runDir, 'skills'));
+    expect(h.skillCalls[0]!.destDir).toBe(join(runDir, '.skills', 'implementer'));
     h.spawner.resolveFor(42, { exitCode: 1 });
     await p;
   });
@@ -1466,6 +1573,9 @@ describe('project workspace and skill materialization', () => {
     mkdirSync(research, { recursive: true });
     h.setWorkspaceImpl(async () => ({
       cwd: research,
+      dir: runDir,
+      persistent: false,
+      notes: [],
       pathsByRepositoryId: {},
       revisions: {},
       cleanup: async () => ({ removedPaths: [research], retainedPaths: [] }),
@@ -1481,7 +1591,7 @@ describe('project workspace and skill materialization', () => {
     const p = h.runner.pollOnce();
     await flush();
     expect(h.skillCalls).toHaveLength(1);
-    expect(h.skillCalls[0]!.destDir).toBe(join(runDir, 'skills'));
+    expect(h.skillCalls[0]!.destDir).toBe(join(runDir, '.skills', 'implementer'));
     h.spawner.resolveFor(42, { exitCode: 1 });
     await p;
   });
@@ -1540,6 +1650,9 @@ describe('project workspace and skill materialization', () => {
       const current = w.runId === 42 ? first : second;
       return {
         cwd: current.worktree,
+        dir: current.runDir,
+        persistent: false,
+        notes: [],
         pathsByRepositoryId: { 7: current.worktree },
         revisions: { 7: 'b'.repeat(40) },
         cleanup: async () => ({ removedPaths: [current.worktree], retainedPaths: [] }),
@@ -1563,7 +1676,7 @@ describe('project workspace and skill materialization', () => {
     await flush();
     expect(h.skillCalls).toHaveLength(2);
     const dests = h.skillCalls.map((call) => call.destDir).sort();
-    expect(dests).toEqual([join(first.runDir, 'skills'), join(second.runDir, 'skills')].sort());
+    expect(dests).toEqual([join(first.runDir, '.skills', 'implementer'), join(second.runDir, '.skills', 'implementer')].sort());
     expect(dests[0]).not.toBe(dests[1]);
     h.spawner.resolveFor(42, { exitCode: 1 });
     h.spawner.resolveFor(43, { exitCode: 1 });
@@ -1589,6 +1702,9 @@ describe('project workspace and skill materialization', () => {
     mkdirSync(worktree, { recursive: true });
     h.setWorkspaceImpl(async () => ({
       cwd: worktree,
+      dir: runDir,
+      persistent: false,
+      notes: [],
       pathsByRepositoryId: { 7: worktree },
       revisions: { 7: 'b'.repeat(40) },
       cleanup: async () => {
@@ -1611,7 +1727,7 @@ describe('project workspace and skill materialization', () => {
     ];
     const p = h.runner.pollOnce();
     await flush();
-    expect(existsSync(join(runDir, 'skills', 'skills', 'pre-pr-gate', 'SKILL.md'))).toBe(true);
+    expect(existsSync(join(runDir, '.skills', 'implementer', 'skills', 'pre-pr-gate', 'SKILL.md'))).toBe(true);
     h.spawner.resolveFor(42, { exitCode: 1 });
     await p;
     expect(existsSync(runDir)).toBe(false);
@@ -1636,6 +1752,9 @@ describe('project workspace and skill materialization', () => {
     mkdirSync(worktree, { recursive: true });
     h.setWorkspaceImpl(async () => ({
       cwd: worktree,
+      dir: runDir,
+      persistent: false,
+      notes: [],
       pathsByRepositoryId: { 7: worktree },
       revisions: { 7: 'b'.repeat(40) },
       cleanup: async () => ({ removedPaths: [], retainedPaths: [worktree] }),
@@ -1652,7 +1771,7 @@ describe('project workspace and skill materialization', () => {
     await flush();
     h.spawner.resolveFor(42, { exitCode: 1 });
     await p;
-    expect(existsSync(join(runDir, 'skills', 'skills', 'pre-pr-gate', 'SKILL.md'))).toBe(true);
+    expect(existsSync(join(runDir, '.skills', 'implementer', 'skills', 'pre-pr-gate', 'SKILL.md'))).toBe(true);
   });
 
   it('does not spawn when the skill pin is missing', async () => {

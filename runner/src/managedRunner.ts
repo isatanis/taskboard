@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, realpath, rm, rmdir } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { isAbsolute, join, resolve, sep } from 'node:path';
 import type { RunnerConfig } from './config.js';
 import {
   buildOutcomeInstructions,
@@ -349,21 +349,13 @@ function validManagedWork(work: ManagedWorkPayload): boolean {
   );
 }
 
-function isInsidePath(child: string, parent: string): boolean {
-  return child === parent || child.startsWith(parent + sep);
+/** Review and refine orders are read-only and carry no work branch. */
+function usesWorkBranch(kind: string | undefined): boolean {
+  return kind !== 'review' && kind !== 'refine';
 }
 
-/**
- * Skill copies belong in the run directory beside the worktrees, never
- * inside a git worktree. Single-repo `cwd` is the worktree; repo-less
- * `cwd` is the research directory; multi-repo `cwd` is the run directory.
- */
-function skillCopyRunDir(
-  cwd: string,
-  pathsByRepositoryId: Record<number, string>,
-): string {
-  if (Object.keys(pathsByRepositoryId).length > 1) return cwd;
-  return dirname(cwd);
+function isInsidePath(child: string, parent: string): boolean {
+  return child === parent || child.startsWith(parent + sep);
 }
 
 type DispatchResult<T> =
@@ -821,14 +813,19 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         resumeRefs = undefined;
       }
       try {
+        if (usesWorkBranch(claimedWork.kind) && !claimedWork.workBranch) {
+          throw new WorkspaceSetupError(
+            'managed work carries no workBranch; refusing to provision a branch-less workspace for code-changing work',
+          );
+        }
         workspace = await prepareFn(claimedWork, config.repositories, {
           root: config.managedWorkspaceRoot,
           homeDir: deps.homeDir,
           cwd: deps.cwd,
-          // Review runs (7C) inspect the exact delivered revision in
-          // a detached, branch-less checkout — read-only by
-          // construction on the runner side too.
-          readOnly: claimedWork.kind === 'review',
+          // Implement work reuses the issue's durable workspace on its
+          // stable branch. Review and refine orders carry no branch and get
+          // a per-run detached, read-only checkout of the exact revision.
+          workBranch: claimedWork.workBranch ?? null,
           ...(claimedWork.projectSlug !== undefined
             ? { projectSlug: claimedWork.projectSlug }
             : {}),
@@ -849,7 +846,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
             `run ${control.runId}: workspace setup retained path(s): ${retained.join(', ')}`,
           );
         }
-        if (setupErr?.code === 'WORKSPACE_HELD' || retained.length > 0 || setupErr === null) {
+        if (retained.length > 0 || setupErr === null) {
           // Uncertain local state (or an untyped failure): hold for a
           // human instead of retrying into a possibly dirty checkout.
           await dispatchRelease('workspace_uncertain', false);
@@ -865,7 +862,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
             client.askRunQuestion(control.runId, requestId, {
               questionMd: `Runner cannot start an agent session: managed workspace provisioning failed${repoNote} before any child started (WORKSPACE_SETUP_BLOCKED). Fix the local runner workspace mapping or checkout on the runner machine, then answer this question.`,
               recommendedDefaultMd:
-                'Recheck: verify the local repository mapping and sync state on the runner machine, then answer; the next attempt provisions a fresh workspace.',
+                'Recheck: verify the local repository mapping and sync state on the runner machine, then answer; the next attempt retries workspace setup (an existing issue workspace is reused).',
               handoffMd:
                 'Runner workspace setup was blocked before any child process started; no work was attempted in this run.',
             }),
@@ -1033,16 +1030,14 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         return entry;
       }
 
+      const workBranch = usesWorkBranch(freshWork.kind) ? (freshWork.workBranch ?? null) : null;
       const appendixEntries = [...freshWork.repositories]
         .sort((a, b) => a.id - b.id)
         .map((repo) => ({
           repositoryId: repo.id,
           slug: repo.slug,
           path: workspace!.pathsByRepositoryId[repo.id]!,
-          branch:
-            freshWork.kind === 'review'
-              ? '(detached read-only checkout, no branch)'
-              : `${freshWork.issueKey}-r${freshWork.runId}-${repo.id}`,
+          branch: workBranch ?? '(detached read-only checkout, no branch)',
           revision: workspace!.revisions[repo.id] ?? repo.baseSha ?? '',
         }));
       let skillAppendixIndex = freshWork.skillIndex ?? claimedWork.skillIndex ?? null;
@@ -1059,7 +1054,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
               questionMd:
                 'Runner cannot start an agent session: managed workspace provisioning failed before any child started (WORKSPACE_SETUP_BLOCKED). Fix the local runner workspace mapping or checkout on the runner machine, then answer this question.',
               recommendedDefaultMd:
-                'Recheck: set RUNNER_SKILL_PACK_GIT_URL to the skill pack git URL on the runner machine, then answer; the next attempt provisions a fresh workspace.',
+                'Recheck: set RUNNER_SKILL_PACK_GIT_URL to the skill pack git URL on the runner machine, then answer; the next attempt retries workspace setup (an existing issue workspace is reused).',
               handoffMd:
                 'Runner workspace setup was blocked before any child process started; no work was attempted in this run.',
             }),
@@ -1079,7 +1074,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
               questionMd:
                 'Runner cannot start an agent session: managed workspace provisioning failed before any child started (WORKSPACE_SETUP_BLOCKED). Fix the local runner workspace mapping or checkout on the runner machine, then answer this question.',
               recommendedDefaultMd:
-                'Recheck: pin the project skill pack to a commit SHA, then answer; the next attempt provisions a fresh workspace.',
+                'Recheck: pin the project skill pack to a commit SHA, then answer; the next attempt retries workspace setup (an existing issue workspace is reused).',
               handoffMd:
                 'Runner skill materialization was blocked before any child process started; no work was attempted in this run.',
             }),
@@ -1094,7 +1089,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           const rootInput = config.managedWorkspaceRoot?.trim();
           if (!rootInput) {
             throw new WorkspaceSetupError(
-              'no managed workspace root configured: set RUNNER_MANAGED_WORKSPACE_ROOT to a dedicated local directory for per-run worktrees',
+              'no managed workspace root configured: set RUNNER_MANAGED_WORKSPACE_ROOT to a dedicated local directory for managed workspaces',
             );
           }
           const rootRaw = expandHome(rootInput, homeDir);
@@ -1124,8 +1119,10 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
               'skill materialization requires a provisioned workspace',
             );
           }
-          const runDir = skillCopyRunDir(workspace.cwd, workspace.pathsByRepositoryId);
-          const destDir = join(runDir, 'skills');
+          // `<workspace dir>/.skills/<role>` sits beside the worktrees, outside
+          // every git tree, and is rebuilt from scratch on each run.
+          const skillsRoot = join(workspace.dir, '.skills');
+          const destDir = join(skillsRoot, skillAppendixIndex.role);
           for (const worktree of Object.values(workspace.pathsByRepositoryId)) {
             const worktreeAbs = resolve(worktree);
             const destAbs = resolve(destDir);
@@ -1135,8 +1132,9 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
               );
             }
           }
-          skillRunDir = runDir;
-          skillDestDir = destDir;
+          skillRunDir = workspace.dir;
+          skillDestDir = skillsRoot;
+          await rm(skillsRoot, { recursive: true, force: true });
           const skills = await materializeFn({
             gitUrl,
             pinSha: skillAppendixIndex.pinSha,
@@ -1165,7 +1163,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
                 questionMd:
                   'Runner cannot start an agent session: managed workspace provisioning failed before any child started (WORKSPACE_SETUP_BLOCKED). Fix the local runner workspace mapping or checkout on the runner machine, then answer this question.',
                 recommendedDefaultMd:
-                  'Recheck: verify the skill pack URL, pin SHA, and selected skills on the runner machine, then answer; the next attempt provisions a fresh workspace.',
+                  'Recheck: verify the skill pack URL, pin SHA, and selected skills on the runner machine, then answer; the next attempt retries workspace setup (an existing issue workspace is reused).',
                 handoffMd:
                   'Runner skill materialization was blocked before any child process started; no work was attempted in this run.',
               }),
@@ -1179,7 +1177,8 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       }
 
       const workspacePrompt = withWorkspaceAppendix(freshWork.prompt, appendixEntries, {
-        continuedFromPrevious: workspace?.continuedFromPrevious === true,
+        workBranch,
+        notes: workspace.notes,
       });
       const prompt = `${
         skillAppendixIndex
@@ -1327,12 +1326,15 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       if (workspace) {
         try {
           const cleanup = await workspace.cleanup();
+          if (workspace.persistent) {
+            logger.info(`run ${control.runId}: issue workspace kept for the next attempt at ${workspace.dir}`);
+          }
           if (cleanup.retainedPaths.length > 0) {
             entry.retainedWorkspacePaths.push(...cleanup.retainedPaths);
             logger.warn(
               `run ${control.runId}: retained workspace path(s) for recovery: ${cleanup.retainedPaths.join(', ')}`,
             );
-          } else if (skillDestDir) {
+          } else if (skillDestDir && !workspace.persistent) {
             // Clean worktrees are gone; leftover skill copies would keep
             // the run directory from being removed.
             await rm(skillDestDir, { recursive: true, force: true }).catch(() => undefined);

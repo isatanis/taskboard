@@ -980,6 +980,9 @@ export const workSchema = z.object({
   requiredModelProfile: modelProfileTupleSchema.nullable().optional(),
   cycleLimits: cycleLimitsSchema.nullable().optional(),
   projectSlug: z.string().trim().min(1).optional(),
+  // Stable per-issue branch for implement/research work; null for
+  // read-only review and refine orders.
+  workBranch: z.string().min(1).nullable().optional(),
   factoryRole: factoryRoleSchema.nullable().optional(),
   skillIndex: z
     .object({

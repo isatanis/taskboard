@@ -33,6 +33,7 @@ import {
   buildRunnerWorkInstructions,
 } from '../lib/instructions.js';
 import { buildDefaultWorkSnapshot } from '../lib/defaultWorkSnapshot.js';
+import { deriveWorkBranch } from '../lib/workBranch.js';
 import { loadLatestGuidance } from './projects.js';
 import { bumpContext, bumpQueueRevision, lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
@@ -521,7 +522,7 @@ export function assertSnapshotFitsBudget(args: {
           );
   const skeletonBytes =
     utf8ByteLength(
-      `Approved scope for ${args.issueKey}\nObjective: \n${args.snapshot.description ? 'Description: \n' : ''}Criteria:\nRequired artifacts:\nIssue ${args.issueKey}: ${args.issueTitle}\nStatus: in_progress | Priority: none\nRepositories:\nInstructions:\nWork only in the repositories listed above; create a branch named ${args.issueKey}-<slug> in each repository you change and mention ${args.issueKey} in the PR description.\n`,
+      `Approved scope for ${args.issueKey}\nObjective: \n${args.snapshot.description ? 'Description: \n' : ''}Criteria:\nRequired artifacts:\nIssue ${args.issueKey}: ${args.issueTitle}\nStatus: in_progress | Priority: none\nRepositories:\nInstructions:\nWork only in the repositories listed above; use exactly the branch ${deriveWorkBranch(args.issueKey, args.issueTitle)} in each repository you change. If a pull request for that branch already exists, push to it and do not open another; otherwise open one. Mention ${args.issueKey} in the PR description.\n`,
     ) +
     args.repositoryLinesBytes +
     instructionsBytes +
