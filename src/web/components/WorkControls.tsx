@@ -7,7 +7,12 @@ import type {
 import { api, ApiError } from '../api/client.js';
 import { dispatchInboxChanged } from '../lib/inboxEvents.js';
 import { registeredReviewProfiles, reviewRequestSelection } from '../lib/reviewRequest.js';
-import { WORK_KIND_LABELS, WORK_STATE_LABELS } from '../lib/workLabels.js';
+import {
+  mergeWaitNote,
+  submittedChipLabel,
+  WORK_KIND_LABELS,
+  WORK_STATE_LABELS,
+} from '../lib/workLabels.js';
 import Markdown from './Markdown.js';
 import MarkdownEditor from './MarkdownEditor.js';
 
@@ -255,6 +260,15 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
 
   const order = view.currentOrder;
   const actions = new Set(view.availableActions);
+  const submittedChip =
+    order?.state === 'submitted'
+      ? submittedChipLabel({
+          kind: order.kind,
+          canAccept: actions.has('accept'),
+          acceptBlockedReasons: view.acceptBlockedReasons,
+        })
+      : null;
+  const mergeNote = mergeWaitNote(view.acceptBlockedReasons);
   const reviewProfiles = registeredReviewProfiles(agents);
   const reviewSelection = reviewRequestSelection({
     sourceModelPolicy: order?.snapshot.modelPolicy,
@@ -281,7 +295,7 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
       <p className="state-message">{statusLine}</p>
       {(view.project.executionMode === 'paused' ||
         view.openQuestion !== null ||
-        order?.state === 'submitted' ||
+        submittedChip !== null ||
         (order?.state === 'held' && order.holdReason !== null) ||
         view.independentReview !== null) && (
         <div className="chip-row work-chip-row" aria-label="Work facts">
@@ -289,7 +303,7 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
             <span className="chip">Project paused</span>
           )}
           {view.openQuestion !== null && <span className="chip">Waiting on an answer</span>}
-          {order?.state === 'submitted' && <span className="chip">Delivery awaiting review</span>}
+          {submittedChip !== null && <span className="chip">{submittedChip}</span>}
           {order?.state === 'held' && order.holdReason !== null && (
             <span className="chip">On hold: {order.holdReason}</span>
           )}
@@ -398,7 +412,9 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
         <p className="state-message">
           Last run: attempt {String(view.lastRun.attempt)} by {view.lastRun.agentDisplayName} —{' '}
           {view.lastRun.state}
-          {view.lastRun.expiresAt !== null ? `, active until ${view.lastRun.expiresAt}` : ''}
+          {view.lastRun.expiresAt !== null
+            ? `, active until ${new Date(view.lastRun.expiresAt).toLocaleString()}`
+            : ''}
           {view.lastRun.requestedModelProfileId !== null &&
             `, model ${view.lastRun.requestedModelProfileId}`}
           {view.lastRun.observedModelProfileId !== null &&
@@ -434,7 +450,9 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
               </li>
             ))}
           </ul>
-          {view.acceptBlockedReasons.length > 0 ? (
+          {mergeNote !== null ? (
+            <p className="state-message">{mergeNote}</p>
+          ) : view.acceptBlockedReasons.length > 0 ? (
             <p className="inline-error" role="alert">
               Acceptance is blocked by missing or mismatched evidence ({view.acceptBlockedReasons.join(', ')}).
               Revise with feedback instead of overriding.

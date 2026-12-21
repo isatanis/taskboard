@@ -39,7 +39,7 @@ export default function LoginPage() {
         <h1 id="login-title" className="auth-title">
           Log in
         </h1>
-        <p className="auth-subtitle">Welcome back. Enter your email and password to continue.</p>
+        <p className="auth-subtitle">Enter your email and password to continue</p>
 
         {error !== null && (
           <p className="auth-error" role="alert">
