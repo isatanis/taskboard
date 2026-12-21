@@ -20,17 +20,21 @@ function blank(value: string | undefined): boolean {
 
 /**
  * Merges `RUNNER_*` keys from `runner.env` and `runner.env.local` under
- * `cwd` into a copy of `env`. Other keys in those files are ignored, so a
+ * `cwd` into a copy of `env`. With `options.envFile` (or a non-blank
+ * `RUNNER_ENV_FILE` in `env`) only that file is read, so two runners can
+ * share one checkout; it must exist. Other keys in those files are ignored, so a
  * pasted server secret never enters the runner config or a child process.
  * The returned object is not written back to `process.env`.
  */
 export function loadRunnerEnv(
   env: Record<string, string | undefined>,
-  options?: { cwd?: string; readFile?: RunnerEnvReader },
+  options?: { cwd?: string; readFile?: RunnerEnvReader; envFile?: string },
 ): Record<string, string | undefined> {
   const readFile = options?.readFile ?? defaultReadFile(options?.cwd ?? process.cwd());
+  const explicit = blank(options?.envFile) ? env.RUNNER_ENV_FILE?.trim() : options?.envFile?.trim();
+  const filenames: readonly string[] = blank(explicit) ? RUNNER_ENV_FILENAMES : [explicit!];
   const fromFiles: Record<string, string> = {};
-  for (const filename of RUNNER_ENV_FILENAMES) {
+  for (const filename of filenames) {
     let text: string | undefined;
     try {
       text = readFile(filename);
@@ -38,7 +42,10 @@ export function loadRunnerEnv(
       const code = (err as NodeJS.ErrnoException).code;
       throw new RunnerConfigError(`cannot read ${filename}${code !== undefined ? ` (${code})` : ''}`);
     }
-    if (text === undefined) continue;
+    if (text === undefined) {
+      if (!blank(explicit)) throw new RunnerConfigError(`env file ${filename} not found`);
+      continue;
+    }
     Object.assign(fromFiles, parseRunnerEnvFile(text, filename));
   }
 

@@ -609,6 +609,8 @@ export interface InsertIssueTxInput {
   repositoryIds: number[];
   /** Pre-validated parent row, or null for a top-level issue. */
   parent: IssueRow | null;
+  /** Born refined: children created by applying a refine proposal. */
+  refinedAt?: Date;
 }
 
 export async function insertIssueTx(
@@ -645,6 +647,7 @@ export async function insertIssueTx(
       assigneeKind: input.assigneeKind ?? 'unassigned',
       startMode,
       parentId: parent?.id ?? null,
+      refinedAt: input.refinedAt ?? null,
     })
     .returning();
 

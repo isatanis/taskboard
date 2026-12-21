@@ -34,6 +34,7 @@ const app = createApp({
   githubClient,
   githubWebhookSecret: env.GITHUB_WEBHOOK_SECRET,
   waitForWorkEnabled: env.TASKBOARD_WAIT_FOR_WORK_ENABLED === 'true',
+  sourceCommit: env.SOURCE_COMMIT,
   webRoot,
 });
 

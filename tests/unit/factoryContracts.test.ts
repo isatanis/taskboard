@@ -89,6 +89,8 @@ describe('factory contracts', () => {
         roleSkillIds: { implementer: ['pre-pr-gate'], reviewer: ['team-pr-review'], qa: [] },
         defaultStartMode: 'autonomous',
         defaultModelPolicy: null,
+        refineModelPolicy: null,
+        reviewModelPolicy: null,
         cycleCap: 5,
         wallTimeCapMs: null,
         requiresIndependentReview: true,

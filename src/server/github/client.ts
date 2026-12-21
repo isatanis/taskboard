@@ -29,6 +29,68 @@ export interface GitHubPullRequestInfo {
   branch: string;
   authorLogin: string | null;
   htmlUrl: string;
+  /** Current head SHA of the pull request branch. */
+  headSha?: string;
+  /** GitHub `mergeable_state` (`dirty` = conflicts); null while GitHub computes it. */
+  mergeableState?: string | null;
+}
+
+export interface GitHubCheckRun {
+  name: string;
+  status: string;
+  conclusion: string | null;
+  outputTitle: string | null;
+  outputSummary: string | null;
+}
+
+export interface GitHubCheckRunList {
+  totalCount: number;
+  runs: GitHubCheckRun[];
+}
+
+export interface GitHubCommitStatus {
+  context: string;
+  state: string;
+  description: string | null;
+}
+
+export interface GitHubCombinedStatus {
+  /** `success`, `pending`, `failure` or `error`; `pending` with zero statuses. */
+  state: string;
+  totalCount: number;
+  statuses: GitHubCommitStatus[];
+}
+
+export interface GitHubMergeInput {
+  /** Head SHA the merge is guarded by; GitHub refuses (409) when the head moved. */
+  sha: string;
+  method: 'squash' | 'merge' | 'rebase';
+}
+
+export interface GitHubMergeResult {
+  merged: boolean;
+  sha: string | null;
+}
+
+export type GitHubReviewEvent = 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT';
+
+export interface GitHubReviewComment {
+  path: string;
+  line: number;
+  body: string;
+}
+
+export interface GitHubReviewInput {
+  /** Head SHA the review is anchored to; inline lines refer to this revision. */
+  commitId: string;
+  event: GitHubReviewEvent;
+  body: string;
+  comments: GitHubReviewComment[];
+}
+
+export interface GitHubReviewResult {
+  id: number;
+  htmlUrl: string;
 }
 
 export interface GitHubAppClient {
@@ -36,6 +98,28 @@ export interface GitHubAppClient {
     installationId: number,
   ): Promise<GitHubInstallationRepository[]>;
   getPullRequest(fullName: string, number: number): Promise<GitHubPullRequestInfo>;
+  /**
+   * Publishes a pull request review as the App. When GitHub rejects the
+   * inline comments (422: a line is not part of the diff) the review is
+   * retried once with every comment rendered into the body.
+   */
+  createPullRequestReview(
+    fullName: string,
+    number: number,
+    input: GitHubReviewInput,
+  ): Promise<GitHubReviewResult>;
+  /** Check runs of a commit (first page, up to 100). */
+  listCheckRuns(fullName: string, sha: string): Promise<GitHubCheckRunList>;
+  getCombinedStatus(fullName: string, sha: string): Promise<GitHubCombinedStatus>;
+  /**
+   * Merges a pull request, guarded by the head SHA. GitHub's refusals
+   * (405 not mergeable, 409 head moved) surface as errors carrying `status`.
+   */
+  mergePullRequest(
+    fullName: string,
+    number: number,
+    input: GitHubMergeInput,
+  ): Promise<GitHubMergeResult>;
   connectionStatus(): Promise<{ configured: boolean; installations: GitHubInstallation[] }>;
 }
 
@@ -88,6 +172,18 @@ export function createGitHubAppClient(
       async getPullRequest() {
         throw new ApiError(503, 'GitHub App not configured');
       },
+      async createPullRequestReview() {
+        throw new ApiError(503, 'GitHub App not configured');
+      },
+      async listCheckRuns() {
+        throw new ApiError(503, 'GitHub App not configured');
+      },
+      async getCombinedStatus() {
+        throw new ApiError(503, 'GitHub App not configured');
+      },
+      async mergePullRequest() {
+        throw new ApiError(503, 'GitHub App not configured');
+      },
       async connectionStatus() {
         return { configured: false, installations: [] };
       },
@@ -132,6 +228,36 @@ export function createGitHubAppClient(
 
   function bearer(token: string): { authorization: string } {
     return { authorization: `Bearer ${token}` };
+  }
+
+  function splitFullName(fullName: string): { owner: string; repo: string } {
+    const slash = fullName.indexOf('/');
+    if (slash <= 0 || slash === fullName.length - 1) {
+      throw new ApiError(400, `Invalid repository full name "${fullName}"`);
+    }
+    return { owner: fullName.slice(0, slash), repo: fullName.slice(slash + 1) };
+  }
+
+  async function resolveRepoAccess(
+    fullName: string,
+  ): Promise<{ owner: string; repo: string; token: string }> {
+    const { owner, repo } = splitFullName(fullName);
+    let installationId: number | undefined;
+    try {
+      const appToken = await getAppToken();
+      const { data: installation } = await octokit.request(
+        'GET /repos/{owner}/{repo}/installation',
+        { owner, repo, headers: bearer(appToken) },
+      );
+      installationId = installation.id;
+    } catch {
+      installationId = undefined;
+    }
+    const token =
+      installationId !== undefined
+        ? await getInstallationToken(installationId)
+        : await getAppToken();
+    return { owner, repo, token };
   }
 
   return {
@@ -209,28 +335,7 @@ export function createGitHubAppClient(
     },
 
     async getPullRequest(fullName, number) {
-      const slash = fullName.indexOf('/');
-      if (slash <= 0 || slash === fullName.length - 1) {
-        throw new ApiError(400, `Invalid repository full name "${fullName}"`);
-      }
-      const owner = fullName.slice(0, slash);
-      const repo = fullName.slice(slash + 1);
-
-      let installationId: number | undefined;
-      try {
-        const appToken = await getAppToken();
-        const { data: installation } = await octokit.request(
-          'GET /repos/{owner}/{repo}/installation',
-          { owner, repo, headers: bearer(appToken) },
-        );
-        installationId = installation.id;
-      } catch {
-        installationId = undefined;
-      }
-      const token =
-        installationId !== undefined
-          ? await getInstallationToken(installationId)
-          : await getAppToken();
+      const { owner, repo, token } = await resolveRepoAccess(fullName);
 
       const { data: pr } = await octokit.request(
         'GET /repos/{owner}/{repo}/pulls/{pull_number}',
@@ -247,7 +352,102 @@ export function createGitHubAppClient(
         branch: pr.head.ref,
         authorLogin: pr.user?.login ?? null,
         htmlUrl: pr.html_url,
+        headSha: pr.head.sha,
+        mergeableState: pr.mergeable_state ?? null,
       };
+    },
+
+    async listCheckRuns(fullName, sha) {
+      const { owner, repo, token } = await resolveRepoAccess(fullName);
+      const { data } = await octokit.request(
+        'GET /repos/{owner}/{repo}/commits/{ref}/check-runs',
+        { owner, repo, ref: sha, per_page: PER_PAGE, headers: bearer(token) },
+      );
+      return {
+        totalCount: data.total_count,
+        runs: data.check_runs.map((run) => ({
+          name: run.name,
+          status: run.status,
+          conclusion: run.conclusion ?? null,
+          outputTitle: run.output?.title ?? null,
+          outputSummary: run.output?.summary ?? null,
+        })),
+      };
+    },
+
+    async getCombinedStatus(fullName, sha) {
+      const { owner, repo, token } = await resolveRepoAccess(fullName);
+      const { data } = await octokit.request('GET /repos/{owner}/{repo}/commits/{ref}/status', {
+        owner,
+        repo,
+        ref: sha,
+        per_page: PER_PAGE,
+        headers: bearer(token),
+      });
+      return {
+        state: data.state,
+        totalCount: data.total_count,
+        statuses: data.statuses.map((status) => ({
+          context: status.context,
+          state: status.state,
+          description: status.description ?? null,
+        })),
+      };
+    },
+
+    async mergePullRequest(fullName, number, input) {
+      const { owner, repo, token } = await resolveRepoAccess(fullName);
+      const { data } = await octokit.request(
+        'PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge',
+        {
+          owner,
+          repo,
+          pull_number: number,
+          sha: input.sha,
+          merge_method: input.method,
+          headers: bearer(token),
+        },
+      );
+      return { merged: data.merged, sha: data.sha ?? null };
+    },
+
+    async createPullRequestReview(fullName, number, input) {
+      const { owner, repo, token } = await resolveRepoAccess(fullName);
+      const send = async (body: string, comments: GitHubReviewComment[]) => {
+        const { data } = await octokit.request(
+          'POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews',
+          {
+            owner,
+            repo,
+            pull_number: number,
+            commit_id: input.commitId,
+            event: input.event,
+            body,
+            ...(comments.length > 0
+              ? {
+                  comments: comments.map((comment) => ({
+                    path: comment.path,
+                    line: comment.line,
+                    side: 'RIGHT' as const,
+                    body: comment.body,
+                  })),
+                }
+              : {}),
+            headers: bearer(token),
+          },
+        );
+        return { id: Number(data.id), htmlUrl: data.html_url };
+      };
+      try {
+        return await send(input.body, input.comments);
+      } catch (err) {
+        const status = (err as { status?: unknown } | null)?.status;
+        if (status !== 422 || input.comments.length === 0) throw err;
+        const rendered = input.comments
+          .map((comment) => `- \`${comment.path}:${String(comment.line)}\` ${comment.body}`)
+          .join('\n');
+        return send(`${input.body}\n\n${rendered}`, []);
+      }
     },
 
     async connectionStatus() {

@@ -981,7 +981,7 @@ export function registerTools(
     {
       title: 'Release a managed run',
       description:
-        'End your live managed run without submitting: `voluntary` hands the work back held for a human; `invalid_result`/`workspace_uncertain` are nonretryable failures; `crash`/`timeout` follow the order retry policy. Only the owning token may release. Replaying the same `request_id` returns the recorded outcome without repeating effects.',
+        'End your live managed run without submitting: `voluntary` hands the work back held for a human; `invalid_result`/`workspace_uncertain`/`deploy_not_observed` are nonretryable failures; `crash`/`timeout` follow the order retry policy. Only the owning token may release. Replaying the same `request_id` returns the recorded outcome without repeating effects.',
       inputSchema: mcpReleaseWorkInputSchema,
       outputSchema: releaseRunResponseSchema,
     },

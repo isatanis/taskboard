@@ -2,17 +2,19 @@ import type {
   AgentModelProfile,
   FactoryRole,
   ProjectFactoryProfile,
+  QaProfile,
   RegisterSkillPackRequest,
   StartMode,
   UpdateAgentRequest,
   UpsertProjectFactoryProfileRequest,
   WorkOrderKind,
 } from '../../shared/contracts.js';
+import { qaProfileSchema } from '../../shared/contracts.js';
 import { ApiError } from '../api/client.js';
 
 export const FACTORY_ROLES: FactoryRole[] = ['implementer', 'reviewer', 'qa'];
 export const START_MODES: StartMode[] = ['autonomous', 'human_gated'];
-export const PROFILE_KINDS: WorkOrderKind[] = ['implement', 'research', 'refine', 'review'];
+export const PROFILE_KINDS: WorkOrderKind[] = ['implement', 'research', 'refine', 'review', 'qa'];
 
 const PIN_SHA = /^[0-9a-f]{40}$/;
 
@@ -51,7 +53,9 @@ export type AgentFactoryForm = {
 };
 
 function defaultAllowedKinds(role: string): WorkOrderKind[] {
-  return role === 'reviewer' ? ['review'] : ['implement', 'research', 'refine'];
+  if (role === 'reviewer') return ['review'];
+  if (role === 'qa') return ['qa'];
+  return ['implement', 'research', 'refine'];
 }
 
 export function agentFactoryFormFromAgent(agent: {
@@ -165,16 +169,112 @@ export type FactoryWorkspaceForm = {
   implementerSkillIds: string;
   reviewerSkillIds: string;
   qaSkillIds: string;
+  refineSkillIds: string;
+  fixSkillIds: string;
   alwaysOnRulePath: string;
   cycleCap: string;
   defaultStartMode: StartMode;
   requiresIndependentReview: boolean;
+  autoMerge: boolean;
+  qaHealthUrl: string;
+  qaAppUrl: string;
+  qaDeployTimeoutMinutes: string;
+  qaNotes: string;
   defaultModelProfileId: string;
   defaultModelProvider: string;
   defaultModel: string;
   defaultModelReasoningEffort: string;
   preservedDefaultModelPolicy: ProjectFactoryProfile['defaultModelPolicy'];
+  refineModelProfileId: string;
+  refineModelProvider: string;
+  refineModel: string;
+  refineModelReasoningEffort: string;
+  preservedRefineModelPolicy: ProjectFactoryProfile['refineModelPolicy'];
+  reviewModelProfileId: string;
+  reviewModelProvider: string;
+  reviewModel: string;
+  reviewModelReasoningEffort: string;
+  preservedReviewModelPolicy: ProjectFactoryProfile['reviewModelPolicy'];
 };
+
+type ExactPolicyFields = { profileId: string; provider: string; model: string; reasoning: string };
+
+function exactPolicyFields(policy: ProjectFactoryProfile['defaultModelPolicy']): ExactPolicyFields {
+  return policy?.mode === 'exact'
+    ? {
+        profileId: policy.profileId,
+        provider: policy.provider ?? '',
+        model: policy.model ?? '',
+        reasoning: policy.reasoningEffort ?? '',
+      }
+    : { profileId: '', provider: '', model: '', reasoning: '' };
+}
+
+/**
+ * Exact-policy fields back to a policy. All blank keeps a non-exact stored
+ * policy (allowed/inherit) untouched and otherwise clears it; a partial
+ * exact tuple is refused.
+ */
+function buildExactPolicy(
+  fields: ExactPolicyFields,
+  stored: ProjectFactoryProfile['defaultModelPolicy'],
+  label: string,
+): BuildResult<ProjectFactoryProfile['defaultModelPolicy']> {
+  const profileId = fields.profileId.trim();
+  const provider = fields.provider.trim();
+  const model = fields.model.trim();
+  const reasoning = fields.reasoning.trim();
+  if (profileId === '' && provider === '' && model === '' && reasoning === '') {
+    return {
+      ok: true,
+      payload: stored !== null && stored.mode !== 'exact' ? stored : null,
+    };
+  }
+  if (profileId === '' || provider === '' || model === '') {
+    return {
+      ok: false,
+      error: `A ${label} model policy needs a profile id, the provider, and the exact model/version.`,
+    };
+  }
+  const sameExactIdentity =
+    stored !== null &&
+    stored.mode === 'exact' &&
+    stored.profileId === profileId &&
+    (stored.provider ?? '') === provider &&
+    (stored.model ?? '') === model &&
+    (stored.reasoningEffort ?? '') === reasoning;
+  return {
+    ok: true,
+    payload: {
+      mode: 'exact',
+      profileId,
+      provider,
+      model,
+      ...(reasoning !== '' ? { reasoningEffort: reasoning } : {}),
+      ...(sameExactIdentity && stored.pricingSupported !== undefined
+        ? { pricingSupported: stored.pricingSupported }
+        : {}),
+    },
+  };
+}
+
+function qaFieldsFromProfile(
+  qaProfile: unknown,
+): Pick<
+  FactoryWorkspaceForm,
+  'qaHealthUrl' | 'qaAppUrl' | 'qaDeployTimeoutMinutes' | 'qaNotes'
+> {
+  const parsed = qaProfileSchema.safeParse(qaProfile);
+  if (!parsed.success) {
+    return { qaHealthUrl: '', qaAppUrl: '', qaDeployTimeoutMinutes: '15', qaNotes: '' };
+  }
+  return {
+    qaHealthUrl: parsed.data.healthUrl,
+    qaAppUrl: parsed.data.appUrl,
+    qaDeployTimeoutMinutes: String(parsed.data.deployTimeoutMs / 60_000),
+    qaNotes: parsed.data.notes ?? '',
+  };
+}
 
 export function emptyFactoryWorkspaceForm(): FactoryWorkspaceForm {
   return {
@@ -183,15 +283,29 @@ export function emptyFactoryWorkspaceForm(): FactoryWorkspaceForm {
     implementerSkillIds: '',
     reviewerSkillIds: '',
     qaSkillIds: '',
+    refineSkillIds: '',
+    fixSkillIds: '',
     alwaysOnRulePath: '',
     cycleCap: '5',
     defaultStartMode: 'autonomous',
     requiresIndependentReview: true,
+    autoMerge: true,
+    ...qaFieldsFromProfile(null),
     defaultModelProfileId: '',
     defaultModelProvider: '',
     defaultModel: '',
     defaultModelReasoningEffort: '',
     preservedDefaultModelPolicy: null,
+    refineModelProfileId: '',
+    refineModelProvider: '',
+    refineModel: '',
+    refineModelReasoningEffort: '',
+    preservedRefineModelPolicy: null,
+    reviewModelProfileId: '',
+    reviewModelProvider: '',
+    reviewModel: '',
+    reviewModelReasoningEffort: '',
+    preservedReviewModelPolicy: null,
   };
 }
 
@@ -201,6 +315,9 @@ export function factoryWorkspaceFormFromProfile(
 ): FactoryWorkspaceForm {
   const pack =
     profile.skillPackId == null ? undefined : packs.find((row) => row.id === profile.skillPackId);
+  const defaultFields = exactPolicyFields(profile.defaultModelPolicy);
+  const refineFields = exactPolicyFields(profile.refineModelPolicy);
+  const reviewFields = exactPolicyFields(profile.reviewModelPolicy);
   return {
     skillPackId: profile.skillPackId == null ? '' : String(profile.skillPackId),
     // A profile pin that lags the shared pack must not be offered as a
@@ -209,23 +326,29 @@ export function factoryWorkspaceFormFromProfile(
     implementerSkillIds: joinCommaList(profile.roleSkillIds.implementer),
     reviewerSkillIds: joinCommaList(profile.roleSkillIds.reviewer),
     qaSkillIds: joinCommaList(profile.roleSkillIds.qa),
+    refineSkillIds: joinCommaList(profile.roleSkillIds.refine ?? []),
+    fixSkillIds: joinCommaList(profile.roleSkillIds.fix ?? []),
     alwaysOnRulePath: profile.alwaysOnRulePath ?? '',
     cycleCap: String(profile.cycleCap),
     defaultStartMode: profile.defaultStartMode,
     requiresIndependentReview: profile.requiresIndependentReview,
-    defaultModelProfileId:
-      profile.defaultModelPolicy?.mode === 'exact' ? profile.defaultModelPolicy.profileId : '',
-    defaultModelProvider:
-      profile.defaultModelPolicy?.mode === 'exact'
-        ? (profile.defaultModelPolicy.provider ?? '')
-        : '',
-    defaultModel:
-      profile.defaultModelPolicy?.mode === 'exact' ? (profile.defaultModelPolicy.model ?? '') : '',
-    defaultModelReasoningEffort:
-      profile.defaultModelPolicy?.mode === 'exact'
-        ? (profile.defaultModelPolicy.reasoningEffort ?? '')
-        : '',
+    autoMerge: profile.autoMerge,
+    ...qaFieldsFromProfile(profile.qaProfile),
+    defaultModelProfileId: defaultFields.profileId,
+    defaultModelProvider: defaultFields.provider,
+    defaultModel: defaultFields.model,
+    defaultModelReasoningEffort: defaultFields.reasoning,
     preservedDefaultModelPolicy: profile.defaultModelPolicy,
+    refineModelProfileId: refineFields.profileId,
+    refineModelProvider: refineFields.provider,
+    refineModel: refineFields.model,
+    refineModelReasoningEffort: refineFields.reasoning,
+    preservedRefineModelPolicy: profile.refineModelPolicy,
+    reviewModelProfileId: reviewFields.profileId,
+    reviewModelProvider: reviewFields.provider,
+    reviewModel: reviewFields.model,
+    reviewModelReasoningEffort: reviewFields.reasoning,
+    preservedReviewModelPolicy: profile.reviewModelPolicy,
   };
 }
 
@@ -244,6 +367,26 @@ export function buildFactoryProfilePayload(
       return { ok: false, error: 'Choose a skill pack or leave unset.' };
     }
   }
+  const qaHealthUrl = form.qaHealthUrl.trim();
+  const qaAppUrl = form.qaAppUrl.trim();
+  let qaProfile: QaProfile | null = null;
+  if (qaHealthUrl !== '' || qaAppUrl !== '') {
+    const minutes = Number(form.qaDeployTimeoutMinutes);
+    const parsedQa = qaProfileSchema.safeParse({
+      healthUrl: qaHealthUrl,
+      appUrl: qaAppUrl,
+      deployTimeoutMs: Math.round(minutes * 60_000),
+      ...(form.qaNotes.trim() !== '' ? { notes: form.qaNotes.trim() } : {}),
+    });
+    if (!Number.isFinite(minutes) || !parsedQa.success) {
+      return {
+        ok: false,
+        error:
+          'Post-deploy QA needs a health URL and an app URL (https://…), a deploy timeout of 1 to 60 minutes, and notes under 2000 characters.',
+      };
+    }
+    qaProfile = parsedQa.data;
+  }
   const pin = form.skillPinSha.trim();
   if (pin !== '' && !PIN_SHA.test(pin)) {
     return { ok: false, error: 'Pin SHA must be 40 lowercase hex characters' };
@@ -257,53 +400,55 @@ export function buildFactoryProfilePayload(
       implementer: parseCommaList(form.implementerSkillIds),
       reviewer: parseCommaList(form.reviewerSkillIds),
       qa: parseCommaList(form.qaSkillIds),
+      refine: parseCommaList(form.refineSkillIds),
+      fix: parseCommaList(form.fixSkillIds),
     },
     defaultStartMode: form.defaultStartMode,
     cycleCap,
     alwaysOnRulePath: form.alwaysOnRulePath.trim() === '' ? null : form.alwaysOnRulePath.trim(),
     requiresIndependentReview: form.requiresIndependentReview,
+    autoMerge: form.autoMerge,
+    qaProfile,
   };
 
-  const defaultProfileId = form.defaultModelProfileId.trim();
-  const defaultProvider = form.defaultModelProvider.trim();
-  const defaultModel = form.defaultModel.trim();
-  const defaultReasoning = form.defaultModelReasoningEffort.trim();
-  if (
-    defaultProfileId === '' &&
-    defaultProvider === '' &&
-    defaultModel === '' &&
-    defaultReasoning === ''
-  ) {
-    payload.defaultModelPolicy =
-      form.preservedDefaultModelPolicy !== null &&
-      form.preservedDefaultModelPolicy.mode !== 'exact'
-        ? form.preservedDefaultModelPolicy
-        : null;
-  } else if (defaultProfileId === '' || defaultProvider === '' || defaultModel === '') {
-    return {
-      ok: false,
-      error: 'A default model policy needs a profile id, the provider, and the exact model/version.',
-    };
-  } else {
-    const stored = form.preservedDefaultModelPolicy;
-    const sameExactIdentity =
-      stored !== null &&
-      stored.mode === 'exact' &&
-      stored.profileId === defaultProfileId &&
-      (stored.provider ?? '') === defaultProvider &&
-      (stored.model ?? '') === defaultModel &&
-      (stored.reasoningEffort ?? '') === defaultReasoning;
-    payload.defaultModelPolicy = {
-      mode: 'exact',
-      profileId: defaultProfileId,
-      provider: defaultProvider,
-      model: defaultModel,
-      ...(defaultReasoning !== '' ? { reasoningEffort: defaultReasoning } : {}),
-      ...(sameExactIdentity && stored.pricingSupported !== undefined
-        ? { pricingSupported: stored.pricingSupported }
-        : {}),
-    };
-  }
+  const defaultPolicy = buildExactPolicy(
+    {
+      profileId: form.defaultModelProfileId,
+      provider: form.defaultModelProvider,
+      model: form.defaultModel,
+      reasoning: form.defaultModelReasoningEffort,
+    },
+    form.preservedDefaultModelPolicy,
+    'default',
+  );
+  if (!defaultPolicy.ok) return defaultPolicy;
+  payload.defaultModelPolicy = defaultPolicy.payload;
+  const refinePolicy = buildExactPolicy(
+    {
+      profileId: form.refineModelProfileId,
+      provider: form.refineModelProvider,
+      model: form.refineModel,
+      reasoning: form.refineModelReasoningEffort,
+    },
+    form.preservedRefineModelPolicy,
+    'refine',
+  );
+  if (!refinePolicy.ok) return refinePolicy;
+  payload.refineModelPolicy = refinePolicy.payload;
+  const reviewPolicy = buildExactPolicy(
+    {
+      profileId: form.reviewModelProfileId,
+      provider: form.reviewModelProvider,
+      model: form.reviewModel,
+      reasoning: form.reviewModelReasoningEffort,
+    },
+    form.preservedReviewModelPolicy,
+    'review',
+  );
+  if (!reviewPolicy.ok) return reviewPolicy;
+  // The server accepts only an exact review policy; a stored non-exact one cannot exist.
+  payload.reviewModelPolicy =
+    reviewPolicy.payload?.mode === 'exact' ? reviewPolicy.payload : null;
 
   if (skillPackId === null) {
     payload.skillPinSha = null;

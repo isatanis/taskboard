@@ -27,7 +27,7 @@ docker compose up --build
 curl localhost:8787/healthz
 ```
 
-`GET /healthz` returns `200` and `{"status":"ok"}`. The Compose file publishes the app on loopback only (`127.0.0.1`), so `curl localhost:8787/healthz` works and the port is not bound on every interface.
+`GET /healthz` returns `200` and `{"status":"ok","commit":null}` (`commit` is `SOURCE_COMMIT` when set). The Compose file publishes the app on loopback only (`127.0.0.1`), so `curl localhost:8787/healthz` works and the port is not bound on every interface.
 
 Open `http://localhost:8787/`. The first visit goes to `/setup` (see below).
 
@@ -86,7 +86,7 @@ Session and CSRF cookies are set with `Secure`. Non-browser clients talking to p
 
 ## Health check
 
-`GET /healthz` returns `200` and `{"status":"ok"}`. It does not check the database. The image `HEALTHCHECK` polls the same path inside the container.
+`GET /healthz` returns `200` and `{"status":"ok","commit":null}` (`commit` is `SOURCE_COMMIT` when set). It does not check the database. The image `HEALTHCHECK` polls the same path inside the container.
 
 ## See also
 

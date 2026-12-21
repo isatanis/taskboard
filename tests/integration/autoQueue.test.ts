@@ -13,6 +13,7 @@ import {
   repositories,
   workOrders,
 } from '../../src/server/db/schema.js';
+import { requeueIssueTx } from '../../src/server/services/autoQueue.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
 import { createAgentsService } from '../../src/server/services/agents.js';
 import { createWorkQueueService } from '../../src/server/services/workQueue.js';
@@ -98,7 +99,14 @@ describe.skipIf(!url)('auto-queue eligible backlog leaves', () => {
       projectId: project.id,
       title: 'Needs independent review',
     });
+    const [refine] = await liveOrders(issue.id);
+    expect(refine?.kind).toBe('refine');
+    expect(refine?.snapshot.requiresIndependentReview).toBe(false);
+
+    await testDb.update(issuesTable).set({ refinedAt: new Date() }).where(eq(issuesTable.id, issue.id));
+    await testDb.transaction((tx) => requeueIssueTx(tx, issue.id));
     const [order] = await liveOrders(issue.id);
+    expect(order?.kind).toBe('implement');
     expect(order?.snapshot.requiresIndependentReview).toBe(true);
     expect(order?.snapshot.modelPolicy).toEqual({
       mode: 'exact',

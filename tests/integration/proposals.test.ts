@@ -492,7 +492,10 @@ describe.skipIf(!url)('refinement proposals (7B)', () => {
     const preview = await proposalsSvc.getPreview(proposalRow!.id, ownerKey);
     expect(preview.proposal.state).toBe('pending');
     expect(preview.sourceIssue.descriptionMd).toContain('Users want a CSV export');
-    expect(preview.diff.descriptionMd.to).toBe('Export the currently filtered rows to CSV');
+    expect(preview.diff.descriptionMd.to).toContain('Users want a CSV export');
+    expect(preview.diff.descriptionMd.to).toContain(
+      '**Scope:** Export the currently filtered rows to CSV',
+    );
     expect(preview.diff.children).toHaveLength(2);
     expect(preview.diff.children[1]!.dependsOnLocalIds).toEqual(['read-filters']);
     expect(preview.applyBlockers).toEqual([]);
@@ -541,7 +544,10 @@ describe.skipIf(!url)('refinement proposals (7B)', () => {
     const source = await issueRow(draft.id);
     expect(source.status).toBe('backlog');
     expect(source.scopeVersion).toBe(2);
-    expect(source.descriptionMd).toBe('Export the currently filtered rows to CSV');
+    expect(source.descriptionMd).toContain('Users want a CSV export');
+    expect(source.descriptionMd).toContain('**Scope:** Export the currently filtered rows to CSV');
+    expect(source.refinedAt).not.toBeNull();
+    for (const child of children) expect(child.refinedAt).not.toBeNull();
 
     // A fresh apply attempt (new request id) is a conflict, and the
     // foreign repository was never touched by any of this.

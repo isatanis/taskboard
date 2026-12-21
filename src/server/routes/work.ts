@@ -14,6 +14,9 @@ import {
   type IssueDecisionRow,
 } from '../services/workContext.js';
 import { createRunsService } from '../services/runs.js';
+import { createFactoryMergeService, type FactoryMergeGitHubClient } from '../services/factoryMerge.js';
+import { createReviewPublishingService } from '../services/reviewPublishing.js';
+import type { GitHubAppClient } from '../github/client.js';
 import {
   createReconcileDeliveryService,
   type WorkIssueView,
@@ -147,6 +150,8 @@ function factoryProfileOut(row: FactoryProfileRow): ProjectFactoryProfile {
     roleSkillIds: row.roleSkillIds,
     defaultStartMode: row.defaultStartMode,
     defaultModelPolicy: row.defaultModelPolicy ?? null,
+    refineModelPolicy: row.refineModelPolicy ?? null,
+    reviewModelPolicy: row.reviewModelPolicy ?? null,
     cycleCap: row.cycleCap,
     wallTimeCapMs: row.wallTimeCapMs,
     requiresIndependentReview: row.requiresIndependentReview,
@@ -375,7 +380,9 @@ function projectOut(project: Project) {
  * services), delegate to the services, serialize. No destructive
  * action is reachable via GET; reconcile never launches work.
  */
-export function createWorkRoutes(): Hono<AuthEnv> {
+export function createWorkRoutes(
+  githubClient?: Pick<GitHubAppClient, 'createPullRequestReview'> & Partial<FactoryMergeGitHubClient>,
+): Hono<AuthEnv> {
   const routes = new Hono<AuthEnv>();
 
   // Operator overview (6A): one derived primary location per issue in
@@ -470,8 +477,7 @@ export function createWorkRoutes(): Hono<AuthEnv> {
 
   // Factory workspace settings: skill packs and per-project profiles.
   // Session + CSRF only (mounted after csrfProtection); tokens cannot
-  // register packs or write profiles. qaProfile and autoMerge are stored
-  // here but QA orders and merge are not implemented in this slice.
+  // register packs or write profiles.
   routes.post('/skill-packs', requireSession, async (c) => {
     const parsed = registerSkillPackRequestSchema.safeParse(await parseJsonBody(c));
     if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
@@ -575,6 +581,15 @@ export function createWorkRoutes(): Hono<AuthEnv> {
         limit,
         parsed.data.afterOrderId ?? null,
       );
+      // Converges verdicts whose GitHub review post failed earlier;
+      // best-effort and bounded, never part of the reconcile result.
+      await createReviewPublishingService(db, { githubClient }).publishPendingForProject(
+        id,
+        limit,
+      );
+      // Bounded merge/CI-repair sweep for submitted deliveries whose webhook
+      // trigger was missed or whose earlier merge attempt errored.
+      await createFactoryMergeService(db, { githubClient }).sweepProject(id, limit);
       return c.json({
         expiredRuns,
         scanned: result.scanned,

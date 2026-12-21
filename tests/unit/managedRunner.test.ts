@@ -111,6 +111,7 @@ function work(runId: number, clock: FakeClock, over: Partial<ManagedWorkItem> = 
     contextVersion: 1,
     prompt: `Prompt for run ${runId}`,
     repositories: [],
+    workBranch: `IS-${runId}-work`,
     ...over,
   };
 }
@@ -363,6 +364,8 @@ function makeHarness(opts: {
   materializeSkills?: ManagedRunnerDeps['materializeSkills'];
   cleanupResult?: (runId: number, cwd: string) => CleanupResult;
   sleep?: (ms: number) => Promise<void>;
+  fetchImpl?: ManagedRunnerDeps['fetchFn'];
+  cleanupIssueImpl?: ManagedRunnerDeps['cleanupIssueWorkspace'];
 } = {}): Harness {
   const clock = new FakeClock();
   const client = new FakeManagedClient(clock);
@@ -399,8 +402,11 @@ function makeHarness(opts: {
     }
     return {
       cwd,
+      dir: dirname(cwd),
       pathsByRepositoryId,
       revisions,
+      persistent: false,
+      notes: [],
       cleanup: async () => {
         events.push(`cleanup:${w.runId}`);
         const result = opts.cleanupResult
@@ -454,6 +460,8 @@ function makeHarness(opts: {
       DATABASE_URL: 'postgres://secret',
     },
     outcomeRoot: join(tempDir, 'outcomes'),
+    ...(opts.fetchImpl ? { fetchFn: opts.fetchImpl } : {}),
+    ...(opts.cleanupIssueImpl ? { cleanupIssueWorkspace: opts.cleanupIssueImpl } : {}),
     prepareWorkspace: async (w, mappings, o) => {
       workspaceOptions.push(o);
       if (workspaceImpl) return workspaceImpl(w, mappings, o);
@@ -701,8 +709,11 @@ describe('managed runner supervisor', () => {
     await h.clock.advance(16 * 60_000);
     releaseWorkspace({
       cwd: h.tempDir,
+      dir: h.tempDir,
       pathsByRepositoryId: {},
       revisions: {},
+      persistent: false,
+      notes: [],
       cleanup: async () => {
         cleaned = true;
         return { removedPaths: [h.tempDir], retainedPaths: [] };
@@ -879,11 +890,10 @@ describe('managed runner supervisor', () => {
     expect(h.client.releases).toHaveLength(0);
   });
 
-  it('held workspace (dirty retained previous work) -> release workspace_uncertain', async () => {
+  it('setup that leaves retained paths behind -> release workspace_uncertain', async () => {
     const h = harness({
       workspaceImpl: async () => {
-        throw new WorkspaceSetupError('previous work only in retained worktree', {
-          code: 'WORKSPACE_HELD',
+        throw new WorkspaceSetupError('workspace setup left a partial directory behind', {
           repositoryId: 7,
           retainedPaths: ['/tmp/retained-prev'],
         });
@@ -1225,6 +1235,36 @@ describe('HttpMcpClient managed methods (wire mapping + validation)', () => {
         requestId: 'req-bad-slug',
       }),
     ).rejects.toBeInstanceOf(TaskboardToolError);
+    for (const workBranch of ['', 'a/b', '../x', 'a b', 7]) {
+      await expect(
+        clientFor({ ...sampleWork, workBranch }).claimNextIssue({
+          agentId: 9,
+          requestId: 'req-bad-branch',
+        }),
+      ).rejects.toBeInstanceOf(TaskboardToolError);
+    }
+    for (const workBranch of ['IS-42-fix-login', null]) {
+      const acq = await clientFor({ ...sampleWork, workBranch }).claimNextIssue({
+        agentId: 9,
+        requestId: 'req-good-branch',
+      });
+      expect(acq.work?.workBranch).toBe(workBranch);
+    }
+    for (const sourceIssueKey of ['', '../x', 'IS 1', 7]) {
+      await expect(
+        clientFor({ ...sampleWork, sourceIssueKey }).claimNextIssue({
+          agentId: 9,
+          requestId: 'req-bad-source',
+        }),
+      ).rejects.toBeInstanceOf(TaskboardToolError);
+    }
+    for (const sourceIssueKey of ['IS-7', null]) {
+      const acq = await clientFor({ ...sampleWork, sourceIssueKey }).claimNextIssue({
+        agentId: 9,
+        requestId: 'req-good-source',
+      });
+      expect(acq.work?.sourceIssueKey).toBe(sourceIssueKey);
+    }
     await expect(
       clientFor({
         ...sampleWork,
@@ -1318,7 +1358,8 @@ describe('workspace appendix in the child prompt', () => {
     await flush();
     const req = h.spawner.requests[0]!;
     expect(req.prompt).toContain('repository 7 (app):');
-    expect(req.prompt).toContain('branch IS-42-r42-7');
+    expect(req.prompt).toContain('branch IS-42-work');
+    expect(req.prompt).toContain('previous attempt');
     expect(req.prompt).toContain('b'.repeat(40));
     h.spawner.resolveFor(42, { exitCode: 1 });
     await p;
@@ -1341,6 +1382,96 @@ describe('project workspace and skill materialization', () => {
     expect(h.workspaceOptions[0]?.projectSlug).toBe('taskboard');
     h.spawner.resolveFor(42, { exitCode: 1 });
     await p;
+  });
+
+  it('passes the stable workBranch for implement work and none for review or refine work', async () => {
+    const h = harness({ config: { maxConcurrent: 3 } });
+    const repositories = [{ id: 7, slug: 'app', defaultBranch: 'main', baseSha: null }];
+    h.client.claimQueue = [
+      work(42, h.clock, { projectSlug: 'taskboard', workBranch: 'IS-42-stable', repositories }),
+      work(43, h.clock, {
+        projectSlug: 'taskboard',
+        kind: 'review',
+        workBranch: null,
+        sourceIssueKey: 'IS-12',
+        repositories,
+      }),
+      work(44, h.clock, { projectSlug: 'taskboard', kind: 'refine', workBranch: null, repositories }),
+    ];
+    const p = h.runner.pollOnce();
+    await flush();
+    expect(h.workspaceOptions.map((o) => o?.workBranch ?? null).sort()).toEqual([
+      'IS-42-stable',
+      null,
+      null,
+    ]);
+    expect(h.workspaceOptions.map((o) => o?.sourceIssueKey ?? null).sort()).toEqual([
+      'IS-12',
+      null,
+      null,
+    ]);
+    const prompts = new Map(h.spawner.requests.map((r) => [r.runId, r.prompt]));
+    expect(prompts.get(42)).toContain('Stay on IS-42-stable');
+    expect(prompts.get(43)).toContain('detached read-only checkout');
+    expect(prompts.get(43)).not.toContain('previous attempt');
+    for (const id of [42, 43, 44]) h.spawner.resolveFor(id, { exitCode: 1 });
+    await p;
+  });
+
+  it('refuses to provision code-changing work that carries no workBranch', async () => {
+    const h = harness();
+    h.client.claimQueue = [work(42, h.clock, { projectSlug: 'taskboard', workBranch: null })];
+    const summary = await h.runner.pollOnce();
+    expect(h.workspaceCalls).toHaveLength(0);
+    expect(h.spawner.requests).toHaveLength(0);
+    expect(summary.setupBlocked).toBe(1);
+  });
+
+  it('keeps the persistent issue workspace and rebuilds its skill copy on every run', async () => {
+    const h = harness({
+      config: {
+        skillPackGitUrl: 'https://example.invalid/agent-skills.git',
+        managedWorkspaceRoot: '/tmp/tb-managed-root',
+      },
+      materializeSkills: async (input) => {
+        // The previous attempt's copy must be gone before materialization.
+        expect(existsSync(join(input.destDir, 'skills', 'stale.txt'))).toBe(false);
+        mkdirSync(join(input.destDir, 'skills', 'pre-pr-gate'), { recursive: true });
+        writeFileSync(join(input.destDir, 'skills', 'pre-pr-gate', 'SKILL.md'), '# pinned\n');
+        return { skillPaths: { 'pre-pr-gate': join(input.destDir, 'skills', 'pre-pr-gate') } };
+      },
+    });
+    const issueDir = join(h.tempDir, 'issues', 'IS-42');
+    const worktree = join(issueDir, 'app');
+    mkdirSync(worktree, { recursive: true });
+    mkdirSync(join(issueDir, '.skills', 'implementer', 'skills'), { recursive: true });
+    writeFileSync(join(issueDir, '.skills', 'implementer', 'skills', 'stale.txt'), 'old\n');
+    h.setWorkspaceImpl(async () => ({
+      cwd: worktree,
+      dir: issueDir,
+      persistent: true,
+      notes: ['repository 7 (app): local branch IS-42-work has diverged from origin/IS-42-work; it was left untouched (never reset).'],
+      pathsByRepositoryId: { 7: worktree },
+      revisions: { 7: 'b'.repeat(40) },
+      cleanup: async () => ({ removedPaths: [], retainedPaths: [] }),
+    }));
+    h.client.claimQueue = [
+      work(42, h.clock, {
+        projectSlug: 'taskboard',
+        factoryRole: 'implementer',
+        skillIndex,
+        repositories: [{ id: 7, slug: 'app', defaultBranch: 'main', baseSha: null }],
+      }),
+    ];
+    const p = h.runner.pollOnce();
+    await flush();
+    expect(h.skillCalls[0]!.destDir).toBe(join(issueDir, '.skills', 'implementer'));
+    expect(h.spawner.requests[0]!.prompt).toContain('Runner note: repository 7 (app): local branch IS-42-work has diverged');
+    h.spawner.resolveFor(42, { exitCode: 1 });
+    await p;
+    expect(existsSync(join(issueDir, '.skills', 'implementer', 'skills', 'pre-pr-gate', 'SKILL.md'))).toBe(true);
+    expect(existsSync(worktree)).toBe(true);
+    expect(h.logs.join('\n')).toContain(`issue workspace kept for the next attempt at ${issueDir}`);
   });
 
   it('refuses to spawn when skillIndex is present and the skill pack URL is unset', async () => {
@@ -1376,7 +1507,7 @@ describe('project workspace and skill materialization', () => {
       skillIds: ['pre-pr-gate'],
     });
     // Repo-less harness cwd is `<temp>/ws-run-42`; the run directory is its parent.
-    expect(h.skillCalls[0]!.destDir).toBe(join(h.tempDir, 'skills'));
+    expect(h.skillCalls[0]!.destDir).toBe(join(h.tempDir, '.skills', 'implementer'));
     expect(h.skillCalls[0]!.destDir).not.toContain(join('projects', 'taskboard', 'skills', skillIndex.pinSha));
     h.spawner.resolveFor(42, { exitCode: 1 });
     await p;
@@ -1394,6 +1525,9 @@ describe('project workspace and skill materialization', () => {
     mkdirSync(worktree, { recursive: true });
     h.setWorkspaceImpl(async () => ({
       cwd: worktree,
+      dir: runDir,
+      persistent: false,
+      notes: [],
       pathsByRepositoryId: { 7: worktree },
       revisions: { 7: 'b'.repeat(40) },
       cleanup: async () => ({ removedPaths: [worktree], retainedPaths: [] }),
@@ -1409,7 +1543,7 @@ describe('project workspace and skill materialization', () => {
     const p = h.runner.pollOnce();
     await flush();
     expect(h.skillCalls).toHaveLength(1);
-    expect(h.skillCalls[0]!.destDir).toBe(join(runDir, 'skills'));
+    expect(h.skillCalls[0]!.destDir).toBe(join(runDir, '.skills', 'implementer'));
     expect(
       h.skillCalls[0]!.destDir === worktree || h.skillCalls[0]!.destDir.startsWith(worktree + sep),
     ).toBe(false);
@@ -1431,6 +1565,9 @@ describe('project workspace and skill materialization', () => {
     mkdirSync(second, { recursive: true });
     h.setWorkspaceImpl(async () => ({
       cwd: runDir,
+      dir: runDir,
+      persistent: false,
+      notes: [],
       pathsByRepositoryId: { 7: first, 8: second },
       revisions: { 7: 'b'.repeat(40), 8: 'c'.repeat(40) },
       cleanup: async () => ({ removedPaths: [first, second], retainedPaths: [] }),
@@ -1449,7 +1586,7 @@ describe('project workspace and skill materialization', () => {
     const p = h.runner.pollOnce();
     await flush();
     expect(h.skillCalls).toHaveLength(1);
-    expect(h.skillCalls[0]!.destDir).toBe(join(runDir, 'skills'));
+    expect(h.skillCalls[0]!.destDir).toBe(join(runDir, '.skills', 'implementer'));
     h.spawner.resolveFor(42, { exitCode: 1 });
     await p;
   });
@@ -1466,6 +1603,9 @@ describe('project workspace and skill materialization', () => {
     mkdirSync(research, { recursive: true });
     h.setWorkspaceImpl(async () => ({
       cwd: research,
+      dir: runDir,
+      persistent: false,
+      notes: [],
       pathsByRepositoryId: {},
       revisions: {},
       cleanup: async () => ({ removedPaths: [research], retainedPaths: [] }),
@@ -1481,7 +1621,7 @@ describe('project workspace and skill materialization', () => {
     const p = h.runner.pollOnce();
     await flush();
     expect(h.skillCalls).toHaveLength(1);
-    expect(h.skillCalls[0]!.destDir).toBe(join(runDir, 'skills'));
+    expect(h.skillCalls[0]!.destDir).toBe(join(runDir, '.skills', 'implementer'));
     h.spawner.resolveFor(42, { exitCode: 1 });
     await p;
   });
@@ -1540,6 +1680,9 @@ describe('project workspace and skill materialization', () => {
       const current = w.runId === 42 ? first : second;
       return {
         cwd: current.worktree,
+        dir: current.runDir,
+        persistent: false,
+        notes: [],
         pathsByRepositoryId: { 7: current.worktree },
         revisions: { 7: 'b'.repeat(40) },
         cleanup: async () => ({ removedPaths: [current.worktree], retainedPaths: [] }),
@@ -1563,7 +1706,7 @@ describe('project workspace and skill materialization', () => {
     await flush();
     expect(h.skillCalls).toHaveLength(2);
     const dests = h.skillCalls.map((call) => call.destDir).sort();
-    expect(dests).toEqual([join(first.runDir, 'skills'), join(second.runDir, 'skills')].sort());
+    expect(dests).toEqual([join(first.runDir, '.skills', 'implementer'), join(second.runDir, '.skills', 'implementer')].sort());
     expect(dests[0]).not.toBe(dests[1]);
     h.spawner.resolveFor(42, { exitCode: 1 });
     h.spawner.resolveFor(43, { exitCode: 1 });
@@ -1589,6 +1732,9 @@ describe('project workspace and skill materialization', () => {
     mkdirSync(worktree, { recursive: true });
     h.setWorkspaceImpl(async () => ({
       cwd: worktree,
+      dir: runDir,
+      persistent: false,
+      notes: [],
       pathsByRepositoryId: { 7: worktree },
       revisions: { 7: 'b'.repeat(40) },
       cleanup: async () => {
@@ -1611,7 +1757,7 @@ describe('project workspace and skill materialization', () => {
     ];
     const p = h.runner.pollOnce();
     await flush();
-    expect(existsSync(join(runDir, 'skills', 'skills', 'pre-pr-gate', 'SKILL.md'))).toBe(true);
+    expect(existsSync(join(runDir, '.skills', 'implementer', 'skills', 'pre-pr-gate', 'SKILL.md'))).toBe(true);
     h.spawner.resolveFor(42, { exitCode: 1 });
     await p;
     expect(existsSync(runDir)).toBe(false);
@@ -1636,6 +1782,9 @@ describe('project workspace and skill materialization', () => {
     mkdirSync(worktree, { recursive: true });
     h.setWorkspaceImpl(async () => ({
       cwd: worktree,
+      dir: runDir,
+      persistent: false,
+      notes: [],
       pathsByRepositoryId: { 7: worktree },
       revisions: { 7: 'b'.repeat(40) },
       cleanup: async () => ({ removedPaths: [], retainedPaths: [worktree] }),
@@ -1652,7 +1801,7 @@ describe('project workspace and skill materialization', () => {
     await flush();
     h.spawner.resolveFor(42, { exitCode: 1 });
     await p;
-    expect(existsSync(join(runDir, 'skills', 'skills', 'pre-pr-gate', 'SKILL.md'))).toBe(true);
+    expect(existsSync(join(runDir, '.skills', 'implementer', 'skills', 'pre-pr-gate', 'SKILL.md'))).toBe(true);
   });
 
   it('does not spawn when the skill pin is missing', async () => {
@@ -2173,5 +2322,267 @@ describe('wake hints (7D): wait_for_work idle loop', () => {
     await expect(
       badClient.waitForWork!({ agentId: 9, afterRevision: {}, timeoutMs: 1_000 }),
     ).rejects.toBeInstanceOf(TaskboardToolError);
+  });
+});
+
+describe('managed runner: post-deploy QA', () => {
+  const SHA = 'c'.repeat(40);
+  const qaTarget = (over: Record<string, unknown> = {}) => ({
+    sourceIssueKey: 'IS-12',
+    mergeCommitShas: [{ repositoryId: 7, sha: SHA }],
+    healthUrl: 'https://app.example.com/healthz',
+    appUrl: 'https://app.example.com',
+    deployTimeoutMs: 60_000,
+    ...over,
+  });
+  const qaWork = (runId: number, clock: FakeClock, over: Partial<ManagedWorkItem> = {}) =>
+    work(runId, clock, {
+      kind: 'qa',
+      workBranch: null,
+      sourceIssueKey: 'IS-12',
+      projectSlug: 'taskboard',
+      qaTarget: qaTarget(),
+      ...over,
+    });
+  const healthResponse = (commit: string | null) =>
+    new Response(JSON.stringify({ status: 'ok', commit }), { status: 200 });
+  const qaSubmissionDoc = (runId: number) => ({
+    run_id: runId,
+    type: 'submission',
+    submission: {
+      summary: 'QA done',
+      checks: [{ criterion_id: 'C1', result: 'fail', evidence: 'Button missing' }],
+      artifacts: [{ role: 'qa_report', kind: 'report', value: 'Tested the flow' }],
+    },
+  });
+
+  it('waits for the deployed commit, then provisions the .qa checkout, spawns and cleans the issue workspace', async () => {
+    const polled: string[] = [];
+    let calls = 0;
+    const cleanupCalls: Array<Record<string, unknown>> = [];
+    const h = harness({
+      fetchImpl: async (url) => {
+        polled.push(url);
+        calls++;
+        return healthResponse(calls < 3 ? 'a'.repeat(40) : SHA.toUpperCase());
+      },
+      cleanupIssueImpl: async (input) => {
+        cleanupCalls.push({ ...input });
+        return { removedPaths: ['/w/IS-12/app'], retainedPaths: [] };
+      },
+    });
+    h.client.claimQueue = [qaWork(42, h.clock)];
+    h.spawner.onSpawn = (req) => writeOutcome(req, qaSubmissionDoc(42));
+    const p = h.runner.pollOnce();
+    await flush();
+    expect(h.spawner.requests).toHaveLength(0);
+    await h.clock.advance(15_000);
+    await h.clock.advance(15_000);
+    await untilSpawnPending(h.spawner, 42);
+    expect(polled).toHaveLength(3);
+    expect(polled[0]).toBe('https://app.example.com/healthz');
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    const summary = await p;
+
+    expect(summary.submitted).toBe(1);
+    expect(h.client.releases).toHaveLength(0);
+    expect(h.workspaceOptions[0]).toMatchObject({
+      sourceIssueKey: 'IS-12',
+      checkoutKind: 'qa',
+      workBranch: null,
+    });
+    expect(h.events.indexOf('workspace:42')).toBeGreaterThan(-1);
+    expect(cleanupCalls).toEqual([
+      expect.objectContaining({ projectSlug: 'taskboard', issueKey: 'IS-12' }),
+    ]);
+    expect(h.events.indexOf('spawn:42')).toBeGreaterThan(-1);
+  });
+
+  it('accepts a 7-character prefix of the merge commit', async () => {
+    const h = harness({ fetchImpl: async () => healthResponse(SHA.slice(0, 7)) });
+    h.client.claimQueue = [qaWork(42, h.clock)];
+    h.spawner.onSpawn = (req) => writeOutcome(req, qaSubmissionDoc(42));
+    const p = h.runner.pollOnce();
+    await untilSpawnPending(h.spawner, 42);
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    expect((await p).submitted).toBe(1);
+  });
+
+  it('releases deploy_not_observed non-retryably on timeout and never spawns or provisions', async () => {
+    const cleanupCalls: unknown[] = [];
+    const h = harness({
+      fetchImpl: async () => healthResponse('a'.repeat(40)),
+      cleanupIssueImpl: async (input) => {
+        cleanupCalls.push(input);
+        return { removedPaths: [], retainedPaths: [] };
+      },
+    });
+    h.client.claimQueue = [qaWork(42, h.clock)];
+    const p = h.runner.pollOnce();
+    for (let i = 0; i < 6; i++) await h.clock.advance(15_000);
+    const summary = await p;
+
+    expect(h.client.releases).toEqual([
+      expect.objectContaining({ runId: 42, reason: 'deploy_not_observed', retryable: false }),
+    ]);
+    expect(summary.released).toBe(1);
+    expect(h.spawner.requests).toHaveLength(0);
+    expect(h.workspaceCalls).toHaveLength(0);
+    expect(cleanupCalls).toHaveLength(0);
+  });
+
+  it('keeps polling through failing health responses and holds invalid_result when qaTarget is missing', async () => {
+    let calls = 0;
+    const h = harness({
+      fetchImpl: async () => {
+        calls++;
+        if (calls === 1) throw new Error('connect ECONNREFUSED');
+        if (calls === 2) return new Response('bad gateway', { status: 502 });
+        return healthResponse(SHA);
+      },
+    });
+    h.client.claimQueue = [qaWork(42, h.clock)];
+    h.spawner.onSpawn = (req) => writeOutcome(req, qaSubmissionDoc(42));
+    const p = h.runner.pollOnce();
+    await flush();
+    await h.clock.advance(15_000);
+    await h.clock.advance(15_000);
+    await untilSpawnPending(h.spawner, 42);
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    expect((await p).submitted).toBe(1);
+    expect(calls).toBe(3);
+
+    const h2 = harness();
+    h2.client.claimQueue = [qaWork(43, h2.clock, { qaTarget: null })];
+    await h2.runner.pollOnce();
+    expect(h2.client.releases).toEqual([
+      expect.objectContaining({ reason: 'invalid_result', retryable: false }),
+    ]);
+    expect(h2.spawner.requests).toHaveLength(0);
+  });
+
+  it('retains workspace paths the cleanup could not remove and reports them', async () => {
+    const h = harness({
+      fetchImpl: async () => healthResponse(SHA),
+      cleanupIssueImpl: async () => ({ removedPaths: [], retainedPaths: ['/w/IS-12/app'] }),
+    });
+    h.client.claimQueue = [qaWork(42, h.clock)];
+    h.spawner.onSpawn = (req) => writeOutcome(req, qaSubmissionDoc(42));
+    const p = h.runner.pollOnce();
+    await untilSpawnPending(h.spawner, 42);
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    const summary = await p;
+    expect(summary.retainedWorkspacePaths).toContain('/w/IS-12/app');
+  });
+});
+
+describe('usage cap', () => {
+  const HOUR = 3_600_000;
+
+  function capped(over: Partial<RunnerConfig> = {}, root?: string) {
+    const dir = root ?? mkdtempSync(join(tmpdir(), 'tb-usage-root-'));
+    if (root === undefined) dirsToClean.push(dir);
+    return {
+      dir,
+      h: harness({
+        config: { maxRunsPerWindow: 2, usageWindowMs: HOUR, managedWorkspaceRoot: dir, ...over },
+      }),
+    };
+  }
+
+  async function runOne(h: Harness, runId: number) {
+    h.client.claimQueue = [work(runId, h.clock)];
+    const p = h.runner.pollOnce();
+    await untilSpawnPending(h.spawner, runId);
+    h.spawner.resolveFor(runId, { exitCode: 1 });
+    return p;
+  }
+
+  it('stops claiming once the window is full and reports it in the summary', async () => {
+    const { h } = capped();
+    const first = await runOne(h, 1);
+    expect(first).toMatchObject({ spawned: 1, usagePaused: false, usageStarts: 1, usageMaxRuns: 2 });
+    const second = await runOne(h, 2);
+    expect(second).toMatchObject({ spawned: 1, usagePaused: true, usageStarts: 2 });
+    expect(h.client.claims).toHaveLength(2);
+
+    h.client.claimQueue = [work(3, h.clock)];
+    const third = await h.runner.pollOnce();
+    expect(third).toMatchObject({ claimed: 0, spawned: 0, usagePaused: true });
+    expect(h.client.claims).toHaveLength(2);
+    expect(h.logs.filter((l) => l.includes('usage cap reached'))).toHaveLength(1);
+  });
+
+  it('resumes when the oldest start ages out of the window', async () => {
+    const { h } = capped({ maxRunsPerWindow: 1 });
+    await runOne(h, 1);
+    h.clock.nowMs += HOUR - 1;
+    expect((await h.runner.pollOnce()).claimed).toBe(0);
+    h.clock.nowMs += 1;
+    const resumed = await runOne(h, 2);
+    expect(resumed.spawned).toBe(1);
+    expect(h.client.claims).toHaveLength(2);
+  });
+
+  it('does not count a claim that spawns nothing', async () => {
+    const { h } = capped({ maxRunsPerWindow: 1 });
+    h.client.claimQueue = [work(1, h.clock, { workBranch: null })];
+    const blocked = await h.runner.pollOnce();
+    expect(blocked).toMatchObject({ setupBlocked: 1, spawned: 0, usageStarts: 0, usagePaused: false });
+    const next = await runOne(h, 2);
+    expect(next.spawned).toBe(1);
+  });
+
+  it('keeps the count across a restart', async () => {
+    const first = capped({ maxRunsPerWindow: 1 });
+    await runOne(first.h, 1);
+    const restarted = capped({ maxRunsPerWindow: 1 }, first.dir);
+    restarted.h.client.claimQueue = [work(2, restarted.h.clock)];
+    const summary = await restarted.h.runner.pollOnce();
+    expect(summary).toMatchObject({ claimed: 0, usagePaused: true, usageStarts: 1 });
+    expect(restarted.h.client.claims).toHaveLength(0);
+    expect(existsSync(join(first.dir, '.usage', '9.json'))).toBe(true);
+  });
+
+  it('never caps a runner without RUNNER_MAX_RUNS_PER_WINDOW', async () => {
+    const h = harness();
+    const summary = await runOne(h, 1);
+    expect(summary).toMatchObject({ usagePaused: false, usageStarts: null, usageMaxRuns: null });
+  });
+
+  it('run() sleeps until the oldest start ages out, logging the pause once', async () => {
+    const sleeps: number[] = [];
+    const wakers: Array<() => void> = [];
+    const dir = mkdtempSync(join(tmpdir(), 'tb-usage-root-'));
+    dirsToClean.push(dir);
+    const h = harness({
+      config: { maxRunsPerWindow: 1, usageWindowMs: HOUR, managedWorkspaceRoot: dir },
+      sleep: (ms) => {
+        sleeps.push(ms);
+        return new Promise<void>((res) => wakers.push(res));
+      },
+    });
+    h.client.claimQueue = [work(42, h.clock), null];
+    const runPromise = h.runner.run();
+    await untilSpawnPending(h.spawner, 42);
+    h.spawner.resolveFor(42, { exitCode: 1 });
+    for (let i = 0; i < 200 && sleeps.length < 1; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(sleeps[0]).toBe(5 * 60_000);
+    expect(h.client.claims).toHaveLength(1);
+
+    wakers.shift()!();
+    for (let i = 0; i < 200 && sleeps.length < 2; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(sleeps).toHaveLength(2);
+    expect(h.client.claims).toHaveLength(1);
+    expect(h.logs.filter((l) => l.includes('usage cap reached'))).toHaveLength(1);
+    expect(h.logs.join('\n')).toContain(new Date(BASE + HOUR).toISOString());
+
+    h.clock.nowMs = BASE + HOUR;
+    wakers.shift()!();
+    for (let i = 0; i < 200 && h.client.claims.length < 2; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(h.client.claims).toHaveLength(2);
+    h.runner.stop();
+    for (const w of wakers) w();
+    await runPromise;
   });
 });

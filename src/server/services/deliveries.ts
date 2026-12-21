@@ -41,6 +41,7 @@ import {
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import { insertWorkEvent, runUsageColumns } from './workEvents.js';
 import {
+  createProposalsService,
   parseProposalArtifactValue,
   PROPOSAL_ARTIFACT_ROLE,
 } from './proposals.js';
@@ -52,6 +53,9 @@ import {
   REVIEW_VERDICT_ARTIFACT_ROLE,
 } from './reviews.js';
 import { applyFactoryReviewOutcomeTx } from './factoryCycles.js';
+import { createFactoryMergeService, type FactoryMergeGitHubClient } from './factoryMerge.js';
+import { createReviewPublishingService } from './reviewPublishing.js';
+import type { GitHubAppClient } from '../github/client.js';
 import {
   deliverySubmissionSchema,
   MAX_WORK_ORDER_ARTIFACT_ROLES,
@@ -84,6 +88,10 @@ export const MAX_DELIVERY_TOTAL_BYTES = 64 * 1024;
 export interface DeliveriesServiceDeps {
   now?: () => Date;
   automations?: AutomationsService;
+  /** Optional: a decided review is posted to GitHub after commit. */
+  githubClient?:
+    | (Pick<GitHubAppClient, 'createPullRequestReview'> & Partial<FactoryMergeGitHubClient>)
+    | null;
 }
 
 export interface DeliveriesService {
@@ -329,6 +337,15 @@ export function createDeliveriesService(
   const now = deps?.now ?? (() => new Date());
   const automations = deps?.automations ?? createAutomationsService(db);
   const reconcileDeliveryService = createReconcileDeliveryService(db, { now, automations });
+  const reviewPublishing = createReviewPublishingService(db, {
+    githubClient: deps?.githubClient ?? null,
+    now,
+  });
+  const proposals = createProposalsService(db, { now, automations });
+  const factoryMerge = createFactoryMergeService(db, {
+    githubClient: deps?.githubClient ?? null,
+    now,
+  });
 
   async function submit(
     owner: RunOwner,
@@ -370,6 +387,8 @@ export function createDeliveriesService(
     let submittedToStatus: SubmitWorkResponse['issueStatus'] | undefined;
     let submittedOrderId: number | undefined;
     let submittedRequiresIndependentReview = false;
+    let submittedRefine = false;
+    let decidedReviewRequestId: number | undefined;
 
     type SubmitOutcome = SubmitWorkResponse | { expired: true };
     const outcome = await withReceipt<SubmitOutcome>(
@@ -615,8 +634,10 @@ export function createDeliveriesService(
         submittedIssueId = ctx.issue.id;
         submittedFromStatus = ctx.issue.status;
         submittedOrderId = ctx.order.id;
+        submittedRefine = ctx.order.kind === 'refine';
         submittedRequiresIndependentReview =
           ctx.order.kind !== 'review' &&
+          ctx.order.kind !== 'refine' &&
           ctx.order.snapshot.requiresIndependentReview === true;
         await transitionIssue(tx, ctx.issue, {
           actor: transitionActor,
@@ -647,12 +668,12 @@ export function createDeliveriesService(
         // cancelling a still-running one, and the later submitted
         // update cannot reopen it.
         if (recordedReview !== undefined) {
+          decidedReviewRequestId = recordedReview.reviewRequestId;
           await applyFactoryReviewOutcomeTx(tx, {
             sourceOrderId: recordedReview.sourceOrderId,
             reviewRequestId: recordedReview.reviewRequestId,
             deliveryId: recordedReview.deliveryId,
             verdict: recordedReview.verdict,
-            findings: recordedReview.findings,
           });
         }
 
@@ -784,6 +805,27 @@ export function createDeliveriesService(
         await reconcileDeliveryService.reconcileDelivery(orderIdToReconcile);
       } catch (err) {
         console.error('Delivery reconciliation failed', err);
+      }
+    }
+
+    // Publish the decided verdict to GitHub only after the commit and
+    // outside every lock; `publish` never throws and a failure leaves the
+    // verdict intact for the reconcile retry. A replay re-enters here
+    // harmlessly: an already-posted review is skipped.
+    if (decidedReviewRequestId !== undefined) {
+      await reviewPublishing.publish(decidedReviewRequestId);
+      // A pass may complete the merge gate; `mergeForReviewRequest` never throws.
+      await factoryMerge.mergeForReviewRequest(decidedReviewRequestId);
+    }
+
+    // An autonomous issue's clean refine proposal is applied by the system
+    // right after commit; `autoApplyForDelivery` leaves anything needing a
+    // human pending, and a failure here never fails the recorded delivery.
+    if (!outcome.replayed && submittedRefine) {
+      try {
+        await proposals.autoApplyForDelivery(outcome.value.deliveryId);
+      } catch (err) {
+        console.error('Automatic proposal apply failed', err);
       }
     }
 

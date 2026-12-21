@@ -576,7 +576,7 @@ function SkillPacksPanel({
  * Per-managed-project factory workspace. GET 404 means no profile yet —
  * that is an empty form, not a page error. Other GET failures block save
  * until a successful reload so a blank form cannot overwrite a real
- * profile. autoMerge stays at the server default (hidden in this slice).
+ * profile.
  */
 function FactoryWorkspacePanel({
   project,
@@ -691,10 +691,17 @@ function FactoryWorkspacePanel({
   const fieldsDisabled = busy || loading || saveBlocked;
   const idPrefix = `factory-${String(project.id)}`;
   const roleFields: Array<{
-    role: (typeof FACTORY_ROLES)[number];
-    key: 'implementerSkillIds' | 'reviewerSkillIds' | 'qaSkillIds';
+    role: (typeof FACTORY_ROLES)[number] | 'refine' | 'fix';
+    key:
+      | 'implementerSkillIds'
+      | 'reviewerSkillIds'
+      | 'qaSkillIds'
+      | 'refineSkillIds'
+      | 'fixSkillIds';
   }> = [
+    { role: 'refine', key: 'refineSkillIds' },
     { role: 'implementer', key: 'implementerSkillIds' },
+    { role: 'fix', key: 'fixSkillIds' },
     { role: 'reviewer', key: 'reviewerSkillIds' },
     { role: 'qa', key: 'qaSkillIds' },
   ];
@@ -807,6 +814,74 @@ function FactoryWorkspacePanel({
             Require independent review
           </label>
         </div>
+        <div className="field">
+          <label className="toggle-label" htmlFor={`${idPrefix}-auto-merge`}>
+            <input
+              id={`${idPrefix}-auto-merge`}
+              type="checkbox"
+              checked={form.autoMerge}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('autoMerge', event.target.checked)}
+            />
+            Merge approved pull requests automatically
+          </label>
+          <span className="field-hint">
+            Squash-merges once the independent review passed and checks are green.
+          </span>
+        </div>
+        <div className="field-row">
+          <div className="field">
+            <label htmlFor={`${idPrefix}-qa-health-url`}>QA health URL</label>
+            <input
+              id={`${idPrefix}-qa-health-url`}
+              type="url"
+              autoComplete="off"
+              value={form.qaHealthUrl}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('qaHealthUrl', event.target.value)}
+            />
+            <span className="field-hint">
+              GET must return JSON with the running commit, for example
+              {' {"commit":"…"}'}. Leave both URLs empty to skip post-deploy QA.
+            </span>
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-qa-app-url`}>QA app URL</label>
+            <input
+              id={`${idPrefix}-qa-app-url`}
+              type="url"
+              autoComplete="off"
+              value={form.qaAppUrl}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('qaAppUrl', event.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-qa-timeout`}>Deploy timeout (minutes)</label>
+            <input
+              id={`${idPrefix}-qa-timeout`}
+              type="number"
+              min={1}
+              max={60}
+              value={form.qaDeployTimeoutMinutes}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('qaDeployTimeoutMinutes', event.target.value)}
+            />
+          </div>
+        </div>
+        <div className="field">
+          <label htmlFor={`${idPrefix}-qa-notes`}>QA notes</label>
+          <textarea
+            id={`${idPrefix}-qa-notes`}
+            rows={2}
+            value={form.qaNotes}
+            disabled={fieldsDisabled}
+            onChange={(event) => patch('qaNotes', event.target.value)}
+          />
+          <span className="field-hint">
+            Optional hints for the QA agent. Never put secrets here.
+          </span>
+        </div>
         <div className="field-row">
           <div className="field">
             <label htmlFor={`${idPrefix}-default-profile`}>Default model profile id</label>
@@ -857,6 +932,110 @@ function FactoryWorkspacePanel({
         <p className="field-hint">
           Independent review needs an exact default model policy. Leave the model fields empty
           to keep a non-exact stored policy, or to queue work with no default policy.
+        </p>
+        <div className="field-row">
+          <div className="field">
+            <label htmlFor={`${idPrefix}-refine-profile`}>Refine model profile id</label>
+            <input
+              id={`${idPrefix}-refine-profile`}
+              type="text"
+              autoComplete="off"
+              value={form.refineModelProfileId}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('refineModelProfileId', event.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-refine-provider`}>Refine model provider</label>
+            <input
+              id={`${idPrefix}-refine-provider`}
+              type="text"
+              autoComplete="off"
+              value={form.refineModelProvider}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('refineModelProvider', event.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-refine-model`}>Refine exact model</label>
+            <input
+              id={`${idPrefix}-refine-model`}
+              type="text"
+              autoComplete="off"
+              value={form.refineModel}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('refineModel', event.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-refine-reasoning`}>Refine reasoning setting</label>
+            <input
+              id={`${idPrefix}-refine-reasoning`}
+              type="text"
+              autoComplete="off"
+              placeholder="e.g. high"
+              value={form.refineModelReasoningEffort}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('refineModelReasoningEffort', event.target.value)}
+            />
+          </div>
+        </div>
+        <p className="field-hint">
+          New issues are refined before implementation, using this policy. With no refine policy
+          the default policy is used; with neither, issues skip refinement and go straight to
+          implementation.
+        </p>
+        <div className="field-row">
+          <div className="field">
+            <label htmlFor={`${idPrefix}-review-profile`}>Review model profile id</label>
+            <input
+              id={`${idPrefix}-review-profile`}
+              type="text"
+              autoComplete="off"
+              value={form.reviewModelProfileId}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('reviewModelProfileId', event.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-review-provider`}>Review model provider</label>
+            <input
+              id={`${idPrefix}-review-provider`}
+              type="text"
+              autoComplete="off"
+              value={form.reviewModelProvider}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('reviewModelProvider', event.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-review-model`}>Review exact model</label>
+            <input
+              id={`${idPrefix}-review-model`}
+              type="text"
+              autoComplete="off"
+              value={form.reviewModel}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('reviewModel', event.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-review-reasoning`}>Review reasoning setting</label>
+            <input
+              id={`${idPrefix}-review-reasoning`}
+              type="text"
+              autoComplete="off"
+              placeholder="e.g. high"
+              value={form.reviewModelReasoningEffort}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('reviewModelReasoningEffort', event.target.value)}
+            />
+          </div>
+        </div>
+        <p className="field-hint">
+          Independent review orders run under this exact profile, so a different model than the
+          implementer can review the work (for example Claude reviewing Grok). With no review
+          model the review reuses the implementer's exact profile.
         </p>
         <div className="field-row">
           <div className="field">
