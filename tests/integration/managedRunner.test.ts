@@ -267,8 +267,11 @@ describe.skipIf(!url)('managed runner parity over real /mcp transport (4A)', () 
         }
         return {
           cwd,
+          dir: workspaceRoot,
           pathsByRepositoryId,
           revisions,
+          persistent: false,
+          notes: [],
           cleanup: async () => ({ removedPaths: [cwd], retainedPaths: [] }),
         };
       },
@@ -400,8 +403,11 @@ describe.skipIf(!url)('managed runner parity over real /mcp transport (4A)', () 
         mkdirSync(cwd, { recursive: true });
         return {
           cwd,
+          dir: workspaceRoot,
           pathsByRepositoryId: {},
           revisions: {},
+          persistent: false,
+          notes: [],
           cleanup: async () => ({ removedPaths: [cwd], retainedPaths: [] }),
         };
       },

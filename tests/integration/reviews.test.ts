@@ -33,6 +33,7 @@ import { createWorkOverviewService } from '../../src/server/services/workOvervie
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
 import { createWorkQueueService } from '../../src/server/services/workQueue.js';
 import { ApiError } from '../../src/server/lib/errors.js';
+import { deriveWorkBranch } from '../../src/server/lib/workBranch.js';
 import { buildOutcomeInstructions } from '../../runner/src/outcome.js';
 import { hashToken } from '../../src/server/auth/tokens.js';
 import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
@@ -1004,6 +1005,44 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     expect(ownerReplacement.state).toBe('queued');
     expect(ownerReplacement.id).not.toBe(replacement.id);
     expect((await orderRow(replacement.id)).state).toBe('superseded');
+  });
+
+  it('assigns workBranch once and keeps it through an automatic revision and the next acquisition', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    const expected = deriveWorkBranch(s.issue.key, 'Managed task');
+    expect(expected).toBe(`${s.issue.key}-managed-task`);
+    expect(s.work.workBranch).toBe(expected);
+    expect((await issueRow(s.issue.id)).workBranch).toBe(expected);
+    expect(s.work.prompt).toContain(`use exactly the branch ${expected} in each repository you change`);
+
+    await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+    const review = await submitVerdict({
+      reviewerOwner: s.reviewer.owner,
+      reviewerAgentId: s.reviewer.agent.id,
+      reviewKey: reviewIssue.key,
+      verdict: 'changes_requested',
+      findings: [{ criterionId: 'c1', path: 'src/fix.ts', message: 'Null dereference' }],
+    });
+    // Review work is read-only and never carries a branch.
+    expect(review.work.workBranch).toBeNull();
+    expect((await issueRow(reviewIssue.id)).workBranch).toBeNull();
+
+    // The title changing later must not rename the branch of a live PR.
+    await testDb.update(issuesTable).set({ title: 'Completely different title' }).where(eq(issuesTable.id, s.issue.id));
+    const replacement = (
+      await testDb.select().from(workOrdersTable).where(eq(workOrdersTable.issueId, s.issue.id))
+    ).find((order) => order.state === 'queued')!;
+    const second = await s.queue.acquire(s.implementer.owner, {
+      agentId: s.implementer.agent.id,
+      issueKey: s.issue.key,
+      requestId: randomUUID(),
+    });
+    expect(second.work?.orderId).toBe(replacement.id);
+    expect(second.work?.workBranch).toBe(expected);
+    expect(second.work?.prompt).toContain(`use exactly the branch ${expected} in each repository you change`);
+    expect((await issueRow(s.issue.id)).workBranch).toBe(expected);
   });
 
   it('five changes_requested cycles hold the fifth source order at factory_cycle_cap', async () => {

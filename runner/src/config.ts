@@ -44,14 +44,14 @@ export interface RunnerConfig {
   /** Base folder for the slug fallback when a repository has no folder hint. */
   workspaceRoot?: string;
   /**
-   * Dedicated local root under which managed per-run worktrees are created
+   * Dedicated local root under which managed issue workspaces and per-run checkouts are created
    * (see `workspace.ts`). Never a checkout the operator works in directly.
    */
   managedWorkspaceRoot?: string;
   /**
    * Local repository allowlist for managed runs (`RUNNER_REPOSITORIES`):
-   * server repository id → operator checkout path + expected `origin`.
-   * Managed provisioning refuses a work repository with no mapping
+   * server repository id → optional operator checkout path + expected
+   * `origin`. Managed provisioning refuses a work repository with no mapping
    * (typed setup block) instead of guessing.
    */
   repositories: RunnerRepositoryMapping[];
@@ -134,7 +134,11 @@ function parseModelProfile(
  */
 export interface RunnerRepositoryMapping {
   id: number;
-  path: string;
+  /**
+   * Operator checkout the durable clone is seeded from. Absent means the
+   * durable clone is created by `git clone <expectedRemote>`.
+   */
+  path?: string;
   expectedRemote: string;
 }
 
@@ -206,7 +210,7 @@ function normalizeBaseUrl(raw: string): string {
 }
 
 /**
- * Parses `RUNNER_REPOSITORIES` (a JSON array of `{id, path, expectedRemote}`).
+ * Parses `RUNNER_REPOSITORIES` (a JSON array of `{id, path?, expectedRemote}`).
  * Shape and uniqueness are enforced here; canonical-path, overlap, and git
  * identity checks happen in `workspace.ts` before any worktree is created.
  */
@@ -220,12 +224,12 @@ export function parseRepositoryMappings(
     parsed = JSON.parse(text);
   } catch {
     throw new RunnerConfigError(
-      'RUNNER_REPOSITORIES must be a JSON array of {id, path, expectedRemote} objects',
+      'RUNNER_REPOSITORIES must be a JSON array of {id, path?, expectedRemote} objects',
     );
   }
   if (!Array.isArray(parsed)) {
     throw new RunnerConfigError(
-      'RUNNER_REPOSITORIES must be a JSON array of {id, path, expectedRemote} objects',
+      'RUNNER_REPOSITORIES must be a JSON array of {id, path?, expectedRemote} objects',
     );
   }
   const mappings: RunnerRepositoryMapping[] = [];
@@ -234,29 +238,37 @@ export function parseRepositoryMappings(
   for (const entry of parsed) {
     const candidate = entry as Partial<RunnerRepositoryMapping> | null;
     const id = candidate?.id;
-    const path = typeof candidate?.path === 'string' ? candidate.path.trim() : '';
+    const rawPath = candidate?.path;
+    // A present-but-blank path is a typo, not "clone from the remote".
+    if (rawPath !== undefined && (typeof rawPath !== 'string' || rawPath.trim() === '')) {
+      throw new RunnerConfigError(
+        'RUNNER_REPOSITORIES entry path must be a non-empty string when present',
+      );
+    }
+    const path = rawPath?.trim();
     const expectedRemote =
       typeof candidate?.expectedRemote === 'string' ? candidate.expectedRemote.trim() : '';
     if (
       typeof id !== 'number' ||
       !Number.isInteger(id) ||
       id < 1 ||
-      path === '' ||
       expectedRemote === ''
     ) {
       throw new RunnerConfigError(
-        'RUNNER_REPOSITORIES entries must carry a positive integer id, a non-empty path, and a non-empty expectedRemote',
+        'RUNNER_REPOSITORIES entries must carry a positive integer id and a non-empty expectedRemote (path is optional)',
       );
     }
     if (seenIds.has(id)) {
       throw new RunnerConfigError(`RUNNER_REPOSITORIES has a duplicate repository id ${id}`);
     }
-    if (seenPaths.has(path)) {
-      throw new RunnerConfigError(`RUNNER_REPOSITORIES repeats the checkout path "${path}"`);
+    if (path !== undefined) {
+      if (seenPaths.has(path)) {
+        throw new RunnerConfigError(`RUNNER_REPOSITORIES repeats the checkout path "${path}"`);
+      }
+      seenPaths.add(path);
     }
     seenIds.add(id);
-    seenPaths.add(path);
-    mappings.push({ id, path, expectedRemote });
+    mappings.push({ id, ...(path !== undefined ? { path } : {}), expectedRemote });
   }
   return mappings;
 }

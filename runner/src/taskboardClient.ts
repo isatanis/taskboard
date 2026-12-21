@@ -1,4 +1,5 @@
 import type { CamelSubmission, CamelUsage } from './outcome.js';
+import { isSafeWorkBranch } from './workspace.js';
 
 /**
  * Minimal Taskboard MCP client used by the runner.
@@ -273,6 +274,11 @@ export interface ManagedWorkPayload {
   } | null;
   /** Owning project slug, when the server sends it (factory workspace layout). */
   projectSlug?: string;
+  /**
+   * Stable per-issue branch for implement/research work; null for
+   * read-only review and refine orders. Absent on older servers.
+   */
+  workBranch?: string | null;
   /** Agent factory role at acquisition, when the server sends it. */
   factoryRole?: 'implementer' | 'reviewer' | 'qa' | null;
   /** Snapshotted skill index for this run's role, when the server sends it. */
@@ -496,6 +502,13 @@ function validWorkPayload(value: unknown, tool: string): ManagedWorkPayload {
     (typeof value.projectSlug !== 'string' || value.projectSlug.trim() === '')
   ) {
     throw bad('projectSlug is malformed');
+  }
+  if (
+    value.workBranch !== undefined &&
+    value.workBranch !== null &&
+    (typeof value.workBranch !== 'string' || !isSafeWorkBranch(value.workBranch))
+  ) {
+    throw bad('workBranch is malformed');
   }
   if (
     value.factoryRole !== undefined &&

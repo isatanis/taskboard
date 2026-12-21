@@ -36,6 +36,7 @@ import {
   buildRunnerWorkInstructions,
 } from '../lib/instructions.js';
 import { countSubIssues } from '../lib/subIssues.js';
+import { deriveWorkBranch, kindUsesWorkBranch } from '../lib/workBranch.js';
 import {
   requiredTupleForRun,
   resolveRequiredProfileId,
@@ -198,7 +199,7 @@ async function loadKnownGoodCommits(
 }
 
 interface MandatorySectionInputs {
-  issue: Pick<(typeof issues.$inferSelect), 'key' | 'title' | 'priority'>;
+  issue: Pick<(typeof issues.$inferSelect), 'key' | 'title' | 'priority' | 'workBranch'>;
   /**
    * The status rendered into the mandatory Status line. Callers must
    * state it explicitly: acquisition transitions `todo` ->
@@ -257,6 +258,9 @@ function buildMandatorySections(inputs: MandatorySectionInputs): {
     instructions,
     kind,
   } = inputs;
+  // Unassigned only on the budget probe, which runs before the first
+  // acquisition stores the branch; the derived name is the same bytes.
+  const workBranch = issue.workBranch ?? deriveWorkBranch(issue.key, issue.title);
   const exclusions = snapshot.exclusions ?? [];
   const decisionCoreTexts: string[] = [];
   const sections: PromptSection[] = [];
@@ -427,7 +431,7 @@ function buildMandatorySections(inputs: MandatorySectionInputs): {
             ? `This independent review order is read-only for ${issue.key}: inspect the exact delivered revision named above; do not change code, create branches or pull requests, modify the delivery, or accept the source.`
             : kind === 'refine'
               ? `This refinement order is read-only for ${issue.key}: inspect only; do not change code, create branches or pull requests.`
-              : `Work only in the repositories listed above; create a branch named ${issue.key}-<slug> in each repository you change and mention ${issue.key} in the PR description.`,
+              : `Work only in the repositories listed above; use exactly the branch ${workBranch} in each repository you change. If a pull request for that branch already exists, push to it and do not open another; otherwise open one. Mention ${issue.key} in the PR description.`,
         mandatory: true,
       },
       { text: instructions, mandatory: true },
@@ -1068,6 +1072,9 @@ export async function buildWorkContext(
       ),
       cycleLimits: snapshot.cycleLimits ?? null,
       projectSlug: project?.slug,
+      workBranch: kindUsesWorkBranch(order.kind)
+        ? (issue.workBranch ?? deriveWorkBranch(issue.key, issue.title))
+        : null,
       factoryRole,
       skillIndex,
     },

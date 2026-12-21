@@ -125,6 +125,13 @@ export interface WorkspaceAppendixEntry {
   revision: string;
 }
 
+export interface WorkspaceAppendixOptions {
+  /** Stable issue branch; null for read-only review/refine checkouts. */
+  workBranch?: string | null;
+  /** Runner-observed facts about a reused workspace (e.g. a diverged branch). */
+  notes?: string[];
+}
+
 /**
  * Renders the local-paths appendix in repository-id order. Deterministic:
  * the same workspace always renders byte-identically (sorted ids, fixed
@@ -132,31 +139,22 @@ export interface WorkspaceAppendixEntry {
  */
 export function buildWorkspaceAppendix(
   entries: WorkspaceAppendixEntry[],
-  options: { continuedFromPrevious?: boolean } = {},
+  options: WorkspaceAppendixOptions = {},
 ): string {
+  const workBranch = options.workBranch ?? null;
+  const lines = ['## Local workspaces (runner-provisioned)', ''];
   if (entries.length === 0) {
-    const lines = [
-      '## Local workspaces (runner-provisioned)',
-      '',
-      'This run has no repositories. Work in the empty directory you were spawned in; do not create files in any other checkout.',
-    ];
-    if (options.continuedFromPrevious) {
-      lines.push(
-        '',
-        'This retry continues work from the previous attempt. Inspect the files already in these worktrees and keep going from there instead of starting over.',
-      );
-    }
-    return lines.join('\n');
-  }
-  const lines = [
-    '## Local workspaces (runner-provisioned)',
-    '',
-    'Work only in these per-run worktrees. They were created from the recorded revisions below; no other checkout on this machine is in scope for this run.',
-    '',
-  ];
-  if (options.continuedFromPrevious) {
     lines.push(
-      'This retry continues work from the previous attempt. Inspect the files already in these worktrees and keep going from there instead of starting over.',
+      'This run has no repositories. Work in the empty directory you were spawned in; do not create files in any other checkout.',
+    );
+  } else if (workBranch === null) {
+    lines.push(
+      'Work only in these per-run checkouts. They were created from the recorded revisions below; no other checkout on this machine is in scope for this run.',
+      '',
+    );
+  } else {
+    lines.push(
+      `Work only in these worktrees. They are this issue's durable workspace on the branch ${workBranch}, reused by every attempt at the issue.`,
       '',
     );
   }
@@ -164,6 +162,20 @@ export function buildWorkspaceAppendix(
     lines.push(
       `- repository ${entry.repositoryId} (${entry.slug}): ${entry.path} (branch ${entry.branch}, revision ${entry.revision})`,
     );
+  }
+  if (workBranch !== null) {
+    lines.push(
+      '',
+      entries.length === 0
+        ? 'This directory may already contain files from a previous attempt; inspect them first and continue from there instead of starting over.'
+        : 'This workspace may already contain work from a previous attempt (committed, pushed, or uncommitted). Run `git status` and `git log` first and continue from there instead of starting over.',
+    );
+    if (entries.length > 0) {
+      lines.push(
+        `Stay on ${workBranch}: do not create another branch, and if a pull request for it already exists, push to it instead of opening another.`,
+      );
+    }
+    for (const note of options.notes ?? []) lines.push('', `Runner note: ${note}`);
   }
   return lines.join('\n');
 }
@@ -176,7 +188,7 @@ export function buildWorkspaceAppendix(
 export function withWorkspaceAppendix(
   prompt: string,
   entries: WorkspaceAppendixEntry[],
-  options: { continuedFromPrevious?: boolean } = {},
+  options: WorkspaceAppendixOptions = {},
 ): string {
   return `${prompt}\n\n${buildWorkspaceAppendix(entries, options)}\n`;
 }

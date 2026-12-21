@@ -554,6 +554,11 @@ describe('parseRunnerConfig', () => {
       { id: 7, path: '~/Projects/app', expectedRemote: 'https://github.com/octo/app.git' },
       { id: 8, path: '/srv/lib', expectedRemote: '/srv/remotes/lib.git' },
     ]);
+    // `path` is optional: such a repository is cloned from its remote.
+    const cloned = parseRepositoryMappings(
+      JSON.stringify([{ id: 9, expectedRemote: 'https://github.com/octo/other.git' }]),
+    );
+    expect(cloned).toEqual([{ id: 9, expectedRemote: 'https://github.com/octo/other.git' }]);
     // Legacy-only setups may omit both entirely.
     const legacy = parseRunnerConfig({ ...baseEnv });
     expect(legacy.repositories).toEqual([]);
@@ -568,6 +573,9 @@ describe('parseRunnerConfig', () => {
     ).toThrow(/RUNNER_REPOSITORIES/);
     expect(() =>
       parseRepositoryMappings(JSON.stringify([{ id: 7, path: ' ', expectedRemote: 'r' }])),
+    ).toThrow(/RUNNER_REPOSITORIES/);
+    expect(() =>
+      parseRepositoryMappings(JSON.stringify([{ id: 7, path: 5, expectedRemote: 'r' }])),
     ).toThrow(/RUNNER_REPOSITORIES/);
     expect(() =>
       parseRepositoryMappings(
