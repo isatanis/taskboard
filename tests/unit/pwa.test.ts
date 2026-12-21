@@ -43,6 +43,8 @@ describe('index.html PWA tags', () => {
     expect(html).toContain('name="theme-color"');
     expect(html).toContain('rel="apple-touch-icon"');
     expect(html).toContain('name="apple-mobile-web-app-capable"');
+    // The topbar has no safe-area-inset-top, so it must not draw under the iOS status bar.
+    expect(html).not.toContain('black-translucent');
   });
 });
 
