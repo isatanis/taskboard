@@ -8,7 +8,7 @@ describe('deriveWorkBranch', () => {
   });
 
   it('reduces to [a-z0-9-], collapses dashes and trims the edges', () => {
-    expect(deriveWorkBranch('IS-12', '  --Add   café_support (v2) / API?? ')).toBe('IS-12-add-caf-support-v2-api');
+    expect(deriveWorkBranch('IS-12', '  --Add   café_support (v2) / API?? ')).toBe('IS-12-add-cafe-support-v2-api');
     expect(deriveWorkBranch('IS-12', 'a---b')).toBe('IS-12-a-b');
   });
 
@@ -21,6 +21,10 @@ describe('deriveWorkBranch', () => {
     const cut = deriveWorkBranch('IS-12', `${'a'.repeat(53)} tail`);
     expect(cut).toBe(`IS-12-${'a'.repeat(53)}`);
     expect(cut.length).toBe(59);
+  });
+
+  it('folds diacritics and the dotless i into ASCII', () => {
+    expect(deriveWorkBranch('TB-3', 'Şifre değiştirme ışığı')).toBe('TB-3-sifre-degistirme-isigi');
   });
 
   it('falls back to <KEY>-work when the title has no usable characters', () => {

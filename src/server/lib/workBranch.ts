@@ -6,7 +6,12 @@ const WORK_BRANCH_MAX_LENGTH = 60;
  * `[a-z0-9-]` so the result is always a safe git ref component.
  */
 export function deriveWorkBranch(issueKey: string, title: string): string {
+  // Fold diacritics (ş→s, ğ→g, é→e) and the dotless ı, which NFKD keeps,
+  // so non-English titles still produce a readable slug.
   const slug = title
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/ı/g, 'i')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '');
