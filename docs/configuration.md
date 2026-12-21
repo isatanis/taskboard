@@ -60,7 +60,6 @@ The standalone runner (`runner/`) reads `RUNNER_*` keys from `runner.env`, then 
 | `RUNNER_MAX_CONCURRENT` | No | `1` | Parallel agent sessions (1–16). |
 | `RUNNER_RUN_TIMEOUT_MS` | No | `1800000` | Per-run timeout before SIGTERM/SIGKILL. |
 | `RUNNER_KILL_GRACE_MS` | No | `5000` | SIGTERM→SIGKILL grace on timeout. |
-| `RUNNER_WORKSPACE_ROOT` | No | Runner's working directory | Accepted but unused since the legacy runner was removed. |
 | `RUNNER_MODE` | No | `managed` | Managed supervisor for queued backlog work. `legacy` refuses to start. Invalid values fail runner config parsing. `--once` is a real execution cycle, never a dry run. See [Agent runner](runner.md#managed-supervisor-and-child-outcome-protocol). |
 | `RUNNER_MANAGED_WORKSPACE_ROOT` | No (managed runs require it) | None | Dedicated local root under which per-run managed worktrees are created (never a checkout you work in). Managed provisioning refuses to start without it. See [Agent runner](runner.md#managed-workspaces). |
 | `RUNNER_REPOSITORIES` | No (managed runs require a mapping per repository) | `[]` | JSON array of `{id, path?, expectedRemote}` mapping server repository ids to the expected `origin` URL and, optionally, a local checkout the durable clone is seeded from. Omit `path` to clone `expectedRemote` instead (for a server with no operator checkout). Malformed JSON, duplicate ids, a non-string or blank `path`, or repeated paths fail runner config parsing. See [Agent runner](runner.md#managed-workspaces). |
@@ -76,8 +75,6 @@ The standalone runner (`runner/`) reads `RUNNER_*` keys from `runner.env`, then 
 | `RUNNER_SKILL_PACK_GIT_URL` | When claimed work carries a `skillIndex` | None | Git URL of the skill pack this machine clones for factory runs. Set it to the same URL registered for that pack (`https://` or `git@` on the server). Unused for managed work with no skill index; the supervisor refuses to spawn if a skill index is present and this is unset, or if the index pin SHA is missing. Skills are never copied into `~/.cursor/skills` or `~/.claude/skills`. See [Agent runner](runner.md#project-workspaces-and-skill-packs). |
 | `RUNNER_MAX_RUNS_PER_WINDOW` | No | None (no cap) | Positive integer. At most this many run starts (spawned children only) per sliding `RUNNER_USAGE_WINDOW_MS`; when full the runner stops claiming until the oldest start ages out, and never switches model. Requires `RUNNER_MANAGED_WORKSPACE_ROOT`: the count is persisted in `<root>/.usage/<agentId>.json` so a restart does not reset it. |
 | `RUNNER_USAGE_WINDOW_MS` | No | `18000000` (5 h) | Sliding window for `RUNNER_MAX_RUNS_PER_WINDOW`. Minimum `60000`. |
-| `RUNNER_MAX_RETRIES` | No | `3` | Accepted but unused since the legacy runner was removed. |
-| `RUNNER_RETRY_BACKOFF_MS` / `RUNNER_RETRY_MAX_BACKOFF_MS` | No | `60000` / `900000` | Accepted but unused since the legacy runner was removed. |
 
 Setup, safety limits, and examples: [Agent runner](runner.md) and the README [Agent runner](../README.md#agent-runner) section. Never put `RUNNER_API_TOKEN` in the server's `.env`, in Compose, in Coolify, or in git.
 

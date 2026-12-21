@@ -35,8 +35,6 @@ describe('parseRunnerConfig', () => {
     expect(config.pollIntervalMs).toBe(30_000);
     expect(config.maxConcurrent).toBe(1);
     expect(config.runTimeoutMs).toBe(30 * 60_000);
-    expect(config.maxRetries).toBe(3);
-    expect(config.workspaceRoot).toBeUndefined();
   });
 
   it('parses overrides and strips trailing slashes from the base URL', () => {
@@ -45,12 +43,21 @@ describe('parseRunnerConfig', () => {
       RUNNER_BASE_URL: 'https://board.example.com:8443/',
       RUNNER_POLL_INTERVAL_MS: '5000',
       RUNNER_MAX_CONCURRENT: '2',
-      RUNNER_WORKSPACE_ROOT: '/home/tester/Projects',
     });
     expect(config.baseUrl).toBe('https://board.example.com:8443');
     expect(config.pollIntervalMs).toBe(5_000);
     expect(config.maxConcurrent).toBe(2);
-    expect(config.workspaceRoot).toBe('/home/tester/Projects');
+  });
+
+  it('starts with removed variables still set and ignores them, whatever their value', () => {
+    // Live runner.env files may still carry these.
+    const removed = {
+      RUNNER_WORKSPACE_ROOT: '/home/tester/Projects',
+      RUNNER_MAX_RETRIES: '0',
+      RUNNER_RETRY_BACKOFF_MS: 'soon',
+      RUNNER_RETRY_MAX_BACKOFF_MS: '-1',
+    };
+    expect(parseRunnerConfig({ ...baseEnv, ...removed })).toEqual(parseRunnerConfig(baseEnv));
   });
 
   it('requires a token and an agent command, naming the variable', () => {

@@ -33,8 +33,6 @@ export interface RunnerConfig {
   pollIntervalMs: number;
   maxConcurrent: number;
   runTimeoutMs: number;
-  /** Base folder for the slug fallback when a repository has no folder hint. */
-  workspaceRoot?: string;
   /**
    * Dedicated local root under which managed issue workspaces and per-run checkouts are created
    * (see `workspace.ts`). Never a checkout the operator works in directly.
@@ -47,10 +45,6 @@ export interface RunnerConfig {
    * (typed setup block) instead of guessing.
    */
   repositories: RunnerRepositoryMapping[];
-  /** Consecutive failed attempts tolerated before the runner stops retrying. */
-  maxRetries: number;
-  retryBackoffMs: number;
-  retryMaxBackoffMs: number;
   /** Grace between SIGTERM and SIGKILL when a run times out. */
   killGraceMs: number;
   /**
@@ -154,9 +148,6 @@ export const RUNNER_DEFAULTS = {
   pollIntervalMs: 30_000,
   maxConcurrent: 1,
   runTimeoutMs: 30 * 60_000,
-  maxRetries: 3,
-  retryBackoffMs: 60_000,
-  retryMaxBackoffMs: 15 * 60_000,
   killGraceMs: 5_000,
   usageWindowMs: 5 * 60 * 60_000,
 } as const;
@@ -349,22 +340,8 @@ export function parseRunnerConfig(
     runTimeoutMs: intEnv(env, 'RUNNER_RUN_TIMEOUT_MS', RUNNER_DEFAULTS.runTimeoutMs, {
       min: 1_000,
     }),
-    workspaceRoot: clean(env.RUNNER_WORKSPACE_ROOT),
     managedWorkspaceRoot,
     repositories: parseRepositoryMappings(env.RUNNER_REPOSITORIES),
-    maxRetries: intEnv(env, 'RUNNER_MAX_RETRIES', RUNNER_DEFAULTS.maxRetries, { min: 1 }),
-    retryBackoffMs: intEnv(
-      env,
-      'RUNNER_RETRY_BACKOFF_MS',
-      RUNNER_DEFAULTS.retryBackoffMs,
-      { min: 0 },
-    ),
-    retryMaxBackoffMs: intEnv(
-      env,
-      'RUNNER_RETRY_MAX_BACKOFF_MS',
-      RUNNER_DEFAULTS.retryMaxBackoffMs,
-      { min: 0 },
-    ),
     killGraceMs: intEnv(env, 'RUNNER_KILL_GRACE_MS', RUNNER_DEFAULTS.killGraceMs, { min: 0 }),
     managedAgentId,
     managedProjectKey: clean(env.RUNNER_PROJECT_KEY),
