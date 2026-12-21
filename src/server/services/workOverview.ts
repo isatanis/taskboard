@@ -275,16 +275,16 @@ export function classifyWorkOverviewItem(
     // not left as the raw reason code its summary would otherwise show.
     const detail =
       order.holdReason === 'context_budget_exceeded'
-        ? 'Held — required context exceeds the 24 KiB budget; consolidate with the owner'
+        ? 'On hold — required context exceeds the 24 KiB budget; consolidate with the owner'
         : order.holdReason === 'deploy_not_observed'
-          ? 'Held (deploy_not_observed) — the deployed app never reported the merged commit; check the deploy and the health URL, then retry QA'
+          ? 'On hold (deploy_not_observed) — the deployed app never reported the merged commit; check the deploy and the health URL, then retry QA'
         : order.holdReason === 'factory_cycle_cap'
-          ? 'Held (factory_cycle_cap)'
+          ? 'On hold (factory_cycle_cap)'
           : order.holdReason === 'factory_review_inconclusive'
-            ? 'Held (factory_review_inconclusive)'
+            ? 'On hold (factory_review_inconclusive)'
             : order.holdReason !== null && order.holdReason !== ''
-              ? `Held (${order.holdReason})`
-              : 'Held';
+              ? `On hold (${order.holdReason})`
+              : 'On hold';
     const unmet =
       facts.unmetPredecessors.length > 0
         ? `; prerequisite not done: ${facts.unmetPredecessors.map((p) => p.key).join(', ')}`

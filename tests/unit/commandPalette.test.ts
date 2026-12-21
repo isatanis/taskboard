@@ -144,7 +144,7 @@ describe('filterCommands', () => {
   it('offers capture, assign and preview-for-approval as distinct per-issue actions', () => {
     const actions = paletteActionsForIssue({ key: 'IS-7', title: 'Ship it' });
     expect(actions.map((a) => a.kind)).toEqual(['copy-key', 'copy-prompt', 'preview-approval']);
-    expect(actions[2].label).toBe('Preview IS-7 for approval');
+    expect(actions[2].label).toBe('Open IS-7');
     // Capture and assign stay distinct static create commands.
     const ids = PALETTE_COMMANDS.map((c) => c.id);
     expect(ids).toContain('create-issue');

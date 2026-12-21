@@ -133,7 +133,7 @@ function QuickCreateMenu({
             className="quick-create-menu-item"
             onClick={() => choose(onPreviewWork)}
           >
-            Preview work for approval
+            See work that needs you
           </button>
         </div>
       )}
@@ -154,7 +154,7 @@ interface NavItem {
   badge?: 'unread' | 'attention';
 }
 
-const NAV_ITEMS: NavItem[] = [
+const PRIMARY_NAV_ITEMS: NavItem[] = [
   {
     to: '/work',
     label: 'Work',
@@ -169,6 +169,9 @@ const NAV_ITEMS: NavItem[] = [
   },
   { to: '/issues', label: 'Issues', icon: 'M3 5h2m4 0h12M3 12h2m4 0h12M3 19h2m4 0h12' },
   { to: '/board', label: 'Board', icon: 'M3 4h6v16H3zM15 4h6v10h-6z' },
+];
+
+const MORE_NAV_ITEMS: NavItem[] = [
   {
     to: '/insights',
     label: 'Insights',
@@ -189,6 +192,101 @@ const NAV_ITEMS: NavItem[] = [
   },
 ];
 
+function NavIcon({ path }: { path: string }) {
+  return (
+    <svg
+      aria-hidden="true"
+      width="20"
+      height="20"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+    >
+      <path d={path} />
+    </svg>
+  );
+}
+
+function MoreNav({ mobile }: { mobile: boolean }) {
+  const location = useLocation();
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const buttonRef = useRef<HTMLButtonElement | null>(null);
+  const active = MORE_NAV_ITEMS.some(
+    (item) => location.pathname === item.to || location.pathname.startsWith(`${item.to}/`),
+  );
+
+  useEffect(() => {
+    setOpen(false);
+  }, [location.pathname]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setOpen(false);
+        buttonRef.current?.focus();
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  return (
+    <div
+      className={`nav-more${mobile ? ' nav-more--mobile' : ''}`}
+      ref={wrapRef}
+      onBlur={(event) => {
+        // A null target is a pointer press (Safari does not focus links);
+        // closing then would swallow the click.
+        const next = event.relatedTarget;
+        if (next !== null && !event.currentTarget.contains(next)) setOpen(false);
+      }}
+    >
+      <button
+        ref={buttonRef}
+        type="button"
+        className={active ? 'nav-link active' : 'nav-link'}
+        aria-label="More pages"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <NavIcon path="M4 12h2M11 12h2M18 12h2" />
+        <span>More</span>
+      </button>
+      {open && (
+        <div
+          className={`nav-more-menu nav-more-menu--${mobile ? 'above' : 'below'}`}
+        >
+          {MORE_NAV_ITEMS.map((item) => (
+            <NavLink
+              key={item.to}
+              to={item.to}
+              className={({ isActive }) =>
+                isActive ? 'nav-more-item active' : 'nav-more-item'
+              }
+              onClick={() => setOpen(false)}
+            >
+              <NavIcon path={item.icon} />
+              <span>{item.label}</span>
+            </NavLink>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function NavigationLinks({
   mobile = false,
   unreadCount = 0,
@@ -198,46 +296,41 @@ function NavigationLinks({
   unreadCount?: number;
   attentionCount?: number;
 }) {
-  return NAV_ITEMS.map((item) => {
-    const badgeCount =
-      item.badge === 'unread'
-        ? unreadCount
-        : item.badge === 'attention'
-          ? attentionCount
-          : 0;
-    const badgeSuffix =
-      item.badge === 'attention' ? 'need attention' : 'unread';
-    return (
-      <NavLink
-        key={item.to}
-        to={item.to}
-        aria-label={
-          badgeCount > 0 ? `${item.label} (${badgeCount} ${badgeSuffix})` : item.label
-        }
-        className={({ isActive }) => (isActive ? 'nav-link active' : 'nav-link')}
-      >
-        <svg
-          aria-hidden="true"
-          width="20"
-          height="20"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.8"
-        >
-          <path d={item.icon} />
-        </svg>
-        <span>
-          {mobile ? item.mobileLabel ?? item.label : item.label}
-          {badgeCount > 0 && (
-            <span className="nav-badge" aria-hidden="true">
-              {badgeCount}
+  return (
+    <>
+      {PRIMARY_NAV_ITEMS.map((item) => {
+        const badgeCount =
+          item.badge === 'unread'
+            ? unreadCount
+            : item.badge === 'attention'
+              ? attentionCount
+              : 0;
+        const badgeSuffix =
+          item.badge === 'attention' ? 'need attention' : 'unread';
+        return (
+          <NavLink
+            key={item.to}
+            to={item.to}
+            aria-label={
+              badgeCount > 0 ? `${item.label} (${badgeCount} ${badgeSuffix})` : item.label
+            }
+            className={({ isActive }) => (isActive ? 'nav-link active' : 'nav-link')}
+          >
+            <NavIcon path={item.icon} />
+            <span>
+              {mobile ? item.mobileLabel ?? item.label : item.label}
+              {badgeCount > 0 && (
+                <span className="nav-badge" aria-hidden="true">
+                  {badgeCount}
+                </span>
+              )}
             </span>
-          )}
-        </span>
-      </NavLink>
-    );
-  });
+          </NavLink>
+        );
+      })}
+      <MoreNav mobile={mobile} />
+    </>
+  );
 }
 
 /** `/login` probes setup-state once so an unconfigured app lands on `/setup`. */

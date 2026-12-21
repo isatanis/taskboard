@@ -225,6 +225,78 @@ code, kbd, time {
   outline-offset: -4px;
 }
 
+.nav-more {
+  position: relative;
+  display: flex;
+  align-self: stretch;
+  flex: 1;
+  min-width: 0;
+}
+
+.nav-more .nav-link {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.nav-more .nav-link:hover,
+.nav-more .nav-link.active {
+  background: #263e37;
+}
+
+.nav-more-menu {
+  position: absolute;
+  right: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  min-width: 220px;
+  padding: 6px;
+  background: var(--sheet);
+  color: var(--ink);
+  border: 1px solid var(--edge);
+  box-shadow: 4px 4px 0 var(--ink);
+}
+
+.nav-more-menu--below {
+  top: calc(100% + 8px);
+}
+
+.nav-more-menu--above {
+  bottom: calc(100% + 8px);
+}
+
+.nav-more-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 8px 10px;
+  color: var(--ink);
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.nav-more-item:hover,
+.nav-more-item.active {
+  background: var(--wash);
+}
+
+.detail-help {
+  margin: 0 0 12px;
+}
+
+.detail-help > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.detail-help > p {
+  margin: 8px 0 0;
+}
+
 /* Register headings */
 .page {
   max-width: 1180px;
@@ -1448,8 +1520,12 @@ code {
     --bottombar: 0px;
   }
 
-  .bottombar, .topnav svg {
+  .bottombar, .topnav .nav-link svg {
     display: none;
+  }
+
+  .nav-more {
+    flex: none;
   }
 
   .topnav {

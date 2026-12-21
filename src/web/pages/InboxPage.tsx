@@ -119,7 +119,7 @@ export default function InboxPage() {
   // Unresolved actions (6A): the work overview's needsAttention section,
   // a different fact from unread history — answering/accepting/stopping
   // on the issue clears it, read/snooze never does.
-  const [tab, setTab] = useState<'actions' | 'history'>('actions');
+  const [tab, setTab] = useState<'actions' | 'history'>('history');
   const [attentionItems, setAttentionItems] = useState<WorkOverviewItem[]>([]);
   const [attentionTotal, setAttentionTotal] = useState(0);
   const [attentionNextOffset, setAttentionNextOffset] = useState<number | null>(null);
@@ -264,9 +264,8 @@ export default function InboxPage() {
       {tab === 'actions' ? (
         <>
           <p className="state-message">
-            Unresolved actions stay here until the question is answered, the delivery is
-            accepted or revised, or the work is stopped on its issue. Marking history read or
-            snoozing an update never resolves an action.
+            These items still need a decision on the issue. The same list lives on{' '}
+            <Link to="/work">Work</Link>. Marking updates read does not clear an action.
           </p>
           {attentionError !== null && (
             <div className="inline-error" role="alert">
@@ -335,7 +334,8 @@ export default function InboxPage() {
             </button>
           </section>
           <p className="state-message">
-            History only: marking read clears the unread badge, never an unresolved action.
+            Unread updates from agents and pull requests. Open an issue to mark its items read.
+            Decisions still waiting on you are on <Link to="/work">Work</Link>.
           </p>
 
           {actionError !== null && (
