@@ -14,7 +14,7 @@ import type {
   WorkAgentResponse,
   WorkOrderKind,
 } from '../../shared/contracts.js';
-import { api, ApiError } from '../api/client.js';
+import { api, errorMessage, jsonInit } from '../api/client.js';
 import MarkdownEditor from '../components/MarkdownEditor.js';
 import Slip from '../components/Slip.js';
 import { githubInstallationLabel } from '../lib/githubInstallationLabel.js';
@@ -30,23 +30,7 @@ import {
   parseSettingsSubject,
   type SettingsSubject,
 } from '../lib/recordPages.js';
-
-function errorMessage(err: unknown): string {
-  return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
-}
-
-function jsonInit(method: string, body: unknown): RequestInit {
-  return {
-    method,
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  };
-}
-
-function formatDate(iso: string): string {
-  const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
-}
+import { formatDate } from '../lib/workLabels.js';
 
 /**
  * Owner edit controls on a registered agent (factory role, model

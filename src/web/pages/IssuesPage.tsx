@@ -4,13 +4,9 @@ import type {
   IssueStatus,
   ProjectResponse,
 } from '../../shared/contracts.js';
-import { api, ApiError } from '../api/client.js';
+import { api, errorMessage } from '../api/client.js';
 import IssueCard from '../components/IssueCard.js';
 import { ISSUE_STATUSES, statusLabel } from '../components/StatusPill.js';
-
-function errorMessage(err: unknown): string {
-  return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
-}
 
 /**
  * Orders subs directly beneath their parent when both survive the active

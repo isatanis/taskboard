@@ -5,7 +5,8 @@ import type {
   TimelineItem,
 } from '../../shared/contracts.js';
 import Markdown from './Markdown.js';
-import { statusLabel } from './StatusPill.js';
+import { ISSUE_STATUSES, statusLabel } from './StatusPill.js';
+import { formatDate } from '../lib/workLabels.js';
 
 const AUTHOR_LABELS: Record<AuthorKind, string> = {
   user: 'User',
@@ -13,21 +14,6 @@ const AUTHOR_LABELS: Record<AuthorKind, string> = {
   github: 'GitHub',
   system: 'System',
 };
-
-const ISSUE_STATUSES: readonly string[] = [
-  'backlog',
-  'todo',
-  'in_progress',
-  'blocked',
-  'review',
-  'done',
-  'cancelled',
-];
-
-function formatDate(iso: string): string {
-  const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
-}
 
 function payloadText(value: unknown): string | null {
   if (typeof value === 'string' && value !== '') return value;
@@ -42,7 +28,7 @@ function payloadText(value: unknown): string | null {
 }
 
 function statusText(value: unknown): string | null {
-  if (typeof value !== 'string' || !ISSUE_STATUSES.includes(value)) return null;
+  if (typeof value !== 'string' || !(ISSUE_STATUSES as readonly string[]).includes(value)) return null;
   return statusLabel(value as IssueStatus);
 }
 

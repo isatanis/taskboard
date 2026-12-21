@@ -7,19 +7,16 @@ import type {
   Priority,
   ProjectResponse,
 } from '../../shared/contracts.js';
-import { api, ApiError } from '../api/client.js';
+import { api, errorMessage } from '../api/client.js';
 import MarkdownEditor from './MarkdownEditor.js';
 import { PRIORITIES, priorityLabel } from './PriorityPill.js';
 
-// Mirrors QUICK_CREATE_EVENT exported from App.tsx (the `+` buttons
-// dispatch it on `window`; ⌘K/Ctrl+K opens the command palette instead).
-// Duplicated as a literal to avoid a circular import between App and
-// this component.
-const QUICK_CREATE_EVENT = 'taskboard:quick-create';
-
-function errorMessage(err: unknown): string {
-  return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
-}
+/**
+ * Dispatched on `window` by the shell (the `+` buttons) to open this
+ * dialog. ⌘K/Ctrl+K belongs to the command palette instead (see
+ * CommandPalette), so the `+` buttons keep opening quick-create directly.
+ */
+export const QUICK_CREATE_EVENT = 'taskboard:quick-create';
 
 export default function QuickCreate() {
   const navigate = useNavigate();

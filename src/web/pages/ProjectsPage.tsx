@@ -16,7 +16,7 @@ import type {
 function executionModeLabel(mode: ExecutionMode): string {
   return mode === 'paused' ? 'Paused' : 'Managed';
 }
-import { api, ApiError } from '../api/client.js';
+import { api, errorMessage, jsonInit } from '../api/client.js';
 import Markdown from '../components/Markdown.js';
 import MarkdownEditor from '../components/MarkdownEditor.js';
 import Slip from '../components/Slip.js';
@@ -32,18 +32,6 @@ import {
   type FactoryWorkspaceForm,
 } from '../lib/factorySettings.js';
 import { defaultRepositoriesLabel, projectPath, replaceById } from '../lib/recordPages.js';
-
-function errorMessage(err: unknown): string {
-  return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
-}
-
-function jsonInit(method: string, body: unknown): RequestInit {
-  return {
-    method,
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  };
-}
 
 const ON_PR_MERGED_OPTIONS: { value: OnPrMerged; label: string }[] = [
   { value: 'none', label: 'Do nothing' },

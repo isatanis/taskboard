@@ -11,7 +11,7 @@ import {
 import { api } from './api/client.js';
 import CommandPalette from './components/CommandPalette.js';
 import { COMMAND_PALETTE_EVENT } from './components/commandPaletteModel.js';
-import QuickCreate from './components/QuickCreate.js';
+import QuickCreate, { QUICK_CREATE_EVENT } from './components/QuickCreate.js';
 import BoardPage from './pages/BoardPage.js';
 import InsightsPage from './pages/InsightsPage.js';
 import InboxPage from './pages/InboxPage.js';
@@ -29,15 +29,6 @@ import type {
   MeResponse,
   SetupStateResponse,
 } from '../shared/contracts.js';
-
-/**
- * Dispatched on `window` by the shell (the `+` buttons). The
- * quick-create dialog (Task 5.5) listens for this event name.
- * ⌘K/Ctrl+K belongs to the command palette instead (see
- * CommandPalette), so the `+` buttons keep opening quick-create
- * directly.
- */
-export const QUICK_CREATE_EVENT = 'taskboard:quick-create';
 
 function openQuickCreate(assigneeKind?: 'unassigned' | 'agent'): void {
   window.dispatchEvent(

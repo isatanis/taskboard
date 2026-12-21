@@ -4,7 +4,7 @@ import type {
   WorkOverviewResponse,
   WorkOverviewSection,
 } from '../../shared/contracts.js';
-import { api, ApiError } from '../api/client.js';
+import { api, errorMessage } from '../api/client.js';
 import WorkOverviewItemRow from '../components/WorkOverviewItem.js';
 import {
   workSectionEmptyText,
@@ -21,10 +21,6 @@ const SECTIONS: readonly WorkOverviewSection[] = [
 
 /** Visible-page polling bound: one refresh per 30s while the tab shows. */
 const POLL_MS = 30_000;
-
-function errorMessage(err: unknown): string {
-  return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
-}
 
 type SectionState = Record<
   WorkOverviewSection,

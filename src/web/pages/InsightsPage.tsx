@@ -5,7 +5,7 @@ import type {
   InsightsResponse,
 } from '../../shared/contracts.js';
 import { formatRate } from '../lib/managedMetrics.js';
-import { api, ApiError } from '../api/client.js';
+import { api, errorMessage } from '../api/client.js';
 import PriorityPill from '../components/PriorityPill.js';
 import StatusPill, { statusLabel } from '../components/StatusPill.js';
 
@@ -15,10 +15,6 @@ const RANGES: Array<{ value: InsightsRange; label: string }> = [
   { value: '90d', label: '90d' },
   { value: 'all', label: 'All time' },
 ];
-
-function errorMessage(err: unknown): string {
-  return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
-}
 
 /** Human duration from milliseconds; null renders as an em dash, never 0. */
 function formatDuration(ms: number | null): string {

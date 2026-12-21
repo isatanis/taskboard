@@ -4,7 +4,7 @@ import type {
   WorkAgentResponse,
   WorkIssueViewResponse,
 } from '../../shared/contracts.js';
-import { api, ApiError } from '../api/client.js';
+import { api, errorMessage, jsonInit } from '../api/client.js';
 import { dispatchInboxChanged } from '../lib/inboxEvents.js';
 import { registeredReviewProfiles, reviewRequestSelection } from '../lib/reviewRequest.js';
 import {
@@ -15,18 +15,6 @@ import {
 } from '../lib/workLabels.js';
 import Markdown from './Markdown.js';
 import MarkdownEditor from './MarkdownEditor.js';
-
-function errorMessage(err: unknown): string {
-  return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
-}
-
-function jsonInit(method: string, body: unknown): RequestInit {
-  return {
-    method,
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  };
-}
 
 function newRequestId(): string {
   return crypto.randomUUID();

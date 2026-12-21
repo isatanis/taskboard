@@ -66,3 +66,16 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
 
   return data as T;
 }
+
+export function jsonInit(method: string, body: unknown): RequestInit {
+  return {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  };
+}
+
+/** What a failed request shows the user. */
+export function errorMessage(err: unknown): string {
+  return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
+}

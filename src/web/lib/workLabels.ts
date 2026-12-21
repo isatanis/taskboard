@@ -52,3 +52,8 @@ export function submittedChipLabel(input: {
   if (input.canAccept || input.kind === 'refine') return 'Delivery awaiting your review';
   return awaitsVerifiedMergeOnly(input.acceptBlockedReasons) ? 'Waiting on verified merge' : null;
 }
+
+export function formatDate(iso: string): string {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
+}
