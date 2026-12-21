@@ -122,22 +122,38 @@ and a QA finding that is a product decision rather than a defect.
 
 ## 3. Merge and CI
 
-- Merge uses GitHub, not Taskboard gates. Repository setup (documented, done
-  once per repo): branch protection on the default branch with required
-  status checks and one required approving review; "Allow auto-merge" on.
-- On `pass` the server calls `enablePullRequestAutoMerge` (squash) for the
-  PR. GitHub merges when checks are green. The existing merge webhook and
-  merge observation then drive acceptance unchanged.
-- Webhook handles `check_suite` `completed` with conclusion `failure` for a
-  PR head that has a live factory cycle: the server queues a fix order whose
-  findings are the failing check names and their summary text. It counts as
-  a factory cycle.
-- A new push dismisses the stale approval (branch protection setting), and
-  the existing digest rule invalidates the old pass, so a new review runs.
-- Merge conflict (`mergeable_state: dirty`) queues one fix order asking for a
-  rebase on the default branch; a second conflict holds for the owner.
-- `autoMerge` in the factory profile becomes live (default on). Off means the
-  loop stops at "approved, ready to merge".
+- Taskboard merges directly; it does not use GitHub native auto-merge, which
+  stays armed across later pushes and could merge an unreviewed fix commit.
+  Repository branch protection (required status checks) is optional.
+- Merge gate for a submitted implement delivery's open PR artifact: the
+  factory profile exists with `autoMerge` on (default on); a decided `pass`
+  review bound to the current revision digest; the reconcile verdict has no
+  blocking reason except the missing merge evidence (`required_pr_unverified`),
+  reusing the existing evaluator; and checks are green on the artifact's
+  claimed head SHA (all check runs `success`/`neutral`/`skipped`, combined
+  status `success` or empty, no checks at all counts as green; pending waits).
+- When the gate holds, the server calls the merge API with
+  `merge_method: squash` and `sha` set to the claimed head SHA, so GitHub
+  refuses a moved head and the server never retries against one. Attempts are
+  claimed per (pull request, head SHA) in `pull_request_merge_requests`
+  before the call, with no network call inside a transaction. The existing
+  merge webhook, merge observation and reconcile then accept the delivery.
+- Triggers: a `pass` review published, a `check_suite` `completed` webhook for
+  a claimed head SHA, and the bounded project reconcile sweep (the only
+  trigger that retries an errored head).
+- CI repair: failing checks (`failure`, `timed_out`) on a submitted delivery's
+  head fetch up to 10 failing runs (name, output title and summary, 2 KiB
+  each) and run the same factory revision as `changes_requested`, counted
+  against the cycle cap (cap reached holds with `factory_cycle_cap`). The
+  findings reach the fix prompt as a "CI failures" section and the issue gets
+  one short system comment. Idempotent per (delivery, head SHA).
+- Merge conflict (`mergeable_state: dirty`, or a 405/409 refusal followed by
+  `dirty`) queues one revision with a single rebase finding, counted as a
+  cycle. Other merge errors record an error class and one system comment and
+  are not retried by webhooks.
+- `autoMerge` in the factory profile is live (default on, editable in the
+  Projects factory form). Off means the loop stops at "approved, ready to
+  merge". A project without a factory profile is never auto-merged.
 
 ## 4. Post-deploy QA (Coolify)
 

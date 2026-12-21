@@ -29,6 +29,47 @@ export interface GitHubPullRequestInfo {
   branch: string;
   authorLogin: string | null;
   htmlUrl: string;
+  /** Current head SHA of the pull request branch. */
+  headSha?: string;
+  /** GitHub `mergeable_state` (`dirty` = conflicts); null while GitHub computes it. */
+  mergeableState?: string | null;
+}
+
+export interface GitHubCheckRun {
+  name: string;
+  status: string;
+  conclusion: string | null;
+  outputTitle: string | null;
+  outputSummary: string | null;
+}
+
+export interface GitHubCheckRunList {
+  totalCount: number;
+  runs: GitHubCheckRun[];
+}
+
+export interface GitHubCommitStatus {
+  context: string;
+  state: string;
+  description: string | null;
+}
+
+export interface GitHubCombinedStatus {
+  /** `success`, `pending`, `failure` or `error`; `pending` with zero statuses. */
+  state: string;
+  totalCount: number;
+  statuses: GitHubCommitStatus[];
+}
+
+export interface GitHubMergeInput {
+  /** Head SHA the merge is guarded by; GitHub refuses (409) when the head moved. */
+  sha: string;
+  method: 'squash' | 'merge' | 'rebase';
+}
+
+export interface GitHubMergeResult {
+  merged: boolean;
+  sha: string | null;
 }
 
 export type GitHubReviewEvent = 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT';
@@ -67,6 +108,18 @@ export interface GitHubAppClient {
     number: number,
     input: GitHubReviewInput,
   ): Promise<GitHubReviewResult>;
+  /** Check runs of a commit (first page, up to 100). */
+  listCheckRuns(fullName: string, sha: string): Promise<GitHubCheckRunList>;
+  getCombinedStatus(fullName: string, sha: string): Promise<GitHubCombinedStatus>;
+  /**
+   * Merges a pull request, guarded by the head SHA. GitHub's refusals
+   * (405 not mergeable, 409 head moved) surface as errors carrying `status`.
+   */
+  mergePullRequest(
+    fullName: string,
+    number: number,
+    input: GitHubMergeInput,
+  ): Promise<GitHubMergeResult>;
   connectionStatus(): Promise<{ configured: boolean; installations: GitHubInstallation[] }>;
 }
 
@@ -120,6 +173,15 @@ export function createGitHubAppClient(
         throw new ApiError(503, 'GitHub App not configured');
       },
       async createPullRequestReview() {
+        throw new ApiError(503, 'GitHub App not configured');
+      },
+      async listCheckRuns() {
+        throw new ApiError(503, 'GitHub App not configured');
+      },
+      async getCombinedStatus() {
+        throw new ApiError(503, 'GitHub App not configured');
+      },
+      async mergePullRequest() {
         throw new ApiError(503, 'GitHub App not configured');
       },
       async connectionStatus() {
@@ -290,7 +352,63 @@ export function createGitHubAppClient(
         branch: pr.head.ref,
         authorLogin: pr.user?.login ?? null,
         htmlUrl: pr.html_url,
+        headSha: pr.head.sha,
+        mergeableState: pr.mergeable_state ?? null,
       };
+    },
+
+    async listCheckRuns(fullName, sha) {
+      const { owner, repo, token } = await resolveRepoAccess(fullName);
+      const { data } = await octokit.request(
+        'GET /repos/{owner}/{repo}/commits/{ref}/check-runs',
+        { owner, repo, ref: sha, per_page: PER_PAGE, headers: bearer(token) },
+      );
+      return {
+        totalCount: data.total_count,
+        runs: data.check_runs.map((run) => ({
+          name: run.name,
+          status: run.status,
+          conclusion: run.conclusion ?? null,
+          outputTitle: run.output?.title ?? null,
+          outputSummary: run.output?.summary ?? null,
+        })),
+      };
+    },
+
+    async getCombinedStatus(fullName, sha) {
+      const { owner, repo, token } = await resolveRepoAccess(fullName);
+      const { data } = await octokit.request('GET /repos/{owner}/{repo}/commits/{ref}/status', {
+        owner,
+        repo,
+        ref: sha,
+        per_page: PER_PAGE,
+        headers: bearer(token),
+      });
+      return {
+        state: data.state,
+        totalCount: data.total_count,
+        statuses: data.statuses.map((status) => ({
+          context: status.context,
+          state: status.state,
+          description: status.description ?? null,
+        })),
+      };
+    },
+
+    async mergePullRequest(fullName, number, input) {
+      const { owner, repo, token } = await resolveRepoAccess(fullName);
+      const { data } = await octokit.request(
+        'PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge',
+        {
+          owner,
+          repo,
+          pull_number: number,
+          sha: input.sha,
+          merge_method: input.method,
+          headers: bearer(token),
+        },
+      );
+      return { merged: data.merged, sha: data.sha ?? null };
     },
 
     async createPullRequestReview(fullName, number, input) {

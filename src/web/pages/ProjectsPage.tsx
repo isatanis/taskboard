@@ -576,7 +576,7 @@ function SkillPacksPanel({
  * Per-managed-project factory workspace. GET 404 means no profile yet —
  * that is an empty form, not a page error. Other GET failures block save
  * until a successful reload so a blank form cannot overwrite a real
- * profile. autoMerge stays at the server default (hidden in this slice).
+ * profile.
  */
 function FactoryWorkspacePanel({
   project,
@@ -806,6 +806,21 @@ function FactoryWorkspacePanel({
             />
             Require independent review
           </label>
+        </div>
+        <div className="field">
+          <label className="toggle-label" htmlFor={`${idPrefix}-auto-merge`}>
+            <input
+              id={`${idPrefix}-auto-merge`}
+              type="checkbox"
+              checked={form.autoMerge}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('autoMerge', event.target.checked)}
+            />
+            Merge approved pull requests automatically
+          </label>
+          <span className="field-hint">
+            Squash-merges once the independent review passed and checks are green.
+          </span>
         </div>
         <div className="field-row">
           <div className="field">

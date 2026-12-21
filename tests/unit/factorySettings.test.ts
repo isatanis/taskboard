@@ -222,7 +222,7 @@ describe('buildRegisterSkillPackPayload', () => {
 });
 
 describe('buildFactoryProfilePayload', () => {
-  it('sends role skill ids, cycle cap, and default start mode without autoMerge', () => {
+  it('sends role skill ids, cycle cap, default start mode, and autoMerge', () => {
     const form = factoryWorkspaceFormFromProfile(profile());
     const result = buildFactoryProfilePayload(form, [PACK]);
     expect(result.ok).toBe(true);
@@ -239,9 +239,9 @@ describe('buildFactoryProfilePayload', () => {
       cycleCap: 5,
       alwaysOnRulePath: null,
       requiresIndependentReview: true,
+      autoMerge: true,
       defaultModelPolicy: null,
     });
-    expect(result.payload.autoMerge).toBeUndefined();
     expect(result.payload.updatePackPin).toBeUndefined();
   });
 
@@ -372,6 +372,7 @@ describe('buildFactoryProfilePayload', () => {
       cycleCap: 5,
       alwaysOnRulePath: null,
       requiresIndependentReview: true,
+      autoMerge: true,
       defaultModelPolicy: null,
     });
   });
