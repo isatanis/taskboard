@@ -6,8 +6,6 @@ const FOCUSABLE = 'input, select, textarea, button, a[href]';
 /**
  * The same entry slip as quick-create: a separate task leaves the page,
  * then closes back onto the record. Not a second page chrome.
- *
- * Not a native `<dialog>`: its top layer would cover the command palette.
  */
 export default function Slip({
   title,
@@ -46,12 +44,10 @@ export default function Slip({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
-      const target = event.target as Node;
       const action = slipEscapeAction({
         busy,
         dirty: dirty.current,
         defaultPrevented: event.defaultPrevented,
-        ownsFocus: target === document.body || (backdropRef.current?.contains(target) ?? false),
       });
       if (action === 'ignore') return;
       event.preventDefault();
@@ -61,19 +57,6 @@ export default function Slip({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [busy, onClose]);
-
-  // The command palette could navigate away and lose the pending result,
-  // such as a token that is only shown once.
-  useEffect(() => {
-    if (!busy) return;
-    const block = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'k') return;
-      event.preventDefault();
-      event.stopPropagation();
-    };
-    window.addEventListener('keydown', block, true);
-    return () => window.removeEventListener('keydown', block, true);
-  }, [busy]);
 
   return (
     <div

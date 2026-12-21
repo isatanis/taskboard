@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { inertOutside, slipEscapeAction } from '../../src/web/lib/slip.js';
 
-const open = { busy: false, dirty: false, defaultPrevented: false, ownsFocus: true };
+const open = { busy: false, dirty: false, defaultPrevented: false };
 
 describe('slipEscapeAction', () => {
   it('closes an untouched slip and asks before discarding a changed one', () => {
@@ -9,10 +9,9 @@ describe('slipEscapeAction', () => {
     expect(slipEscapeAction({ ...open, dirty: true })).toBe('ask');
   });
 
-  it('ignores Escape while busy, already handled, or aimed at another overlay', () => {
+  it('ignores Escape while busy or already handled', () => {
     expect(slipEscapeAction({ ...open, busy: true })).toBe('ignore');
     expect(slipEscapeAction({ ...open, defaultPrevented: true })).toBe('ignore');
-    expect(slipEscapeAction({ ...open, ownsFocus: false })).toBe('ignore');
   });
 });
 

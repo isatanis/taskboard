@@ -3,10 +3,8 @@ export function slipEscapeAction(state: {
   busy: boolean;
   dirty: boolean;
   defaultPrevented: boolean;
-  /** False when another overlay above the slip holds focus. */
-  ownsFocus: boolean;
 }): 'ignore' | 'ask' | 'close' {
-  if (state.busy || state.defaultPrevented || !state.ownsFocus) return 'ignore';
+  if (state.busy || state.defaultPrevented) return 'ignore';
   return state.dirty ? 'ask' : 'close';
 }
 
@@ -18,7 +16,7 @@ interface InertNode {
 
 /**
  * Makes everything beside `node` and its ancestors inert, and returns the
- * undo. Overlays mounted afterwards (the command palette) stay usable.
+ * undo. Siblings that were already inert stay that way.
  */
 export function inertOutside(node: InertNode): () => void {
   const changed: InertNode[] = [];
