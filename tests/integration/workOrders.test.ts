@@ -522,29 +522,6 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     await issuesSvc.addComment(created.id, { authorKind: 'user', bodyMd: 'Note' });
   });
 
-  it('Fix A: a completion-marked comment cannot land on managed work (addComment rechecks mode under the project lock)', async () => {
-    // completeIssue checks the mode in its own short transaction and
-    // writes the completion through addComment afterwards; the guard
-    // inside addComment's project-locked transaction is what stops a
-    // mode flip in that gap from recording a legacy completion
-    // (`agent_completed`) on managed work.
-    const project = await seedProject('managed');
-    const issuesSvc = createIssuesService(testDb);
-    const created = await issuesSvc.createIssue({ projectId: project.id, title: 'No legacy completion' });
-
-    await expectApiError(
-      issuesSvc.addComment(created.id, { authorKind: 'agent', bodyMd: 'done by legacy', completion: true }),
-      409,
-    );
-    expect(await testDb.select().from(comments).where(eq(comments.issueId, created.id))).toEqual([]);
-    expect(
-      await testDb
-        .select()
-        .from(activities)
-        .where(and(eq(activities.issueId, created.id), eq(activities.kind, 'agent_completed'))),
-    ).toEqual([]);
-  });
-
   it('denies managed completion-like updates without an order; scope edits bump scopeVersion only on real change', async () => {
     const project = await seedProject('managed');
     const issuesSvc = createIssuesService(testDb);

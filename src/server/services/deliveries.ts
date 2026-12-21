@@ -72,7 +72,6 @@ import {
 export { parsePullRequestNumber } from './pullRequests.js';
 
 export type DeliveryRow = typeof deliveries.$inferSelect;
-export type DeliveryArtifactRow = typeof deliveryArtifacts.$inferSelect;
 
 /**
  * Evidence bounds from CONTRACT/4A, enforced server-side on every submit.

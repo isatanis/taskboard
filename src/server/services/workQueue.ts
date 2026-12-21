@@ -55,7 +55,6 @@ export type AgentRow = typeof agents.$inferSelect;
 type RunRow = typeof agentRuns.$inferSelect;
 type WorkOrderRow = typeof workOrders.$inferSelect;
 type IssueRow = typeof issues.$inferSelect;
-type RepositoryRow = typeof repositories.$inferSelect;
 
 /** Poll hint returned with an empty acquisition (no receipt is recorded). */
 export const EMPTY_ACQUISITION_RETRY_AFTER_MS = 30_000;
@@ -79,8 +78,6 @@ export interface WorkQueueServiceDeps {
    * polling. Default off — the feature is advertised only when on.
    */
   waitEnabled?: boolean;
-  /** Server-side revision poll cadence while a wait is pending. */
-  waitPollIntervalMs?: number;
   /** Post-commit `run_started` automation hook (7D); absent = no firing. */
   automations?: Pick<AutomationsService, 'runForEvent'>;
 }
@@ -343,7 +340,8 @@ const pendingWaits = new Map<string, number>();
 export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): WorkQueueService {
   const now = deps?.now ?? (() => new Date());
   const waitEnabled = deps?.waitEnabled ?? false;
-  const waitPollIntervalMs = Math.max(10, deps?.waitPollIntervalMs ?? 250);
+  // Server-side revision poll cadence while a wait is pending.
+  const waitPollIntervalMs = 250;
   const automationsHook = deps?.automations;
 
   /**

@@ -113,11 +113,6 @@ export interface UpdateIssuePatch {
 export interface AddCommentInput {
   authorKind: AuthorKind;
   bodyMd: string;
-  // Service-only: marks the comment as an agent completion report (only
-  // `completeIssue` sets this). Recorded as an `agent_completed` activity
-  // pointing at the comment so the inbox can tell completions apart from
-  // plain agent comments when deriving items.
-  completion?: boolean;
 }
 
 export interface CompleteIssueInput {
@@ -141,9 +136,6 @@ export interface IssuesServiceDeps {
   now?: () => Date;
   automations?: AutomationsService;
 }
-
-/** A claim without a heartbeat for this long can be reclaimed by another agent. */
-export const STALE_CLAIM_MS = 15 * 60 * 1000;
 
 export type Issue = typeof issues.$inferSelect;
 export type Comment = typeof comments.$inferSelect;
@@ -231,7 +223,6 @@ export interface IssuesService {
     actor?: AgentTokenActor,
   ): Promise<IssueDetail>;
   askQuestion(key: string, input: AskQuestionInput): Promise<IssueQuestion>;
-  answerQuestion(key: string, input: AnswerQuestionInput): Promise<IssueQuestion>;
   answerQuestionById(
     issueId: number,
     questionId: number,
@@ -1344,16 +1335,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       // plain insert (the bump helper no-ops their inert counters).
       const peek = await findIssueById(tx, issueId);
       await lockProjectRow(tx, peek.projectId);
-      const lockedIssue = await lockIssueRow(tx, issueId);
-      // Completion-marked comments are the legacy completion act
-      // (completeIssue checks the mode in its own short transaction,
-      // then writes through here): re-read the mode under the project
-      // lock held above so a flip in that gap cannot record an
-      // `agent_completed` fact on managed work (Fix A). Plain comments
-      // stay allowed on managed issues, as below.
-      if (input.completion && (await loadExecutionMode(tx, lockedIssue.projectId)) !== 'legacy') {
-        throw managedDenied(lockedIssue.key, 'legacy completion cannot complete managed work');
-      }
+      await lockIssueRow(tx, issueId);
       const [row] = await tx
         .insert(comments)
         .values({
@@ -1363,13 +1345,6 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         })
         .returning();
       await bumpContext(tx, issueId);
-      if (input.completion) {
-        // Same transaction as the comment, so a completion report can never
-        // land half-marked: the inbox derives agent-completion items from
-        // this activity and plain agent-comment items from comments that
-        // have no such activity.
-        await insertActivity(tx, issueId, 'agent_completed', { commentId: row.id }, 'agent');
-      }
       return row;
     });
 
@@ -1661,7 +1636,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
    */
   async function answerOpenQuestion(
     issueId: number,
-    questionId: number | null,
+    questionId: number,
     answerMd: string,
     answeredByKind: AuthorKind,
   ): Promise<IssueQuestion> {
@@ -1680,8 +1655,8 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       const conditions = [
         eq(issueQuestions.issueId, issueId),
         eq(issueQuestions.status, 'open'),
+        eq(issueQuestions.id, questionId),
       ];
-      if (questionId !== null) conditions.push(eq(issueQuestions.id, questionId));
       // Unlocked peek only discovers whether this is a run-bound
       // question; the managed branch re-reads and locks every row it
       // decides on, in CONTRACT order, before recording anything.
@@ -1727,18 +1702,6 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       await autoQueueIssueTx(tx, issueId);
       return answered;
     });
-  }
-
-  async function answerQuestion(key: string, input: AnswerQuestionInput): Promise<IssueQuestion> {
-    const parsed = answerQuestionRequestSchema.safeParse(input);
-    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
-    const existing = await findIssueByKey(db, key);
-    return answerOpenQuestion(
-      existing.id,
-      null,
-      parsed.data.answerMd,
-      input.answeredByKind ?? 'user',
-    );
   }
 
   async function answerQuestionById(
@@ -1928,7 +1891,6 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     heartbeatIssue,
     completeIssue,
     askQuestion,
-    answerQuestion,
     answerQuestionById,
     listQuestions,
     deleteIssue,

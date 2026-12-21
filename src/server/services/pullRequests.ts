@@ -121,7 +121,6 @@ export interface PullRequestsService {
   recordMergeCommitSha(pullRequestId: number, mergeCommitSha: string | null): Promise<void>;
 }
 
-type IssueRow = typeof issues.$inferSelect;
 type PullRequestRow = typeof pullRequests.$inferSelect;
 
 /** Minimal executor surface shared by the Db and a transaction handle. */

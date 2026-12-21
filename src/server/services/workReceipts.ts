@@ -217,21 +217,3 @@ export async function withReceipt<T>(
   }
   throw new ApiError(409, `Request ${request.requestId} for ${request.operation} could not be recorded`);
 }
-
-export interface WorkReceiptsService {
-  withReceipt<T>(
-    request: ReceiptRequest,
-    execute: (tx: Parameters<Parameters<Db['transaction']>[0]>[0]) => Promise<{ resultRef: string; value: T }>,
-    loadReplay?: LoadFn<T>,
-  ): Promise<ReceiptOutcome<T>>;
-}
-
-export function createWorkReceiptsService(db: Db): WorkReceiptsService {
-  return {
-    withReceipt: <T,>(
-      request: ReceiptRequest,
-      execute: (tx: Parameters<Parameters<Db['transaction']>[0]>[0]) => Promise<{ resultRef: string; value: T }>,
-      loadReplay?: LoadFn<T>,
-    ) => withReceipt<T>(db, request, execute, loadReplay),
-  };
-}

@@ -17,7 +17,7 @@ import {
   type MaterializeSkillsResult,
 } from './skills.js';
 import { consoleLogger, type RunnerLogger } from './runner.js';
-import type { AgentSpawner, SpawnOutcome, SpawnRequest } from './spawner.js';
+import type { AgentSpawner, SpawnOutcome } from './spawner.js';
 import {
   managedErrorCodeOf,
   type CapabilitiesPayload,
@@ -87,7 +87,6 @@ export interface ManagedRunnerDeps {
   childEnv?: Record<string, string | undefined>;
   agentId?: number;
   projectKey?: string;
-  heartbeatIntervalMs?: number;
   requestTimeoutMs?: number;
   /** Root for per-run outcome dirs; defaults to config / managed root. */
   outcomeRoot?: string;
@@ -401,7 +400,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
   const logger = deps.logger ?? consoleLogger;
   const now = deps.now ?? Date.now;
   const heartbeatIntervalMs =
-    deps.heartbeatIntervalMs ?? config.managedHeartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+    config.managedHeartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
   const requestTimeoutMs =
     deps.requestTimeoutMs ?? config.managedRequestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const safetyMarginMs = Math.max(1000, requestTimeoutMs);

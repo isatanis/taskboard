@@ -592,7 +592,6 @@ function sortSectionItems(section: WorkOverviewSection, items: WorkOverviewItem[
 }
 
 type IssueRow = typeof issues.$inferSelect;
-type ProjectRow = typeof projects.$inferSelect;
 type OrderRow = typeof workOrders.$inferSelect;
 
 /**

@@ -1286,7 +1286,6 @@ export interface WorkContextService {
     input: Omit<AppendIssueDecisionRequest, 'requestId'>,
   ): Promise<IssueDecisionRow>;
   listDecisions(issueId: number, ownerKey: string): Promise<IssueDecisionRow[]>;
-  buildWorkContext(orderId: number, runId: number): Promise<BuiltWorkContext>;
 }
 
 /**
@@ -1460,6 +1459,5 @@ export function createWorkContextService(db: Db, _deps?: WorkContextServiceDeps)
   return {
     appendDecision,
     listDecisions,
-    buildWorkContext: (orderId, runId) => buildWorkContext(db, orderId, runId),
   };
 }

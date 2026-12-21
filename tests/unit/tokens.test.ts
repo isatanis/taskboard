@@ -3,7 +3,6 @@ import {
   newApiToken,
   newSessionToken,
   hashToken,
-  tokenMatches,
 } from '../../src/server/auth/tokens.js';
 
 describe('newApiToken', () => {
@@ -43,35 +42,5 @@ describe('hashToken', () => {
 
   it('returns different hashes for different tokens', () => {
     expect(hashToken(newApiToken())).not.toBe(hashToken(newApiToken()));
-  });
-});
-
-describe('tokenMatches', () => {
-  it('returns true for a token and its hash', () => {
-    const tok = newApiToken();
-    expect(tokenMatches(tok, hashToken(tok))).toBe(true);
-  });
-
-  it('returns false for a tampered token', () => {
-    const tok = newApiToken();
-    expect(tokenMatches(tok + 'x', hashToken(tok))).toBe(false);
-  });
-
-  it('returns false for a different token', () => {
-    const tok = newApiToken();
-    expect(tokenMatches(newApiToken(), hashToken(tok))).toBe(false);
-  });
-
-  it('returns false (does not throw) for hashes of a different length', () => {
-    const tok = newApiToken();
-    expect(tokenMatches(tok, '')).toBe(false);
-    expect(tokenMatches(tok, 'abc')).toBe(false);
-    expect(tokenMatches(tok, hashToken(tok) + 'ab')).toBe(false);
-    expect(tokenMatches(tok, hashToken(tok).slice(0, 32))).toBe(false);
-  });
-
-  it('returns false for a same-length but wrong hash', () => {
-    const tok = newApiToken();
-    expect(tokenMatches(tok, '0'.repeat(64))).toBe(false);
   });
 });

@@ -242,7 +242,7 @@ export function assemblePromptSections(
   // Render in section/array order regardless of allocation order.
   const renderRank = new Map<string, number>();
   sections.forEach((section, sectionIndex) => {
-    section.items.forEach((item, itemIndex) => {
+    section.items.forEach((_, itemIndex) => {
       renderRank.set(`${sectionIndex}:${itemIndex}`, sectionIndex * 100_000 + itemIndex);
     });
   });
