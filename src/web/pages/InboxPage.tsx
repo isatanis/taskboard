@@ -10,6 +10,7 @@ import type {
 } from '../../shared/contracts.js';
 import { api, ApiError } from '../api/client.js';
 import { dispatchInboxChanged } from '../lib/inboxEvents.js';
+import { plainSnippet } from '../lib/inboxSnippet.js';
 import { statusLabel } from '../components/StatusPill.js';
 import WorkOverviewItemRow from '../components/WorkOverviewItem.js';
 
@@ -75,7 +76,7 @@ function InboxItemRow({
         <Link className="inbox-issue-link" to={`/issues/${item.issue.key}`}>
           {item.issue.key} · {item.issue.title}
         </Link>
-        {item.snippet !== null && <p className="inbox-snippet">{item.snippet}</p>}
+        {item.snippet !== null && <p className="inbox-snippet">{plainSnippet(item.snippet)}</p>}
         {item.pullRequestUrl !== null && (
           <p className="inbox-pr-line">
             <a href={item.pullRequestUrl} target="_blank" rel="noopener noreferrer">
