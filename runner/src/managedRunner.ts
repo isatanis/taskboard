@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, realpath, rm, rmdir } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join, resolve, sep } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { RUNNER_DEFAULTS, type RunnerConfig } from './config.js';
 import {
   buildOutcomeInstructions,
@@ -30,6 +30,7 @@ import { createUsageWindow, usageFilePath, type UsageWindow } from './usageWindo
 import {
   cleanupIssueWorkspace as defaultCleanupIssueWorkspace,
   prepareWorkspace as defaultPrepareWorkspace,
+  isInside,
   isSafeProjectSlug,
   WorkspaceSetupError,
   type PreparedWorkspace,
@@ -372,10 +373,6 @@ function validManagedWork(work: ManagedWorkPayload): boolean {
 /** Review, refine and QA orders are read-only and carry no work branch. */
 function usesWorkBranch(kind: string | undefined): boolean {
   return kind !== 'review' && kind !== 'refine' && kind !== 'qa';
-}
-
-function isInsidePath(child: string, parent: string): boolean {
-  return child === parent || child.startsWith(parent + sep);
 }
 
 type DispatchResult<T> =
@@ -1086,7 +1083,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         ? resolve(outcomeRootOption)
         : resolve(cwdBase, outcomeRootOption);
       const workspaceCwdResolved = resolve(workspace.cwd);
-      if (isInsidePath(outcomeRootResolved, workspaceCwdResolved)) {
+      if (isInside(outcomeRootResolved, workspaceCwdResolved)) {
         entry.setupBlocked = 1;
         logger.error(
           `run ${control.runId}: outcome root is inside the provisioned workspace; refusing to spawn`,
@@ -1217,7 +1214,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           for (const worktree of Object.values(workspace.pathsByRepositoryId)) {
             const worktreeAbs = resolve(worktree);
             const destAbs = resolve(destDir);
-            if (destAbs === worktreeAbs || isInsidePath(destAbs, worktreeAbs)) {
+            if (destAbs === worktreeAbs || isInside(destAbs, worktreeAbs)) {
               throw new WorkspaceSetupError(
                 `skill destination ${destDir} is inside a git worktree; refusing to dirty the checkout`,
               );
