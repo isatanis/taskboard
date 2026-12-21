@@ -1246,6 +1246,21 @@ describe('HttpMcpClient managed methods (wire mapping + validation)', () => {
       });
       expect(acq.work?.workBranch).toBe(workBranch);
     }
+    for (const sourceIssueKey of ['', '../x', 'IS 1', 7]) {
+      await expect(
+        clientFor({ ...sampleWork, sourceIssueKey }).claimNextIssue({
+          agentId: 9,
+          requestId: 'req-bad-source',
+        }),
+      ).rejects.toBeInstanceOf(TaskboardToolError);
+    }
+    for (const sourceIssueKey of ['IS-7', null]) {
+      const acq = await clientFor({ ...sampleWork, sourceIssueKey }).claimNextIssue({
+        agentId: 9,
+        requestId: 'req-good-source',
+      });
+      expect(acq.work?.sourceIssueKey).toBe(sourceIssueKey);
+    }
     await expect(
       clientFor({
         ...sampleWork,
@@ -1370,13 +1385,24 @@ describe('project workspace and skill materialization', () => {
     const repositories = [{ id: 7, slug: 'app', defaultBranch: 'main', baseSha: null }];
     h.client.claimQueue = [
       work(42, h.clock, { projectSlug: 'taskboard', workBranch: 'IS-42-stable', repositories }),
-      work(43, h.clock, { projectSlug: 'taskboard', kind: 'review', workBranch: null, repositories }),
+      work(43, h.clock, {
+        projectSlug: 'taskboard',
+        kind: 'review',
+        workBranch: null,
+        sourceIssueKey: 'IS-12',
+        repositories,
+      }),
       work(44, h.clock, { projectSlug: 'taskboard', kind: 'refine', workBranch: null, repositories }),
     ];
     const p = h.runner.pollOnce();
     await flush();
     expect(h.workspaceOptions.map((o) => o?.workBranch ?? null).sort()).toEqual([
       'IS-42-stable',
+      null,
+      null,
+    ]);
+    expect(h.workspaceOptions.map((o) => o?.sourceIssueKey ?? null).sort()).toEqual([
+      'IS-12',
       null,
       null,
     ]);

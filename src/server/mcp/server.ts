@@ -36,7 +36,10 @@ export function createMcpServer(deps: AppDeps, tokenRecord: McpToken): McpServer
       waitEnabled: deps.waitForWorkEnabled ?? false,
       automations,
     }),
-    deliveries: createDeliveriesService(deps.db, { automations }),
+    deliveries: createDeliveriesService(deps.db, {
+      automations,
+      githubClient: deps.githubClient,
+    }),
   };
   const server = new McpServer({ name: 'taskboard', version: '0.1.0' });
   registerTools(server, services, tokenRecord, {

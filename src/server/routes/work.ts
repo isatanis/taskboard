@@ -14,6 +14,8 @@ import {
   type IssueDecisionRow,
 } from '../services/workContext.js';
 import { createRunsService } from '../services/runs.js';
+import { createReviewPublishingService } from '../services/reviewPublishing.js';
+import type { GitHubAppClient } from '../github/client.js';
 import {
   createReconcileDeliveryService,
   type WorkIssueView,
@@ -375,7 +377,9 @@ function projectOut(project: Project) {
  * services), delegate to the services, serialize. No destructive
  * action is reachable via GET; reconcile never launches work.
  */
-export function createWorkRoutes(): Hono<AuthEnv> {
+export function createWorkRoutes(
+  githubClient?: Pick<GitHubAppClient, 'createPullRequestReview'>,
+): Hono<AuthEnv> {
   const routes = new Hono<AuthEnv>();
 
   // Operator overview (6A): one derived primary location per issue in
@@ -574,6 +578,12 @@ export function createWorkRoutes(): Hono<AuthEnv> {
         id,
         limit,
         parsed.data.afterOrderId ?? null,
+      );
+      // Converges verdicts whose GitHub review post failed earlier;
+      // best-effort and bounded, never part of the reconcile result.
+      await createReviewPublishingService(db, { githubClient }).publishPendingForProject(
+        id,
+        limit,
       );
       return c.json({
         expiredRuns,

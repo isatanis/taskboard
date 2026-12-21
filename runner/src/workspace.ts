@@ -17,7 +17,11 @@ import { expandHome, slugifyRepoName } from './prompt.js';
  * every repair pushes to the same branch and pull request. Review and
  * refine orders (no `workBranch`) still get a per-run directory,
  * `<root>/projects/<projectSlug>/runs/<issueKey>-r<runId>/`, with detached
- * worktrees at an exact revision and no branch.
+ * worktrees at an exact revision and no branch. A review order that names its
+ * source issue instead gets a runner-owned, read-only detached checkout
+ * inside the source issue's tree,
+ * `issues/<sourceKey>/.review/<repoSlug>/`, re-pointed to the delivered
+ * head for every review and never removed.
  *
  * Worktrees are added from a durable clone under
  * `projects/<slug>/repos/<repoSlug>/`. The clone is seeded from the operator
@@ -83,6 +87,12 @@ export interface PrepareWorkspaceOptions {
    * discipline rather than a write barrier against a same-user child.
    */
   workBranch?: string | null;
+  /**
+   * Key of the issue under review. With no `workBranch`, the review
+   * checkout is provisioned (and reused) at
+   * `issues/<sourceIssueKey>/.review/<repoSlug>/`.
+   */
+  sourceIssueKey?: string | null;
 }
 
 export interface CleanupResult {
@@ -226,6 +236,10 @@ const ISSUE_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
 const PROJECT_SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const WORK_BRANCH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const HEX_SHA_PATTERN = /^[0-9a-f]{4,64}$/i;
+
+export function isSafeIssueKey(key: string): boolean {
+  return ISSUE_KEY_PATTERN.test(key);
+}
 
 export function isSafeProjectSlug(slug: string): boolean {
   return PROJECT_SLUG_PATTERN.test(slug);
@@ -622,29 +636,29 @@ async function syncWorkBranch(
 }
 
 /**
- * Proves an existing directory is this issue's worktree of the durable
- * clone on the expected branch before it is reused; anything else is a
- * typed block rather than a directory the agent could silently corrupt.
+ * Proves an existing directory is a real worktree of the durable clone,
+ * strictly inside `parentCanon`; anything else is a typed block rather than
+ * a directory the agent could silently corrupt.
  */
-async function verifyReusableWorktree(
+async function verifyWorktreeOfDurable(
   plan: RepoPlan,
   dest: string,
-  issueDirCanon: string,
-  workBranch: string,
+  parentCanon: string,
+  label: string,
 ): Promise<string> {
   const id = plan.repo.id;
   const lst = await lstat(dest);
   if (lst.isSymbolicLink() || !lst.isDirectory()) {
-    throw block(`issue workspace path ${dest} for repository ${id} is a symlink or not a directory`, id);
+    throw block(`${label} path ${dest} for repository ${id} is a symlink or not a directory`, id);
   }
   const destCanon = await realpath(dest);
-  if (destCanon === issueDirCanon || !isInside(destCanon, issueDirCanon)) {
-    throw block(`issue workspace path ${dest} for repository ${id} escapes the issue directory`, id);
+  if (destCanon === parentCanon || !isInside(destCanon, parentCanon)) {
+    throw block(`${label} path ${dest} for repository ${id} escapes its parent directory`, id);
   }
   const toplevel = await gitMaybe(destCanon, ['rev-parse', '--show-toplevel']);
   const toplevelCanon = toplevel === null ? null : await realpath(toplevel).catch(() => toplevel);
   if (toplevelCanon !== destCanon) {
-    throw block(`issue workspace path ${destCanon} for repository ${id} is not a git worktree root`, id);
+    throw block(`${label} path ${destCanon} for repository ${id} is not a git worktree root`, id);
   }
   const commonDir = await gitMaybe(destCanon, ['rev-parse', '--git-common-dir']);
   const commonCanon =
@@ -652,18 +666,89 @@ async function verifyReusableWorktree(
   const durableGit = await realpath(join(plan.durable, '.git')).catch(() => null);
   if (commonCanon === null || durableGit === null || commonCanon !== durableGit) {
     throw block(
-      `issue workspace path ${destCanon} for repository ${id} is not a worktree of the durable clone ${plan.durable}`,
-      id,
-    );
-  }
-  const current = await gitMaybe(destCanon, ['branch', '--show-current']);
-  if (current !== workBranch) {
-    throw block(
-      `issue workspace ${destCanon} for repository ${id} is on ${current === null || current === '' ? 'a detached HEAD' : `branch "${current}"`}, expected "${workBranch}"; check out ${workBranch} there or remove the directory, then retry`,
+      `${label} path ${destCanon} for repository ${id} is not a worktree of the durable clone ${plan.durable}`,
       id,
     );
   }
   return destCanon;
+}
+
+/** An existing issue worktree must also be on the expected branch before reuse. */
+async function verifyReusableWorktree(
+  plan: RepoPlan,
+  dest: string,
+  issueDirCanon: string,
+  workBranch: string,
+): Promise<string> {
+  const destCanon = await verifyWorktreeOfDurable(plan, dest, issueDirCanon, 'issue workspace');
+  const current = await gitMaybe(destCanon, ['branch', '--show-current']);
+  if (current !== workBranch) {
+    throw block(
+      `issue workspace ${destCanon} for repository ${plan.repo.id} is on ${current === null || current === '' ? 'a detached HEAD' : `branch "${current}"`}, expected "${workBranch}"; check out ${workBranch} there or remove the directory, then retry`,
+      plan.repo.id,
+    );
+  }
+  return destCanon;
+}
+
+/**
+ * The delivered head of a review: already in the durable clone when the
+ * implementer's worktree produced it, otherwise fetched like any base SHA.
+ */
+async function resolveReviewRevision(plan: RepoPlan): Promise<string> {
+  const sha = plan.repo.baseSha?.trim() ?? null;
+  if (sha !== null && HEX_SHA_PATTERN.test(sha)) {
+    const have = await gitMaybe(plan.durable, ['rev-parse', '--verify', `${sha}^{commit}`]);
+    if (have !== null && have !== '') return have;
+  }
+  return resolveStartRevision(plan, undefined);
+}
+
+/**
+ * Re-points the runner-owned review checkout at `revision`. The checkout
+ * is detached and read-only by contract, so after proving it is clean a
+ * plain detached checkout is safe; a dirty tree is never reset or stashed.
+ */
+async function provisionReviewCheckout(
+  plan: RepoPlan,
+  dest: string,
+  parentCanon: string,
+): Promise<string> {
+  const id = plan.repo.id;
+  const revision = await resolveReviewRevision(plan);
+  plan.revision = revision;
+  const exists = await lstat(dest).catch(() => null);
+  if (exists) {
+    const canon = await verifyWorktreeOfDurable(plan, dest, parentCanon, 'review checkout');
+    const status = await gitMaybe(canon, ['status', '--porcelain']);
+    if (status === null || status !== '') {
+      throw block(
+        `review checkout ${canon} for repository ${id} has uncommitted changes; the runner never resets it. Clean or remove that directory, then retry`,
+        id,
+      );
+    }
+    try {
+      await git(canon, ['checkout', '--detach', revision]);
+    } catch (err) {
+      throw block(
+        `failed to check out ${revision} in the review checkout ${canon} for repository ${id}: ${errorText(err)}`,
+        id,
+      );
+    }
+    return canon;
+  }
+  await gitMaybe(plan.durable, ['worktree', 'prune']);
+  try {
+    await git(plan.durable, ['worktree', 'add', '--detach', dest, revision]);
+  } catch (err) {
+    await rm(dest, { recursive: true, force: true }).catch(() => undefined);
+    await gitMaybe(plan.durable, ['worktree', 'prune']);
+    throw block(
+      `failed to create the review checkout for repository ${id} from ${plan.durable}: ${errorText(err)}`,
+      id,
+    );
+  }
+  return realpath(dest);
 }
 
 async function createIssueWorktree(
@@ -732,6 +817,12 @@ export async function prepareWorkspace(
   if (workBranch !== null && !isSafeWorkBranch(workBranch)) {
     throw block(`work branch "${workBranch}" is not a safe git ref component`);
   }
+
+  const sourceIssueKey = options.sourceIssueKey?.trim() || null;
+  if (sourceIssueKey !== null && !ISSUE_KEY_PATTERN.test(sourceIssueKey)) {
+    throw block(`review source issue key "${sourceIssueKey}" is not a safe directory component`);
+  }
+  const reviewMode = workBranch === null && sourceIssueKey !== null;
 
   // --- Validate the mapping allowlist against the work scope ---------------
   const mappingById = new Map<number, RunnerRepositoryMapping>();
@@ -875,15 +966,25 @@ export async function prepareWorkspace(
   const reposDir = await ensureContainedDir(join(projectRoot, 'repos'), root, 'project repos directory');
   const issueMode = workBranch !== null;
   const parentDir = await ensureContainedDir(
-    join(projectRoot, issueMode ? 'issues' : 'runs'),
+    join(projectRoot, issueMode || reviewMode ? 'issues' : 'runs'),
     root,
-    issueMode ? 'project issues directory' : 'project runs directory',
+    issueMode || reviewMode ? 'project issues directory' : 'project runs directory',
   );
-  const workDir = join(parentDir, issueMode ? work.issueKey : `${work.issueKey}-r${work.runId}`);
-  if (issueMode) {
+  let workDir: string;
+  if (reviewMode) {
+    const sourceDir = await ensureContainedDir(
+      join(parentDir, sourceIssueKey as string),
+      root,
+      'source issue directory',
+    );
+    workDir = join(sourceDir, '.review');
+    await ensureContainedDir(workDir, root, 'review checkout directory');
+  } else if (issueMode) {
+    workDir = join(parentDir, work.issueKey);
     // Reused across attempts, so an existing directory is expected.
     await ensureContainedDir(workDir, root, 'issue workspace directory');
   } else {
+    workDir = join(parentDir, `${work.issueKey}-r${work.runId}`);
     const existing = await lstat(workDir).catch(() => null);
     if (existing?.isSymbolicLink()) {
       throw block(`run directory ${workDir} is a symlink escaping the managed root; refusing to use it`);
@@ -951,6 +1052,19 @@ export async function prepareWorkspace(
           if (note !== null) notes.push(note);
           pathsByRepositoryId[plan.repo.id] = canon;
         }
+      }
+      if (plans.length === 0) {
+        researchDir = join(workDirCanon, 'research');
+        await mkdir(researchDir, { recursive: true });
+      }
+    } else if (reviewMode) {
+      workDirCanon = await realpath(workDir);
+      for (const plan of plans) {
+        pathsByRepositoryId[plan.repo.id] = await provisionReviewCheckout(
+          plan,
+          join(workDirCanon, durableRepoDirName(plan.repo)),
+          workDirCanon,
+        );
       }
       if (plans.length === 0) {
         researchDir = join(workDirCanon, 'research');
@@ -1034,13 +1148,13 @@ export async function prepareWorkspace(
     dir: workDirCanon,
     pathsByRepositoryId,
     revisions,
-    persistent: issueMode,
+    persistent: issueMode || reviewMode,
     notes,
     async cleanup(): Promise<CleanupResult> {
       if (cleanedUp) return { removedPaths: [], retainedPaths: [] };
       cleanedUp = true;
-      // The issue workspace is reused by the next attempt of the issue.
-      if (issueMode) return { removedPaths: [], retainedPaths: [] };
+      // The issue workspace and the review checkout are reused by the next run.
+      if (issueMode || reviewMode) return { removedPaths: [], retainedPaths: [] };
       if (plans.length === 0) {
         const entries = await readdir(cwd).catch(() => null);
         if (entries === null) return { removedPaths: [], retainedPaths: [] };

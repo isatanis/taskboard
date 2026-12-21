@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+  bigint,
   boolean,
   check,
   foreignKey,
@@ -781,6 +782,10 @@ export const reviewRequests = pgTable(
     findings: jsonb('findings').$type<ReviewFinding[]>().notNull().default(sql`'[]'::jsonb`),
     authorization: reviewAuthorizationEnum('authorization').notNull(),
     decidedAt: timestamp('decided_at', { withTimezone: true }),
+    // The GitHub pull request review that published this verdict; set once
+    // (guarded by IS NULL) so a retry never posts it twice.
+    githubReviewId: bigint('github_review_id', { mode: 'number' }),
+    githubReviewUrl: text('github_review_url'),
     ...timestamps,
   },
   (table) => [

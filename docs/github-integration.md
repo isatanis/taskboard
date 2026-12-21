@@ -10,7 +10,7 @@ Do this only when you want pull-request linking. The private key and webhook sec
 
 1. On GitHub: **Settings → Developer settings → GitHub Apps → New GitHub App**. Set the homepage URL to `https://<domain>`.
 2. **Webhook.** URL: `https://<domain>/webhooks/github`. Secret: the same value as `GITHUB_WEBHOOK_SECRET`. Subscribe to the **Pull requests** (`pull_request`) event only.
-3. **Permissions (minimal).** Repository permissions → **Metadata: Read** (GitHub requires this) and **Pull requests: Read**. Nothing else.
+3. **Permissions.** Repository permissions → **Metadata: Read** (GitHub requires this), **Pull requests: Read and write** (read for linking; write so the App can post independent-review verdicts as pull request reviews), **Checks: Read**, and **Contents: Read**. Nothing else. Code is pushed by the runner's own git credentials, never by the App. Linking alone works with Metadata and Pull requests read; without write access verdicts are still recorded in Taskboard and simply not posted.
 4. Generate a private key (the `.pem` download). Set `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, and `GITHUB_WEBHOOK_SECRET` in the environment.
 5. Install the app on the account or organization and choose the repositories Taskboard should see. After the app is configured, **Settings → GitHub App** in Taskboard lists those installations. Register the repositories Taskboard should attach to issues (a webhook only links a pull request when the GitHub repository id matches a registered repository).
 
@@ -84,6 +84,20 @@ A submitted managed delivery is (re-)evaluated by the reconciler (`reconcileDeli
 On managed projects, `pr_merged` automations apply through a unique (issue, pull request, rule) receipt written in the same transaction as their effects and marker; status/assignment actions are skipped (recorded as `skippedActionTypes`), so a rule can never force managed work to done.
 
 `complete_issue` refuses every project. Finish managed work with `submit_work`. The webhook records the merge; it does not accept the delivery.
+
+## Independent review on GitHub
+
+After an independent review verdict is recorded, the server posts it once per review request to each open pull request in the reviewed delivery, as the App (so GitHub accepts `APPROVE` and `REQUEST_CHANGES`, which it refuses from the PR author's own account). The review is anchored to the artifact's claimed head SHA, and its body starts with the Taskboard issue key and the verdict:
+
+| Verdict | GitHub review event |
+|---|---|
+| `changes_requested` | `REQUEST_CHANGES` — one inline comment per finding that has a `path` and `line`; the other findings are listed in the body |
+| `pass` | `APPROVE` with the reviewer's summary |
+| `inconclusive` | `COMMENT` |
+
+If GitHub answers `422` (an inline line is not part of the diff), the post is retried once with every finding rendered in the body instead. The review id and URL are stored on the review request (`github_review_id`, `github_review_url`), written only while still unset, so a retry never posts twice. Posting happens after the verdict transaction commits, outside any lock. A missing or unconfigured App, a repository without a GitHub full name, or a GitHub failure never undoes or blocks the verdict; the explicit `POST /api/v1/work/projects/:id/reconcile` retry posts decided reviews (at most 25, decided within the last 7 days, on still-open pull requests) that have no review id yet. A delivery with several PR artifacts records the first successful review; a failure on a later PR is logged and not retried.
+
+The source issue gets one short system comment (verdict, finding count, one-line summary, PR link). The repair order's prompt carries the findings and the review URL and tells the agent to push to the issue's work branch and not open a new pull request.
 
 ## Test delivery
 

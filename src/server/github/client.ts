@@ -31,11 +31,42 @@ export interface GitHubPullRequestInfo {
   htmlUrl: string;
 }
 
+export type GitHubReviewEvent = 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT';
+
+export interface GitHubReviewComment {
+  path: string;
+  line: number;
+  body: string;
+}
+
+export interface GitHubReviewInput {
+  /** Head SHA the review is anchored to; inline lines refer to this revision. */
+  commitId: string;
+  event: GitHubReviewEvent;
+  body: string;
+  comments: GitHubReviewComment[];
+}
+
+export interface GitHubReviewResult {
+  id: number;
+  htmlUrl: string;
+}
+
 export interface GitHubAppClient {
   listInstallationRepositories(
     installationId: number,
   ): Promise<GitHubInstallationRepository[]>;
   getPullRequest(fullName: string, number: number): Promise<GitHubPullRequestInfo>;
+  /**
+   * Publishes a pull request review as the App. When GitHub rejects the
+   * inline comments (422: a line is not part of the diff) the review is
+   * retried once with every comment rendered into the body.
+   */
+  createPullRequestReview(
+    fullName: string,
+    number: number,
+    input: GitHubReviewInput,
+  ): Promise<GitHubReviewResult>;
   connectionStatus(): Promise<{ configured: boolean; installations: GitHubInstallation[] }>;
 }
 
@@ -88,6 +119,9 @@ export function createGitHubAppClient(
       async getPullRequest() {
         throw new ApiError(503, 'GitHub App not configured');
       },
+      async createPullRequestReview() {
+        throw new ApiError(503, 'GitHub App not configured');
+      },
       async connectionStatus() {
         return { configured: false, installations: [] };
       },
@@ -132,6 +166,36 @@ export function createGitHubAppClient(
 
   function bearer(token: string): { authorization: string } {
     return { authorization: `Bearer ${token}` };
+  }
+
+  function splitFullName(fullName: string): { owner: string; repo: string } {
+    const slash = fullName.indexOf('/');
+    if (slash <= 0 || slash === fullName.length - 1) {
+      throw new ApiError(400, `Invalid repository full name "${fullName}"`);
+    }
+    return { owner: fullName.slice(0, slash), repo: fullName.slice(slash + 1) };
+  }
+
+  async function resolveRepoAccess(
+    fullName: string,
+  ): Promise<{ owner: string; repo: string; token: string }> {
+    const { owner, repo } = splitFullName(fullName);
+    let installationId: number | undefined;
+    try {
+      const appToken = await getAppToken();
+      const { data: installation } = await octokit.request(
+        'GET /repos/{owner}/{repo}/installation',
+        { owner, repo, headers: bearer(appToken) },
+      );
+      installationId = installation.id;
+    } catch {
+      installationId = undefined;
+    }
+    const token =
+      installationId !== undefined
+        ? await getInstallationToken(installationId)
+        : await getAppToken();
+    return { owner, repo, token };
   }
 
   return {
@@ -209,28 +273,7 @@ export function createGitHubAppClient(
     },
 
     async getPullRequest(fullName, number) {
-      const slash = fullName.indexOf('/');
-      if (slash <= 0 || slash === fullName.length - 1) {
-        throw new ApiError(400, `Invalid repository full name "${fullName}"`);
-      }
-      const owner = fullName.slice(0, slash);
-      const repo = fullName.slice(slash + 1);
-
-      let installationId: number | undefined;
-      try {
-        const appToken = await getAppToken();
-        const { data: installation } = await octokit.request(
-          'GET /repos/{owner}/{repo}/installation',
-          { owner, repo, headers: bearer(appToken) },
-        );
-        installationId = installation.id;
-      } catch {
-        installationId = undefined;
-      }
-      const token =
-        installationId !== undefined
-          ? await getInstallationToken(installationId)
-          : await getAppToken();
+      const { owner, repo, token } = await resolveRepoAccess(fullName);
 
       const { data: pr } = await octokit.request(
         'GET /repos/{owner}/{repo}/pulls/{pull_number}',
@@ -248,6 +291,45 @@ export function createGitHubAppClient(
         authorLogin: pr.user?.login ?? null,
         htmlUrl: pr.html_url,
       };
+    },
+
+    async createPullRequestReview(fullName, number, input) {
+      const { owner, repo, token } = await resolveRepoAccess(fullName);
+      const send = async (body: string, comments: GitHubReviewComment[]) => {
+        const { data } = await octokit.request(
+          'POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews',
+          {
+            owner,
+            repo,
+            pull_number: number,
+            commit_id: input.commitId,
+            event: input.event,
+            body,
+            ...(comments.length > 0
+              ? {
+                  comments: comments.map((comment) => ({
+                    path: comment.path,
+                    line: comment.line,
+                    side: 'RIGHT' as const,
+                    body: comment.body,
+                  })),
+                }
+              : {}),
+            headers: bearer(token),
+          },
+        );
+        return { id: Number(data.id), htmlUrl: data.html_url };
+      };
+      try {
+        return await send(input.body, input.comments);
+      } catch (err) {
+        const status = (err as { status?: unknown } | null)?.status;
+        if (status !== 422 || input.comments.length === 0) throw err;
+        const rendered = input.comments
+          .map((comment) => `- \`${comment.path}:${String(comment.line)}\` ${comment.body}`)
+          .join('\n');
+        return send(`${input.body}\n\n${rendered}`, []);
+      }
     },
 
     async connectionStatus() {

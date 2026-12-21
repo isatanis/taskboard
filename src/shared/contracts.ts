@@ -983,6 +983,9 @@ export const workSchema = z.object({
   // Stable per-issue branch for implement/research work; null for
   // read-only review and refine orders.
   workBranch: z.string().min(1).nullable().optional(),
+  // Key of the issue under review (review orders only): the runner
+  // checks the delivered head out inside that issue's workspace tree.
+  sourceIssueKey: z.string().min(1).nullable().optional(),
   factoryRole: factoryRoleSchema.nullable().optional(),
   skillIndex: z
     .object({
@@ -2505,6 +2508,9 @@ export const reviewFindingSchema = z
   .object({
     criterionId: z.string().trim().min(1, 'Finding criterion id is required').max(64).optional(),
     path: z.string().trim().min(1, 'Finding path is required').max(500).optional(),
+    // Line in the reviewed head revision; lets the GitHub review anchor
+    // the finding inline. Ignored without a path.
+    line: z.number().int().positive().optional(),
     message: z.string().trim().min(1, 'Finding message is required').max(2000),
   })
   .superRefine((finding, ctx) => {

@@ -823,9 +823,12 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           homeDir: deps.homeDir,
           cwd: deps.cwd,
           // Implement work reuses the issue's durable workspace on its
-          // stable branch. Review and refine orders carry no branch and get
-          // a per-run detached, read-only checkout of the exact revision.
+          // stable branch. Review orders reuse a detached read-only checkout
+          // in the source issue's tree; refine orders get a per-run one.
           workBranch: claimedWork.workBranch ?? null,
+          // Review orders check the delivered head out inside the source
+          // issue's workspace tree instead of a throwaway run directory.
+          sourceIssueKey: claimedWork.kind === 'review' ? (claimedWork.sourceIssueKey ?? null) : null,
           ...(claimedWork.projectSlug !== undefined
             ? { projectSlug: claimedWork.projectSlug }
             : {}),

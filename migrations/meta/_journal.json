@@ -155,6 +155,13 @@
       "when": 1797815379550,
       "tag": "0021_ordinary_solo",
       "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1797817733413,
+      "tag": "0022_skinny_runaways",
+      "breakpoints": true
     }
   ]
 }

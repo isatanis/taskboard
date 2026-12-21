@@ -104,7 +104,7 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
   // Human work controls (4C): session + CSRF surface for managed-mode
   // activation and delivery decisions. Registered after csrfProtection
   // like every other /api/v1 route above; never move it above that line.
-  app.route('/api/v1/work', createWorkRoutes());
+  app.route('/api/v1/work', createWorkRoutes(githubClient));
 
   // Authenticated by HMAC signature, not session/CSRF: mounted outside
   // `/api/v1` so the CSRF middleware above never applies to it.

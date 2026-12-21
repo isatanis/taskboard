@@ -2,20 +2,11 @@ import { and, desc, eq, or } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import { factoryCycles, workOrders } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
-import type { ReviewFinding } from '../../shared/contracts.js';
 import { holdSourceOrderTx, reviseFromFactoryTx } from './workOrders.js';
 
 type Executor = Pick<Db, 'select' | 'insert' | 'update' | 'delete'>;
 
 export type FactoryReviewVerdict = 'pass' | 'changes_requested' | 'inconclusive';
-
-function formatFindings(findings: ReviewFinding[]): string {
-  const lines = findings.map(
-    (finding) =>
-      `- ${finding.criterionId ? `[${finding.criterionId}] ` : ''}${finding.path ? `${finding.path}: ` : ''}${finding.message}`,
-  );
-  return ['Independent review requested changes:', ...lines].join('\n');
-}
 
 async function nextCycleNumber(
   tx: Executor,
@@ -45,7 +36,6 @@ export async function applyFactoryReviewOutcomeTx(
     reviewRequestId: number;
     deliveryId: number;
     verdict: FactoryReviewVerdict;
-    findings: ReviewFinding[];
   },
 ): Promise<void> {
   if (args.verdict === 'pass') return;
@@ -90,5 +80,5 @@ export async function applyFactoryReviewOutcomeTx(
     await holdSourceOrderTx(tx, args.sourceOrderId, 'factory_cycle_cap');
     return;
   }
-  await reviseFromFactoryTx(tx, args.sourceOrderId, formatFindings(args.findings));
+  await reviseFromFactoryTx(tx, args.sourceOrderId);
 }
