@@ -172,7 +172,7 @@ function AgentFactoryEditForm({
             id={`${idPrefix}-model`}
             type="text"
             autoComplete="off"
-            placeholder="e.g. claude-opus-4-6"
+            placeholder="e.g. claude-opus-5-6"
             value={form.model}
             disabled={busy}
             onChange={(event) => patch('model', event.target.value)}
