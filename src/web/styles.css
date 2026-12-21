@@ -1258,13 +1258,7 @@ a.chip, .pr-chip {
   cursor: default;
 }
 
-.status-current-tag {
-  font-size: 12px;
-  font-weight: 500;
-  margin-left: auto;
-}
-
-.pr-link-form, .comment-composer, .chip-row + .auth-form {
+.comment-composer, .chip-row + .auth-form {
   margin-top: 16px;
 }
 
@@ -2355,11 +2349,6 @@ a.entity-title:hover {
 .work-form h3 {
   font-size: 15px;
   margin: 0 0 4px;
-}
-
-.work-review-check {
-  align-self: flex-end;
-  padding-bottom: 8px;
 }
 
 @media (max-width: 719px) {

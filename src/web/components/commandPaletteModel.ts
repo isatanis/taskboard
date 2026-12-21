@@ -258,11 +258,6 @@ export function managedStartBlocker(
   return null;
 }
 
-/** True when the discovered tool registry offers the managed start flow. */
-export function hasManagedWorkTools(toolNames: readonly string[] | null | undefined): boolean {
-  return managedStartBlocker(toolNames) === null;
-}
-
 /**
  * Prompt snippet copied for an agent handoff from the palette. The
  * server's prompts stay the one authoritative rendering of issue
