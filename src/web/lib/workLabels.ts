@@ -1,4 +1,9 @@
-import type { WorkOrderKind, WorkOrderState } from '../../shared/contracts.js';
+import type {
+  IssueStatus,
+  WorkIssueViewResponse,
+  WorkOrderKind,
+  WorkOrderState,
+} from '../../shared/contracts.js';
 
 // Typed as full records so a kind or state added to the contracts fails
 // typecheck instead of reaching the operator as a raw enum value.
@@ -56,4 +61,24 @@ export function submittedChipLabel(input: {
 export function formatDate(iso: string): string {
   const date = new Date(iso);
   return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
+}
+
+export function isEndedOrderState(state: WorkOrderState): boolean {
+  return state === 'accepted' || state === 'superseded' || state === 'cancelled';
+}
+
+export function markShippedMessage(issueKey: string, pullRequests: readonly string[]): string {
+  return `Mark ${issueKey} as shipped (${pullRequests.join(', ')})? This moves it to Done, ends any open agent work, and skips the evidence check: no delivery is recorded as accepted.`;
+}
+
+/**
+ * The live order that choosing `status` has to cancel through the order
+ * endpoint (a plain status patch is refused), or null to patch as usual.
+ */
+export function orderToCancelFor(
+  status: IssueStatus,
+  view: Pick<WorkIssueViewResponse, 'availableActions' | 'currentOrder'>,
+): number | null {
+  if (status !== 'cancelled' || !view.availableActions.includes('cancel')) return null;
+  return view.currentOrder?.id ?? null;
 }

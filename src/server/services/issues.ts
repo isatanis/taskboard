@@ -899,14 +899,18 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           if (!queuedEditable || frozenField) {
             throw managedDenied(
               existing.key,
-              `work order ${liveOrder.id} (${liveOrder.state}) is current, so scope, status and assignment edits are refused; stop, cancel or supersede the order first`,
+              `work order ${liveOrder.id} (${liveOrder.state}) is current, so scope, status and assignment edits are refused; ${
+                data.status === 'done'
+                  ? 'finish it with Accept delivery, or Mark as shipped once its pull request is merged'
+                  : 'stop, cancel or supersede the order first'
+              }`,
             );
           }
         }
         if (!liveOrder && (data.status === 'done' || data.status === 'review')) {
           throw managedDenied(
             existing.key,
-            'generic completion-like status moves are refused; managed completion requires a submitted delivery and human acceptance',
+            'generic completion-like status moves are refused; managed completion requires a submitted delivery and Accept delivery, or Mark as shipped for work whose pull request is merged',
           );
         }
         // A managed parent is a planning container with no order to

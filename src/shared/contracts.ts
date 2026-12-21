@@ -2365,6 +2365,8 @@ export const workActionSchema = z.enum([
   // Independent review (7C): owner actions on a submitted delivery.
   'request_review',
   'cancel_review',
+  // Owner exception: complete merged work without accepting a delivery.
+  'mark_shipped',
 ]);
 
 export const setProjectExecutionModeRequestSchema = z.object({
@@ -2603,6 +2605,11 @@ export const workIssueViewResponseSchema = z.object({
   // review, never a lowered policy.
   independentReview: reviewRequestResponseSchema.nullable(),
   independentReviewManualRequired: z.boolean(),
+  // Merged pull requests that "mark as shipped" would name; empty when
+  // the action is unavailable.
+  mergedPullRequests: z.array(z.string()),
+  // The issue is done because the owner marked it as shipped.
+  markedShipped: z.boolean(),
 });
 
 export type WorkAction = z.infer<typeof workActionSchema>;

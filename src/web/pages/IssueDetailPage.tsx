@@ -14,9 +14,11 @@ import type {
   PullRequestResponse,
   RepositoryResponse,
   UpdateIssueRequest,
+  WorkIssueViewResponse,
 } from '../../shared/contracts.js';
 import { api, errorMessage, jsonInit } from '../api/client.js';
 import { dispatchInboxChanged } from '../lib/inboxEvents.js';
+import { orderToCancelFor } from '../lib/workLabels.js';
 import IssueForm from '../components/IssueForm.js';
 import Markdown from '../components/Markdown.js';
 import MarkdownEditor from '../components/MarkdownEditor.js';
@@ -325,7 +327,22 @@ export default function IssueDetailPage() {
     setStatusBusy(status);
     setStatusError(null);
     try {
-      await api<IssueDetailResponse>(`/api/v1/issues/${String(issue.id)}`, jsonInit('PATCH', { status }));
+      const orderId =
+        status === 'cancelled'
+          ? orderToCancelFor(status, await api<WorkIssueViewResponse>(`/api/v1/work/issues/${String(issue.id)}`))
+          : null;
+      if (orderId === null) {
+        await api<IssueDetailResponse>(`/api/v1/issues/${String(issue.id)}`, jsonInit('PATCH', { status }));
+      } else {
+        if (!window.confirm(`Cancel ${issue.key}? Its agent work (work order #${String(orderId)}) is cancelled too.`)) {
+          return;
+        }
+        await api(
+          `/api/v1/work/orders/${String(orderId)}/cancel`,
+          jsonInit('POST', { requestId: crypto.randomUUID() }),
+        );
+        dispatchInboxChanged();
+      }
       await refetch();
       if (statusMenuRef.current) statusMenuRef.current.open = false;
     } catch (err) {
@@ -942,6 +959,7 @@ export default function IssueDetailPage() {
 
       <WorkControls
         issueId={issue.id}
+        issueStatus={issue.status}
         onChanged={() => void refetch().catch(() => undefined)}
       />
 

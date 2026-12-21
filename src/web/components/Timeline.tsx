@@ -49,7 +49,11 @@ function activitySummary(activity: ActivityResponse): string {
             : 'Status changed';
       const reasonSuffix =
         payload.reason === 'sub_issues_completed' ? ' (all sub-issues completed)' : '';
-      return `${base}${suffix}${reasonSuffix}`;
+      const shippedSuffix =
+        payload.markedShipped === true && Array.isArray(payload.pullRequests)
+          ? `. Marked as shipped by the owner (${payload.pullRequests.join(', ')})`
+          : '';
+      return `${base}${suffix}${reasonSuffix}${shippedSuffix}`;
     }
     case 'repo_linked': {
       const ids = Array.isArray(payload.repositoryIds)

@@ -24,7 +24,9 @@ and status, and it never executes agent code. The optional runner in
 - Issues link to repositories and to GitHub pull requests. A GitHub App
   webhook links PRs that mention an issue key and records a verified merge
   observation. A merge does not move issue status. Delivery acceptance is
-  the managed evidence path.
+  the managed evidence path. The single exception is the owner's
+  "Mark as shipped": a merged linked PR, explicit confirmation, and no
+  acceptance, verdict or merge observation recorded.
 - Auth: email/password (argon2) with session cookies, double-submit CSRF
   for the web app, and personal API tokens (`tb_…`, hashed at rest) for
   MCP access. Later `/api/v1` routes are session-authenticated; `/mcp`
@@ -179,8 +181,8 @@ These are load-bearing; relaxing any of them is a behavior change, not a refacto
   order. Later `/api/v1` routes require a session (`requireSession`);
   mutations also require the double-submit CSRF token (`tb_csrf` cookie →
   `x-csrf-token` header). `/api/v1/work` stays after `csrfProtection` and
-  is session-only — API tokens cannot approve, accept, register agents, or
-  write factory settings.
+  is session-only — API tokens cannot approve, accept, mark shipped,
+  register agents, or write factory settings.
 - `/mcp` requires a Bearer API token (`requireMcpToken`) and does not use
   the session cookie. Only token, password, and session hashes are stored
   — plaintext API tokens are returned exactly once at creation and must
@@ -368,7 +370,7 @@ suffix of `none` without a reason is not acceptable.
 - Don't spawn agent processes from `src/server/`, and don't let the runner
   import `src/`.
 - Don't revive `claim_issue` / `complete_issue` as the work path, and don't
-  let API tokens approve or accept managed work.
+  let API tokens approve, accept or mark shipped managed work.
 - Don't open a PR with a user-visible change and stale docs (see
   Documentation pre-PR gate).
 - Don't duplicate the same runbook in `README.md` and `docs/` — one canonical

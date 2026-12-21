@@ -249,6 +249,8 @@ function issueViewOut(view: WorkIssueView) {
     subIssueCounts: view.subIssueCounts,
     independentReview: view.independentReview ? reviewOut(view.independentReview) : null,
     independentReviewManualRequired: view.independentReviewManualRequired,
+    mergedPullRequests: view.mergedPullRequests,
+    markedShipped: view.markedShipped,
   };
 }
 
@@ -761,6 +763,24 @@ export function createWorkRoutes(
         parsed.data.kind,
       );
       return c.json(orderOut(order), 201);
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.post('/issues/:id/mark-shipped', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = workOrderActionRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      return c.json(
+        await createWorkOrdersService(db).markShipped(id, ownerKeyOf(c), parsed.data.requestId),
+      );
     } catch (err) {
       const response = apiErrorResponse(c, err);
       if (response) return response;

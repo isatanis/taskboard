@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { workOrderKindSchema, workOrderStateSchema } from '../../src/shared/contracts.js';
 import {
+  isEndedOrderState,
+  markShippedMessage,
   mergeWaitNote,
+  orderToCancelFor,
   submittedChipLabel,
   WORK_KIND_LABELS,
   WORK_STATE_LABELS,
@@ -44,5 +47,31 @@ describe('work labels', () => {
     for (const state of workOrderStateSchema.options) {
       expect(WORK_STATE_LABELS[state]).toMatch(/^[A-Z]/);
     }
+  });
+});
+
+describe('mark as shipped and status-menu cancel', () => {
+  it('says what marking as shipped does and names the pull request', () => {
+    const message = markShippedMessage('TB-17', ['repo#3']);
+    expect(message).toContain('TB-17');
+    expect(message).toContain('repo#3');
+    expect(message).toContain('skips the evidence check');
+  });
+
+  it('routes Cancelled through the order endpoint only while an order is live', () => {
+    const order = { id: 9 } as never;
+    const live = { availableActions: ['cancel' as const], currentOrder: order };
+    expect(orderToCancelFor('cancelled', live)).toBe(9);
+    expect(orderToCancelFor('done', live)).toBeNull();
+    expect(orderToCancelFor('cancelled', { availableActions: [], currentOrder: order })).toBeNull();
+    expect(orderToCancelFor('cancelled', { availableActions: [], currentOrder: null })).toBeNull();
+  });
+
+  it('treats only finished order states as ended', () => {
+    expect(workOrderStateSchema.options.filter(isEndedOrderState)).toEqual([
+      'accepted',
+      'superseded',
+      'cancelled',
+    ]);
   });
 });

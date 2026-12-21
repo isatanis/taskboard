@@ -8,6 +8,8 @@ import { api, errorMessage, jsonInit } from '../api/client.js';
 import { dispatchInboxChanged } from '../lib/inboxEvents.js';
 import { registeredReviewProfiles, reviewRequestSelection } from '../lib/reviewRequest.js';
 import {
+  isEndedOrderState,
+  markShippedMessage,
   mergeWaitNote,
   submittedChipLabel,
   WORK_KIND_LABELS,
@@ -34,6 +36,8 @@ function modelPolicyLabel(policy: ModelPolicy | undefined): string {
 
 interface WorkControlsProps {
   issueId: number;
+  /** A status change made elsewhere on the page reloads the work view. */
+  issueStatus: string;
   /** Called after any successful work mutation so the page can refetch. */
   onChanged?: () => void;
 }
@@ -45,7 +49,7 @@ interface WorkControlsProps {
  * conflict refreshes the authoritative view and shows the server's
  * reason — the action is never silently resubmitted.
  */
-export default function WorkControls({ issueId, onChanged }: WorkControlsProps) {
+export default function WorkControls({ issueId, issueStatus, onChanged }: WorkControlsProps) {
   const [view, setView] = useState<WorkIssueViewResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -73,7 +77,7 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
     api<WorkAgentResponse[]>('/api/v1/work/agents')
       .then(setAgents)
       .catch(() => setAgents([]));
-  }, [load]);
+  }, [load, issueStatus]);
 
   async function act(fn: () => Promise<unknown>): Promise<boolean> {
     setBusy(true);
@@ -125,6 +129,16 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
     if (!window.confirm(`Owner: ${label} work order #${String(orderId)} on ${view.issue.key}?`)) return;
     void act(() =>
       api(`/api/v1/work/orders/${String(orderId)}/${action}`, jsonInit('POST', {
+        requestId: newRequestId(),
+      })),
+    );
+  }
+
+  function markShipped() {
+    if (view === null) return;
+    if (!window.confirm(markShippedMessage(view.issue.key, view.mergedPullRequests))) return;
+    void act(() =>
+      api(`/api/v1/work/issues/${String(issueId)}/mark-shipped`, jsonInit('POST', {
         requestId: newRequestId(),
       })),
     );
@@ -271,8 +285,10 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
     order !== null &&
     (order.state === 'queued' || order.state === 'retry_wait') &&
     (view.issue.status === 'backlog' || view.issue.status === 'todo');
-  const statusLine =
-    order === null
+  const orderEnded = order !== null && isEndedOrderState(order.state);
+  const statusLine = view.markedShipped
+    ? 'Marked as shipped by the owner. No delivery was accepted.'
+    : order === null
       ? 'No agent work is queued for this issue.'
       : `${WORK_KIND_LABELS[order.kind]} · ${WORK_STATE_LABELS[order.state]}`;
 
@@ -413,7 +429,7 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
 
       {view.delivery !== null && (
         <div className="work-subsection">
-          <h3>Delivery under review</h3>
+          <h3>{orderEnded ? 'Delivery' : 'Delivery under review'}</h3>
           <Markdown>{view.delivery.summary}</Markdown>
           <ul className="work-check-list">
             {view.delivery.checks.map((check) => (
@@ -438,7 +454,7 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
               </li>
             ))}
           </ul>
-          {mergeNote !== null ? (
+          {orderEnded ? null : mergeNote !== null ? (
             <p className="state-message">{mergeNote}</p>
           ) : view.acceptBlockedReasons.length > 0 ? (
             <p className="inline-error" role="alert">
@@ -586,6 +602,11 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
 
       {actions.size > 0 && (
         <div className="work-actions">
+          {actions.has('mark_shipped') && (
+            <button type="button" className="secondary-button" disabled={busy} onClick={markShipped}>
+              Mark as shipped
+            </button>
+          )}
           {actions.has('accept') && (
             <button type="button" className="primary-button" disabled={busy} onClick={acceptDelivery}>
               Accept delivery
