@@ -103,7 +103,7 @@ The source issue gets one short system comment (verdict, finding count, one-line
 
 Taskboard merges approved pull requests itself instead of enabling GitHub auto-merge, which stays armed across later pushes and could merge an unreviewed fix commit. For a submitted implement delivery with an open pull request artifact, the merge gate holds only when all of these are true:
 
-1. The project's factory profile exists and `autoMerge` is on (default on; the checkbox is under **Advanced factory settings**). A project without a factory profile is never auto-merged.
+1. The project's factory profile exists and `autoMerge` is on (default on; the checkbox is under **Advanced factory settings** on the project's page). A project without a factory profile is never auto-merged.
 2. A decided `pass` independent review is bound to the delivery's current revision digest (a stale or different-agent pass does not count).
 3. The delivery gate verdict has no blocking reason other than the missing merge evidence (`required_pr_unverified`). Human-review requirements, failing declared checks, scope changes and open decisions all keep the merge from happening.
 4. Checks are green on the artifact's claimed head SHA: every check run completed as `success`, `neutral` or `skipped`, and the combined commit status is `success` or has no statuses. A commit with no checks is green. Queued or running checks mean "wait"; nothing happens until a later trigger.

@@ -18,8 +18,8 @@ import InboxPage from './pages/InboxPage.js';
 import IssueDetailPage from './pages/IssueDetailPage.js';
 import IssuesPage from './pages/IssuesPage.js';
 import LoginPage from './pages/LoginPage.js';
-import ProjectsPage from './pages/ProjectsPage.js';
-import RepositoriesPage from './pages/RepositoriesPage.js';
+import ProjectsPage, { ProjectDetailPage } from './pages/ProjectsPage.js';
+import RepositoriesPage, { RepositoryDetailPage } from './pages/RepositoriesPage.js';
 import SettingsPage from './pages/SettingsPage.js';
 import SetupPage from './pages/SetupPage.js';
 import WorkPage from './pages/WorkPage.js';
@@ -513,7 +513,9 @@ export default function App() {
         <Route path="/board" element={<BoardPage />} />
         <Route path="/insights" element={<InsightsPage />} />
         <Route path="/projects" element={<ProjectsPage />} />
+        <Route path="/projects/:slug" element={<ProjectDetailPage />} />
         <Route path="/repositories" element={<RepositoriesPage />} />
+        <Route path="/repositories/:slug" element={<RepositoryDetailPage />} />
         <Route path="/settings" element={<SettingsPage />} />
       </Route>
       <Route path="*" element={<Navigate to="/issues" replace />} />

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import type {
   CreateProjectRequest,
   ExecutionMode,
@@ -18,6 +19,7 @@ function executionModeLabel(mode: ExecutionMode): string {
 import { api, ApiError } from '../api/client.js';
 import Markdown from '../components/Markdown.js';
 import MarkdownEditor from '../components/MarkdownEditor.js';
+import Slip from '../components/Slip.js';
 import {
   FACTORY_ROLES,
   START_MODES,
@@ -29,6 +31,7 @@ import {
   isMissingFactoryProfile,
   type FactoryWorkspaceForm,
 } from '../lib/factorySettings.js';
+import { defaultRepositoriesLabel, projectPath, replaceById } from '../lib/recordPages.js';
 
 function errorMessage(err: unknown): string {
   return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
@@ -57,10 +60,18 @@ interface ProjectFormProps {
   repositories: RepositoryResponse[];
   repositoriesError: string | null;
   onSave: (payload: CreateProjectRequest | UpdateProjectRequest) => Promise<void>;
-  onCancel?: () => void;
+  onCancel: () => void;
+  onBusyChange: (busy: boolean) => void;
 }
 
-function ProjectForm({ project, repositories, repositoriesError, onSave, onCancel }: ProjectFormProps) {
+function ProjectForm({
+  project,
+  repositories,
+  repositoriesError,
+  onSave,
+  onCancel,
+  onBusyChange,
+}: ProjectFormProps) {
   const isEdit = project !== null;
   const submitting = useRef(false);
   const [name, setName] = useState(project?.name ?? '');
@@ -91,6 +102,7 @@ function ProjectForm({ project, repositories, repositoriesError, onSave, onCance
     }
     submitting.current = true;
     setBusy(true);
+    onBusyChange(true);
     setError(null);
     try {
       if (project === null) {
@@ -102,12 +114,6 @@ function ProjectForm({ project, repositories, repositoriesError, onSave, onCance
           onPrMerged,
           defaultRepositoryIds,
         });
-        setName('');
-        setSlug('');
-        setKeyPrefix('');
-        setDescriptionMd('');
-        setOnPrMerged('review');
-        setDefaultRepositoryIds([]);
       } else {
         await onSave({
           name: name.trim(),
@@ -122,6 +128,7 @@ function ProjectForm({ project, repositories, repositoriesError, onSave, onCance
     } finally {
       submitting.current = false;
       setBusy(false);
+      onBusyChange(false);
     }
   }
 
@@ -142,6 +149,7 @@ function ProjectForm({ project, repositories, repositoriesError, onSave, onCance
             id={`${idPrefix}-name`}
             type="text"
             value={name}
+            autoFocus
             onChange={(event) => setName(event.target.value)}
             required
           />
@@ -242,16 +250,9 @@ function ProjectForm({ project, repositories, repositoriesError, onSave, onCance
         <button type="submit" className="primary-button" disabled={busy}>
           {busy ? 'Saving…' : isEdit ? 'Save changes' : 'Create project'}
         </button>
-        {onCancel !== undefined && (
-          <button
-            type="button"
-            className="secondary-button"
-            disabled={busy}
-            onClick={onCancel}
-          >
-            Cancel
-          </button>
-        )}
+        <button type="button" className="secondary-button" disabled={busy} onClick={onCancel}>
+          Cancel
+        </button>
       </div>
     </form>
   );
@@ -265,10 +266,23 @@ function ProjectForm({ project, repositories, repositoriesError, onSave, onCance
  * checked out in the repository itself.
  */
 function ProjectGuidancePanel({ project }: { project: ProjectResponse }) {
-  const [guidance, setGuidance] = useState<ProjectGuidanceResponse[]>([]);
+  const [guidance, setGuidance] = useState<ProjectGuidanceResponse[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [bodyMd, setBodyMd] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [open, setOpen] = useState(false);
+
+  function openSlip() {
+    setBodyMd('');
+    setError(null);
+    setOpen(true);
+  }
+
+  function closeSlip() {
+    if (busy) return;
+    setOpen(false);
+  }
 
   const load = useCallback(async () => {
     try {
@@ -277,9 +291,9 @@ function ProjectGuidancePanel({ project }: { project: ProjectResponse }) {
           `/api/v1/work/projects/${String(project.id)}/guidance`,
         ),
       );
-      setError(null);
+      setLoadError(null);
     } catch (err) {
-      setError(errorMessage(err));
+      setLoadError(errorMessage(err));
     }
   }, [project.id]);
 
@@ -297,7 +311,7 @@ function ProjectGuidancePanel({ project }: { project: ProjectResponse }) {
         `/api/v1/work/projects/${String(project.id)}/guidance`,
         jsonInit('POST', { requestId: crypto.randomUUID(), bodyMd: bodyMd.trim() }),
       );
-      setBodyMd('');
+      setOpen(false);
       await load();
     } catch (err) {
       setError(errorMessage(err));
@@ -306,44 +320,71 @@ function ProjectGuidancePanel({ project }: { project: ProjectResponse }) {
     }
   }
 
-  const latest = guidance[guidance.length - 1];
+  const latest = guidance?.[guidance.length - 1];
   const textareaId = `project-guidance-${project.id}`;
 
   return (
     <div className="entity-guidance">
       <h3>Project guidance</h3>
-      {error !== null && (
-        <p className="inline-error" role="alert">
-          {error}
-        </p>
+      {loadError !== null && (
+        <div className="inline-error" role="alert">
+          <p>{loadError}</p>
+          <button type="button" className="secondary-button" onClick={() => void load()}>
+            Retry
+          </button>
+        </div>
       )}
       {latest !== undefined ? (
         <div className="entity-description">
           <Markdown>{latest.bodyMd}</Markdown>
           <p className="field-hint">
             Revision {latest.revision} · approved {new Date(latest.approvedAt).toLocaleString()}
-            {guidance.length > 1 ? ` · ${guidance.length} revisions recorded` : ''}. New approvals
+            {(guidance?.length ?? 0) > 1 ? ` · ${guidance?.length} revisions recorded` : ''}. New approvals
             pin this revision; append a new revision to correct it.
           </p>
         </div>
-      ) : (
+      ) : guidance !== null ? (
         <p className="state-message">No guidance yet — managed runs see only the approved scope.</p>
-      )}
-      <form className="auth-form" onSubmit={onAppend} noValidate>
-        <div className="field">
-          <label htmlFor={textareaId}>New guidance revision</label>
-          <MarkdownEditor
-            id={textareaId}
-            rows={3}
-            value={bodyMd}
-            onChange={setBodyMd}
-            placeholder="Standing project notes every managed run should carry…"
-          />
-        </div>
-        <button type="submit" className="secondary-button" disabled={busy || bodyMd.trim() === ''}>
-          {busy ? 'Appending…' : 'Append revision'}
+      ) : loadError === null ? (
+        <p className="state-message" aria-busy="true">
+          Loading guidance…
+        </p>
+      ) : null}
+      <div className="record-actions">
+        <button type="button" className="secondary-button" onClick={openSlip}>
+          Append revision
         </button>
-      </form>
+      </div>
+      {open && (
+        <Slip title="Append guidance" busy={busy} onClose={closeSlip}>
+          <form className="auth-form" onSubmit={onAppend} noValidate>
+            {error !== null && (
+              <p className="inline-error" role="alert">
+                {error}
+              </p>
+            )}
+            <div className="field">
+              <label htmlFor={textareaId}>New guidance revision</label>
+              <MarkdownEditor
+                id={textareaId}
+                rows={4}
+                autoFocus
+                value={bodyMd}
+                onChange={setBodyMd}
+                placeholder="Standing project notes every managed run should carry…"
+              />
+            </div>
+            <div className="quick-create-actions">
+              <button type="button" className="secondary-button" disabled={busy} onClick={closeSlip}>
+                Cancel
+              </button>
+              <button type="submit" className="primary-button" disabled={busy || bodyMd.trim() === ''}>
+                {busy ? 'Appending…' : 'Append revision'}
+              </button>
+            </div>
+          </form>
+        </Slip>
+      )}
     </div>
   );
 }
@@ -381,7 +422,11 @@ function RegisteredProfilesPanel() {
         Exact model profiles registered for managed agents. When approving work you may require
         one of these profiles (inherit, exact, or an allowed list) — work naming a profile waits
         until an agent carrying exactly it is available; it is never substituted. Register or
-        change profiles under Settings → Managed agents.
+        change profiles under{' '}
+        <Link className="settings-link" to="/settings?subject=agents">
+          Settings → Managed agents
+        </Link>
+        .
       </p>
       {error !== null && (
         <p className="inline-error" role="alert">
@@ -751,7 +796,10 @@ function FactoryWorkspacePanel({
             ))}
           </select>
           {packs.length === 0 && (
-            <span className="field-hint">Register a skill pack above to select one here.</span>
+            <span className="field-hint">
+              Register a skill pack under Advanced factory settings on the{' '}
+              <Link to="/projects">Projects page</Link> to select one here.
+            </span>
           )}
         </div>
         <div className="field">
@@ -1086,9 +1134,8 @@ export default function ProjectsPage() {
   const [error, setError] = useState<string | null>(null);
   const [repositoriesError, setRepositoriesError] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
-  const [editingId, setEditingId] = useState<number | null>(null);
-  const [modeBusyId, setModeBusyId] = useState<number | null>(null);
-  const [modeError, setModeError] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [createBusy, setCreateBusy] = useState(false);
   const [skillPacks, setSkillPacks] = useState<SkillPack[]>([]);
   const [skillPacksError, setSkillPacksError] = useState<string | null>(null);
 
@@ -1144,72 +1191,21 @@ export default function ProjectsPage() {
   async function createProject(payload: CreateProjectRequest | UpdateProjectRequest) {
     await api<ProjectResponse>('/api/v1/projects', jsonInit('POST', payload));
     await refetch();
+    setCreating(false);
   }
 
-  async function updateProject(id: number, payload: UpdateProjectRequest) {
-    await api<ProjectResponse>(`/api/v1/projects/${String(id)}`, jsonInit('PATCH', payload));
-    setEditingId(null);
-    await refetch();
-  }
-
-  /**
-   * Pause / resume: explicit confirmation, then the owner-only work
-   * endpoint. Server blockers come back as the error text and the list
-   * is refetched — never retried silently.
-   */
-  async function switchMode(project: ProjectResponse, mode: ExecutionMode) {
-    const prompts: Record<string, string> = {
-      managed: `Resume work in ${project.keyPrefix}? Eligible backlog issues are queued for agents again.`,
-      paused: `Pause work in ${project.keyPrefix}? No new work will be claimed; running attempts are not force-killed — stop, cancel or reconcile them explicitly.`,
-    };
-    if (!window.confirm(prompts[mode] ?? `Switch ${project.keyPrefix} to ${mode}?`)) return;
-    setModeBusyId(project.id);
-    setModeError(null);
-    try {
-      await api<ProjectResponse>(`/api/v1/work/projects/${String(project.id)}/mode`, jsonInit('POST', {
-        mode,
-        confirm: true,
-        requestId: crypto.randomUUID(),
-      }));
-      await refetch();
-    } catch (err) {
-      setModeError(errorMessage(err));
-      await refetch();
-    } finally {
-      setModeBusyId(null);
-    }
-  }
-
-  function defaultRepositoryNames(project: ProjectResponse): string {
-    if (project.defaultRepositoryIds.length === 0) return '';
-    return project.defaultRepositoryIds
-      .map((id) => repositories.find((repository) => repository.id === id)?.name ?? `#${String(id)}`)
-      .join(', ');
+  function closeCreate() {
+    if (!createBusy) setCreating(false);
   }
 
   return (
     <main className="page">
       <h1>Projects</h1>
-
-      <section className="detail-section" aria-labelledby="project-create-title">
-        <h2 id="project-create-title">New project</h2>
-        <ProjectForm
-          project={null}
-          repositories={repositories}
-          repositoriesError={repositoriesError}
-          onSave={createProject}
-        />
-      </section>
-
-      <details className="factory-advanced">
-        <summary>Advanced factory settings</summary>
-        <RegisteredProfilesPanel />
-        <SkillPacksPanel
-          packs={skillPacks}
-          error={skillPacksError}
-          onChange={loadSkillPacks}
-        />
-      </details>
+      <div className="list-actions">
+        <button type="button" className="secondary-button" onClick={() => setCreating(true)}>
+          New project
+        </button>
+      </div>
 
       <section aria-labelledby="project-list-title">
         <h2 id="project-list-title" className="section-heading">
@@ -1241,110 +1237,285 @@ export default function ProjectsPage() {
         )}
 
         {!loading && error === null && projects.length === 0 && (
-          <p className="state-message">No projects yet — create your first one above.</p>
-        )}
-
-        {modeError !== null && (
-          <p className="inline-error" role="alert">
-            {modeError}
-          </p>
+          <p className="state-message">No projects yet — create your first one.</p>
         )}
 
         <div className="entity-list">
-          {projects.map((project) => {
-            const isEditing = editingId === project.id;
-            const repoNames = defaultRepositoryNames(project);
-            return (
-              <article key={project.id} className="entity-card">
-                <div className="entity-top">
-                  <span className="entity-title">{project.name}</span>
-                  <span className="chip key-prefix-chip">{project.keyPrefix}</span>
-                </div>
-                <p className="entity-slug">/{project.slug}</p>
+          {projects.map((project) => (
+            <article key={project.id} className="entity-card">
+              <div className="entity-top">
+                <Link className="entity-title" to={projectPath(project.slug)}>
+                  {project.name}
+                </Link>
+                <span className="chip key-prefix-chip">{project.keyPrefix}</span>
+              </div>
+              <p className="entity-slug">/{project.slug}</p>
 
-                <div className="entity-meta">
-                  <span className="chip">
-                    Execution: {executionModeLabel(project.executionMode)}
-                  </span>
-                  <span className="chip">
-                    On PR merge: {onPrMergedLabel(project.onPrMerged)}
-                  </span>
-                  <span className="chip">
-                    {project.defaultRepositoryIds.length === 0
-                      ? 'No default repositories'
-                      : `${String(project.defaultRepositoryIds.length)} default ${
-                          project.defaultRepositoryIds.length === 1 ? 'repository' : 'repositories'
-                        }${repoNames !== '' ? `: ${repoNames}` : ''}`}
-                  </span>
-                </div>
-
-                {project.descriptionMd.trim() !== '' && (
-                  <div className="entity-description">
-                    <Markdown>{project.descriptionMd}</Markdown>
-                  </div>
-                )}
-
-                {isEditing ? (
-                  <div className="entity-edit-form">
-                    <ProjectForm
-                      key={project.id}
-                      project={project}
-                      repositories={repositories}
-                      repositoriesError={repositoriesError}
-                      onSave={(payload) =>
-                        updateProject(project.id, payload as UpdateProjectRequest)
-                      }
-                      onCancel={() => setEditingId(null)}
-                    />
-                  </div>
-                ) : (
-                  <div className="entity-actions">
-                    <button
-                      type="button"
-                      className="secondary-button"
-                      onClick={() => setEditingId(project.id)}
-                    >
-                      Edit
-                    </button>
-                    {project.executionMode !== 'paused' && (
-                      <button
-                        type="button"
-                        className="secondary-button"
-                        disabled={modeBusyId !== null}
-                        onClick={() => void switchMode(project, 'paused')}
-                      >
-                        {modeBusyId === project.id ? 'Pausing…' : 'Pause agent work'}
-                      </button>
-                    )}
-                    {project.executionMode === 'paused' && (
-                      <button
-                        type="button"
-                        className="secondary-button"
-                        disabled={modeBusyId !== null}
-                        onClick={() => void switchMode(project, 'managed')}
-                      >
-                        {modeBusyId === project.id ? 'Resuming…' : 'Resume agent work'}
-                      </button>
-                    )}
-                  </div>
-                )}
-                <p className="field-hint">
-                  Pause stops new agent claims. Resume queues eligible backlog issues again.
-                </p>
-                <ProjectGuidancePanel project={project} />
-                <details className="factory-advanced">
-                  <summary>Advanced factory settings</summary>
-                  <FactoryWorkspacePanel
-                    project={project}
-                    packs={skillPacks}
-                    onPacksChanged={loadSkillPacks}
-                  />
-                </details>
-              </article>
-            );
-          })}
+              <div className="entity-meta">
+                <span className="chip">Execution: {executionModeLabel(project.executionMode)}</span>
+                <span className="chip">On PR merge: {onPrMergedLabel(project.onPrMerged)}</span>
+                <span className="chip">
+                  {defaultRepositoriesLabel(project.defaultRepositoryIds, repositories)}
+                </span>
+              </div>
+            </article>
+          ))}
         </div>
       </section>
+
+      <details className="factory-advanced">
+        <summary>Advanced factory settings</summary>
+        <RegisteredProfilesPanel />
+        <SkillPacksPanel packs={skillPacks} error={skillPacksError} onChange={loadSkillPacks} />
+      </details>
+
+      {creating && (
+        <Slip title="New project" busy={createBusy} onClose={closeCreate}>
+          <ProjectForm
+            project={null}
+            repositories={repositories}
+            repositoriesError={repositoriesError}
+            onSave={createProject}
+            onCancel={closeCreate}
+            onBusyChange={setCreateBusy}
+          />
+        </Slip>
+      )}
+    </main>
+  );
+}
+
+export function ProjectDetailPage() {
+  const { slug = '' } = useParams();
+  // Keyed so another record, or a renamed slug, never inherits this one's state.
+  return <ProjectRecord key={slug} slug={slug} />;
+}
+
+function ProjectRecord({ slug }: { slug: string }) {
+  const navigate = useNavigate();
+  const [projects, setProjects] = useState<ProjectResponse[]>([]);
+  const [repositories, setRepositories] = useState<RepositoryResponse[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [repositoriesError, setRepositoriesError] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [editBusy, setEditBusy] = useState(false);
+  const [modeBusy, setModeBusy] = useState(false);
+  const [modeError, setModeError] = useState<string | null>(null);
+  const [skillPacks, setSkillPacks] = useState<SkillPack[]>([]);
+  const [skillPacksError, setSkillPacksError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      setProjects(await api<ProjectResponse[]>('/api/v1/projects'));
+      setError(null);
+      return true;
+    } catch (err) {
+      setError(errorMessage(err));
+      return false;
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const loadRepositories = useCallback(async () => {
+    try {
+      setRepositories(await api<RepositoryResponse[]>('/api/v1/repositories'));
+      setRepositoriesError(null);
+    } catch (err) {
+      setRepositoriesError(errorMessage(err));
+    }
+  }, []);
+
+  const loadSkillPacks = useCallback(async () => {
+    try {
+      setSkillPacks(await api<SkillPack[]>('/api/v1/work/skill-packs'));
+      setSkillPacksError(null);
+    } catch (err) {
+      setSkillPacksError(errorMessage(err));
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+    void loadRepositories();
+    void loadSkillPacks();
+  }, [load, loadRepositories, loadSkillPacks]);
+
+  const project = projects.find((row) => row.slug === slug) ?? null;
+
+  if (project === null) {
+    return (
+      <main className="page">
+        <Link className="back-link" to="/projects">
+          ← All projects
+        </Link>
+        {loading ? (
+          <p className="state-message" aria-busy="true">
+            Loading project…
+          </p>
+        ) : error !== null ? (
+          <div className="inline-error" role="alert">
+            <p>{error}</p>
+            <button type="button" className="secondary-button" onClick={() => void load()}>
+              Retry
+            </button>
+          </div>
+        ) : (
+          <p className="state-message" role="alert">
+            Project “{slug}” was not found.
+          </p>
+        )}
+      </main>
+    );
+  }
+
+  async function updateProject(id: number, payload: UpdateProjectRequest) {
+    const saved = await api<ProjectResponse>(
+      `/api/v1/projects/${String(id)}`,
+      jsonInit('PATCH', payload),
+    );
+    if (saved.slug !== slug) {
+      navigate(projectPath(saved.slug), { replace: true });
+      return;
+    }
+    // The write landed: show it even if the reload below fails.
+    setProjects((rows) => replaceById(rows, saved));
+    await loadRepositories();
+    if (!(await load())) {
+      setError((message) => `${message ?? ''} The change was saved; retry to reload.`);
+    }
+    setEditing(false);
+  }
+
+  /**
+   * Pause / resume: explicit confirmation, then the owner-only work
+   * endpoint. Server blockers come back as the error text and the record
+   * is refetched — never retried silently.
+   */
+  async function switchMode(target: ProjectResponse, mode: ExecutionMode) {
+    const prompts: Record<string, string> = {
+      managed: `Resume work in ${target.keyPrefix}? Eligible backlog issues are queued for agents again.`,
+      paused: `Pause work in ${target.keyPrefix}? No new work will be claimed; running attempts are not force-killed — stop, cancel or reconcile them explicitly.`,
+    };
+    if (!window.confirm(prompts[mode] ?? `Switch ${target.keyPrefix} to ${mode}?`)) return;
+    setModeBusy(true);
+    setModeError(null);
+    try {
+      await api<ProjectResponse>(`/api/v1/work/projects/${String(target.id)}/mode`, jsonInit('POST', {
+        mode,
+        confirm: true,
+        requestId: crypto.randomUUID(),
+      }));
+    } catch (err) {
+      setModeError(errorMessage(err));
+    }
+    await load();
+    setModeBusy(false);
+  }
+
+  function closeEdit() {
+    if (!editBusy) setEditing(false);
+  }
+
+  return (
+    <main className="page">
+      <Link className="back-link" to="/projects">
+        ← All projects
+      </Link>
+      <header className="issue-detail-header">
+        <h1>{project.name}</h1>
+        <div className="entity-meta">
+          <span className="chip key-prefix-chip">{project.keyPrefix}</span>
+          <span className="chip">/{project.slug}</span>
+          <span className="chip">Execution: {executionModeLabel(project.executionMode)}</span>
+          <span className="chip">On PR merge: {onPrMergedLabel(project.onPrMerged)}</span>
+          <span className="chip">
+            {defaultRepositoriesLabel(project.defaultRepositoryIds, repositories)}
+          </span>
+        </div>
+        <div className="record-actions">
+          <button type="button" className="secondary-button" onClick={() => setEditing(true)}>
+            Edit
+          </button>
+          {project.executionMode !== 'paused' && (
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={modeBusy}
+              onClick={() => void switchMode(project, 'paused')}
+            >
+              {modeBusy ? 'Pausing…' : 'Pause agent work'}
+            </button>
+          )}
+          {project.executionMode === 'paused' && (
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={modeBusy}
+              onClick={() => void switchMode(project, 'managed')}
+            >
+              {modeBusy ? 'Resuming…' : 'Resume agent work'}
+            </button>
+          )}
+        </div>
+        <p className="field-hint">
+          Pause stops new agent claims. Resume queues eligible backlog issues again.
+        </p>
+      </header>
+
+      {modeError !== null && (
+        <p className="inline-error" role="alert">
+          {modeError}
+        </p>
+      )}
+      {error !== null && (
+        <div className="inline-error" role="alert">
+          <p>{error}</p>
+          <button type="button" className="secondary-button" onClick={() => void load()}>
+            Retry
+          </button>
+        </div>
+      )}
+
+      {project.descriptionMd.trim() !== '' && (
+        <div className="entity-description">
+          <Markdown>{project.descriptionMd}</Markdown>
+        </div>
+      )}
+
+      <ProjectGuidancePanel project={project} />
+
+      <details className="factory-advanced">
+        <summary>Advanced factory settings</summary>
+        {skillPacksError !== null && (
+          <div className="inline-error" role="alert">
+            <p>{skillPacksError}</p>
+            <button type="button" className="secondary-button" onClick={() => void loadSkillPacks()}>
+              Retry
+            </button>
+          </div>
+        )}
+        <FactoryWorkspacePanel
+          project={project}
+          packs={skillPacks}
+          onPacksChanged={loadSkillPacks}
+        />
+      </details>
+
+      {editing && (
+        <Slip title="Edit project" busy={editBusy} onClose={closeEdit}>
+          <ProjectForm
+            project={project}
+            repositories={repositories}
+            repositoriesError={repositoriesError}
+            onSave={(payload) => updateProject(project.id, payload as UpdateProjectRequest)}
+            onCancel={closeEdit}
+            onBusyChange={setEditBusy}
+          />
+        </Slip>
+      )}
     </main>
   );
 }

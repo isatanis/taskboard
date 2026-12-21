@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import type {
   CreateRepositoryRequest,
   GitHubInstallationRepositoryResponse,
@@ -10,7 +11,9 @@ import type {
 import { api, ApiError } from '../api/client.js';
 import Markdown from '../components/Markdown.js';
 import MarkdownEditor from '../components/MarkdownEditor.js';
+import Slip from '../components/Slip.js';
 import { githubInstallationLabel } from '../lib/githubInstallationLabel.js';
+import { replaceById, repositoryPath } from '../lib/recordPages.js';
 
 function errorMessage(err: unknown): string {
   return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
@@ -30,10 +33,11 @@ const FOLDER_HINT_TEXT =
 interface RepositoryFormProps {
   repository: RepositoryResponse | null;
   onSave: (payload: CreateRepositoryRequest | UpdateRepositoryRequest) => Promise<void>;
-  onCancel?: () => void;
+  onCancel: () => void;
+  onBusyChange: (busy: boolean) => void;
 }
 
-function RepositoryForm({ repository, onSave, onCancel }: RepositoryFormProps) {
+function RepositoryForm({ repository, onSave, onCancel, onBusyChange }: RepositoryFormProps) {
   const isEdit = repository !== null;
   const submitting = useRef(false);
   const [name, setName] = useState(repository?.name ?? '');
@@ -62,6 +66,7 @@ function RepositoryForm({ repository, onSave, onCancel }: RepositoryFormProps) {
     }
     submitting.current = true;
     setBusy(true);
+    onBusyChange(true);
     setError(null);
     try {
       const payload: CreateRepositoryRequest = {
@@ -73,19 +78,12 @@ function RepositoryForm({ repository, onSave, onCancel }: RepositoryFormProps) {
         descriptionMd,
       };
       await onSave(payload);
-      if (!isEdit) {
-        setName('');
-        setSlug('');
-        setGitUrl('');
-        setFolderHint('');
-        setDefaultBranch('main');
-        setDescriptionMd('');
-      }
     } catch (err) {
       setError(errorMessage(err));
     } finally {
       submitting.current = false;
       setBusy(false);
+      onBusyChange(false);
     }
   }
 
@@ -106,6 +104,7 @@ function RepositoryForm({ repository, onSave, onCancel }: RepositoryFormProps) {
             id={`${idPrefix}-name`}
             type="text"
             value={name}
+            autoFocus
             onChange={(event) => setName(event.target.value)}
             required
           />
@@ -176,11 +175,9 @@ function RepositoryForm({ repository, onSave, onCancel }: RepositoryFormProps) {
         <button type="submit" className="primary-button" disabled={busy}>
           {busy ? 'Saving…' : isEdit ? 'Save changes' : 'Add repository'}
         </button>
-        {onCancel !== undefined && (
-          <button type="button" className="secondary-button" disabled={busy} onClick={onCancel}>
-            Cancel
-          </button>
-        )}
+        <button type="button" className="secondary-button" disabled={busy} onClick={onCancel}>
+          Cancel
+        </button>
       </div>
     </form>
   );
@@ -194,7 +191,13 @@ function gitUrlHref(url: string): string | null {
   return /^https?:\/\//i.test(url) ? url : null;
 }
 
-function GithubPicker({ onImported }: { onImported: () => Promise<void> }) {
+function GithubPicker({
+  onImported,
+  onBusyChange,
+}: {
+  onImported: () => Promise<void>;
+  onBusyChange: (busy: boolean) => void;
+}) {
   const [status, setStatus] = useState<GitHubStatusResponse | null>(null);
   const [statusLoading, setStatusLoading] = useState(true);
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -236,6 +239,10 @@ function GithubPicker({ onImported }: { onImported: () => Promise<void> }) {
       cancelled = true;
     };
   }, [statusRetry]);
+
+  useEffect(() => {
+    onBusyChange(listing || importing);
+  }, [listing, importing, onBusyChange]);
 
   async function onListRepositories() {
     if (installationId === '' || listingRef.current) return;
@@ -316,8 +323,7 @@ function GithubPicker({ onImported }: { onImported: () => Promise<void> }) {
         <p>
           To import repositories from GitHub, set <code>GITHUB_APP_ID</code>,{' '}
           <code>GITHUB_APP_PRIVATE_KEY</code> and <code>GITHUB_WEBHOOK_SECRET</code> in the Coolify
-          environment for this app, then reload this page. You can still add repositories manually
-          above.
+          environment for this app, then reload this page. You can still add a repository manually.
         </p>
       </div>
     );
@@ -473,7 +479,9 @@ export default function RepositoriesPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
-  const [editingId, setEditingId] = useState<number | null>(null);
+  const [slip, setSlip] = useState<'create' | 'import' | null>(null);
+  const [createBusy, setCreateBusy] = useState(false);
+  const [importBusy, setImportBusy] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -506,30 +514,24 @@ export default function RepositoriesPage() {
   async function createRepository(payload: CreateRepositoryRequest | UpdateRepositoryRequest) {
     await api<RepositoryResponse>('/api/v1/repositories', jsonInit('POST', payload));
     await refetch();
+    setSlip(null);
   }
 
-  async function updateRepository(id: number, payload: UpdateRepositoryRequest) {
-    await api<RepositoryResponse>(
-      `/api/v1/repositories/${String(id)}`,
-      jsonInit('PATCH', payload),
-    );
-    setEditingId(null);
-    await refetch();
+  function closeSlip() {
+    if (!createBusy && !importBusy) setSlip(null);
   }
 
   return (
     <main className="page">
       <h1>Repositories</h1>
-
-      <section className="detail-section" aria-labelledby="repository-create-title">
-        <h2 id="repository-create-title">Add a repository manually</h2>
-        <RepositoryForm repository={null} onSave={createRepository} />
-      </section>
-
-      <section className="detail-section" aria-labelledby="github-import-title">
-        <h2 id="github-import-title">Add from GitHub</h2>
-        <GithubPicker onImported={refetch} />
-      </section>
+      <div className="list-actions">
+        <button type="button" className="secondary-button" onClick={() => setSlip('create')}>
+          Add repository
+        </button>
+        <button type="button" className="secondary-button" onClick={() => setSlip('import')}>
+          Add from GitHub
+        </button>
+      </div>
 
       <section aria-labelledby="repository-list-title">
         <h2 id="repository-list-title" className="section-heading">
@@ -565,94 +567,216 @@ export default function RepositoriesPage() {
         )}
 
         <div className="entity-list">
-          {repositories.map((repository) => {
-            const isEditing = editingId === repository.id;
-            const githubUrl =
-              repository.githubFullName !== null
-                ? githubFullNameUrl(repository.githubFullName)
-                : null;
-            const gitHref = repository.gitUrl !== null ? gitUrlHref(repository.gitUrl) : null;
-            return (
-              <article key={repository.id} className="entity-card">
-                <div className="entity-top">
-                  <span className="entity-title">{repository.name}</span>
-                  {repository.githubFullName !== null &&
-                    (githubUrl !== null ? (
-                      <a
-                        className="chip github-link-chip"
-                        href={githubUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >
-                        {repository.githubFullName}
-                      </a>
-                    ) : (
-                      <span className="chip">{repository.githubFullName}</span>
-                    ))}
-                </div>
-                <p className="entity-slug">/{repository.slug}</p>
-
-                <div className="entity-meta">
-                  <span className="chip mono-chip">Branch: {repository.defaultBranch}</span>
-                  {repository.gitUrl !== null &&
-                    (gitHref !== null ? (
-                      <a
-                        className="chip repo-chip github-git-link"
-                        href={gitHref}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >
-                        {repository.gitUrl}
-                      </a>
-                    ) : (
-                      <span className="chip repo-chip">{repository.gitUrl}</span>
-                    ))}
-                </div>
-
-                {repository.folderHint !== null && repository.folderHint.trim() !== '' ? (
-                  <p className="folder-hint-line">
-                    <span className="folder-hint-label">Local folder:</span>{' '}
-                    <code>{repository.folderHint}</code>
-                  </p>
-                ) : (
-                  <p className="state-message folder-hint-missing">
-                    No folder hint — agents won&apos;t know the local checkout for this repository.
-                  </p>
-                )}
-
-                {repository.descriptionMd.trim() !== '' && (
-                  <div className="entity-description">
-                    <Markdown>{repository.descriptionMd}</Markdown>
-                  </div>
-                )}
-
-                {isEditing ? (
-                  <div className="entity-edit-form">
-                    <RepositoryForm
-                      key={repository.id}
-                      repository={repository}
-                      onSave={(payload) =>
-                        updateRepository(repository.id, payload as UpdateRepositoryRequest)
-                      }
-                      onCancel={() => setEditingId(null)}
-                    />
-                  </div>
-                ) : (
-                  <div className="entity-actions">
-                    <button
-                      type="button"
-                      className="secondary-button"
-                      onClick={() => setEditingId(repository.id)}
-                    >
-                      Edit
-                    </button>
-                  </div>
-                )}
-              </article>
-            );
-          })}
+          {repositories.map((repository) => (
+            <article key={repository.id} className="entity-card">
+              <div className="entity-top">
+                <Link className="entity-title" to={repositoryPath(repository.slug)}>
+                  {repository.name}
+                </Link>
+                <GithubChip fullName={repository.githubFullName} />
+              </div>
+              <p className="entity-slug">/{repository.slug}</p>
+              <div className="entity-meta">
+                <span className="chip mono-chip">Branch: {repository.defaultBranch}</span>
+              </div>
+            </article>
+          ))}
         </div>
       </section>
+
+      {slip === 'create' && (
+        <Slip title="Add a repository manually" busy={createBusy} onClose={closeSlip}>
+          <RepositoryForm
+            repository={null}
+            onSave={createRepository}
+            onCancel={closeSlip}
+            onBusyChange={setCreateBusy}
+          />
+        </Slip>
+      )}
+
+      {slip === 'import' && (
+        <Slip title="Add from GitHub" busy={importBusy} onClose={closeSlip}>
+          <GithubPicker onImported={refetch} onBusyChange={setImportBusy} />
+          <div className="quick-create-actions">
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={importBusy}
+              onClick={closeSlip}
+            >
+              Close
+            </button>
+          </div>
+        </Slip>
+      )}
+    </main>
+  );
+}
+
+function GithubChip({ fullName }: { fullName: string | null }) {
+  if (fullName === null) return null;
+  const url = githubFullNameUrl(fullName);
+  return url !== null ? (
+    <a className="chip github-link-chip" href={url} target="_blank" rel="noopener noreferrer">
+      {fullName}
+    </a>
+  ) : (
+    <span className="chip">{fullName}</span>
+  );
+}
+
+export function RepositoryDetailPage() {
+  const { slug = '' } = useParams();
+  // Keyed so another record, or a renamed slug, never inherits this one's state.
+  return <RepositoryRecord key={slug} slug={slug} />;
+}
+
+function RepositoryRecord({ slug }: { slug: string }) {
+  const navigate = useNavigate();
+  const [repositories, setRepositories] = useState<RepositoryResponse[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [editBusy, setEditBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      setRepositories(await api<RepositoryResponse[]>('/api/v1/repositories'));
+      setError(null);
+      return true;
+    } catch (err) {
+      setError(errorMessage(err));
+      return false;
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const repository = repositories.find((row) => row.slug === slug) ?? null;
+
+  if (repository === null) {
+    return (
+      <main className="page">
+        <Link className="back-link" to="/repositories">
+          ← All repositories
+        </Link>
+        {loading ? (
+          <p className="state-message" aria-busy="true">
+            Loading repository…
+          </p>
+        ) : error !== null ? (
+          <div className="inline-error" role="alert">
+            <p>{error}</p>
+            <button type="button" className="secondary-button" onClick={() => void load()}>
+              Retry
+            </button>
+          </div>
+        ) : (
+          <p className="state-message" role="alert">
+            Repository “{slug}” was not found.
+          </p>
+        )}
+      </main>
+    );
+  }
+
+  async function updateRepository(id: number, payload: UpdateRepositoryRequest) {
+    const saved = await api<RepositoryResponse>(
+      `/api/v1/repositories/${String(id)}`,
+      jsonInit('PATCH', payload),
+    );
+    if (saved.slug !== slug) {
+      navigate(repositoryPath(saved.slug), { replace: true });
+      return;
+    }
+    // The write landed: show it even if the reload below fails.
+    setRepositories((rows) => replaceById(rows, saved));
+    if (!(await load())) {
+      setError((message) => `${message ?? ''} The change was saved; retry to reload.`);
+    }
+    setEditing(false);
+  }
+
+  function closeEdit() {
+    if (!editBusy) setEditing(false);
+  }
+
+  const gitHref = repository.gitUrl !== null ? gitUrlHref(repository.gitUrl) : null;
+
+  return (
+    <main className="page">
+      <Link className="back-link" to="/repositories">
+        ← All repositories
+      </Link>
+      <header className="issue-detail-header">
+        <h1>{repository.name}</h1>
+        <div className="entity-meta">
+          <span className="chip">/{repository.slug}</span>
+          <GithubChip fullName={repository.githubFullName} />
+          <span className="chip mono-chip">Branch: {repository.defaultBranch}</span>
+          {repository.gitUrl !== null &&
+            (gitHref !== null ? (
+              <a
+                className="chip repo-chip github-git-link"
+                href={gitHref}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                {repository.gitUrl}
+              </a>
+            ) : (
+              <span className="chip repo-chip">{repository.gitUrl}</span>
+            ))}
+        </div>
+        <div className="record-actions">
+          <button type="button" className="secondary-button" onClick={() => setEditing(true)}>
+            Edit
+          </button>
+        </div>
+      </header>
+
+      {error !== null && (
+        <div className="inline-error" role="alert">
+          <p>{error}</p>
+          <button type="button" className="secondary-button" onClick={() => void load()}>
+            Retry
+          </button>
+        </div>
+      )}
+
+      {repository.folderHint !== null && repository.folderHint.trim() !== '' ? (
+        <p className="folder-hint-line">
+          <span className="folder-hint-label">Local folder:</span>{' '}
+          <code>{repository.folderHint}</code>
+        </p>
+      ) : (
+        <p className="state-message folder-hint-missing">
+          No folder hint — agents won&apos;t know the local checkout for this repository.
+        </p>
+      )}
+
+      {repository.descriptionMd.trim() !== '' && (
+        <div className="entity-description">
+          <Markdown>{repository.descriptionMd}</Markdown>
+        </div>
+      )}
+
+      {editing && (
+        <Slip title="Edit repository" busy={editBusy} onClose={closeEdit}>
+          <RepositoryForm
+            repository={repository}
+            onSave={(payload) => updateRepository(repository.id, payload as UpdateRepositoryRequest)}
+            onCancel={closeEdit}
+            onBusyChange={setEditBusy}
+          />
+        </Slip>
+      )}
     </main>
   );
 }
