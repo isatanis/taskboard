@@ -1,7 +1,6 @@
 import { Hono } from 'hono';
-import type { ContentfulStatusCode } from 'hono/utils/http-status';
-import { requireSession, type AuthContext, type AuthEnv } from '../auth/middleware.js';
-import { ApiError } from '../lib/errors.js';
+import { requireSession, type AuthEnv } from '../auth/middleware.js';
+import { firstIssueMessage } from '../lib/errors.js';
 import {
   createAutomationsService,
   toAutomationResponse,
@@ -10,26 +9,7 @@ import {
   createAutomationRequestSchema,
   updateAutomationRequestSchema,
 } from '../../shared/contracts.js';
-
-function error(c: AuthContext, status: ContentfulStatusCode, message: string) {
-  return c.json({ error: message }, status);
-}
-
-async function parseJsonBody(c: AuthContext): Promise<unknown> {
-  return c.req.json().catch(() => null);
-}
-
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
-}
-
-/** Translates a service `ApiError` into the `{ error }` body; null otherwise. */
-function apiErrorResponse(c: AuthContext, err: unknown) {
-  if (err instanceof ApiError) {
-    return error(c, err.status as ContentfulStatusCode, err.message);
-  }
-  return null;
-}
+import { apiErrorResponse, error, parseJsonBody } from './http.js';
 
 /**
  * Automation endpoints. Every route requires a session (`requireSession`);

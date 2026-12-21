@@ -1,33 +1,13 @@
 import { Hono } from 'hono';
-import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { requireSession, type AuthContext, type AuthEnv } from '../auth/middleware.js';
-import { ApiError } from '../lib/errors.js';
+import { firstIssueMessage } from '../lib/errors.js';
 import { createInboxService, type InboxOrder } from '../services/inbox.js';
 import {
   inboxSourceKindSchema,
   snoozeInboxItemRequestSchema,
   type InboxSourceKind,
 } from '../../shared/contracts.js';
-
-function error(c: AuthContext, status: ContentfulStatusCode, message: string) {
-  return c.json({ error: message }, status);
-}
-
-async function parseJsonBody(c: AuthContext): Promise<unknown> {
-  return c.req.json().catch(() => null);
-}
-
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
-}
-
-/** Translates a service `ApiError` into the `{ error }` body; null otherwise. */
-function apiErrorResponse(c: AuthContext, err: unknown) {
-  if (err instanceof ApiError) {
-    return error(c, err.status as ContentfulStatusCode, err.message);
-  }
-  return null;
-}
+import { apiErrorResponse, error, parseJsonBody } from './http.js';
 
 function parseSourceRef(
   c: AuthContext,

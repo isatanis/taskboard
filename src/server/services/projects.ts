@@ -7,10 +7,9 @@ import {
   projectGuidance,
   projectRepositories,
   projects,
-  repositories,
   workOrders,
 } from '../db/schema.js';
-import { ApiError } from '../lib/errors.js';
+import { ApiError, firstIssueMessage } from '../lib/errors.js';
 import { utf8ByteLength, WORK_PROMPT_BUDGET_BYTES } from '../lib/contextBudget.js';
 import { bumpQueueRevision, lockIssueRow, lockProjectRow } from './issueTransitions.js';
 import { autoQueueProjectBacklogTx } from './autoQueue.js';
@@ -25,6 +24,7 @@ import {
   type OnPrMerged,
   type SetProjectExecutionModeRequest,
 } from '../../shared/contracts.js';
+import { assertRepositoriesExist } from './repositories.js';
 
 export type { OnPrMerged };
 
@@ -116,10 +116,6 @@ type ProjectRow = typeof projects.$inferSelect;
 /** Minimal executor surface shared by the Db and a transaction handle. */
 type Executor = Pick<Db, 'select' | 'insert' | 'update' | 'delete'>;
 
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
-}
-
 function dedupe(ids: number[]): number[] {
   return [...new Set(ids)];
 }
@@ -144,19 +140,6 @@ function uniqueViolationMessage(err: unknown): string | null {
     return `Slug "${value}" is already in use`;
   }
   return 'A project with the same key prefix or slug already exists';
-}
-
-async function assertRepositoriesExist(executor: Executor, ids: number[]): Promise<void> {
-  if (ids.length === 0) return;
-  const rows = await executor
-    .select({ id: repositories.id })
-    .from(repositories)
-    .where(inArray(repositories.id, ids));
-  const found = new Set(rows.map((r) => r.id));
-  const missing = ids.filter((id) => !found.has(id));
-  if (missing.length > 0) {
-    throw new ApiError(422, `Unknown repository id(s): ${missing.join(', ')}`);
-  }
 }
 
 async function withRepositoryIds(executor: Executor, row: ProjectRow): Promise<Project> {

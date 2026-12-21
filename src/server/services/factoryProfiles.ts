@@ -1,7 +1,7 @@
 import { eq } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import { projectFactoryProfiles, projects, skillPacks } from '../db/schema.js';
-import { ApiError } from '../lib/errors.js';
+import { ApiError, firstIssueMessage } from '../lib/errors.js';
 import {
   upsertProjectFactoryProfileRequestSchema,
   type UpsertProjectFactoryProfileRequest,
@@ -12,10 +12,6 @@ export type FactoryProfileRow = typeof projectFactoryProfiles.$inferSelect;
 export interface FactoryProfilesService {
   get(projectId: number): Promise<FactoryProfileRow>;
   upsert(projectId: number, input: UpsertProjectFactoryProfileRequest): Promise<FactoryProfileRow>;
-}
-
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
 }
 
 const DEFAULT_CYCLE_CAP = 5;

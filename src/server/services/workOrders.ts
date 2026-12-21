@@ -18,7 +18,7 @@ import {
 } from '../db/schema.js';
 import { countSubIssues } from '../lib/subIssues.js';
 import { isStrictProfileTask, tupleFromProfile } from '../lib/modelPolicy.js';
-import { ApiError } from '../lib/errors.js';
+import { ApiError, firstIssueMessage } from '../lib/errors.js';
 import {
   snapshotRequiredFieldBytes,
   utf8ByteLength,
@@ -128,10 +128,6 @@ export interface AcknowledgeChildrenResult {
 type Executor = Pick<Db, 'select' | 'insert' | 'update' | 'delete'>;
 
 const ENDED_STATES: readonly WorkOrder['state'][] = ['accepted', 'superseded', 'cancelled'];
-
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
-}
 
 const EMPTY_ROLE_SKILL_IDS = {
   implementer: [] as string[],

@@ -1,7 +1,7 @@
 import { and, eq, inArray, sql, type SQL } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import { comments, inboxStates, issues } from '../db/schema.js';
-import { ApiError } from '../lib/errors.js';
+import { ApiError, firstIssueMessage } from '../lib/errors.js';
 import { createWorkOverviewService } from './workOverview.js';
 import {
   snoozeInboxItemRequestSchema,
@@ -11,6 +11,7 @@ import {
   type IssueStatus,
   type SnoozePreset,
 } from '../../shared/contracts.js';
+import { normalizeKey } from './issueTransitions.js';
 
 export interface InboxServiceDeps {
   now?: () => Date;
@@ -93,14 +94,6 @@ export function inboxGroupFor(kind: InboxEventKind, issueStatus: IssueStatus): I
   if (kind === 'pr_merged' || kind === 'agent_completion') return 'needs_review';
   if (issueStatus === 'review') return 'needs_review';
   return 'other';
-}
-
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
-}
-
-function normalizeKey(key: string): string {
-  return key.trim().toUpperCase();
 }
 
 function asIssueStatus(value: unknown): IssueStatus | null {

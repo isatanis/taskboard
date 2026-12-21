@@ -10,6 +10,22 @@ export type IssueRow = typeof issues.$inferSelect;
 /** Minimal executor surface shared by the Db and a transaction handle. */
 export type TransitionExecutor = Pick<Db, 'select' | 'insert' | 'update' | 'delete'>;
 
+export function normalizeKey(key: string): string {
+  return key.trim().toUpperCase();
+}
+
+export async function findIssueByKey(
+  executor: TransitionExecutor,
+  rawKey: string,
+): Promise<IssueRow> {
+  const key = normalizeKey(rawKey);
+  const [row] = key
+    ? await executor.select().from(issues).where(eq(issues.key, key)).limit(1)
+    : [];
+  if (!row) throw new ApiError(404, `Issue ${normalizeKey(rawKey) || rawKey} not found`);
+  return row;
+}
+
 /**
  * Who caused a transition. `kind: null` preserves the legacy activity
  * `actor_kind` for system writers (automations, PR merge, parent rollup,

@@ -11,7 +11,7 @@ import {
   workOrders,
   workProposals,
 } from '../db/schema.js';
-import { ApiError } from '../lib/errors.js';
+import { ApiError, firstIssueMessage, invalidResult } from '../lib/errors.js';
 import { applyRefineBlock, mergeAcceptanceCriteria } from '../lib/refineMerge.js';
 import { assertValidParent, insertIssueTx } from './issues.js';
 import { autoQueueIssueTx } from './autoQueue.js';
@@ -149,14 +149,6 @@ export interface ProposalsService {
    * anything else stays pending for the owner. Returns null when nothing was applied (including a replay).
    */
   autoApplyForDelivery(deliveryId: number): Promise<ApplyProposalResult | null>;
-}
-
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
-}
-
-function invalidResult(message: string): ApiError {
-  return new ApiError(400, message, 'INVALID_RESULT');
 }
 
 function assertHumanOwner(ownerKey: string): void {

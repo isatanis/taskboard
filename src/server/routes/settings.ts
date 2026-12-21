@@ -1,26 +1,11 @@
 import { asc, eq } from 'drizzle-orm';
 import { Hono } from 'hono';
-import type { ContentfulStatusCode } from 'hono/utils/http-status';
-import {
-  requireSession,
-  type AuthContext,
-  type AuthEnv,
-} from '../auth/middleware.js';
+import { requireSession, type AuthEnv } from '../auth/middleware.js';
 import { hashToken, newApiToken } from '../auth/tokens.js';
 import { apiTokens } from '../db/schema.js';
 import { createApiTokenRequestSchema } from '../../shared/contracts.js';
-
-function error(c: AuthContext, status: ContentfulStatusCode, message: string) {
-  return c.json({ error: message }, status);
-}
-
-async function parseJsonBody(c: AuthContext): Promise<unknown> {
-  return c.req.json().catch(() => null);
-}
-
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
-}
+import { firstIssueMessage } from '../lib/errors.js';
+import { error, parseJsonBody } from './http.js';
 
 /**
  * Settings endpoints: MCP bearer-token management. Every route requires a

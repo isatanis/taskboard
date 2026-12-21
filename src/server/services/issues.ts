@@ -24,10 +24,17 @@ import {
   type AutomationEvent,
   type AutomationsService,
 } from './automations.js';
-import { ApiError } from '../lib/errors.js';
+import { ApiError, firstIssueMessage } from '../lib/errors.js';
 import { buildInstructionBlock, buildManagedPreviewInstructions } from '../lib/instructions.js';
 import { insertIssueQuestionRow } from '../lib/questions.js';
-import { loadDirectLinkNeighborIds, lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
+import {
+  loadDirectLinkNeighborIds,
+  lockIssueRow,
+  lockProjectRow,
+  transitionIssue,
+  normalizeKey,
+  findIssueByKey,
+} from './issueTransitions.js';
 import { bumpContext } from './workContext.js';
 import { insertWorkEvent } from './workEvents.js';
 import {
@@ -51,6 +58,7 @@ import {
   type Priority,
   type StartMode,
 } from '../../shared/contracts.js';
+import { assertRepositoriesExist } from './repositories.js';
 
 export type { AssigneeKind, AuthorKind, IssueStatus, Priority };
 
@@ -239,29 +247,8 @@ type ActivityKind = Activity['kind'];
 /** Minimal executor surface shared by the Db and a transaction handle. */
 type Executor = Pick<Db, 'select' | 'insert' | 'update' | 'delete'>;
 
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
-}
-
 function dedupe(ids: number[]): number[] {
   return [...new Set(ids)];
-}
-
-function normalizeKey(key: string): string {
-  return key.trim().toUpperCase();
-}
-
-async function assertRepositoriesExist(executor: Executor, ids: number[]): Promise<void> {
-  if (ids.length === 0) return;
-  const rows = await executor
-    .select({ id: repositories.id })
-    .from(repositories)
-    .where(inArray(repositories.id, ids));
-  const found = new Set(rows.map((r) => r.id));
-  const missing = ids.filter((id) => !found.has(id));
-  if (missing.length > 0) {
-    throw new ApiError(422, `Unknown repository id(s): ${missing.join(', ')}`);
-  }
 }
 
 async function insertActivity(
@@ -537,15 +524,6 @@ async function askBlockedTheIssue(
       row.createdAt.getTime() === question.createdAt.getTime()
     );
   });
-}
-
-async function findIssueByKey(executor: Executor, rawKey: string): Promise<IssueRow> {
-  const key = normalizeKey(rawKey);
-  const [row] = key
-    ? await executor.select().from(issues).where(eq(issues.key, key)).limit(1)
-    : [];
-  if (!row) throw new ApiError(404, `Issue ${normalizeKey(rawKey) || rawKey} not found`);
-  return row;
 }
 
 /**
