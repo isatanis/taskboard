@@ -407,7 +407,7 @@ describe('web work overview labels', () => {
       ),
     ).toBe('Context too large — shorten the issue');
     expect(workItemKindLabel(item({ section: 'needsAttention', attentionKind: 'held' }))).toBe(
-      'Paused',
+      'On hold',
     );
     expect(
       workItemKindLabel(

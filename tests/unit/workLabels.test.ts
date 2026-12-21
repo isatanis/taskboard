@@ -9,6 +9,11 @@ describe('work labels', () => {
     }
   });
 
+  it('does not promise an owner action or a project pause from the order state alone', () => {
+    expect(WORK_STATE_LABELS.submitted).toBe('Submitted');
+    expect(WORK_STATE_LABELS.held).toBe('On hold');
+  });
+
   it('names every work order state in operator wording', () => {
     for (const state of workOrderStateSchema.options) {
       expect(WORK_STATE_LABELS[state]).toMatch(/^[A-Z]/);

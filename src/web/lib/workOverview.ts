@@ -64,7 +64,7 @@ export function workItemKindLabel(item: WorkOverviewItem): string {
       // the still-queued `context_budget_hold` probe label below.
       return item.blocker === 'context_budget_exceeded'
         ? 'Context too large — shorten the issue'
-        : 'Paused';
+        : 'On hold';
     case 'expired_run':
       return 'Agent stopped responding';
     case 'failed_evidence':

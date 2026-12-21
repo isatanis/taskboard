@@ -868,11 +868,11 @@ export default function IssueDetailPage() {
                   Agent's recommended default: {pendingQuestion.recommendedDefaultMd}
                 </p>
               )}
-              {pendingQuestion.runId !== null && (
-                <p className="question-recommended">
-                  Answering lets the agent continue. A comment alone does not.
-                </p>
-              )}
+              <p className="question-recommended">
+                {pendingQuestion.runId !== null
+                  ? 'Answering lets the agent continue. A comment alone does not.'
+                  : 'Answering a question that blocked this issue moves it back to To do. Comments alone do not resume it.'}
+              </p>
               {answerError !== null && (
                 <p className="inline-error" role="alert">
                   {answerError}
@@ -1098,8 +1098,9 @@ export default function IssueDetailPage() {
         <details className="detail-help">
           <summary>How dependencies work</summary>
           <p className="state-message">
-            A blocked issue stays in Backlog until the other issue is done. Sub-issues and agent
-            questions are separate: they group work or wait for your answer.
+            A blocked issue stays in Backlog until the other issue is done. Cancelling the other
+            issue does not unblock it; delete the link instead. Sub-issues and agent questions are
+            separate: they group work or wait for your answer.
           </p>
         </details>
         {linkCandidates.length > 0 && (
@@ -1140,7 +1141,10 @@ export default function IssueDetailPage() {
                       (isSource
                         ? `is the original issue. This one is a duplicate, so agents will not pick it until the link is removed (${otherStatus}).`
                         : `is a duplicate of this issue (${otherStatus}). Agents will not pick the duplicate until the link is removed.`)}
-                    {unmet && ' This issue waits until that one is done.'}
+                    {unmet &&
+                      (link.sourceStatus === 'cancelled'
+                        ? ' Cancelling it does not unblock this issue. Delete the link to unblock.'
+                        : ' This issue waits until that one is done.')}
                   </span>
                   <button
                     type="button"

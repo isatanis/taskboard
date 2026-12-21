@@ -291,7 +291,7 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
           {view.openQuestion !== null && <span className="chip">Waiting on an answer</span>}
           {order?.state === 'submitted' && <span className="chip">Delivery awaiting review</span>}
           {order?.state === 'held' && order.holdReason !== null && (
-            <span className="chip">Paused: {order.holdReason}</span>
+            <span className="chip">On hold: {order.holdReason}</span>
           )}
           {view.independentReview !== null && (
             <span className="chip">
@@ -309,8 +309,9 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
         <summary>Work details</summary>
         <p className="state-message">
           Assignee: {view.issue.assigneeKind}
-          {order !== null ? ` · plan #${String(order.id)}` : ''}
-          {` · plan version ${String(view.issue.scopeVersion)}`}
+          {order !== null
+            ? ` · plan #${String(order.id)} · plan version ${String(order.scopeVersion)}`
+            : ''}
           {` · pull request merge setting: ${view.project.onPrMerged}`}
         </p>
       </details>
