@@ -36,7 +36,7 @@ export default function WorkOverviewItem({ item }: { item: WorkOverviewItemData 
         <Link className="inbox-issue-link" to={detailPath}>
           {item.issueKey} · {item.title}
         </Link>
-        <p className="work-overview-summary">{item.summary}</p>
+        {item.question === null && <p className="work-overview-summary">{item.summary}</p>}
         {item.blocker !== null && item.blocker !== item.summary && (
           <p className="work-overview-blocker">Blocker: {item.blocker}</p>
         )}

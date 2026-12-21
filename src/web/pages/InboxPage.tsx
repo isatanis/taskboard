@@ -51,6 +51,11 @@ function kindLabel(item: InboxItemResponse): string {
   }
 }
 
+/** Snippets are cut from Markdown source; drop the marks a two-line preview cannot render. */
+function plainSnippet(snippet: string): string {
+  return snippet.replace(/(^|\s)#{1,6}\s+/g, '$1').replace(/\*\*|`/g, '');
+}
+
 function itemKey(item: InboxItemResponse): string {
   return `${item.sourceKind}:${item.sourceId}`;
 }
@@ -75,7 +80,7 @@ function InboxItemRow({
         <Link className="inbox-issue-link" to={`/issues/${item.issue.key}`}>
           {item.issue.key} · {item.issue.title}
         </Link>
-        {item.snippet !== null && <p className="inbox-snippet">{item.snippet}</p>}
+        {item.snippet !== null && <p className="inbox-snippet">{plainSnippet(item.snippet)}</p>}
         {item.pullRequestUrl !== null && (
           <p className="inbox-pr-line">
             <a href={item.pullRequestUrl} target="_blank" rel="noopener noreferrer">

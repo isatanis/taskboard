@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { workOrderKindSchema, workOrderStateSchema } from '../../src/shared/contracts.js';
-import { WORK_KIND_LABELS, WORK_STATE_LABELS } from '../../src/web/lib/workLabels.js';
+import {
+  submittedChipLabel,
+  WORK_KIND_LABELS,
+  WORK_STATE_LABELS,
+} from '../../src/web/lib/workLabels.js';
 
 describe('work labels', () => {
   it('names every work order kind in operator wording', () => {
@@ -12,6 +16,18 @@ describe('work labels', () => {
   it('does not promise an owner action or a project pause from the order state alone', () => {
     expect(WORK_STATE_LABELS.submitted).toBe('Submitted');
     expect(WORK_STATE_LABELS.held).toBe('On hold');
+  });
+
+  it('asks for the owner on a submitted order only when there is something to decide', () => {
+    const chip = (canAccept: boolean, ...acceptBlockedReasons: string[]) =>
+      submittedChipLabel({ kind: 'implement', canAccept, acceptBlockedReasons });
+
+    expect(chip(true)).toBe('Delivery awaiting your review');
+    expect(chip(false, 'required_pr_unverified')).toBe('Waiting on verified merge');
+    expect(chip(false, 'checks_not_passing', 'required_pr_unverified')).toBeNull();
+    expect(
+      submittedChipLabel({ kind: 'review', canAccept: false, acceptBlockedReasons: [] }),
+    ).toBeNull();
   });
 
   it('names every work order state in operator wording', () => {
