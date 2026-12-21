@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, realpath, rm, rmdir } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
-import type { RunnerConfig } from './config.js';
+import { RUNNER_DEFAULTS, type RunnerConfig } from './config.js';
 import {
   buildOutcomeInstructions,
   readOutcomeFile,
@@ -26,6 +26,7 @@ import {
   type ManagedWorkPayload,
 } from './taskboardClient.js';
 import { waitForDeploy, type DeployWaitOptions } from './deployWait.js';
+import { createUsageWindow, usageFilePath, type UsageWindow } from './usageWindow.js';
 import {
   cleanupIssueWorkspace as defaultCleanupIssueWorkspace,
   prepareWorkspace as defaultPrepareWorkspace,
@@ -130,6 +131,11 @@ export interface ManagedPollSummary {
    * discarded with the terminal outcome.
    */
   unsubmittedFollowups: string[];
+  /** True when the usage cap stopped claiming at the end of this cycle. */
+  usagePaused: boolean;
+  /** Run starts inside the usage window, or null when no cap is configured. */
+  usageStarts: number | null;
+  usageMaxRuns: number | null;
 }
 
 export interface ManagedRunner {
@@ -207,7 +213,14 @@ function emptyEntry(): EntryResult {
 }
 
 function emptySummary(): ManagedPollSummary {
-  return { claimed: 0, duplicateRejected: 0, ...emptyEntry() };
+  return {
+    claimed: 0,
+    duplicateRejected: 0,
+    ...emptyEntry(),
+    usagePaused: false,
+    usageStarts: null,
+    usageMaxRuns: null,
+  };
 }
 
 /**
@@ -241,6 +254,8 @@ const LEASE_LOST_CODES = new Set(['STALE_RUN', 'NOT_OWNER', 'SCOPE_CHANGED', 'NO
 
 /** Wake-hint server cap (7D): a single wait never exceeds 15 seconds. */
 export const WAIT_FOR_WORK_MAX_TIMEOUT_MS = 15_000;
+/** A usage pause re-checks at least this often instead of sleeping the whole window. */
+export const USAGE_PAUSE_MAX_SLEEP_MS = 5 * 60_000;
 /** Headroom kept between the server-side wait and the client deadline. */
 const WAIT_TRANSPORT_BUFFER_MS = 5_000;
 
@@ -417,6 +432,27 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
     config.managedOutcomeRoot ??
     join(config.managedWorkspaceRoot ?? join(tmpdir(), 'taskboard-managed'), '.outcomes');
   const capacity = Math.max(1, config.maxConcurrent || 1);
+  const usage: UsageWindow | null =
+    config.maxRunsPerWindow !== undefined && agentId !== undefined
+      ? createUsageWindow({
+          file: usageFilePath(
+            ((): string => {
+              const rootRaw = expandHome(
+                config.managedWorkspaceRoot ?? join(tmpdir(), 'taskboard-managed'),
+                deps.homeDir ?? homedir(),
+              );
+              return isAbsolute(rootRaw) ? rootRaw : resolve(cwdBase, rootRaw);
+            })(),
+            agentId,
+          ),
+          maxRuns: config.maxRunsPerWindow,
+          windowMs: config.usageWindowMs ?? RUNNER_DEFAULTS.usageWindowMs,
+          now: now(),
+          logger,
+        })
+      : null;
+  const usageRecorded = new Set<number>();
+  let usagePauseLoggedFor: number | null = null;
 
   const inFlight = new Map<number, Promise<EntryResult>>();
   const seenRunIds = new Set<number>();
@@ -1269,6 +1305,10 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           : config.runTimeoutMs;
 
       entry.spawned = 1;
+      if (usage !== null) {
+        usageRecorded.add(control.runId);
+        usage.record(now());
+      }
       const outcome: SpawnOutcome = await spawner.spawn({
         commandTemplate: config.agentCommand,
         prompt,
@@ -1519,6 +1559,32 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
     return agentId === undefined || !Number.isInteger(agentId) || agentId < 1;
   }
 
+  /**
+   * Usage cap gate. Claimed runs that have not spawned yet count against
+   * the cap so concurrent claims cannot overshoot it. `resumeAt` is set
+   * only when recorded starts alone fill the window.
+   */
+  function usageGate(): { paused: boolean; resumeAt: number | null } {
+    if (usage === null) return { paused: false, resumeAt: null };
+    const at = now();
+    const starts = usage.count(at);
+    const unrecorded = [...inFlight.keys()].filter((id) => !usageRecorded.has(id)).length;
+    if (starts + unrecorded < usage.maxRuns) return { paused: false, resumeAt: null };
+    return {
+      paused: true,
+      resumeAt: starts >= usage.maxRuns ? usage.oldestExpiresAt(at) : null,
+    };
+  }
+
+  function logUsagePause(resumeAt: number | null): void {
+    if (resumeAt === null) return;
+    if (usagePauseLoggedFor === resumeAt) return;
+    usagePauseLoggedFor = resumeAt;
+    logger.warn(
+      `usage cap reached (${usage!.maxRuns} runs per ${usage!.windowMs} ms); not claiming work until ${new Date(resumeAt).toISOString()}`,
+    );
+  }
+
   async function pollOnce(): Promise<ManagedPollSummary> {
     const summary = emptySummary();
     if (cycling) return summary;
@@ -1541,6 +1607,12 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         }
       }
       while (!stopped && inFlight.size < capacity) {
+        const gate = usageGate();
+        if (gate.paused) {
+          logUsagePause(gate.resumeAt);
+          break;
+        }
+        usagePauseLoggedFor = null;
         const claim = await claimOnce();
         if (claim.kind === 'error') {
           summary.errors++;
@@ -1593,6 +1665,11 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       }
       return summary;
     } finally {
+      if (usage !== null) {
+        summary.usagePaused = usageGate().paused;
+        summary.usageStarts = usage.count(now());
+        summary.usageMaxRuns = usage.maxRuns;
+      }
       cycling = false;
     }
   }
@@ -1708,7 +1785,20 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           }
         }
         let fillWaitMs: number | null = null;
+        let usageWaitMs: number | null = null;
         while (!stopped && inFlight.size < capacity) {
+          const gate = usageGate();
+          if (gate.paused) {
+            logUsagePause(gate.resumeAt);
+            if (gate.resumeAt !== null) {
+              usageWaitMs = Math.min(
+                Math.max(gate.resumeAt - now(), 1_000),
+                USAGE_PAUSE_MAX_SLEEP_MS,
+              );
+            }
+            break;
+          }
+          usagePauseLoggedFor = null;
           const claim = await claimOnce();
           if (claim.kind === 'error') {
             logger.error(
@@ -1737,6 +1827,12 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           launch(claim.work);
         }
         if (stopped) break;
+        if (usageWaitMs !== null) {
+          const waits: Array<Promise<unknown>> = [waitOrStop(usageWaitMs)];
+          if (inFlight.size > 0) waits.push(Promise.race([...inFlight.values()]));
+          await Promise.race(waits);
+          continue;
+        }
         if (fillWaitMs !== null) {
           // Idle phase after an empty claim (7D): the fallback deadline
           // is the server's retry-after plus jitter from that claim.

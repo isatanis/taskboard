@@ -92,6 +92,12 @@ export interface RunnerConfig {
    * this is unset, the supervisor refuses to spawn.
    */
   skillPackGitUrl?: string;
+  /**
+   * Usage cap (`RUNNER_MAX_RUNS_PER_WINDOW`): at most this many run starts
+   * per sliding `usageWindowMs`. Unset means no cap.
+   */
+  maxRunsPerWindow?: number;
+  usageWindowMs?: number;
 }
 
 function parseModelProfile(
@@ -160,6 +166,7 @@ export const RUNNER_DEFAULTS = {
   retryBackoffMs: 60_000,
   retryMaxBackoffMs: 15 * 60_000,
   killGraceMs: 5_000,
+  usageWindowMs: 5 * 60 * 60_000,
 } as const;
 
 function clean(value: string | undefined): string | undefined {
@@ -327,6 +334,17 @@ export function parseRunnerConfig(
     );
   }
 
+  const maxRunsPerWindow =
+    clean(env.RUNNER_MAX_RUNS_PER_WINDOW) === undefined
+      ? undefined
+      : intEnv(env, 'RUNNER_MAX_RUNS_PER_WINDOW', 0, { min: 1 });
+  const managedWorkspaceRoot = clean(env.RUNNER_MANAGED_WORKSPACE_ROOT);
+  if (maxRunsPerWindow !== undefined && managedWorkspaceRoot === undefined) {
+    throw new RunnerConfigError(
+      'RUNNER_MAX_RUNS_PER_WINDOW requires RUNNER_MANAGED_WORKSPACE_ROOT: the usage window is persisted under it so a restart does not reset the cap',
+    );
+  }
+
   return {
     mode,
     baseUrl: normalizeBaseUrl(clean(env.RUNNER_BASE_URL) ?? RUNNER_DEFAULTS.baseUrl),
@@ -343,7 +361,7 @@ export function parseRunnerConfig(
       min: 1_000,
     }),
     workspaceRoot: clean(env.RUNNER_WORKSPACE_ROOT),
-    managedWorkspaceRoot: clean(env.RUNNER_MANAGED_WORKSPACE_ROOT),
+    managedWorkspaceRoot,
     repositories: parseRepositoryMappings(env.RUNNER_REPOSITORIES),
     maxRetries: intEnv(env, 'RUNNER_MAX_RETRIES', RUNNER_DEFAULTS.maxRetries, { min: 1 }),
     retryBackoffMs: intEnv(
@@ -376,5 +394,9 @@ export function parseRunnerConfig(
     ),
     modelProfile: parseModelProfile(env),
     skillPackGitUrl: clean(env.RUNNER_SKILL_PACK_GIT_URL),
+    ...(maxRunsPerWindow !== undefined ? { maxRunsPerWindow } : {}),
+    usageWindowMs: intEnv(env, 'RUNNER_USAGE_WINDOW_MS', RUNNER_DEFAULTS.usageWindowMs, {
+      min: 60_000,
+    }),
   };
 }

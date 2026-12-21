@@ -1,7 +1,7 @@
 # Factory loop v2: one issue, one workspace, GitHub-native review and merge
 
 Date: 2026-12-21
-Status: draft
+Status: implemented (slices 1–6)
 Supersedes: the "Later slices" section of `2026-12-19-autonomous-development-factory-design.md`
 
 ## Goal
@@ -285,23 +285,37 @@ review stage is the independent review; the always-on rule file states this.
 | qa | Grok | Long, browser-heavy |
 
 - One runner process per model, not per role: the Claude runner takes
-  refine + review, the Grok runner takes implement + fix + qa. Agent
-  registration gets `allowedKinds` (already present on model profiles); the
-  one-role-per-process limit is lifted. Distinct-agent review still holds
-  because Claude and Grok are different agents and tokens.
-- New runner settings `RUNNER_MAX_RUNS_PER_WINDOW` and
-  `RUNNER_USAGE_WINDOW_MS` (default 5 h). When the window is full the runner
-  stops claiming until the oldest run ages out. It never falls back to
-  another model. Suggested Claude setting: 8 runs per 5 h, concurrency 1.
+  refine + review, the Grok runner takes implement + research + qa. What an
+  agent takes is its registered model profile's `allowedKinds` combined with
+  its factory role; a null role takes any kind the profile allows (including
+  `review` and `qa`), and the legacy `implementer`, `reviewer` and `qa`
+  roles keep working unchanged. Recommended setup: role unset, Claude
+  `allowedKinds` `[refine, review]`, Grok `[implement, research, qa]`.
+  Distinct-agent review still holds because Claude and Grok are different
+  agents and tokens. The skill index is built from the order's stage
+  whenever the snapshot carries a skill pin or skill ids, with or without a
+  role.
+- New runner settings `RUNNER_MAX_RUNS_PER_WINDOW` (optional; unset = no cap)
+  and `RUNNER_USAGE_WINDOW_MS` (default 5 h, minimum 60 s). The supervisor
+  counts spawned children in a sliding window, persisted to
+  `<RUNNER_MANAGED_WORKSPACE_ROOT>/.usage/<agentId>.json` so a restart does
+  not reset it (the cap therefore requires the managed workspace root). When
+  the window is full the runner stops claiming, logs once per pause with the
+  resume time, and sleeps (at most 5 minutes per sleep) until the oldest
+  start ages out. It never falls back to another model. Suggested Claude
+  setting: 8 runs per 5 h, concurrency 1.
+- `--env-file <path>` (or `RUNNER_ENV_FILE`) lets two runners share one
+  checkout with separate env files; `runner.*.env` is gitignored.
 - No orchestrator LLM. Taskboard state transitions decide the next stage.
 
 ## 8. Runner on Ubuntu
 
-Documented in `docs/runner.md`, no code beyond section 1's clone-from-remote:
+Documented in `docs/runner.md` ("Running on a server (Ubuntu)"), no code beyond section 1's clone-from-remote and section 7's flags:
 
 - one Linux user `taskboard-runner`, no production secrets on the box;
-- one systemd unit per runner (`claude`, `grok`), `Restart=always`, each with
-  its own `runner.env`;
+- one systemd template unit `taskboard-runner@.service` instantiated as
+  `claude` and `grok`, `Restart=always`, each with its own env file passed
+  with `--env-file`;
 - git push credentials: a bot GitHub account or fine-grained token scoped to
   the factory repositories;
 - agent CLIs authenticated under that user's `HOME`.

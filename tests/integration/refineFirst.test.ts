@@ -96,7 +96,12 @@ async function seedProject(opts: {
   return { project: project!, repo: repo! };
 }
 
-async function seedAgent(projectId: number, repoId: number, profile: AgentModelProfile) {
+async function seedAgent(
+  projectId: number,
+  repoId: number,
+  profile: AgentModelProfile,
+  factoryRole: 'implementer' | null = 'implementer',
+) {
   const [token] = await testDb
     .insert(apiTokens)
     .values({ name: `tok-${randomUUID()}`, tokenHash: `hash-${randomUUID()}` })
@@ -112,7 +117,9 @@ async function seedAgent(projectId: number, repoId: number, profile: AgentModelP
     capabilityLabels: [],
     modelProfile: profile,
   });
-  await createAgentsService(testDb).updateAgent(agent.id, { factoryRole: 'implementer' });
+  if (factoryRole !== null) {
+    await createAgentsService(testDb).updateAgent(agent.id, { factoryRole });
+  }
   return { agent, owner: { tokenId: token!.id, tokenName: token!.name } };
 }
 
@@ -416,6 +423,55 @@ describe.skipIf(!url)('refine-first auto-queue', () => {
       requestId: randomUUID(),
     });
     expect(acquired.work?.skillIndex).toMatchObject({ role: 'refine', skillIds: ['grilling'] });
+  });
+
+  it('serves a skill index to a null-role agent, and its profile kinds decide what it takes', async () => {
+    const { project, repo } = await seedProject({
+      profile: { refineModelPolicy: REFINE_POLICY, defaultModelPolicy: DEFAULT_POLICY },
+    });
+    const claude: AgentModelProfile = { ...PROFILE_OPUS, allowedKinds: ['refine', 'review'] };
+    const { agent, owner } = await seedAgent(project.id, repo.id, claude, null);
+    expect(agent.factoryRole ?? null).toBeNull();
+
+    const issue = await createFactoryIssue(project.id);
+    const queue = createWorkQueueService(testDb);
+    const acquired = await queue.acquire(owner, {
+      agentId: agent.id,
+      issueKey: issue.key,
+      requestId: randomUUID(),
+    });
+    expect(acquired.work?.kind).toBe('refine');
+    expect(acquired.work?.factoryRole ?? null).toBeNull();
+    expect(acquired.work?.skillIndex).toMatchObject({ role: 'refine', skillIds: ['grilling'] });
+
+    const other = await seedProject({ profile: null, keyPrefix: 'PL' });
+    const implementIssue = await createFactoryIssue(other.project.id);
+    expect((await liveOrder(implementIssue.id))?.kind).toBe('implement');
+    const { agent: sameKinds, owner: sameOwner } = await seedAgent(
+      other.project.id,
+      other.repo.id,
+      claude,
+      null,
+    );
+    await expect(
+      queue.acquire(sameOwner, {
+        agentId: sameKinds.id,
+        issueKey: implementIssue.key,
+        requestId: randomUUID(),
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('still has no skill index for a null-role agent when the order carries no skills', async () => {
+    const { project, repo } = await seedProject({ profile: null });
+    const issue = await createFactoryIssue(project.id);
+    const { agent, owner } = await seedAgent(project.id, repo.id, PROFILE_GROK, null);
+    const acquired = await createWorkQueueService(testDb).acquire(owner, {
+      agentId: agent.id,
+      issueKey: issue.key,
+      requestId: randomUUID(),
+    });
+    expect(acquired.work?.skillIndex ?? null).toBeNull();
   });
 });
 
