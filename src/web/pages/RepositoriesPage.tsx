@@ -533,8 +533,8 @@ export default function RepositoriesPage() {
         </button>
       </div>
 
-      <section aria-labelledby="repository-list-title">
-        <h2 id="repository-list-title" className="section-heading">
+      <section className="record-list" aria-labelledby="repository-list-title">
+        <h2 id="repository-list-title" className="sr-only">
           Repositories
         </h2>
 

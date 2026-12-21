@@ -1200,8 +1200,8 @@ export default function ProjectsPage() {
         </button>
       </div>
 
-      <section aria-labelledby="project-list-title">
-        <h2 id="project-list-title" className="section-heading">
+      <section className="record-list" aria-labelledby="project-list-title">
+        <h2 id="project-list-title" className="sr-only">
           Projects
         </h2>
 
