@@ -1268,7 +1268,7 @@ code {
 }
 
 /* Projects, repositories, settings */
-.entity-card + .entity-card, .token-row, .entity-edit-form {
+.entity-card + .entity-card, .token-row {
   border-top: 1px dashed var(--edge);
   margin-top: 24px;
   padding-top: 20px;
@@ -1278,6 +1278,32 @@ code {
   font-size: 20px;
   font-weight: 700;
   letter-spacing: -0.025em;
+}
+
+a.entity-title {
+  color: inherit;
+  text-decoration: none;
+}
+
+a.entity-title:hover {
+  text-decoration: underline;
+}
+
+.subject-switch {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0 20px;
+}
+
+.subject-switch .secondary-button {
+  width: auto;
+}
+
+.subject-switch .secondary-button[aria-current='page'] {
+  background: var(--ink);
+  color: var(--paper);
+  border-color: var(--ink);
 }
 
 .entity-slug {
