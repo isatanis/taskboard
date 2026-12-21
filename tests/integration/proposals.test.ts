@@ -281,7 +281,6 @@ async function seedRefineRun(opts: { proposal?: WorkProposalContent } = {}) {
   await linkRepoToProject(project.id, repoA.id);
   await linkRepoToProject(project.id, repoB.id);
 
-  const issuesSvc = createIssuesService(testDb);
   const draft = await insertUnqueuedIssue(testDb, {
     projectId: project.id,
     title: 'Export filtered rows',
@@ -392,7 +391,6 @@ describe.skipIf(!url)('refinement proposals (7B)', () => {
     await linkRepoToProject(project.id, repoB.id);
     const foreignRepo = await seedRepo('foreign');
 
-    const issuesSvc = createIssuesService(testDb);
     const draft = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Export filtered rows',

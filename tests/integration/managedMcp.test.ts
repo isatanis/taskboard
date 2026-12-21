@@ -154,7 +154,6 @@ async function approvedIssue(
   project: typeof projects.$inferSelect,
   opts: { title?: string; priority?: 'urgent' | 'high' | 'medium' | 'low' | 'none'; snapshot?: WorkOrderSnapshot } = {},
 ) {
-  const issuesSvc = createIssuesService(testDb);
   const issue = await insertUnqueuedIssue(testDb, {
     projectId: project.id,
     title: opts.title ?? 'Managed task',

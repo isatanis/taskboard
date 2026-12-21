@@ -28,7 +28,6 @@ import { createAgentsService } from '../../src/server/services/agents.js';
 import { createAutomationsService } from '../../src/server/services/automations.js';
 import { createDeliveriesService } from '../../src/server/services/deliveries.js';
 import { createInboxService } from '../../src/server/services/inbox.js';
-import { createIssuesService } from '../../src/server/services/issues.js';
 import { createProjectsService } from '../../src/server/services/projects.js';
 import { createPullRequestsService } from '../../src/server/services/pullRequests.js';
 import { createReconcileDeliveryService } from '../../src/server/services/reconcileDelivery.js';
@@ -150,7 +149,6 @@ async function setup(opts: SetupOptions = {}) {
     .values({ name: 'C', slug: 'repo-c', githubFullName: 'owner/repo-c', githubRepoId: 333_003, defaultBranch: 'main' })
     .returning();
 
-  const issuesSvc = createIssuesService(testDb);
   const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Managed task' });
   const [user] = await testDb
     .insert(users)
@@ -883,7 +881,6 @@ describe.skipIf(!url)('delivery merge reconciliation (4B)', () => {
       allowedRepositoryIds: [repo!.id],
       capabilityLabels: [],
     });
-    const issuesSvc = createIssuesService(testDb);
     const ordersSvc = createWorkOrdersService(testDb);
     const deliveriesSvc = createDeliveriesService(testDb);
 

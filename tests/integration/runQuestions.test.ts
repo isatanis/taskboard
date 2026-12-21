@@ -8,7 +8,6 @@ import {
   issues as issuesTable,
   issueQuestions,
   projects,
-  repositories,
   users,
   workOrders,
   workReceipts,

@@ -256,7 +256,6 @@ async function seedAgent7D(projectId: number, label: string) {
 }
 
 async function approvedIssue7D(project: { id: number }, title: string) {
-  const issuesSvc = createIssuesService(testDb);
   const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title });
   const [user] = await testDb
     .insert(usersTable)

@@ -445,7 +445,6 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
   it('applyPullRequestMerged matrix: settings none|review|done × statuses (done/cancelled never touched, none never moves)', async () => {
     const session = await setupSession();
     const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
-    const issuesService = createIssuesService(testDb);
     const prs = createPullRequestsService(testDb);
 
     const cells: Array<{
@@ -518,7 +517,6 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
   it('applyPullRequestMerged called twice is idempotent: exactly one pr_merged per issue', async () => {
     const session = await setupSession();
     const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
-    const issuesService = createIssuesService(testDb);
     const prs = createPullRequestsService(testDb);
     const project = await createProjectOk(session);
     const issue = await createUnqueuedIssue({ projectId: project.id, title: 'Idem' });
@@ -545,7 +543,6 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
   it('applyPullRequestMerged under onPrMerged=none records pr_merged once without moving status; redelivery idempotent (TB-12)', async () => {
     const session = await setupSession();
     const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
-    const issuesService = createIssuesService(testDb);
     const prs = createPullRequestsService(testDb);
     const project = await createProjectOk(session, { onPrMerged: 'none' });
     const issue = await createUnqueuedIssue({ projectId: project.id, title: 'None rule merge' });
@@ -573,7 +570,6 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
   it('applyPullRequestMerged under none records pr_merged only for transition-eligible issues, not mere mentions (TB-12/TB-10)', async () => {
     const session = await setupSession();
     const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
-    const issuesService = createIssuesService(testDb);
     const prs = createPullRequestsService(testDb);
     const project = await createProjectOk(session, { onPrMerged: 'none' });
     const branchIssue = await createUnqueuedIssue({ projectId: project.id, title: 'Branch issue' });
@@ -616,7 +612,6 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
   it('applyPullRequestMerged with transition keys under review leaves mere mentions untouched (TB-10 semantics preserved)', async () => {
     const session = await setupSession();
     const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
-    const issuesService = createIssuesService(testDb);
     const prs = createPullRequestsService(testDb);
     const project = await createProjectOk(session);
     const branchIssue = await createUnqueuedIssue({ projectId: project.id, title: 'Branch issue' });
@@ -665,7 +660,6 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
   it('applyPullRequestMerged verifies stored merged state: open/closed PRs are a no-op (1E)', async () => {
     const session = await setupSession();
     const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
-    const issuesService = createIssuesService(testDb);
     const prs = createPullRequestsService(testDb);
     const project = await createProjectOk(session);
     const issue = await createUnqueuedIssue({ projectId: project.id, title: 'Not merged yet' });
@@ -701,7 +695,6 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
   it('upsertGithubPullRequest never downgrades a merged PR on late open data; merged redelivery still updates and recovers apply (1E)', async () => {
     const session = await setupSession();
     const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
-    const issuesService = createIssuesService(testDb);
     const prs = createPullRequestsService(testDb);
     const project = await createProjectOk(session);
     const issue = await createUnqueuedIssue({ projectId: project.id, title: 'Sticky merged' });
@@ -753,7 +746,6 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
   it('distinct merged PRs for one issue remain distinct pr_merged records (1E)', async () => {
     const session = await setupSession();
     const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
-    const issuesService = createIssuesService(testDb);
     const prs = createPullRequestsService(testDb);
     const project = await createProjectOk(session);
     const issue = await createUnqueuedIssue({ projectId: project.id, title: 'Two PRs' });
@@ -788,7 +780,6 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('pullRequests service + manual l
   it('concurrent applyPullRequestMerged for one PR records exactly one pr_merged (1E)', async () => {
     const session = await setupSession();
     const repo = await createRepoOk(session, { githubFullName: 'acme/api' });
-    const issuesService = createIssuesService(testDb);
     const prs = createPullRequestsService(testDb);
     const project = await createProjectOk(session);
     const issue = await createUnqueuedIssue({ projectId: project.id, title: 'Concurrent apply' });

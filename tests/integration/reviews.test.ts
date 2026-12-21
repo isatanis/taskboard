@@ -250,7 +250,6 @@ async function setup(opts: SetupOptions = {}) {
     });
   }
 
-  const issuesSvc = createIssuesService(testDb);
   const issue = await insertUnqueuedIssue(testDb, { projectId: project!.id, title: 'Managed task' });
 
   const snapshot: WorkOrderSnapshot = {
@@ -1513,7 +1512,6 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
       .insert(projects)
       .values({ name: 'R', slug: 'research', keyPrefix: 'RS', executionMode: 'managed' })
       .returning();
-    const issuesSvc = createIssuesService(testDb);
     const issue = await insertUnqueuedIssue(testDb, { projectId: project!.id, title: 'Research question' });
     const snapshot: WorkOrderSnapshot = {
       objective: 'Answer the question',
