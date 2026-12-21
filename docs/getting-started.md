@@ -76,6 +76,12 @@ Develop the UI with Vite on port 5173. `npm run dev:server` and `npm start` both
 
 `/setup` creates the first account (email and password). Setup is serialized so two concurrent requests cannot create two users. After one user exists, further setup attempts do not create another account. Sign in at `/login`. New projects are managed: eligible backlog issues queue automatically, and a runner with `RUNNER_MODE=managed` (the default) takes that work. See [MCP](mcp.md) and [Agent runner](runner.md).
 
+## Install as an app
+
+The production UI (`npm run build` then `npm start`, or Docker Compose) is a progressive web app. Open the HTTPS origin, or `http://localhost:8787/` for a local install, and use the browser's install or Add to Home Screen action. The Vite dev server on port 5173 does not register the service worker.
+
+`GET /manifest.webmanifest` returns the install manifest. `GET /sw.js` returns the service worker. The worker keeps an offline copy of the app shell, hashed bundles, manifest, and icons; pages, manifest, and icons are fetched from the network first, so a deploy shows up on the next load, and bundles the new page no longer references are removed. It does not cache `/api`, `/mcp`, `/webhooks`, or `/healthz`, so a signed-in session still talks to the live server.
+
 Session and CSRF cookies are set with `Secure`. Non-browser clients talking to plain `http://localhost` must read `Set-Cookie` and send those cookies themselves. See [Deployment](deployment.md#verify-after-deploy).
 
 ## Health check

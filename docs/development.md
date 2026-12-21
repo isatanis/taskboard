@@ -11,6 +11,7 @@ Prerequisite: Node.js 22 or newer. For a local server outside Compose, copy `.en
 | Dev API server (watch, port 8787) | `npm run dev:server` |
 | Dev web app (Vite; proxies `/api`, `/mcp`, `/webhooks`, `/healthz` to 8787) | `npm run dev:web` |
 | Build (`dist/web` and `dist/server`) | `npm run build` |
+| PWA assets (`public/` → `dist/web`) | copied by `vite build`; `src/web/pwa.ts` registers `/sw.js` only in production |
 | Build runner (`dist-runner/`) | `npm run build:runner` |
 | Start built server | `npm start` |
 | Agent runner (reads `runner.env`; `-- --once` for one cycle) | `npm run runner` |
