@@ -64,7 +64,7 @@ describe('SPA static serving', () => {
   it('GET /healthz is unaffected by static serving', async () => {
     const res = await appWithWebRoot().request('/healthz');
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ status: 'ok' });
+    expect(await res.json()).toEqual({ status: 'ok', commit: null });
   });
 
   it('GET /healthz subpath returns JSON 404, not index.html', async () => {

@@ -2,17 +2,19 @@ import type {
   AgentModelProfile,
   FactoryRole,
   ProjectFactoryProfile,
+  QaProfile,
   RegisterSkillPackRequest,
   StartMode,
   UpdateAgentRequest,
   UpsertProjectFactoryProfileRequest,
   WorkOrderKind,
 } from '../../shared/contracts.js';
+import { qaProfileSchema } from '../../shared/contracts.js';
 import { ApiError } from '../api/client.js';
 
 export const FACTORY_ROLES: FactoryRole[] = ['implementer', 'reviewer', 'qa'];
 export const START_MODES: StartMode[] = ['autonomous', 'human_gated'];
-export const PROFILE_KINDS: WorkOrderKind[] = ['implement', 'research', 'refine', 'review'];
+export const PROFILE_KINDS: WorkOrderKind[] = ['implement', 'research', 'refine', 'review', 'qa'];
 
 const PIN_SHA = /^[0-9a-f]{40}$/;
 
@@ -51,7 +53,9 @@ export type AgentFactoryForm = {
 };
 
 function defaultAllowedKinds(role: string): WorkOrderKind[] {
-  return role === 'reviewer' ? ['review'] : ['implement', 'research', 'refine'];
+  if (role === 'reviewer') return ['review'];
+  if (role === 'qa') return ['qa'];
+  return ['implement', 'research', 'refine'];
 }
 
 export function agentFactoryFormFromAgent(agent: {
@@ -170,12 +174,34 @@ export type FactoryWorkspaceForm = {
   defaultStartMode: StartMode;
   requiresIndependentReview: boolean;
   autoMerge: boolean;
+  qaHealthUrl: string;
+  qaAppUrl: string;
+  qaDeployTimeoutMinutes: string;
+  qaNotes: string;
   defaultModelProfileId: string;
   defaultModelProvider: string;
   defaultModel: string;
   defaultModelReasoningEffort: string;
   preservedDefaultModelPolicy: ProjectFactoryProfile['defaultModelPolicy'];
 };
+
+function qaFieldsFromProfile(
+  qaProfile: unknown,
+): Pick<
+  FactoryWorkspaceForm,
+  'qaHealthUrl' | 'qaAppUrl' | 'qaDeployTimeoutMinutes' | 'qaNotes'
+> {
+  const parsed = qaProfileSchema.safeParse(qaProfile);
+  if (!parsed.success) {
+    return { qaHealthUrl: '', qaAppUrl: '', qaDeployTimeoutMinutes: '15', qaNotes: '' };
+  }
+  return {
+    qaHealthUrl: parsed.data.healthUrl,
+    qaAppUrl: parsed.data.appUrl,
+    qaDeployTimeoutMinutes: String(parsed.data.deployTimeoutMs / 60_000),
+    qaNotes: parsed.data.notes ?? '',
+  };
+}
 
 export function emptyFactoryWorkspaceForm(): FactoryWorkspaceForm {
   return {
@@ -189,6 +215,7 @@ export function emptyFactoryWorkspaceForm(): FactoryWorkspaceForm {
     defaultStartMode: 'autonomous',
     requiresIndependentReview: true,
     autoMerge: true,
+    ...qaFieldsFromProfile(null),
     defaultModelProfileId: '',
     defaultModelProvider: '',
     defaultModel: '',
@@ -216,6 +243,7 @@ export function factoryWorkspaceFormFromProfile(
     defaultStartMode: profile.defaultStartMode,
     requiresIndependentReview: profile.requiresIndependentReview,
     autoMerge: profile.autoMerge,
+    ...qaFieldsFromProfile(profile.qaProfile),
     defaultModelProfileId:
       profile.defaultModelPolicy?.mode === 'exact' ? profile.defaultModelPolicy.profileId : '',
     defaultModelProvider:
@@ -247,6 +275,26 @@ export function buildFactoryProfilePayload(
       return { ok: false, error: 'Choose a skill pack or leave unset.' };
     }
   }
+  const qaHealthUrl = form.qaHealthUrl.trim();
+  const qaAppUrl = form.qaAppUrl.trim();
+  let qaProfile: QaProfile | null = null;
+  if (qaHealthUrl !== '' || qaAppUrl !== '') {
+    const minutes = Number(form.qaDeployTimeoutMinutes);
+    const parsedQa = qaProfileSchema.safeParse({
+      healthUrl: qaHealthUrl,
+      appUrl: qaAppUrl,
+      deployTimeoutMs: Math.round(minutes * 60_000),
+      ...(form.qaNotes.trim() !== '' ? { notes: form.qaNotes.trim() } : {}),
+    });
+    if (!Number.isFinite(minutes) || !parsedQa.success) {
+      return {
+        ok: false,
+        error:
+          'Post-deploy QA needs a health URL and an app URL (https://…), a deploy timeout of 1 to 60 minutes, and notes under 2000 characters.',
+      };
+    }
+    qaProfile = parsedQa.data;
+  }
   const pin = form.skillPinSha.trim();
   if (pin !== '' && !PIN_SHA.test(pin)) {
     return { ok: false, error: 'Pin SHA must be 40 lowercase hex characters' };
@@ -266,6 +314,7 @@ export function buildFactoryProfilePayload(
     alwaysOnRulePath: form.alwaysOnRulePath.trim() === '' ? null : form.alwaysOnRulePath.trim(),
     requiresIndependentReview: form.requiresIndependentReview,
     autoMerge: form.autoMerge,
+    qaProfile,
   };
 
   const defaultProfileId = form.defaultModelProfileId.trim();

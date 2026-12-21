@@ -240,9 +240,38 @@ describe('buildFactoryProfilePayload', () => {
       alwaysOnRulePath: null,
       requiresIndependentReview: true,
       autoMerge: true,
+      qaProfile: null,
       defaultModelPolicy: null,
     });
     expect(result.payload.updatePackPin).toBeUndefined();
+  });
+
+  it('builds, round-trips and validates the post-deploy QA profile', () => {
+    const form = factoryWorkspaceFormFromProfile(profile());
+    form.qaHealthUrl = 'https://app.example.com/healthz';
+    form.qaAppUrl = 'https://app.example.com';
+    form.qaDeployTimeoutMinutes = '10';
+    form.qaNotes = 'Log in as the demo user';
+    const built = buildFactoryProfilePayload(form, [PACK]);
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+    expect(built.payload.qaProfile).toEqual({
+      healthUrl: 'https://app.example.com/healthz',
+      appUrl: 'https://app.example.com',
+      deployTimeoutMs: 600_000,
+      notes: 'Log in as the demo user',
+    });
+    const again = factoryWorkspaceFormFromProfile(
+      profile({ qaProfile: built.payload.qaProfile }),
+    );
+    expect(again.qaHealthUrl).toBe('https://app.example.com/healthz');
+    expect(again.qaDeployTimeoutMinutes).toBe('10');
+
+    form.qaAppUrl = '';
+    expect(buildFactoryProfilePayload(form, [PACK]).ok).toBe(false);
+    form.qaAppUrl = 'https://app.example.com';
+    form.qaDeployTimeoutMinutes = '0';
+    expect(buildFactoryProfilePayload(form, [PACK]).ok).toBe(false);
   });
 
   it('keeps a stored non-exact default model policy when the exact fields stay empty', () => {
@@ -373,6 +402,7 @@ describe('buildFactoryProfilePayload', () => {
       alwaysOnRulePath: null,
       requiresIndependentReview: true,
       autoMerge: true,
+      qaProfile: null,
       defaultModelPolicy: null,
     });
   });

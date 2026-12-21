@@ -9,6 +9,7 @@ import {
   issues,
   projectFactoryProfiles,
   projects,
+  qaRequests,
   repositories,
   reviewRequests,
   workOrders,
@@ -49,7 +50,13 @@ async function isReviewIssue(tx: Executor, issueId: number): Promise<boolean> {
     .from(reviewRequests)
     .where(eq(reviewRequests.reviewIssueId, issueId))
     .limit(1);
-  return row !== undefined;
+  if (row !== undefined) return true;
+  const [qaRow] = await tx
+    .select({ id: qaRequests.id })
+    .from(qaRequests)
+    .where(eq(qaRequests.qaIssueId, issueId))
+    .limit(1);
+  return qaRow !== undefined;
 }
 
 async function hasChild(tx: Executor, issueId: number): Promise<boolean> {

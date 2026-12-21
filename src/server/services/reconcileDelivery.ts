@@ -39,6 +39,7 @@ import {
 } from './reviews.js';
 import { dependencyBlockedReasons } from './issueLinks.js';
 import { bumpContext } from './workContext.js';
+import { createQaService } from './qa.js';
 import {
   ownerKeySchema,
   type ExecutionMode,
@@ -228,6 +229,17 @@ export function createReconcileDeliveryService(
 ): ReconcileDeliveryService {
   const now = deps?.now ?? (() => new Date());
   const automations = deps?.automations ?? createAutomationsService(db);
+  const qa = createQaService(db, { now });
+
+  // Idempotent and best-effort: QA setup must never undo an acceptance, and
+  // the next reconcile pass or redelivery retries it.
+  async function queueQaAfterAcceptance(orderId: number): Promise<void> {
+    try {
+      await qa.createForAcceptedOrder(orderId);
+    } catch (err) {
+      console.error('QA creation failed', err);
+    }
+  }
 
   /**
    * Verify one required `pr` artifact against the webhook merge
@@ -394,7 +406,7 @@ export function createReconcileDeliveryService(
     // `paused` stays acceptable: pausing stops admission, and draining
     // already-verified evidence is exactly what a pause is for.
     if (project.executionMode === 'legacy') blockedReasons.push('project_not_managed');
-    if (order.kind !== 'implement' && order.kind !== 'research') {
+    if (order.kind !== 'implement' && order.kind !== 'research' && order.kind !== 'qa') {
       blockedReasons.push('not_implement');
     }
     // Refinement deliveries are proposals, not implementation
@@ -463,7 +475,9 @@ export function createReconcileDeliveryService(
             break;
           }
           seen.add(check.criterionId);
-          if (check.result !== 'pass') checksPass = false;
+          // A QA check that fails is a finding (reported as a follow-up),
+          // not missing evidence: the report only has to be complete.
+          if (check.result !== 'pass' && order.kind !== 'qa') checksPass = false;
         }
         if (seen.size !== expected.size) checksPass = false;
       }
@@ -480,7 +494,7 @@ export function createReconcileDeliveryService(
     // Research deliveries carry a report, not a pull request. Implement
     // orders still require at least one verified PR role.
     if (requiredPrRoles.length === 0) {
-      if (order.kind !== 'research') blockedReasons.push('no_required_pr');
+      if (order.kind !== 'research' && order.kind !== 'qa') blockedReasons.push('no_required_pr');
     } else if (verifiedRequiredPrCount !== requiredPrRoles.length) {
       blockedReasons.push('required_pr_unverified');
     }
@@ -571,6 +585,7 @@ export function createReconcileDeliveryService(
         console.error('Automation evaluation failed', err);
       }
     }
+    if (outcome.accepted) await queueQaAfterAcceptance(orderId);
     return outcome;
   }
 
@@ -847,6 +862,7 @@ export function createReconcileDeliveryService(
         console.error('Automation evaluation failed', err);
       }
     }
+    await queueQaAfterAcceptance(input.orderId);
     return outcome.value;
   }
 

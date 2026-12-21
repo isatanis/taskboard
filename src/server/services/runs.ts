@@ -13,6 +13,7 @@ import {
   type AutomationsService,
 } from './automations.js';
 import { insertIssueTx } from './issues.js';
+import { loadQaSourceIssue } from './qa.js';
 import { autoQueueIssueTx } from './autoQueue.js';
 import { assertNotContainer } from './issueLinks.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
@@ -594,15 +595,16 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
       ? { kind: 'agent' as const, token: { tokenId: normalized.tokenId, tokenName: normalized.tokenName } }
       : { kind: 'agent' as const };
 
-    // Server-side clamp: `invalid_result` and `workspace_uncertain` are
-    // nonretryable failures regardless of the caller's `retryable`
+    // Server-side clamp: `invalid_result`, `workspace_uncertain` and
+    // `deploy_not_observed` are nonretryable failures regardless of the caller's `retryable`
     // flag (same pattern as `voluntary` below) — the caller can report
     // what happened, never whether the work may be retried. The receipt
     // digest still pins the caller's raw input.
     const effectiveRetryable =
       parsed.data.retryable &&
       parsed.data.reason !== 'invalid_result' &&
-      parsed.data.reason !== 'workspace_uncertain';
+      parsed.data.reason !== 'workspace_uncertain' &&
+      parsed.data.reason !== 'deploy_not_observed';
     const outcome = await withReceipt<ReleaseRunResponse>(
       db,
       {
@@ -937,6 +939,12 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
           );
         }
 
+        // QA findings attach to the issue QA verified, not to the QA issue.
+        const anchor =
+          ctx.order.kind === 'qa'
+            ? ((await loadQaSourceIssue(tx, ctx.order.id)) ?? ctx.issue)
+            : ctx.issue;
+
         const followup = await insertIssueTx(
           tx,
           {
@@ -954,9 +962,7 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
         await assertNotContainer(tx, followup);
         // `related_to` is stored with sorted ids (5A canonical form).
         const [sourceId, targetId] =
-          ctx.issue.id < followup.id
-            ? [ctx.issue.id, followup.id]
-            : [followup.id, ctx.issue.id];
+          anchor.id < followup.id ? [anchor.id, followup.id] : [followup.id, anchor.id];
         const [link] = await tx
           .insert(issueLinks)
           .values({ sourceId, targetId, kind: 'related_to' })
@@ -965,6 +971,7 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
         // its version advances once in this transaction; the follow-up
         // itself starts at version 1 with no live reader to notify.
         await bumpContext(tx, ctx.issue.id);
+        if (anchor.id !== ctx.issue.id) await bumpContext(tx, anchor.id);
         createdIssueId = followup.id;
         const value: FollowupResponse = {
           issueId: followup.id,
@@ -972,8 +979,8 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
           title: followup.title,
           status: followup.status,
           projectId: followup.projectId,
-          sourceIssueId: ctx.issue.id,
-          sourceKey: ctx.issue.key,
+          sourceIssueId: anchor.id,
+          sourceKey: anchor.key,
           linkId: link.id,
           repositoryIds: [...requested].sort((a, b) => a - b),
         };
@@ -990,12 +997,14 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
           .where(eq(issues.id, followupId))
           .limit(1);
         if (!followup) throw new ApiError(409, 'Recorded follow-up issue no longer exists', 'STALE_RUN');
-        const [run] = await executor
-          .select({ issueId: agentRuns.issueId })
+        const [runRow] = await executor
+          .select({ issueId: agentRuns.issueId, orderId: agentRuns.orderId })
           .from(agentRuns)
           .where(eq(agentRuns.id, parsedRef.runId))
           .limit(1);
-        if (!run) throw new ApiError(409, 'Recorded run no longer exists', 'STALE_RUN');
+        if (!runRow) throw new ApiError(409, 'Recorded run no longer exists', 'STALE_RUN');
+        const qaSource = await loadQaSourceIssue(executor, runRow.orderId);
+        const run = { issueId: qaSource?.id ?? runRow.issueId };
         const [source] = await executor
           .select({ key: issues.key })
           .from(issues)

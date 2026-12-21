@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   WorkspaceSetupError,
+  cleanupIssueWorkspace,
   isSafeWorkBranch,
   prepareWorkspace,
   type ManagedWork,
@@ -850,5 +851,121 @@ describe('prepareWorkspace: review checkout in the source issue workspace', () =
       reviewIn(root, { sourceIssueKey: '../x' }),
     ).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(WorkspaceSetupError);
+  });
+});
+
+describe('prepareWorkspace: QA checkout in the source issue workspace', () => {
+  const qaIn = (root: string, extra: Partial<PrepareWorkspaceOptions> = {}) =>
+    reviewOpts(root, { sourceIssueKey: 'IS-12', checkoutKind: 'qa', ...extra });
+
+  it('checks out a merge commit that only exists on the remote at issues/<sourceKey>/.qa/<repo> and reuses it', async () => {
+    const repo = await makeRepo('qa-source');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const mergeSha = await pushRemoteCommit(repo, 'main', 'merged.txt', 'merged\n');
+
+    const first = await prepareWorkspace(
+      work(120, [repoRef(7, 'app', mergeSha)], 'IS-99'),
+      mappings,
+      qaIn(root),
+    );
+    expect(first.cwd).toBe(
+      join(await realpath(root), 'projects', SLUG, 'issues', 'IS-12', '.qa', 'app'),
+    );
+    expect(first.persistent).toBe(true);
+    expect(await currentHead(first.cwd)).toBe(mergeSha);
+    expect(await git(first.cwd, 'branch', '--show-current')).toBe('');
+    expect(await first.cleanup()).toEqual({ removedPaths: [], retainedPaths: [] });
+
+    const laterSha = await pushRemoteCommit(repo, 'main', 'later.txt', 'later\n');
+    const second = await prepareWorkspace(
+      work(121, [repoRef(7, 'app', laterSha)], 'IS-99'),
+      mappings,
+      qaIn(root),
+    );
+    expect(second.cwd).toBe(first.cwd);
+    expect(await currentHead(second.cwd)).toBe(laterSha);
+    const checkouts = (await worktreeList(await durablePath(root)))
+      .split('\n')
+      .filter((line) => line.includes('.qa'));
+    expect(checkouts).toHaveLength(1);
+  });
+
+  it('blocks when the merge commit is not on the remote', async () => {
+    const repo = await makeRepo('qa-missing');
+    const root = await managedRoot();
+    const err = await prepareWorkspace(
+      work(122, [repoRef(7, 'app', 'f'.repeat(40))]),
+      [{ id: 7, path: repo.source, expectedRemote: repo.origin }],
+      qaIn(root),
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(WorkspaceSetupError);
+  });
+});
+
+describe('cleanupIssueWorkspace', () => {
+  async function provisionAll(label: string) {
+    const repo = await makeRepo(label);
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const impl = await prepareWorkspace(
+      work(130, [repoRef(7, 'app', repo.headSha)]),
+      mappings,
+      issueOpts(root),
+    );
+    await writeFile(join(impl.cwd, 'feature.txt'), 'feature\n');
+    await commitAll(impl.cwd, 'feature');
+    await git(impl.cwd, 'push', 'origin', BRANCH);
+    const mergeSha = await pushRemoteCommit(repo, 'main', 'merged.txt', 'merged\n');
+    const review = await prepareWorkspace(
+      work(131, [repoRef(7, 'app', repo.headSha)], 'IS-98'),
+      mappings,
+      reviewOpts(root, { sourceIssueKey: 'IS-12' }),
+    );
+    const qa = await prepareWorkspace(
+      work(132, [repoRef(7, 'app', mergeSha)], 'IS-99'),
+      mappings,
+      reviewOpts(root, { sourceIssueKey: 'IS-12', checkoutKind: 'qa' }),
+    );
+    await mkdir(join(qa.dir, '.skills', 'qa'), { recursive: true });
+    return { root, impl, review, qa };
+  }
+
+  it('removes clean pushed worktrees, the review and QA checkouts, and the issue directory', async () => {
+    const { root, impl, review, qa } = await provisionAll('cleanup-clean');
+    const result = await cleanupIssueWorkspace({ root, projectSlug: SLUG, issueKey: 'IS-12' });
+    expect(result.retainedPaths).toEqual([]);
+    expect([...result.removedPaths].sort()).toEqual([impl.cwd, review.cwd, qa.cwd].sort());
+    await expect(lstat(join(await realpath(root), 'projects', SLUG, 'issues', 'IS-12'))).rejects.toThrow();
+    expect(await worktreeList(await durablePath(root))).not.toContain('IS-12');
+  });
+
+  it('retains a dirty worktree and leaves the issue directory in place', async () => {
+    const { root, impl, review, qa } = await provisionAll('cleanup-dirty');
+    await writeFile(join(impl.cwd, 'unsaved.txt'), 'wip\n');
+    const result = await cleanupIssueWorkspace({ root, projectSlug: SLUG, issueKey: 'IS-12' });
+    expect(result.retainedPaths).toEqual([impl.cwd]);
+    expect([...result.removedPaths].sort()).toEqual([review.cwd, qa.cwd].sort());
+    expect(await readFile(join(impl.cwd, 'unsaved.txt'), 'utf8')).toBe('wip\n');
+  });
+
+  it('retains a worktree whose commits are not on any remote', async () => {
+    const { root, impl } = await provisionAll('cleanup-unpushed');
+    await writeFile(join(impl.cwd, 'local.txt'), 'local\n');
+    await commitAll(impl.cwd, 'unpushed');
+    const result = await cleanupIssueWorkspace({ root, projectSlug: SLUG, issueKey: 'IS-12' });
+    expect(result.retainedPaths).toEqual([impl.cwd]);
+  });
+
+  it('does nothing for an unknown issue or an unsafe key', async () => {
+    const root = await managedRoot();
+    expect(await cleanupIssueWorkspace({ root, projectSlug: SLUG, issueKey: 'IS-77' })).toEqual({
+      removedPaths: [],
+      retainedPaths: [],
+    });
+    expect(await cleanupIssueWorkspace({ root, projectSlug: SLUG, issueKey: '../x' })).toEqual({
+      removedPaths: [],
+      retainedPaths: [],
+    });
   });
 });

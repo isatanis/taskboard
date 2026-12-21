@@ -475,8 +475,7 @@ export function createWorkRoutes(
 
   // Factory workspace settings: skill packs and per-project profiles.
   // Session + CSRF only (mounted after csrfProtection); tokens cannot
-  // register packs or write profiles. qaProfile and autoMerge are stored
-  // here but QA orders and merge are not implemented in this slice.
+  // register packs or write profiles.
   routes.post('/skill-packs', requireSession, async (c) => {
     const parsed = registerSkillPackRequestSchema.safeParse(await parseJsonBody(c));
     if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));

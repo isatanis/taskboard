@@ -21,7 +21,10 @@ import { expandHome, slugifyRepoName } from './prompt.js';
  * source issue instead gets a runner-owned, read-only detached checkout
  * inside the source issue's tree,
  * `issues/<sourceKey>/.review/<repoSlug>/`, re-pointed to the delivered
- * head for every review and never removed.
+ * head for every review. A QA order gets the same kind of checkout at
+ * `issues/<sourceKey>/.qa/<repoSlug>/`, pinned to the merge commit. Neither
+ * is removed by `cleanup()`; `cleanupIssueWorkspace` removes the whole issue
+ * tree once QA has reported.
  *
  * Worktrees are added from a durable clone under
  * `projects/<slug>/repos/<repoSlug>/`. The clone is seeded from the operator
@@ -93,6 +96,12 @@ export interface PrepareWorkspaceOptions {
    * `issues/<sourceIssueKey>/.review/<repoSlug>/`.
    */
   sourceIssueKey?: string | null;
+  /**
+   * Which read-only checkout a `sourceIssueKey` run gets: `review` (the
+   * delivered head, `.review/`) or `qa` (the merge commit, `.qa/`).
+   * Defaults to `review`.
+   */
+  checkoutKind?: 'review' | 'qa';
 }
 
 export interface CleanupResult {
@@ -705,25 +714,58 @@ async function resolveReviewRevision(plan: RepoPlan): Promise<string> {
 }
 
 /**
- * Re-points the runner-owned review checkout at `revision`. The checkout
- * is detached and read-only by contract, so after proving it is clean a
- * plain detached checkout is safe; a dirty tree is never reset or stashed.
+ * The merge commit a QA run tests. Squash merges are not in the durable
+ * clone until the next fetch, so fetch the remote before giving up.
  */
-async function provisionReviewCheckout(
+async function resolveQaRevision(plan: RepoPlan): Promise<string> {
+  const id = plan.repo.id;
+  const sha = plan.repo.baseSha?.trim() ?? '';
+  if (!HEX_SHA_PATTERN.test(sha)) {
+    throw block(`QA merge commit for repository ${id} is missing or not a commit SHA`, id);
+  }
+  const lookup = () => gitMaybe(plan.durable, ['rev-parse', '--verify', `${sha}^{commit}`]);
+  let have = await lookup();
+  if (have === null || have === '') {
+    try {
+      await git(plan.durable, ['fetch', '--no-tags', 'origin']);
+    } catch (err) {
+      throw block(
+        `cannot fetch origin for repository ${id} to find merge commit ${sha}: ${errorText(err)}`,
+        id,
+      );
+    }
+    have = await lookup();
+  }
+  if (have === null || have === '') {
+    throw block(`merge commit ${sha} for repository ${id} is not on the remote`, id);
+  }
+  return have;
+}
+
+/**
+ * Re-points the runner-owned review or QA checkout at its revision. The
+ * checkout is detached and read-only by contract, so after proving it is
+ * clean a plain detached checkout is safe; a dirty tree is never reset or
+ * stashed.
+ */
+async function provisionDetachedCheckout(
   plan: RepoPlan,
   dest: string,
   parentCanon: string,
+  checkoutKind: 'review' | 'qa',
 ): Promise<string> {
   const id = plan.repo.id;
-  const revision = await resolveReviewRevision(plan);
+  const label = `${checkoutKind} checkout`;
+  const revision =
+    checkoutKind === 'qa' ? await resolveQaRevision(plan) : await resolveReviewRevision(plan);
   plan.revision = revision;
   const exists = await lstat(dest).catch(() => null);
   if (exists) {
-    const canon = await verifyWorktreeOfDurable(plan, dest, parentCanon, 'review checkout');
+    const canon = await verifyWorktreeOfDurable(plan, dest, parentCanon, label);
     const status = await gitMaybe(canon, ['status', '--porcelain']);
     if (status === null || status !== '') {
       throw block(
-        `review checkout ${canon} for repository ${id} has uncommitted changes; the runner never resets it. Clean or remove that directory, then retry`,
+        `${label} ${canon} for repository ${id} has uncommitted changes; the runner never resets it. Clean or remove that directory, then retry`,
         id,
       );
     }
@@ -731,7 +773,7 @@ async function provisionReviewCheckout(
       await git(canon, ['checkout', '--detach', revision]);
     } catch (err) {
       throw block(
-        `failed to check out ${revision} in the review checkout ${canon} for repository ${id}: ${errorText(err)}`,
+        `failed to check out ${revision} in the ${label} ${canon} for repository ${id}: ${errorText(err)}`,
         id,
       );
     }
@@ -744,7 +786,7 @@ async function provisionReviewCheckout(
     await rm(dest, { recursive: true, force: true }).catch(() => undefined);
     await gitMaybe(plan.durable, ['worktree', 'prune']);
     throw block(
-      `failed to create the review checkout for repository ${id} from ${plan.durable}: ${errorText(err)}`,
+      `failed to create the ${label} for repository ${id} from ${plan.durable}: ${errorText(err)}`,
       id,
     );
   }
@@ -823,6 +865,8 @@ export async function prepareWorkspace(
     throw block(`review source issue key "${sourceIssueKey}" is not a safe directory component`);
   }
   const reviewMode = workBranch === null && sourceIssueKey !== null;
+  const checkoutKind = options.checkoutKind ?? 'review';
+  const checkoutDirName = checkoutKind === 'qa' ? '.qa' : '.review';
 
   // --- Validate the mapping allowlist against the work scope ---------------
   const mappingById = new Map<number, RunnerRepositoryMapping>();
@@ -977,8 +1021,8 @@ export async function prepareWorkspace(
       root,
       'source issue directory',
     );
-    workDir = join(sourceDir, '.review');
-    await ensureContainedDir(workDir, root, 'review checkout directory');
+    workDir = join(sourceDir, checkoutDirName);
+    await ensureContainedDir(workDir, root, `${checkoutKind} checkout directory`);
   } else if (issueMode) {
     workDir = join(parentDir, work.issueKey);
     // Reused across attempts, so an existing directory is expected.
@@ -1060,10 +1104,11 @@ export async function prepareWorkspace(
     } else if (reviewMode) {
       workDirCanon = await realpath(workDir);
       for (const plan of plans) {
-        pathsByRepositoryId[plan.repo.id] = await provisionReviewCheckout(
+        pathsByRepositoryId[plan.repo.id] = await provisionDetachedCheckout(
           plan,
           join(workDirCanon, durableRepoDirName(plan.repo)),
           workDirCanon,
+          checkoutKind,
         );
       }
       if (plans.length === 0) {
@@ -1168,4 +1213,110 @@ export async function prepareWorkspace(
       return cleanupWorktrees(created, workDir);
     },
   };
+}
+
+export interface CleanupIssueWorkspaceOptions {
+  root?: string;
+  homeDir?: string;
+  cwd?: string;
+  projectSlug: string;
+  issueKey: string;
+}
+
+/**
+ * Removes a finished issue's whole workspace tree
+ * (`issues/<issueKey>/`: the branch worktrees, `.review/` and `.qa/`
+ * checkouts, and runner-owned `.skills`). Never forced: a worktree is
+ * removed only when it is a verified worktree of a durable clone under this
+ * managed root, its tree is clean, and its HEAD is contained in a remote
+ * ref (pushed or merged). Everything else is retained and reported, and the
+ * tree is left in place around it.
+ */
+export async function cleanupIssueWorkspace(
+  options: CleanupIssueWorkspaceOptions,
+): Promise<CleanupResult> {
+  const result: CleanupResult = { removedPaths: [], retainedPaths: [] };
+  const rootInput = options.root?.trim();
+  if (!rootInput) return result;
+  if (!isSafeProjectSlug(options.projectSlug) || !ISSUE_KEY_PATTERN.test(options.issueKey)) {
+    return result;
+  }
+  const homeDir = options.homeDir ?? homedir();
+  const rootRaw = expandHome(rootInput, homeDir);
+  const rootAbs = isAbsolute(rootRaw) ? rootRaw : resolve(options.cwd ?? process.cwd(), rootRaw);
+  const root = await realpath(rootAbs).catch(() => null);
+  if (root === null) return result;
+
+  const projectDir = join(root, 'projects', options.projectSlug);
+  const issueDir = join(projectDir, 'issues', options.issueKey);
+  const issueLst = await lstat(issueDir).catch(() => null);
+  if (!issueLst) return result;
+  if (issueLst.isSymbolicLink() || !issueLst.isDirectory()) {
+    result.retainedPaths.push(issueDir);
+    return result;
+  }
+  const issueCanon = await realpath(issueDir);
+  const reposDir = await realpath(join(projectDir, 'repos')).catch(() => null);
+  if (reposDir === null || !isInside(issueCanon, root) || issueCanon === root) {
+    result.retainedPaths.push(issueDir);
+    return result;
+  }
+
+  const worktreeDirs: string[] = [];
+  const extras: string[] = [];
+  const groups = [issueCanon, join(issueCanon, '.review'), join(issueCanon, '.qa')];
+  for (const group of groups) {
+    const entries = await readdir(group, { withFileTypes: true }).catch(() => null);
+    if (entries === null) continue;
+    for (const entry of entries) {
+      const path = join(group, entry.name);
+      const owned = group === issueCanon ? ['.review', '.qa', '.skills', 'research'] : ['.skills'];
+      if (owned.includes(entry.name)) continue;
+      const gitFile = await lstat(join(path, '.git')).catch(() => null);
+      if (entry.isDirectory() && gitFile?.isFile()) worktreeDirs.push(path);
+      else extras.push(path);
+    }
+  }
+
+  const fetched = new Set<string>();
+  for (const dest of worktreeDirs) {
+    const common = await gitMaybe(dest, ['rev-parse', '--git-common-dir']);
+    const durable = common === null || common === '' ? null : dirname(resolve(dest, common));
+    const durableCanon = durable === null ? null : await realpath(durable).catch(() => null);
+    if (durableCanon === null || !isInside(durableCanon, reposDir) || durableCanon === reposDir) {
+      result.retainedPaths.push(dest);
+      continue;
+    }
+    if (!fetched.has(durableCanon)) {
+      fetched.add(durableCanon);
+      await gitMaybe(durableCanon, ['fetch', '--no-tags', 'origin']);
+    }
+    const status = await gitMaybe(dest, ['status', '--porcelain']);
+    const head = await gitMaybe(dest, ['rev-parse', 'HEAD']);
+    const remotes = head === null ? null : await gitMaybe(durableCanon, ['branch', '-r', '--contains', head]);
+    if (status === null || status !== '' || remotes === null || remotes === '') {
+      result.retainedPaths.push(dest);
+      continue;
+    }
+    if ((await gitMaybe(durableCanon, ['worktree', 'remove', dest])) === null) {
+      result.retainedPaths.push(dest);
+      continue;
+    }
+    result.removedPaths.push(dest);
+  }
+  result.retainedPaths.push(...extras);
+
+  if (result.retainedPaths.length === 0) {
+    for (const leftover of [join(issueCanon, '.skills'), join(issueCanon, '.review', '.skills'), join(issueCanon, '.qa', '.skills')]) {
+      const lst = await lstat(leftover).catch(() => null);
+      if (lst && !lst.isSymbolicLink() && lst.isDirectory()) {
+        await rm(leftover, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+    await rmdir(join(issueCanon, 'research')).catch(() => undefined);
+    await rmdir(join(issueCanon, '.review')).catch(() => undefined);
+    await rmdir(join(issueCanon, '.qa')).catch(() => undefined);
+    await rmdir(issueCanon).catch(() => undefined);
+  }
+  return result;
 }

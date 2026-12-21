@@ -21,7 +21,7 @@ export function deriveWorkBranch(issueKey: string, title: string): string {
   return branch;
 }
 
-/** Review and refine orders are read-only and never get a work branch. */
+/** Review, refine and QA orders are read-only and never get a work branch. */
 export function kindUsesWorkBranch(kind: string): boolean {
-  return kind !== 'review' && kind !== 'refine';
+  return kind !== 'review' && kind !== 'refine' && kind !== 'qa';
 }

@@ -35,6 +35,8 @@ import {
   buildInteractiveWorkInstructions,
   buildRefineInteractiveWorkInstructions,
   buildRefineRunnerWorkInstructions,
+  buildQaInteractiveWorkInstructions,
+  buildQaRunnerWorkInstructions,
   buildReviewInteractiveWorkInstructions,
   buildReviewRunnerWorkInstructions,
   buildRunnerWorkInstructions,
@@ -433,6 +435,8 @@ function buildMandatorySections(inputs: MandatorySectionInputs): {
         text:
           kind === 'review'
             ? `This independent review order is read-only for ${issue.key}: inspect the exact delivered revision named above; do not change code, create branches or pull requests, modify the delivery, or accept the source.`
+            : kind === 'qa'
+              ? `This QA order is read-only for ${issue.key}: test the deployed app; do not change code, create branches or pull requests, or modify the source issue.`
             : kind === 'refine'
               ? `This refinement order is read-only for ${issue.key}: inspect only; do not change code, create branches or pull requests.`
               : `Work only in the repositories listed above; use exactly the branch ${workBranch} in each repository you change. If a pull request for that branch already exists, push to it and do not open another; otherwise open one. Mention ${issue.key} in the PR description.`,
@@ -565,15 +569,19 @@ export async function probeMandatoryContextBudget(
   const runnerInstructions =
     order.kind === 'review'
       ? buildReviewRunnerWorkInstructions(issue.key)
-      : order.kind === 'refine'
-        ? buildRefineRunnerWorkInstructions(issue.key)
-        : buildRunnerWorkInstructions(issue.key);
+      : order.kind === 'qa'
+        ? buildQaRunnerWorkInstructions(issue.key)
+        : order.kind === 'refine'
+          ? buildRefineRunnerWorkInstructions(issue.key)
+          : buildRunnerWorkInstructions(issue.key);
   const interactiveInstructions =
     order.kind === 'review'
       ? buildReviewInteractiveWorkInstructions(issue.key)
-      : order.kind === 'refine'
-        ? buildRefineInteractiveWorkInstructions(issue.key)
-        : buildInteractiveWorkInstructions(issue.key);
+      : order.kind === 'qa'
+        ? buildQaInteractiveWorkInstructions(issue.key)
+        : order.kind === 'refine'
+          ? buildRefineInteractiveWorkInstructions(issue.key)
+          : buildInteractiveWorkInstructions(issue.key);
   const instructions =
     utf8ByteLength(runnerInstructions) >= utf8ByteLength(interactiveInstructions)
       ? runnerInstructions
@@ -778,8 +786,9 @@ export async function buildWorkContext(
       .limit(1);
     sourceIssueKey = source?.key ?? null;
   }
+  if (order.kind === 'qa') sourceIssueKey = snapshot.qaTarget?.sourceIssueKey ?? null;
   const repairFeedback =
-    order.kind === 'review' || order.kind === 'refine'
+    order.kind === 'review' || order.kind === 'refine' || order.kind === 'qa'
       ? null
       : await loadRepairFeedback(executor, order.id);
   const factoryRole = agentRow?.factoryRole ?? null;
@@ -789,6 +798,10 @@ export async function buildWorkContext(
       ? agentRow?.kind === 'runner'
         ? buildReviewRunnerWorkInstructions(issue.key)
         : buildReviewInteractiveWorkInstructions(issue.key)
+      : order.kind === 'qa'
+        ? agentRow?.kind === 'runner'
+          ? buildQaRunnerWorkInstructions(issue.key)
+          : buildQaInteractiveWorkInstructions(issue.key)
       : order.kind === 'refine'
         ? agentRow?.kind === 'runner'
           ? buildRefineRunnerWorkInstructions(issue.key)
@@ -1191,6 +1204,7 @@ export async function buildWorkContext(
       cycleLimits: snapshot.cycleLimits ?? null,
       projectSlug: project?.slug,
       sourceIssueKey,
+      qaTarget: order.kind === 'qa' ? (snapshot.qaTarget ?? null) : null,
       workBranch: kindUsesWorkBranch(order.kind)
         ? (issue.workBranch ?? deriveWorkBranch(issue.key, issue.title))
         : null,

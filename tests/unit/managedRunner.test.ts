@@ -364,6 +364,8 @@ function makeHarness(opts: {
   materializeSkills?: ManagedRunnerDeps['materializeSkills'];
   cleanupResult?: (runId: number, cwd: string) => CleanupResult;
   sleep?: (ms: number) => Promise<void>;
+  fetchImpl?: ManagedRunnerDeps['fetchFn'];
+  cleanupIssueImpl?: ManagedRunnerDeps['cleanupIssueWorkspace'];
 } = {}): Harness {
   const clock = new FakeClock();
   const client = new FakeManagedClient(clock);
@@ -458,6 +460,8 @@ function makeHarness(opts: {
       DATABASE_URL: 'postgres://secret',
     },
     outcomeRoot: join(tempDir, 'outcomes'),
+    ...(opts.fetchImpl ? { fetchFn: opts.fetchImpl } : {}),
+    ...(opts.cleanupIssueImpl ? { cleanupIssueWorkspace: opts.cleanupIssueImpl } : {}),
     prepareWorkspace: async (w, mappings, o) => {
       workspaceOptions.push(o);
       if (workspaceImpl) return workspaceImpl(w, mappings, o);
@@ -2318,5 +2322,156 @@ describe('wake hints (7D): wait_for_work idle loop', () => {
     await expect(
       badClient.waitForWork!({ agentId: 9, afterRevision: {}, timeoutMs: 1_000 }),
     ).rejects.toBeInstanceOf(TaskboardToolError);
+  });
+});
+
+describe('managed runner: post-deploy QA', () => {
+  const SHA = 'c'.repeat(40);
+  const qaTarget = (over: Record<string, unknown> = {}) => ({
+    sourceIssueKey: 'IS-12',
+    mergeCommitShas: [{ repositoryId: 7, sha: SHA }],
+    healthUrl: 'https://app.example.com/healthz',
+    appUrl: 'https://app.example.com',
+    deployTimeoutMs: 60_000,
+    ...over,
+  });
+  const qaWork = (runId: number, clock: FakeClock, over: Partial<ManagedWorkItem> = {}) =>
+    work(runId, clock, {
+      kind: 'qa',
+      workBranch: null,
+      sourceIssueKey: 'IS-12',
+      projectSlug: 'taskboard',
+      qaTarget: qaTarget(),
+      ...over,
+    });
+  const healthResponse = (commit: string | null) =>
+    new Response(JSON.stringify({ status: 'ok', commit }), { status: 200 });
+  const qaSubmissionDoc = (runId: number) => ({
+    run_id: runId,
+    type: 'submission',
+    submission: {
+      summary: 'QA done',
+      checks: [{ criterion_id: 'C1', result: 'fail', evidence: 'Button missing' }],
+      artifacts: [{ role: 'qa_report', kind: 'report', value: 'Tested the flow' }],
+    },
+  });
+
+  it('waits for the deployed commit, then provisions the .qa checkout, spawns and cleans the issue workspace', async () => {
+    const polled: string[] = [];
+    let calls = 0;
+    const cleanupCalls: Array<Record<string, unknown>> = [];
+    const h = harness({
+      fetchImpl: async (url) => {
+        polled.push(url);
+        calls++;
+        return healthResponse(calls < 3 ? 'a'.repeat(40) : SHA.toUpperCase());
+      },
+      cleanupIssueImpl: async (input) => {
+        cleanupCalls.push({ ...input });
+        return { removedPaths: ['/w/IS-12/app'], retainedPaths: [] };
+      },
+    });
+    h.client.claimQueue = [qaWork(42, h.clock)];
+    h.spawner.onSpawn = (req) => writeOutcome(req, qaSubmissionDoc(42));
+    const p = h.runner.pollOnce();
+    await flush();
+    expect(h.spawner.requests).toHaveLength(0);
+    await h.clock.advance(15_000);
+    await h.clock.advance(15_000);
+    await untilSpawnPending(h.spawner, 42);
+    expect(polled).toHaveLength(3);
+    expect(polled[0]).toBe('https://app.example.com/healthz');
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    const summary = await p;
+
+    expect(summary.submitted).toBe(1);
+    expect(h.client.releases).toHaveLength(0);
+    expect(h.workspaceOptions[0]).toMatchObject({
+      sourceIssueKey: 'IS-12',
+      checkoutKind: 'qa',
+      workBranch: null,
+    });
+    expect(h.events.indexOf('workspace:42')).toBeGreaterThan(-1);
+    expect(cleanupCalls).toEqual([
+      expect.objectContaining({ projectSlug: 'taskboard', issueKey: 'IS-12' }),
+    ]);
+    expect(h.events.indexOf('spawn:42')).toBeGreaterThan(-1);
+  });
+
+  it('accepts a 7-character prefix of the merge commit', async () => {
+    const h = harness({ fetchImpl: async () => healthResponse(SHA.slice(0, 7)) });
+    h.client.claimQueue = [qaWork(42, h.clock)];
+    h.spawner.onSpawn = (req) => writeOutcome(req, qaSubmissionDoc(42));
+    const p = h.runner.pollOnce();
+    await untilSpawnPending(h.spawner, 42);
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    expect((await p).submitted).toBe(1);
+  });
+
+  it('releases deploy_not_observed non-retryably on timeout and never spawns or provisions', async () => {
+    const cleanupCalls: unknown[] = [];
+    const h = harness({
+      fetchImpl: async () => healthResponse('a'.repeat(40)),
+      cleanupIssueImpl: async (input) => {
+        cleanupCalls.push(input);
+        return { removedPaths: [], retainedPaths: [] };
+      },
+    });
+    h.client.claimQueue = [qaWork(42, h.clock)];
+    const p = h.runner.pollOnce();
+    for (let i = 0; i < 6; i++) await h.clock.advance(15_000);
+    const summary = await p;
+
+    expect(h.client.releases).toEqual([
+      expect.objectContaining({ runId: 42, reason: 'deploy_not_observed', retryable: false }),
+    ]);
+    expect(summary.released).toBe(1);
+    expect(h.spawner.requests).toHaveLength(0);
+    expect(h.workspaceCalls).toHaveLength(0);
+    expect(cleanupCalls).toHaveLength(0);
+  });
+
+  it('keeps polling through failing health responses and holds invalid_result when qaTarget is missing', async () => {
+    let calls = 0;
+    const h = harness({
+      fetchImpl: async () => {
+        calls++;
+        if (calls === 1) throw new Error('connect ECONNREFUSED');
+        if (calls === 2) return new Response('bad gateway', { status: 502 });
+        return healthResponse(SHA);
+      },
+    });
+    h.client.claimQueue = [qaWork(42, h.clock)];
+    h.spawner.onSpawn = (req) => writeOutcome(req, qaSubmissionDoc(42));
+    const p = h.runner.pollOnce();
+    await flush();
+    await h.clock.advance(15_000);
+    await h.clock.advance(15_000);
+    await untilSpawnPending(h.spawner, 42);
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    expect((await p).submitted).toBe(1);
+    expect(calls).toBe(3);
+
+    const h2 = harness();
+    h2.client.claimQueue = [qaWork(43, h2.clock, { qaTarget: null })];
+    await h2.runner.pollOnce();
+    expect(h2.client.releases).toEqual([
+      expect.objectContaining({ reason: 'invalid_result', retryable: false }),
+    ]);
+    expect(h2.spawner.requests).toHaveLength(0);
+  });
+
+  it('retains workspace paths the cleanup could not remove and reports them', async () => {
+    const h = harness({
+      fetchImpl: async () => healthResponse(SHA),
+      cleanupIssueImpl: async () => ({ removedPaths: [], retainedPaths: ['/w/IS-12/app'] }),
+    });
+    h.client.claimQueue = [qaWork(42, h.clock)];
+    h.spawner.onSpawn = (req) => writeOutcome(req, qaSubmissionDoc(42));
+    const p = h.runner.pollOnce();
+    await untilSpawnPending(h.spawner, 42);
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    const summary = await p;
+    expect(summary.retainedWorkspacePaths).toContain('/w/IS-12/app');
   });
 });

@@ -276,6 +276,8 @@ export function classifyWorkOverviewItem(
     const detail =
       order.holdReason === 'context_budget_exceeded'
         ? 'Held — required context exceeds the 24 KiB budget; consolidate with the owner'
+        : order.holdReason === 'deploy_not_observed'
+          ? 'Held (deploy_not_observed) — the deployed app never reported the merged commit; check the deploy and the health URL, then retry QA'
         : order.holdReason === 'factory_cycle_cap'
           ? 'Held (factory_cycle_cap)'
           : order.holdReason === 'factory_review_inconclusive'
