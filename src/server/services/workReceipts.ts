@@ -4,6 +4,7 @@ import type { Db } from '../db/client.js';
 import { workReceipts } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
 import { ownerKeySchema } from '../../shared/contracts.js';
+import { isUniqueViolation } from '../db/client.js';
 
 /**
  * Replay ledger for managed mutations (2B). One row per
@@ -88,11 +89,6 @@ export interface ReceiptOutcome<T> {
 export type ReceiptExecutor = Pick<Db, 'select' | 'insert' | 'update'>;
 
 type LoadFn<T> = (executor: ReceiptExecutor, resultRef: string) => Promise<T>;
-
-function isUniqueViolation(err: unknown): boolean {
-  const carrier = (err as { code?: unknown; cause?: { code?: unknown } }) ?? {};
-  return carrier.code === '23505' || carrier.cause?.code === '23505';
-}
 
 async function findReceipt(
   executor: ReceiptExecutor,
@@ -220,22 +216,4 @@ export async function withReceipt<T>(
     }
   }
   throw new ApiError(409, `Request ${request.requestId} for ${request.operation} could not be recorded`);
-}
-
-export interface WorkReceiptsService {
-  withReceipt<T>(
-    request: ReceiptRequest,
-    execute: (tx: Parameters<Parameters<Db['transaction']>[0]>[0]) => Promise<{ resultRef: string; value: T }>,
-    loadReplay?: LoadFn<T>,
-  ): Promise<ReceiptOutcome<T>>;
-}
-
-export function createWorkReceiptsService(db: Db): WorkReceiptsService {
-  return {
-    withReceipt: <T,>(
-      request: ReceiptRequest,
-      execute: (tx: Parameters<Parameters<Db['transaction']>[0]>[0]) => Promise<{ resultRef: string; value: T }>,
-      loadReplay?: LoadFn<T>,
-    ) => withReceipt<T>(db, request, execute, loadReplay),
-  };
 }

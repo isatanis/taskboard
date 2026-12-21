@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { asc, eq } from 'drizzle-orm';
@@ -20,7 +20,6 @@ import {
 } from '../../src/server/db/schema.js';
 import { hashToken } from '../../src/server/auth/tokens.js';
 import { createAgentsService } from '../../src/server/services/agents.js';
-import { createIssuesService } from '../../src/server/services/issues.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
 import type { WorkOrderSnapshot } from '../../src/shared/contracts.js';
 import { createManagedRunner } from '../../runner/src/managedRunner.js';
@@ -158,9 +157,6 @@ function runnerConfig(agentId: number, rawToken: string): RunnerConfig {
     maxConcurrent: 1,
     runTimeoutMs: 60_000,
     repositories: [],
-    maxRetries: 3,
-    retryBackoffMs: 0,
-    retryMaxBackoffMs: 0,
     killGraceMs: 5,
     managedAgentId: agentId,
     managedHeartbeatIntervalMs: 180_000,

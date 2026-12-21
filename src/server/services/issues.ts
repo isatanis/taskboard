@@ -24,10 +24,17 @@ import {
   type AutomationEvent,
   type AutomationsService,
 } from './automations.js';
-import { ApiError } from '../lib/errors.js';
+import { ApiError, firstIssueMessage } from '../lib/errors.js';
 import { buildInstructionBlock, buildManagedPreviewInstructions } from '../lib/instructions.js';
 import { insertIssueQuestionRow } from '../lib/questions.js';
-import { loadDirectLinkNeighborIds, lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
+import {
+  loadDirectLinkNeighborIds,
+  lockIssueRow,
+  lockProjectRow,
+  transitionIssue,
+  normalizeKey,
+  findIssueByKey,
+} from './issueTransitions.js';
 import { bumpContext } from './workContext.js';
 import { insertWorkEvent } from './workEvents.js';
 import {
@@ -51,6 +58,7 @@ import {
   type Priority,
   type StartMode,
 } from '../../shared/contracts.js';
+import { assertRepositoriesExist } from './repositories.js';
 
 export type { AssigneeKind, AuthorKind, IssueStatus, Priority };
 
@@ -89,11 +97,6 @@ export interface UpdateIssuePatch {
   priority?: Priority;
   labels?: string[];
   assigneeKind?: AssigneeKind;
-  // Service-only conditional release (MCP `if_claimed_at`): ISO stamp of
-  // the claim being released. Stripped by `updateIssueRequestSchema`, so
-  // it is read off the raw patch like `actorKind` below. Only valid with
-  // `status: 'todo'`; see the conditional-release guard in `updateIssue`.
-  ifClaimedAt?: string | null;
   // TB-3: number attaches as a sub-issue of that parent; null detaches.
   parentId?: number | null;
   // Service-only (stripped by `updateIssueRequestSchema`): who is applying
@@ -105,11 +108,6 @@ export interface UpdateIssuePatch {
 export interface AddCommentInput {
   authorKind: AuthorKind;
   bodyMd: string;
-  // Service-only: marks the comment as an agent completion report (only
-  // `completeIssue` sets this). Recorded as an `agent_completed` activity
-  // pointing at the comment so the inbox can tell completions apart from
-  // plain agent comments when deriving items.
-  completion?: boolean;
 }
 
 export interface CompleteIssueInput {
@@ -133,9 +131,6 @@ export interface IssuesServiceDeps {
   now?: () => Date;
   automations?: AutomationsService;
 }
-
-/** A claim without a heartbeat for this long can be reclaimed by another agent. */
-export const STALE_CLAIM_MS = 15 * 60 * 1000;
 
 export type Issue = typeof issues.$inferSelect;
 export type Comment = typeof comments.$inferSelect;
@@ -223,7 +218,6 @@ export interface IssuesService {
     actor?: AgentTokenActor,
   ): Promise<IssueDetail>;
   askQuestion(key: string, input: AskQuestionInput): Promise<IssueQuestion>;
-  answerQuestion(key: string, input: AnswerQuestionInput): Promise<IssueQuestion>;
   answerQuestionById(
     issueId: number,
     questionId: number,
@@ -239,29 +233,8 @@ type ActivityKind = Activity['kind'];
 /** Minimal executor surface shared by the Db and a transaction handle. */
 type Executor = Pick<Db, 'select' | 'insert' | 'update' | 'delete'>;
 
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
-}
-
 function dedupe(ids: number[]): number[] {
   return [...new Set(ids)];
-}
-
-function normalizeKey(key: string): string {
-  return key.trim().toUpperCase();
-}
-
-async function assertRepositoriesExist(executor: Executor, ids: number[]): Promise<void> {
-  if (ids.length === 0) return;
-  const rows = await executor
-    .select({ id: repositories.id })
-    .from(repositories)
-    .where(inArray(repositories.id, ids));
-  const found = new Set(rows.map((r) => r.id));
-  const missing = ids.filter((id) => !found.has(id));
-  if (missing.length > 0) {
-    throw new ApiError(422, `Unknown repository id(s): ${missing.join(', ')}`);
-  }
 }
 
 async function insertActivity(
@@ -504,7 +477,7 @@ function managedDenied(key: string, detail: string): ApiError {
   );
 }
 
-/** `findIssueById` under a row lock (conditional-release matching). */
+/** `findIssueById` under a row lock. */
 async function findIssueByIdLocked(tx: Executor, id: number): Promise<IssueRow> {
   const [row] = await tx.select().from(issues).where(eq(issues.id, id)).for('update').limit(1);
   if (!row) throw new ApiError(404, `Issue ${id} not found`);
@@ -537,15 +510,6 @@ async function askBlockedTheIssue(
       row.createdAt.getTime() === question.createdAt.getTime()
     );
   });
-}
-
-async function findIssueByKey(executor: Executor, rawKey: string): Promise<IssueRow> {
-  const key = normalizeKey(rawKey);
-  const [row] = key
-    ? await executor.select().from(issues).where(eq(issues.key, key)).limit(1)
-    : [];
-  if (!row) throw new ApiError(404, `Issue ${normalizeKey(rawKey) || rawKey} not found`);
-  return row;
 }
 
 /**
@@ -882,87 +846,6 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     };
   }
 
-  /**
-   * Conditional release guard (legacy runner retry only): the patch may
-   * only set `status: 'todo'`, and only when the locked row is still the
-   * exact claim being released — `in_progress`, agent-assigned, matching
-   * claim stamp, no open question, no completion since the claim, and no
-   * open PR. Any mismatch leaves state untouched (409) for owner review;
-   * this is a cancellation guard, not proof of ownership.
-   */
-  async function assertConditionalRelease(
-    tx: Executor,
-    existing: IssueRow,
-    data: ReturnType<typeof updateIssueRequestSchema.parse>,
-    rawStamp: string | null,
-  ): Promise<void> {
-    const refused = (detail: string): ApiError =>
-      new ApiError(
-        409,
-        `Issue ${existing.key} conditional release refused: ${detail}; leave the issue for owner review`,
-      );
-    const otherFields = [
-      data.title !== undefined,
-      data.descriptionMd !== undefined,
-      data.acceptanceCriteriaMd !== undefined,
-      data.priority !== undefined,
-      data.labels !== undefined,
-      data.assigneeKind !== undefined,
-      data.parentId !== undefined,
-    ].some(Boolean);
-    if (data.status !== 'todo' || otherFields) {
-      throw new ApiError(
-        400,
-        'Conditional release (if_claimed_at) may only set status to todo',
-      );
-    }
-    if (rawStamp === null || rawStamp.trim() === '') throw refused('claim stamp is missing');
-    const stamp = new Date(rawStamp);
-    if (Number.isNaN(stamp.getTime())) {
-      throw new ApiError(400, 'if_claimed_at must be an ISO timestamp');
-    }
-    if (existing.status !== 'in_progress') {
-      throw refused(`status is ${existing.status}, not in_progress`);
-    }
-    if (existing.assigneeKind !== 'agent') {
-      throw refused(`assignee is ${existing.assigneeKind}, not agent`);
-    }
-    if (existing.claimedAt === null) throw refused('claim stamp is missing on the issue');
-    if (existing.claimedAt.getTime() !== stamp.getTime()) {
-      throw refused('claim stamp does not match the current claim');
-    }
-    const [openQuestion] = await tx
-      .select({ id: issueQuestions.id })
-      .from(issueQuestions)
-      .where(
-        and(eq(issueQuestions.issueId, existing.id), eq(issueQuestions.status, 'open')),
-      )
-      .for('update')
-      .limit(1);
-    if (openQuestion) throw refused('a question is open');
-    const [completion] = await tx
-      .select({ id: activities.id })
-      .from(activities)
-      .where(
-        and(
-          eq(activities.issueId, existing.id),
-          eq(activities.kind, 'agent_completed'),
-          sql`${activities.createdAt} >= ${existing.claimedAt}`,
-        ),
-      )
-      .limit(1);
-    if (completion) throw refused('the issue completed since the claim');
-    const [openPr] = await tx
-      .select({ id: pullRequests.id })
-      .from(issuePullRequests)
-      .innerJoin(pullRequests, eq(issuePullRequests.pullRequestId, pullRequests.id))
-      .where(
-        and(eq(issuePullRequests.issueId, existing.id), eq(pullRequests.state, 'open')),
-      )
-      .limit(1);
-    if (openPr) throw refused('an open PR is linked');
-  }
-
   async function updateIssue(
     id: number,
     patch: UpdateIssuePatch,
@@ -972,8 +855,6 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
     const data = parsed.data;
     const actorKind: AuthorKind = patch.actorKind ?? (actor !== undefined ? 'agent' : 'user');
-    // Read off the raw patch: the request schema strips `ifClaimedAt`.
-    const ifClaimedAtRaw = patch.ifClaimedAt;
 
     let beforeStatus: IssueStatus | undefined;
     let beforeAssigneeKind: AssigneeKind | undefined;
@@ -989,8 +870,8 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       // Managed guards (2B): while a live work order exists, protected
       // scope/status/assignment fields are frozen — priority and labels
       // stay editable. Without an order, managed issues still refuse
-      // completion-like moves and conditional release; scope edits bump
-      // scopeVersion below. Legacy projects are untouched by all of this.
+      // completion-like moves; scope edits bump scopeVersion below.
+      // Legacy projects are untouched by all of this.
       const mode = await loadExecutionMode(tx, existing.projectId);
       const managed = mode !== 'legacy';
       const liveOrder = managed ? await findLiveWorkOrder(tx, id) : undefined;
@@ -1046,12 +927,6 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
             );
           }
         }
-        if (!liveOrder && ifClaimedAtRaw !== undefined) {
-          throw managedDenied(existing.key, 'conditional release is a legacy-claim operation and is unavailable');
-        }
-      }
-      if (ifClaimedAtRaw !== undefined) {
-        await assertConditionalRelease(tx, existing, data, ifClaimedAtRaw);
       }
 
       const updates: Partial<IssueRow> = {};
@@ -1366,16 +1241,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       // plain insert (the bump helper no-ops their inert counters).
       const peek = await findIssueById(tx, issueId);
       await lockProjectRow(tx, peek.projectId);
-      const lockedIssue = await lockIssueRow(tx, issueId);
-      // Completion-marked comments are the legacy completion act
-      // (completeIssue checks the mode in its own short transaction,
-      // then writes through here): re-read the mode under the project
-      // lock held above so a flip in that gap cannot record an
-      // `agent_completed` fact on managed work (Fix A). Plain comments
-      // stay allowed on managed issues, as below.
-      if (input.completion && (await loadExecutionMode(tx, lockedIssue.projectId)) !== 'legacy') {
-        throw managedDenied(lockedIssue.key, 'legacy completion cannot complete managed work');
-      }
+      await lockIssueRow(tx, issueId);
       const [row] = await tx
         .insert(comments)
         .values({
@@ -1385,13 +1251,6 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         })
         .returning();
       await bumpContext(tx, issueId);
-      if (input.completion) {
-        // Same transaction as the comment, so a completion report can never
-        // land half-marked: the inbox derives agent-completion items from
-        // this activity and plain agent-comment items from comments that
-        // have no such activity.
-        await insertActivity(tx, issueId, 'agent_completed', { commentId: row.id }, 'agent');
-      }
       return row;
     });
 
@@ -1683,7 +1542,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
    */
   async function answerOpenQuestion(
     issueId: number,
-    questionId: number | null,
+    questionId: number,
     answerMd: string,
     answeredByKind: AuthorKind,
   ): Promise<IssueQuestion> {
@@ -1702,8 +1561,8 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       const conditions = [
         eq(issueQuestions.issueId, issueId),
         eq(issueQuestions.status, 'open'),
+        eq(issueQuestions.id, questionId),
       ];
-      if (questionId !== null) conditions.push(eq(issueQuestions.id, questionId));
       // Unlocked peek only discovers whether this is a run-bound
       // question; the managed branch re-reads and locks every row it
       // decides on, in CONTRACT order, before recording anything.
@@ -1749,18 +1608,6 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       await autoQueueIssueTx(tx, issueId);
       return answered;
     });
-  }
-
-  async function answerQuestion(key: string, input: AnswerQuestionInput): Promise<IssueQuestion> {
-    const parsed = answerQuestionRequestSchema.safeParse(input);
-    if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
-    const existing = await findIssueByKey(db, key);
-    return answerOpenQuestion(
-      existing.id,
-      null,
-      parsed.data.answerMd,
-      input.answeredByKind ?? 'user',
-    );
   }
 
   async function answerQuestionById(
@@ -1950,7 +1797,6 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     heartbeatIssue,
     completeIssue,
     askQuestion,
-    answerQuestion,
     answerQuestionById,
     listQuestions,
     deleteIssue,

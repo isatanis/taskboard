@@ -672,9 +672,6 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('issues routes + service', () =>
     });
     await expect(service.heartbeatIssue('IS-1')).rejects.toMatchObject({ status: 409 });
     await expect(service.heartbeatIssue('IS-999')).rejects.toMatchObject({ status: 404 });
-    await expect(
-      service.updateIssue(created.id, { status: 'todo', ifClaimedAt: '2026-01-01T00:00:00.000Z' }),
-    ).rejects.toMatchObject({ status: 409 });
     expect((await service.getIssueByKey('IS-1')).status).toBe('backlog');
     await expect(service.listQuestions(999999)).rejects.toMatchObject({ status: 404 });
   });

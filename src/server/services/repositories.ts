@@ -1,13 +1,29 @@
-import { asc, eq, sql } from 'drizzle-orm';
+import { asc, eq, inArray, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import { issueRepositories, issues, projects, repositories, workOrders } from '../db/schema.js';
-import { ApiError } from '../lib/errors.js';
-import { lockProjectRows } from './issueTransitions.js';
+import { ApiError, firstIssueMessage } from '../lib/errors.js';
+import { lockProjectRows, type TransitionExecutor } from './issueTransitions.js';
 import { bumpContext } from './workContext.js';
 import {
   createRepositoryRequestSchema,
   updateRepositoryRequestSchema,
 } from '../../shared/contracts.js';
+
+export async function assertRepositoriesExist(
+  executor: TransitionExecutor,
+  ids: number[],
+): Promise<void> {
+  if (ids.length === 0) return;
+  const rows = await executor
+    .select({ id: repositories.id })
+    .from(repositories)
+    .where(inArray(repositories.id, ids));
+  const found = new Set(rows.map((r) => r.id));
+  const missing = ids.filter((id) => !found.has(id));
+  if (missing.length > 0) {
+    throw new ApiError(422, `Unknown repository id(s): ${missing.join(', ')}`);
+  }
+}
 
 export interface CreateRepositoryInput {
   name: string;
@@ -42,10 +58,6 @@ export interface RepositoriesService {
 }
 
 type RepositoryRow = typeof repositories.$inferSelect;
-
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
-}
 
 /**
  * Maps a raced PostgreSQL unique violation (`23505`) to a 409 whose message

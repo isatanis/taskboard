@@ -15,7 +15,7 @@ import type {
   RepositoryResponse,
   UpdateIssueRequest,
 } from '../../shared/contracts.js';
-import { api, ApiError } from '../api/client.js';
+import { api, errorMessage, jsonInit } from '../api/client.js';
 import { dispatchInboxChanged } from '../lib/inboxEvents.js';
 import IssueForm from '../components/IssueForm.js';
 import Markdown from '../components/Markdown.js';
@@ -28,18 +28,6 @@ import StatusPill, { ISSUE_STATUSES, statusLabel } from '../components/StatusPil
 import Timeline from '../components/Timeline.js';
 import WorkControls from '../components/WorkControls.js';
 import ProposalReview from '../components/ProposalReview.js';
-
-function errorMessage(err: unknown): string {
-  return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
-}
-
-function jsonInit(method: string, body: unknown): RequestInit {
-  return {
-    method,
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  };
-}
 
 export default function IssueDetailPage() {
   const { key: keyParam } = useParams();

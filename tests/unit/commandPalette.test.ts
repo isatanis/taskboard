@@ -7,7 +7,6 @@ import {
   agentPromptForIssue,
   classifyGlobalShortcut,
   filterCommands,
-  hasManagedWorkTools,
   isEditableTarget,
   managedStartBlocker,
   moveActiveIndex,
@@ -202,7 +201,6 @@ describe('agentPromptForIssue', () => {
 describe('managed capability gate', () => {
   it('allows the managed start only when the registry offers it', () => {
     expect(MANAGED_START_TOOL).toBe('start_work');
-    expect(hasManagedWorkTools(['get_capabilities', 'start_work', 'get_work_context'])).toBe(true);
     expect(managedStartBlocker(['start_work', 'get_work_context'])).toBeNull();
   });
 
@@ -212,7 +210,6 @@ describe('managed capability gate', () => {
     expect(managedStartBlocker([])).toBe('UNSUPPORTED_PROTOCOL');
     expect(managedStartBlocker(null)).toBe('UNSUPPORTED_PROTOCOL');
     expect(managedStartBlocker(undefined)).toBe('UNSUPPORTED_PROTOCOL');
-    expect(hasManagedWorkTools(['claim_issue'])).toBe(false);
   });
 });
 

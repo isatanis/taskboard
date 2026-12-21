@@ -29,7 +29,6 @@ export interface DeployWaitOptions {
   shouldStop?: () => boolean;
   pollIntervalMs?: number;
   requestTimeoutMs?: number;
-  onPoll?: (detail: string) => void;
 }
 
 /** Case-insensitive; a prefix of at least 7 characters on either side matches. */
@@ -43,23 +42,20 @@ export function commitMatches(observed: string, target: string): boolean {
 async function readCommit(
   options: DeployWaitOptions,
   requestTimeoutMs: number,
-): Promise<{ commit: string | null; detail: string }> {
+): Promise<string | null> {
   try {
     const response = await options.fetchFn(options.healthUrl, {
       signal: AbortSignal.timeout(requestTimeoutMs),
     });
-    if (!response.ok) return { commit: null, detail: `HTTP ${response.status}` };
+    if (!response.ok) return null;
     const body: unknown = await response.json();
     const commit =
       typeof body === 'object' && body !== null && !Array.isArray(body)
         ? (body as { commit?: unknown }).commit
         : undefined;
-    if (typeof commit !== 'string' || commit.trim() === '') {
-      return { commit: null, detail: 'no commit in health response' };
-    }
-    return { commit: commit.trim(), detail: `commit ${commit.trim().slice(0, 12)}` };
-  } catch (err) {
-    return { commit: null, detail: err instanceof Error ? err.name : 'request failed' };
+    return typeof commit === 'string' && commit.trim() !== '' ? commit.trim() : null;
+  } catch {
+    return null;
   }
 }
 
@@ -70,8 +66,7 @@ export async function waitForDeploy(options: DeployWaitOptions): Promise<DeployW
   let lastObserved: string | null = null;
   for (;;) {
     if (options.shouldStop?.() === true) return { status: 'aborted' };
-    const { commit, detail } = await readCommit(options, requestTimeoutMs);
-    options.onPoll?.(detail);
+    const commit = await readCommit(options, requestTimeoutMs);
     if (commit !== null) {
       lastObserved = commit;
       if (options.targetShas.some((sha) => commitMatches(commit, sha))) {

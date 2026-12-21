@@ -7,7 +7,7 @@ import type {
   IssueResponse,
   ProjectResponse,
 } from '../../shared/contracts.js';
-import { api, ApiError } from '../api/client.js';
+import { api, errorMessage } from '../api/client.js';
 import {
   COMMAND_PALETTE_EVENT,
   ISSUE_RESULT_LIMIT,
@@ -37,10 +37,6 @@ const ASSIGNEE_OPTIONS: { value: AssigneeKind; label: string }[] = [
   { value: 'user', label: 'User' },
   { value: 'agent', label: 'Agent' },
 ];
-
-function errorMessage(err: unknown): string {
-  return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
-}
 
 async function copyText(text: string): Promise<boolean> {
   try {

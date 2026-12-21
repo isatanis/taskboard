@@ -202,7 +202,6 @@ async function seedSubmitted(opts: {
 } = {}): Promise<SubmittedSetup> {
   const project = await seedProject('managed', 'done');
   const repo = await seedRepo();
-  const issuesSvc = createIssuesService(testDb);
   const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Managed task' });
   const user = await seedUser();
   const order = await createWorkOrdersService(testDb).approve(

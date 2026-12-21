@@ -14,3 +14,8 @@ export function createDb(url: string): { db: Db; pool: Pool } {
 export async function runMigrations(db: Db): Promise<void> {
   await migrate(db, { migrationsFolder: './migrations' });
 }
+
+export function isUniqueViolation(err: unknown): boolean {
+  const carrier = (err as { code?: unknown; cause?: { code?: unknown } }) ?? {};
+  return carrier.code === '23505' || carrier.cause?.code === '23505';
+}

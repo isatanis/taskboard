@@ -2,7 +2,7 @@ import { and, asc, eq, notInArray, or, sql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import type { Db } from '../db/client.js';
 import { agentRuns, issues, issueLinks, projects, workOrders } from '../db/schema.js';
-import { ApiError } from '../lib/errors.js';
+import { ApiError, firstIssueMessage } from '../lib/errors.js';
 import {
   createIssueLinkRequestSchema,
   deleteIssueLinkRequestSchema,
@@ -14,7 +14,8 @@ import {
 import { bumpQueueRevision, lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { bumpContext } from './workContext.js';
 import { insertWorkEvent } from './workEvents.js';
-import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
+import { withReceipt } from './workReceipts.js';
+import { isUniqueViolation } from '../db/client.js';
 
 export type IssueLinkRow = typeof issueLinks.$inferSelect;
 type IssueRow = typeof issues.$inferSelect;
@@ -73,21 +74,12 @@ type Executor = Pick<Db, 'select' | 'insert' | 'update' | 'delete'>;
 
 const ENDED_ORDER_STATES = ['accepted', 'superseded', 'cancelled'] as const;
 
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
-}
-
 function assertHumanOwner(ownerKey: string): void {
   const parsed = ownerKeySchema.safeParse(ownerKey);
   if (!parsed.success) throw new ApiError(400, 'Owner key must be user:<id> or token:<id>');
   if (!parsed.data.startsWith('user:')) {
     throw new ApiError(403, 'Issue dependency links are owner-only human operations');
   }
-}
-
-function isUniqueViolation(err: unknown): boolean {
-  const carrier = (err as { code?: unknown; cause?: { code?: unknown } }) ?? {};
-  return carrier.code === '23505' || carrier.cause?.code === '23505';
 }
 
 /** Normalize a presentation relation (from the anchor issue) to the canonical stored row. */

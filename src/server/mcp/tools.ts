@@ -507,7 +507,6 @@ export function registerTools(
           features: [
             'server_prompt',
             'structured_questions',
-            'conditional_release',
             'managed_v2',
             // Wake hints (7D) are opt-in and default off: advertised
             // only when this server enabled wait_for_work, so an
@@ -743,12 +742,21 @@ export function registerTools(
     {
       title: 'Update issue',
       description:
-        'Patch an issue by key; only supplied fields change. With `if_claimed_at` (the exact claimedAt stamp from claim_issue) this performs only a conditional release to `todo`: it fails unless the issue is still in_progress, agent-assigned, stamped with that value, and has no open question, completion since the claim, or open PR.',
+        'Patch an issue by key; only supplied fields change. `if_claimed_at` (conditional release) was removed: a call that sends it is refused and changes nothing.',
       inputSchema: mcpUpdateIssueInputSchema,
       outputSchema: issueDetailResponseSchema,
     },
     async (args) => {
       try {
+        // Refused, never ignored: dropping the key would turn a guarded
+        // release into an unconditional status patch.
+        if (args.if_claimed_at !== undefined) {
+          throw new ApiError(
+            409,
+            'Conditional release (if_claimed_at) was removed; nothing was changed. Managed work is released with release_work.',
+            'NOT_ELIGIBLE',
+          );
+        }
         const existing = await services.issues.getIssueByKey(args.issue_key);
         let parentId: number | null | undefined;
         if (args.parent_key !== undefined) {
@@ -767,7 +775,6 @@ export function registerTools(
             priority: args.priority,
             labels: args.labels,
             assigneeKind: args.assignee_kind,
-            ifClaimedAt: args.if_claimed_at,
             parentId,
             actorKind: 'agent',
           },

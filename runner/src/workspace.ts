@@ -157,7 +157,7 @@ export class WorkspaceSetupError extends Error {
 
 const execFileAsync = promisify(execFile);
 
-async function git(cwd: string, args: string[]): Promise<string> {
+export async function git(cwd: string, args: string[]): Promise<string> {
   try {
     const { stdout } = await execFileAsync('git', args, {
       cwd,
@@ -196,7 +196,7 @@ function normalizeRemote(remote: string): string {
   return value.replace(/\/+$/, '');
 }
 
-function isInside(child: string, parent: string): boolean {
+export function isInside(child: string, parent: string): boolean {
   return child === parent || child.startsWith(parent + sep);
 }
 

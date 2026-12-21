@@ -120,7 +120,7 @@ class FakeManagedClient implements ManagedTaskboardClient {
   advertisedTools = [...MANAGED_TOOLS];
   capabilities: CapabilitiesPayload = {
     protocolVersion: 1,
-    features: ['server_prompt', 'structured_questions', 'conditional_release', 'managed_v2'],
+    features: ['server_prompt', 'structured_questions', 'managed_v2'],
     tools: [...MANAGED_TOOLS],
   };
   claimQueue: Array<ManagedWorkItem | null | Error> = [];
@@ -345,9 +345,6 @@ const baseConfig = (over: Partial<RunnerConfig> = {}): RunnerConfig => ({
   maxConcurrent: 1,
   runTimeoutMs: 30 * 60_000,
   repositories: [],
-  maxRetries: 3,
-  retryBackoffMs: 60_000,
-  retryMaxBackoffMs: 900_000,
   killGraceMs: 5_000,
   managedAgentId: 9,
   managedHeartbeatIntervalMs: 180_000,
@@ -1096,7 +1093,6 @@ describe('managed config additions', () => {
       RUNNER_AGENT_COMMAND: 'agent',
       RUNNER_AGENT_ID: '9',
     });
-    expect(managed.mode).toBe('managed');
     expect(managed.managedAgentId).toBe(9);
 
     expect(() =>

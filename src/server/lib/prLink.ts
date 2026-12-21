@@ -112,12 +112,3 @@ export function classifyPrIssueKeys(
 
   return { linkedKeys, transitionKeys };
 }
-
-export function slugifyBranchTitle(title: string): string {
-  return title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/g, '');
-}
-
-export function branchNameForIssue(key: string, title: string): string {
-  const slug = slugifyBranchTitle(title);
-  return slug ? `${key.toUpperCase()}-${slug}` : key.toUpperCase();
-}

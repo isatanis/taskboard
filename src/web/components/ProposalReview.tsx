@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
-import { api, ApiError } from '../api/client.js';
+import { api, errorMessage, jsonInit } from '../api/client.js';
 import Markdown from './Markdown.js';
 import MarkdownEditor from './MarkdownEditor.js';
 import type {
@@ -10,18 +10,7 @@ import type {
   WorkProposalPreviewResponse,
   WorkProposalResponse,
 } from '../../../src/shared/contracts.js';
-
-function jsonInit(method: string, body: unknown): RequestInit {
-  return {
-    method,
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-  };
-}
-
-function errorMessage(err: unknown): string {
-  return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
-}
+import { parseCommaList } from '../lib/factorySettings.js';
 
 function linesToList(text: string): string[] {
   return text
@@ -35,13 +24,6 @@ function csvToIds(text: string): number[] {
     .split(',')
     .map((part) => Number(part.trim()))
     .filter((n) => Number.isInteger(n) && n > 0);
-}
-
-function csvToStrings(text: string): string[] {
-  return text
-    .split(',')
-    .map((part) => part.trim())
-    .filter((part) => part !== '');
 }
 
 /**
@@ -451,7 +433,7 @@ export default function ProposalReview({
                     onChange={(e) =>
                       setDraft({
                         ...draft,
-                        candidateDuplicateKeys: csvToStrings(e.target.value),
+                        candidateDuplicateKeys: parseCommaList(e.target.value),
                       })
                     }
                   />
@@ -527,7 +509,7 @@ export default function ProposalReview({
                         id={`proposal-child-deps-${String(index)}`}
                         value={child.dependsOnLocalIds.join(', ')}
                         onChange={(e) =>
-                          patchChild(index, { dependsOnLocalIds: csvToStrings(e.target.value) })
+                          patchChild(index, { dependsOnLocalIds: parseCommaList(e.target.value) })
                         }
                       />
                     </div>

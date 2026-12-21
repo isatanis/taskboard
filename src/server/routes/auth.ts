@@ -1,7 +1,6 @@
 import { and, eq, ne, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
-import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { hashPassword, verifyPassword } from '../auth/password.js';
 import {
   clearSessionCookies,
@@ -9,7 +8,6 @@ import {
   loginRateLimitKey,
   loginRateLimiter,
   requireSession,
-  type AuthContext,
   type AuthEnv,
   type LoginRateLimiter,
 } from '../auth/middleware.js';
@@ -19,14 +17,8 @@ import {
   loginRequestSchema,
   setupRequestSchema,
 } from '../../shared/contracts.js';
-
-function error(c: AuthContext, status: ContentfulStatusCode, message: string) {
-  return c.json({ error: message }, status);
-}
-
-async function parseJsonBody(c: AuthContext): Promise<unknown> {
-  return c.req.json().catch(() => null);
-}
+import { firstIssueMessage } from '../lib/errors.js';
+import { error, parseJsonBody } from './http.js';
 
 // Auth JSON bodies are tiny (credentials only); cap them well below any
 // legit payload so oversized bodies are rejected (413) before parsing.
@@ -34,10 +26,6 @@ const authBodyLimit = bodyLimit({
   maxSize: 64 * 1024,
   onError: (c) => c.json({ error: 'Payload too large' }, 413),
 });
-
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
-}
 
 // Verified against when the email is unknown so login timing does not reveal
 // whether an account exists. The plaintext is not a credential for any user.

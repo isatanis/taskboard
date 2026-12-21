@@ -4,21 +4,10 @@ import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { requireSession, type AuthContext, type AuthEnv } from '../auth/middleware.js';
 import type { GitHubAppClient } from '../github/client.js';
 import { repositories } from '../db/schema.js';
-import { ApiError } from '../lib/errors.js';
+import { ApiError, firstIssueMessage } from '../lib/errors.js';
 import { createRepositoriesService } from '../services/repositories.js';
 import { importRepositoriesRequestSchema } from '../../shared/contracts.js';
-
-function error(c: AuthContext, status: ContentfulStatusCode, message: string) {
-  return c.json({ error: message }, status);
-}
-
-async function parseJsonBody(c: AuthContext): Promise<unknown> {
-  return c.req.json().catch(() => null);
-}
-
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
-}
+import { error, parseJsonBody } from './http.js';
 
 /**
  * Maps GitHub client failures to a safe body: `ApiError`s from the client

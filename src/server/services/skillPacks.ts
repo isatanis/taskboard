@@ -1,6 +1,6 @@
 import type { Db } from '../db/client.js';
 import { skillPacks } from '../db/schema.js';
-import { ApiError } from '../lib/errors.js';
+import { ApiError, firstIssueMessage } from '../lib/errors.js';
 import {
   registerSkillPackRequestSchema,
   type RegisterSkillPackRequest,
@@ -11,10 +11,6 @@ export type SkillPackRow = typeof skillPacks.$inferSelect;
 export interface SkillPacksService {
   register(input: RegisterSkillPackRequest): Promise<SkillPackRow>;
   list(): Promise<SkillPackRow[]>;
-}
-
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
 }
 
 /**

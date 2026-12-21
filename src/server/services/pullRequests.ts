@@ -13,9 +13,16 @@ import {
 import type { GitHubAppClient } from '../github/client.js';
 import { agentTokenAttribution, type AgentTokenActor } from '../lib/attribution.js';
 import { createAutomationsService } from './automations.js';
-import { ApiError } from '../lib/errors.js';
+import { ApiError, firstIssueMessage } from '../lib/errors.js';
 import { maybeCompleteParent } from '../lib/subIssues.js';
-import { lockIssueRow, lockProjectRow, lockProjectRows, transitionIssue } from './issueTransitions.js';
+import {
+  lockIssueRow,
+  lockProjectRow,
+  lockProjectRows,
+  transitionIssue,
+  normalizeKey,
+  findIssueByKey,
+} from './issueTransitions.js';
 import { bumpContext } from './workContext.js';
 import {
   linkPullRequestByUrlRequestSchema,
@@ -114,7 +121,6 @@ export interface PullRequestsService {
   recordMergeCommitSha(pullRequestId: number, mergeCommitSha: string | null): Promise<void>;
 }
 
-type IssueRow = typeof issues.$inferSelect;
 type PullRequestRow = typeof pullRequests.$inferSelect;
 
 /** Minimal executor surface shared by the Db and a transaction handle. */
@@ -165,14 +171,6 @@ const linkPullRequestSchema = z.object({
 const upsertGithubPullRequestSchema = linkPullRequestSchema.extend({
   number: positiveInt('Pull request number'),
 });
-
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
-}
-
-function normalizeKey(key: string): string {
-  return key.trim().toUpperCase();
-}
 
 /**
  * Extracts the pull-request number from a delivery artifact value.
@@ -238,15 +236,6 @@ export function targetStatusOnPrMerged(
   if (status === 'done' || status === 'cancelled') return null;
   if (setting === 'none') return null;
   return setting === 'done' ? 'done' : 'review';
-}
-
-async function findIssueByKey(executor: Executor, rawKey: string): Promise<IssueRow> {
-  const key = normalizeKey(rawKey);
-  const [row] = key
-    ? await executor.select().from(issues).where(eq(issues.key, key)).limit(1)
-    : [];
-  if (!row) throw new ApiError(404, `Issue ${normalizeKey(rawKey) || rawKey} not found`);
-  return row;
 }
 
 async function assertRepositoryExists(executor: Executor, id: number): Promise<void> {

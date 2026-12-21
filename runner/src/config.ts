@@ -9,8 +9,6 @@
  * variable but never echo secret values.
  */
 
-export type RunnerMode = 'legacy' | 'managed';
-
 /**
  * This machine's verified local execution profile (7A): the exact
  * profile id, provider, and model/version the agent command runs,
@@ -26,12 +24,6 @@ export interface RunnerModelProfile {
 }
 
 export interface RunnerConfig {
-  /**
-   * Which supervisor this process runs: `managed` claims queued backlog
-   * work. Unset in hand-built configs means `managed`. `legacy` is
-   * refused at parse time.
-   */
-  mode?: RunnerMode;
   /** Taskboard origin, e.g. `http://localhost:8787` (no trailing slash). */
   baseUrl: string;
   /** Dedicated per-machine MCP API token (`tb_…`). Never logged. */
@@ -41,8 +33,6 @@ export interface RunnerConfig {
   pollIntervalMs: number;
   maxConcurrent: number;
   runTimeoutMs: number;
-  /** Base folder for the slug fallback when a repository has no folder hint. */
-  workspaceRoot?: string;
   /**
    * Dedicated local root under which managed issue workspaces and per-run checkouts are created
    * (see `workspace.ts`). Never a checkout the operator works in directly.
@@ -55,10 +45,6 @@ export interface RunnerConfig {
    * (typed setup block) instead of guessing.
    */
   repositories: RunnerRepositoryMapping[];
-  /** Consecutive failed attempts tolerated before the runner stops retrying. */
-  maxRetries: number;
-  retryBackoffMs: number;
-  retryMaxBackoffMs: number;
   /** Grace between SIGTERM and SIGKILL when a run times out. */
   killGraceMs: number;
   /**
@@ -162,9 +148,6 @@ export const RUNNER_DEFAULTS = {
   pollIntervalMs: 30_000,
   maxConcurrent: 1,
   runTimeoutMs: 30 * 60_000,
-  maxRetries: 3,
-  retryBackoffMs: 60_000,
-  retryMaxBackoffMs: 15 * 60_000,
   killGraceMs: 5_000,
   usageWindowMs: 5 * 60 * 60_000,
 } as const;
@@ -304,7 +287,6 @@ export function parseRunnerConfig(
   }
 
   const rawMode = clean(env.RUNNER_MODE);
-  let mode: RunnerMode = 'managed';
   if (rawMode !== undefined) {
     if (rawMode === 'legacy') {
       throw new RunnerConfigError(
@@ -316,7 +298,6 @@ export function parseRunnerConfig(
         `RUNNER_MODE must be "managed" (got "${rawMode}")`,
       );
     }
-    mode = rawMode;
   }
   const managedAgentId = ((): number | undefined => {
     const raw = clean(env.RUNNER_AGENT_ID);
@@ -328,7 +309,7 @@ export function parseRunnerConfig(
     }
     return Number(raw);
   })();
-  if (mode === 'managed' && managedAgentId === undefined) {
+  if (managedAgentId === undefined) {
     throw new RunnerConfigError(
       'RUNNER_AGENT_ID is required when RUNNER_MODE=managed: register an agent profile for the runner token (Settings → Agents) and set its id in runner.env or the process environment',
     );
@@ -346,7 +327,6 @@ export function parseRunnerConfig(
   }
 
   return {
-    mode,
     baseUrl: normalizeBaseUrl(clean(env.RUNNER_BASE_URL) ?? RUNNER_DEFAULTS.baseUrl),
     apiToken,
     agentCommand,
@@ -360,22 +340,8 @@ export function parseRunnerConfig(
     runTimeoutMs: intEnv(env, 'RUNNER_RUN_TIMEOUT_MS', RUNNER_DEFAULTS.runTimeoutMs, {
       min: 1_000,
     }),
-    workspaceRoot: clean(env.RUNNER_WORKSPACE_ROOT),
     managedWorkspaceRoot,
     repositories: parseRepositoryMappings(env.RUNNER_REPOSITORIES),
-    maxRetries: intEnv(env, 'RUNNER_MAX_RETRIES', RUNNER_DEFAULTS.maxRetries, { min: 1 }),
-    retryBackoffMs: intEnv(
-      env,
-      'RUNNER_RETRY_BACKOFF_MS',
-      RUNNER_DEFAULTS.retryBackoffMs,
-      { min: 0 },
-    ),
-    retryMaxBackoffMs: intEnv(
-      env,
-      'RUNNER_RETRY_MAX_BACKOFF_MS',
-      RUNNER_DEFAULTS.retryMaxBackoffMs,
-      { min: 0 },
-    ),
     killGraceMs: intEnv(env, 'RUNNER_KILL_GRACE_MS', RUNNER_DEFAULTS.killGraceMs, { min: 0 }),
     managedAgentId,
     managedProjectKey: clean(env.RUNNER_PROJECT_KEY),

@@ -37,8 +37,6 @@ export const setupStateResponseSchema = z.object({
   needsSetup: z.boolean(),
 });
 
-export type SetupRequest = z.infer<typeof setupRequestSchema>;
-export type LoginRequest = z.infer<typeof loginRequestSchema>;
 export type ChangePasswordRequest = z.infer<typeof changePasswordRequestSchema>;
 export type MeResponse = z.infer<typeof meResponseSchema>;
 export type SetupStateResponse = z.infer<typeof setupStateResponseSchema>;
@@ -64,7 +62,6 @@ export const apiTokenMetadataSchema = z.object({
   revokedAt: z.string().nullable(),
 });
 
-export type CreateApiTokenRequest = z.infer<typeof createApiTokenRequestSchema>;
 export type CreateApiTokenResponse = z.infer<typeof createApiTokenResponseSchema>;
 export type ApiTokenMetadata = z.infer<typeof apiTokenMetadataSchema>;
 
@@ -539,7 +536,6 @@ export const cycleLimitsSchema = z
 export type AgentModelProfile = z.infer<typeof agentModelProfileSchema>;
 export type ModelProfileTuple = z.infer<typeof modelProfileTupleSchema>;
 export type ModelPolicy = z.infer<typeof modelPolicySchema>;
-export type CycleLimits = z.infer<typeof cycleLimitsSchema>;
 
 // Submission caps shared by the snapshot schema and the deliveries
 // service (single source): a submission carries one check per approved
@@ -965,30 +961,13 @@ export const agentRunResponseSchema = z.object({
   updatedAt: z.string(),
 });
 
-export const workReceiptResponseSchema = z.object({
-  id: z.number(),
-  ownerKey: ownerKeySchema,
-  operation: z.string(),
-  requestId: z.uuid(),
-  digest: z.string(),
-  resultRef: z.string(),
-  createdAt: z.string(),
-});
-
 export type ExecutionMode = z.infer<typeof executionModeSchema>;
 export type WorkOrderState = z.infer<typeof workOrderStateSchema>;
 export type WorkOrderKind = z.infer<typeof workOrderKindSchema>;
-export type AgentKind = z.infer<typeof agentKindSchema>;
 export type AgentRunState = z.infer<typeof agentRunStateSchema>;
-export type WorkOrderCriterion = z.infer<typeof workOrderCriterionSchema>;
-export type WorkArtifactKind = z.infer<typeof workArtifactKindSchema>;
-export type WorkArtifactRole = z.infer<typeof workArtifactRoleSchema>;
-export type WorkBaseCommit = z.infer<typeof workBaseCommitSchema>;
 export type WorkOrderSnapshot = z.infer<typeof workOrderSnapshotSchema>;
-export type AgentResponse = z.infer<typeof agentResponseSchema>;
 export type WorkOrderResponse = z.infer<typeof workOrderResponseSchema>;
 export type AgentRunResponse = z.infer<typeof agentRunResponseSchema>;
-export type WorkReceiptResponse = z.infer<typeof workReceiptResponseSchema>;
 
 // Managed acquisition, leases and retry (Phase 2, 2C; service-level only
 // until activation in 4C). The owner is always derived from the
@@ -1145,7 +1124,6 @@ export const observedUsageSchema = z
   });
 
 export type ObservedUsage = z.infer<typeof observedUsageSchema>;
-export type UsageMeasurementSource = z.infer<typeof usageMeasurementSourceSchema>;
 
 export const releaseRunRequestSchema = z.object({
   reason: releaseReasonSchema,
@@ -1166,10 +1144,8 @@ export type Work = z.infer<typeof workSchema>;
 export type Acquisition = z.infer<typeof acquisitionResponseSchema>;
 export type RunRef = z.infer<typeof runRefSchema>;
 export type HeartbeatRunResponse = z.infer<typeof heartbeatRunResponseSchema>;
-export type ReportProgressRequest = z.infer<typeof reportProgressRequestSchema>;
 export type ProgressRunResponse = z.infer<typeof progressRunResponseSchema>;
 export type ReleaseReason = z.infer<typeof releaseReasonSchema>;
-export type ReleaseRunRequest = z.infer<typeof releaseRunRequestSchema>;
 export type ReleaseRunResponse = z.infer<typeof releaseRunResponseSchema>;
 
 // Delivery submission (Phase 4, 4A). One run submits exactly once: the
@@ -1213,9 +1189,7 @@ export const submitWorkResponseSchema = z.object({
   issueStatus: issueStatusSchema,
 });
 
-export type DeliveryCheckResult = z.infer<typeof deliveryCheckResultSchema>;
 export type DeliveryCheck = z.infer<typeof deliveryCheckSchema>;
-export type DeliveryArtifactInput = z.infer<typeof deliveryArtifactInputSchema>;
 export type DeliverySubmission = z.infer<typeof deliverySubmissionSchema>;
 export type SubmitWorkResponse = z.infer<typeof submitWorkResponseSchema>;
 
@@ -1361,17 +1335,10 @@ export type AuthorKind = z.infer<typeof authorKindSchema>;
 export type PrState = z.infer<typeof prStateSchema>;
 export type CreateIssueRequest = z.infer<typeof createIssueRequestSchema>;
 export type UpdateIssueRequest = z.infer<typeof updateIssueRequestSchema>;
-export type SetIssueRepositoriesRequest = z.infer<typeof setIssueRepositoriesRequestSchema>;
-export type AddCommentRequest = z.infer<typeof addCommentRequestSchema>;
-export type LinkPullRequestByUrlRequest = z.infer<typeof linkPullRequestByUrlRequestSchema>;
-export type CompleteIssueRequest = z.infer<typeof completeIssueRequestSchema>;
 export type IssueResponse = z.infer<typeof issueResponseSchema>;
 export type CommentResponse = z.infer<typeof commentResponseSchema>;
 export type ActivityResponse = z.infer<typeof activityResponseSchema>;
 export type PullRequestResponse = z.infer<typeof pullRequestResponseSchema>;
-export type QuestionStatus = z.infer<typeof questionStatusSchema>;
-export type AskQuestionRequest = z.infer<typeof askQuestionRequestSchema>;
-export type AnswerQuestionRequest = z.infer<typeof answerQuestionRequestSchema>;
 export type IssueQuestionResponse = z.infer<typeof issueQuestionResponseSchema>;
 export type TimelineItem = z.infer<typeof timelineItemSchema>;
 export type IssueListItemResponse = z.infer<typeof issueListItemResponseSchema>;
@@ -1456,12 +1423,9 @@ export const mcpUpdateIssueInputSchema = z.object({
   assignee_kind: assigneeKindSchema.optional(),
   // TB-3: a parent key attaches this issue as a sub-issue; null detaches it.
   parent_key: z.string().trim().min(1, 'Parent key is required').nullable().optional(),
-  // Conditional release (legacy runner retry): only with `status: 'todo'`
-  // and the exact `claimedAt` stamp from the claim being released. The
-  // server refuses (409) unless the locked issue is still `in_progress`,
-  // agent-assigned, stamped with this value, and has no open question,
-  // completion since the claim, or open PR. Not accepted by REST PATCH.
-  if_claimed_at: z.string().trim().min(1, 'if_claimed_at must be an ISO timestamp').optional(),
+  // Removed. Declared so the key is not stripped as unknown: the tool
+  // refuses any call that sends it.
+  if_claimed_at: z.unknown().optional(),
 });
 
 export const mcpAddCommentInputSchema = z.object({
@@ -1787,20 +1751,10 @@ export const followupResponseSchema = z.object({
   repositoryIds: z.array(z.number().int().positive()),
 });
 
-export type CreateFollowupRequest = z.infer<typeof createFollowupRequestSchema>;
-export type McpCreateFollowupInput = z.infer<typeof mcpCreateFollowupInputSchema>;
 export type FollowupResponse = z.infer<typeof followupResponseSchema>;
 
-export type McpSubmitWorkInput = z.infer<typeof mcpSubmitWorkInputSchema>;
-export type McpStartWorkInput = z.infer<typeof mcpStartWorkInputSchema>;
-export type McpClaimNextIssueInput = z.infer<typeof mcpClaimNextIssueInputSchema>;
-export type McpWaitForWorkInput = z.infer<typeof mcpWaitForWorkInputSchema>;
 export type WaitForWorkRequest = z.infer<typeof waitForWorkRequestSchema>;
 export type WaitForWorkResponse = z.infer<typeof waitForWorkResponseSchema>;
-export type McpGetWorkContextInput = z.infer<typeof mcpGetWorkContextInputSchema>;
-export type McpHeartbeatRunInput = z.infer<typeof mcpHeartbeatRunInputSchema>;
-export type McpReportProgressInput = z.infer<typeof mcpReportProgressInputSchema>;
-export type McpReleaseWorkInput = z.infer<typeof mcpReleaseWorkInputSchema>;
 
 // Versioned bounded context (Phase 5, 5B): owner-approved project
 // guidance revisions and reviewed issue decisions. Guidance rows are
@@ -1854,7 +1808,6 @@ export const appendIssueDecisionRequestSchema = z.object({
   workOrderId: positiveIntSchema('Work order id').optional(),
 });
 
-export type IssueDecisionSource = z.infer<typeof issueDecisionSourceSchema>;
 export type ProjectGuidanceResponse = z.infer<typeof projectGuidanceResponseSchema>;
 export type AppendProjectGuidanceRequest = z.infer<typeof appendProjectGuidanceRequestSchema>;
 export type IssueDecisionResponse = z.infer<typeof issueDecisionResponseSchema>;
@@ -1971,8 +1924,6 @@ export const workContextResultSchema = z.union([
 
 export type WorkContextDecision = z.infer<typeof workContextDecisionSchema>;
 export type WorkContextOrder = z.infer<typeof workContextOrderSchema>;
-export type WorkContextResponse = z.infer<typeof workContextResponseSchema>;
-export type WorkContextUnchanged = z.infer<typeof workContextUnchangedSchema>;
 export type WorkContextResult = z.infer<typeof workContextResultSchema>;
 
 // Server capabilities (wire contract v1). `get_capabilities` lets clients
@@ -2064,8 +2015,6 @@ export const automationResponseSchema = z.object({
 export type AutomationTrigger = z.infer<typeof automationTriggerSchema>;
 export type AutomationConditions = z.infer<typeof automationConditionsSchema>;
 export type AutomationAction = z.infer<typeof automationActionSchema>;
-export type CreateAutomationRequest = z.infer<typeof createAutomationRequestSchema>;
-export type UpdateAutomationRequest = z.infer<typeof updateAutomationRequestSchema>;
 export type AutomationResponse = z.infer<typeof automationResponseSchema>;
 
 // Automation MCP schemas (TB-4). Snake_case agent-facing layer mirroring
@@ -2164,7 +2113,6 @@ export type GitHubInstallationRepositoryResponse = z.infer<
 >;
 export type GitHubInstallationResponse = z.infer<typeof githubInstallationSchema>;
 export type GitHubStatusResponse = z.infer<typeof githubStatusResponseSchema>;
-export type ImportRepositoriesRequest = z.infer<typeof importRepositoriesRequestSchema>;
 export type ImportRepositoriesResponse = z.infer<typeof importRepositoriesResponseSchema>;
 
 // Insights schemas (TB-5). Read-only aggregation over the existing
@@ -2327,10 +2275,6 @@ export const insightsResponseSchema = z.object({
 });
 
 export type InsightsRange = z.infer<typeof insightsRangeSchema>;
-export type InsightsFlowBucket = z.infer<typeof insightsFlowBucketSchema>;
-export type InsightsDurationStats = z.infer<typeof insightsDurationStatsSchema>;
-export type InsightsTimeInStatus = z.infer<typeof insightsTimeInStatusSchema>;
-export type InsightsStuckIssue = z.infer<typeof insightsStuckIssueSchema>;
 export type InsightsResponse = z.infer<typeof insightsResponseSchema>;
 // Inbox schemas (TB-2). Items are derived server-side from existing
 // comments/activities (see `src/server/services/inbox.ts`); these schemas
@@ -2396,7 +2340,6 @@ export type InboxGroup = z.infer<typeof inboxGroupSchema>;
 export type SnoozePreset = z.infer<typeof snoozePresetSchema>;
 export type InboxItemResponse = z.infer<typeof inboxItemResponseSchema>;
 export type InboxUnreadCountResponse = z.infer<typeof inboxUnreadCountResponseSchema>;
-export type SnoozeInboxItemRequest = z.infer<typeof snoozeInboxItemRequestSchema>;
 export type InboxActionResponse = z.infer<typeof inboxActionResponseSchema>;
 
 // Human work controls (Phase 4, 4C activation). Session-owner surface
@@ -2487,30 +2430,6 @@ export const reconcileProjectWorkRequestSchema = z.object({
   // starts from the lowest submitted order; the response's
   // `nextCursor` continues the scan until it is null.
   afterOrderId: positiveIntSchema('After order id').nullable().optional(),
-});
-
-export const acceptDeliveryResponseSchema = z.object({
-  orderId: z.number().int().positive(),
-  deliveryId: z.number().int().positive(),
-  orderState: workOrderStateSchema,
-  issueStatus: issueStatusSchema,
-});
-
-export const acknowledgeChildrenResponseSchema = z.object({
-  issueId: z.number().int().positive(),
-  issueStatus: issueStatusSchema,
-  total: z.number().int().nonnegative(),
-  done: z.number().int().nonnegative(),
-  cancelled: z.number().int().nonnegative(),
-});
-
-export const workReconcileResponseSchema = z.object({
-  expiredRuns: z.number().int().nonnegative(),
-  scanned: z.number().int().nonnegative(),
-  accepted: z.number().int().nonnegative(),
-  // Last scanned order id when more submitted orders remain after
-  // this page (pass it back as `afterOrderId`); null at scan end.
-  nextCursor: z.number().int().positive().nullable(),
 });
 
 // Agent registration view (4C): the stored profile plus the paired
@@ -2639,13 +2558,8 @@ export const cancelReviewRequestSchema = z.object({
 });
 
 export type ReviewVerdict = z.infer<typeof reviewVerdictSchema>;
-export type ReviewRequestState = z.infer<typeof reviewRequestStateSchema>;
-export type ReviewAuthorization = z.infer<typeof reviewAuthorizationSchema>;
 export type ReviewFinding = z.infer<typeof reviewFindingSchema>;
 export type ReviewVerdictDocument = z.infer<typeof reviewVerdictDocumentSchema>;
-export type ReviewRequestResponse = z.infer<typeof reviewRequestResponseSchema>;
-export type RequestReviewRequest = z.infer<typeof requestReviewRequestSchema>;
-export type CancelReviewRequest = z.infer<typeof cancelReviewRequestSchema>;
 
 // The owner issue view behind GET /work/issues/:id: current order and
 // its immutable scope, last run, the delivery under review, the gate
@@ -2695,17 +2609,7 @@ export type WorkAction = z.infer<typeof workActionSchema>;
 export type SetProjectExecutionModeRequest = z.infer<
   typeof setProjectExecutionModeRequestSchema
 >;
-export type ApproveWorkOrderRequest = z.infer<typeof approveWorkOrderRequestSchema>;
-export type WorkOrderActionRequest = z.infer<typeof workOrderActionRequestSchema>;
-export type AcceptDeliveryRequest = z.infer<typeof acceptDeliveryRequestSchema>;
-export type ReviseDeliveryRequest = z.infer<typeof reviseDeliveryRequestSchema>;
-export type AcknowledgeChildrenRequest = z.infer<typeof acknowledgeChildrenRequestSchema>;
-export type ReconcileProjectWorkRequest = z.infer<typeof reconcileProjectWorkRequestSchema>;
-export type AcceptDeliveryResponse = z.infer<typeof acceptDeliveryResponseSchema>;
-export type AcknowledgeChildrenResponse = z.infer<typeof acknowledgeChildrenResponseSchema>;
-export type WorkReconcileResponse = z.infer<typeof workReconcileResponseSchema>;
 export type WorkAgentResponse = z.infer<typeof workAgentResponseSchema>;
-export type WorkDeliveryView = z.infer<typeof workDeliveryViewSchema>;
 export type WorkIssueViewResponse = z.infer<typeof workIssueViewResponseSchema>;
 
 // Issue dependency links (Phase 5, 5A). Stored rows are canonical:
@@ -2752,17 +2656,9 @@ export const issueLinkResponseSchema = z.object({
   createdAt: z.string(),
 });
 
-export const deleteIssueLinkResponseSchema = z.object({
-  linkId: z.number().int().positive(),
-  deleted: z.literal(true),
-});
-
 export type IssueLinkKind = z.infer<typeof issueLinkKindSchema>;
 export type IssueLinkRelation = z.infer<typeof issueLinkRelationSchema>;
-export type CreateIssueLinkRequest = z.infer<typeof createIssueLinkRequestSchema>;
-export type DeleteIssueLinkRequest = z.infer<typeof deleteIssueLinkRequestSchema>;
 export type IssueLinkResponse = z.infer<typeof issueLinkResponseSchema>;
-export type DeleteIssueLinkResponse = z.infer<typeof deleteIssueLinkResponseSchema>;
 
 // Operator work overview (Phase 6, 6A). One derived primary location per
 // issue — needsAttention (an owner decision or blocker is unresolved),
@@ -2884,11 +2780,6 @@ export const workOverviewResponseSchema = z.object({
 
 export type WorkOverviewSection = z.infer<typeof workOverviewSectionSchema>;
 export type WorkOverviewAttentionKind = z.infer<typeof workOverviewAttentionKindSchema>;
-export type WorkOverviewRun = z.infer<typeof workOverviewRunSchema>;
-export type WorkOverviewQuestion = z.infer<typeof workOverviewQuestionSchema>;
-export type WorkOverviewOrder = z.infer<typeof workOverviewOrderSchema>;
-export type WorkOverviewCriterion = z.infer<typeof workOverviewCriterionSchema>;
-export type WorkOverviewDependency = z.infer<typeof workOverviewDependencySchema>;
 export type WorkOverviewItem = z.infer<typeof workOverviewItemSchema>;
 export type WorkOverviewResponse = z.infer<typeof workOverviewResponseSchema>;
 
@@ -3062,10 +2953,6 @@ export type WorkProposalState = z.infer<typeof workProposalStateSchema>;
 export type WorkProposalChild = z.infer<typeof workProposalChildSchema>;
 export type WorkProposalContent = z.infer<typeof workProposalContentSchema>;
 export type WorkProposalResponse = z.infer<typeof workProposalResponseSchema>;
-export type WorkProposalDiff = z.infer<typeof workProposalDiffSchema>;
 export type WorkProposalPreviewResponse = z.infer<typeof workProposalPreviewResponseSchema>;
-export type EditWorkProposalRequest = z.infer<typeof editWorkProposalRequestSchema>;
-export type ApplyWorkProposalRequest = z.infer<typeof applyWorkProposalRequestSchema>;
-export type RejectWorkProposalRequest = z.infer<typeof rejectWorkProposalRequestSchema>;
 export type ApplyWorkProposalResponse = z.infer<typeof applyWorkProposalResponseSchema>;
 export type RejectWorkProposalResponse = z.infer<typeof rejectWorkProposalResponseSchema>;

@@ -4,8 +4,6 @@ import {
   extractClosingIssueKeys,
   extractIssueKeys,
   parseIssueKeyFromBranch,
-  slugifyBranchTitle,
-  branchNameForIssue,
 } from '../../src/server/lib/prLink.js';
 
 describe('extractIssueKeys', () => {
@@ -174,23 +172,6 @@ describe('classifyPrIssueKeys', () => {
   });
 });
 
-describe('slugifyBranchTitle', () => {
-  it('lowercases and collapses non-alphanumeric runs to single dashes', () => {
-    expect(slugifyBranchTitle('Fix Auth!')).toBe('fix-auth');
-    expect(slugifyBranchTitle('  --Hello   World-- ')).toBe('hello-world');
-  });
-
-  it('returns empty string for an empty or punctuation-only title', () => {
-    expect(slugifyBranchTitle('')).toBe('');
-    expect(slugifyBranchTitle('!!!')).toBe('');
-  });
-
-  it('truncates to 40 characters and trims a trailing dash left by truncation', () => {
-    expect(slugifyBranchTitle(`${'a'.repeat(39)} b`)).toBe('a'.repeat(39));
-    expect(slugifyBranchTitle('a'.repeat(50))).toBe('a'.repeat(40));
-  });
-});
-
 describe('closing references are bounded per source and per line (1E)', () => {
   const EX = ['EX'];
 
@@ -308,17 +289,5 @@ describe('closing references are bounded per source and per line (1E)', () => {
     expect(extractClosingIssueKeys('IS-7 and IS-8 are tracked separately.', ['IS'])).toEqual([]);
     expect(extractClosingIssueKeys('Fixes the thing IS-7', ['IS'])).toEqual([]);
     expect(extractClosingIssueKeys('', ['IS'])).toEqual([]);
-  });
-});
-
-describe('branchNameForIssue', () => {
-  it('joins the uppercased key and slugified title', () => {
-    expect(branchNameForIssue('IS-15', 'Fix Auth!')).toBe('IS-15-fix-auth');
-    expect(branchNameForIssue('is-15', 'Fix Auth')).toBe('IS-15-fix-auth');
-  });
-
-  it('returns just the key when the title slugifies to empty', () => {
-    expect(branchNameForIssue('IS-15', '')).toBe('IS-15');
-    expect(branchNameForIssue('IS-15', '!!!')).toBe('IS-15');
   });
 });

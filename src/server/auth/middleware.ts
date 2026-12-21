@@ -83,15 +83,6 @@ export const requireSession: MiddlewareHandler<AuthEnv> = async (c, next) => {
   await next();
 };
 
-export const optionalSession: MiddlewareHandler<AuthEnv> = async (c, next) => {
-  const loaded = await loadSession(c);
-  if (loaded) {
-    c.set('user', loaded.user);
-    c.set('sessionId', loaded.sessionId);
-  }
-  await next();
-};
-
 /**
  * Creates a fresh session row for `userId` and sets the `tb_session`
  * (httpOnly) + `tb_csrf` (JS-readable, for double-submit CSRF) cookies.

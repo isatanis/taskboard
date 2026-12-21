@@ -6,12 +6,8 @@ import type {
   IssueStatus,
   ProjectResponse,
 } from '../../shared/contracts.js';
-import { api, ApiError } from '../api/client.js';
+import { api, errorMessage } from '../api/client.js';
 import BoardColumn, { BOARD_STATUSES } from '../components/BoardColumn.js';
-
-function errorMessage(err: unknown): string {
-  return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
-}
 
 /**
  * Wide-viewport gate: below 1024px the board is not rendered (and its data

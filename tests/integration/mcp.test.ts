@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { setupTestDb, truncateAll, testDb, closeTestDb } from '../setup/testDb.js';
+import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 import { createApp } from '../../src/server/app.js';
 import { apiTokens, issueQuestions } from '../../src/server/db/schema.js';
 import { hashToken } from '../../src/server/auth/tokens.js';
@@ -520,7 +521,6 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
     expect(caps.structured.features).toEqual([
       'server_prompt',
       'structured_questions',
-      'conditional_release',
       'managed_v2',
     ]);
     // Same registry as tools/list: identical name sets, no second catalog.
@@ -528,28 +528,34 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
     expect([...(caps.structured.tools as string[])].sort()).toEqual(EXPECTED_TOOLS);
   });
 
-  it('update_issue if_claimed_at conditionally releases only the exact claim to todo', async () => {
+  it('update_issue refuses if_claimed_at and changes nothing', async () => {
     const project = await createProjectsService(testDb).createProject({
       name: 'Infra',
       slug: 'infra',
       keyPrefix: 'IS',
     });
-    await createIssuesService(testDb).createIssue({
+    // Without a work order a plain status patch is allowed, so dropping the
+    // key instead of refusing would move this issue.
+    const issue = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Release conditionally',
-      assigneeKind: 'agent',
     });
-    const claimed = await callTool('claim_issue', { issue_key: 'IS-1' });
-    expect(claimed.isError).toBe(true);
 
-    const released = await callTool('update_issue', {
-      issue_key: 'IS-1',
-      status: 'todo',
-      if_claimed_at: '2026-01-01T00:00:00.000Z',
-    });
-    expect(released.isError).toBe(true);
-    const still = await callTool('get_issue', { issue_key: 'IS-1' });
-    expect(still.structured.status).toBe('backlog');
+    for (const stamp of ['2026-01-01T00:00:00.000Z', '', null]) {
+      const released = await callTool('update_issue', {
+        issue_key: issue.key,
+        status: 'todo',
+        title: 'Renamed',
+        if_claimed_at: stamp,
+      });
+      expect(released.isError).toBe(true);
+      expect(released.text).toContain('if_claimed_at');
+    }
+    const still = await callTool('get_issue', { issue_key: issue.key });
+    expect(still.structured).toMatchObject({ status: 'backlog', title: 'Release conditionally' });
+
+    const plain = await callTool('update_issue', { issue_key: issue.key, status: 'todo' });
+    expect(plain.isError).toBe(false);
   });
 
   it('prompt, get_issue_context.prompt and structured fields agree (parent/sibling/answered question)', async () => {

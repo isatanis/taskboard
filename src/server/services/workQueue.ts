@@ -12,7 +12,7 @@ import {
   reviewRequests,
   workOrders,
 } from '../db/schema.js';
-import { ApiError } from '../lib/errors.js';
+import { ApiError, firstIssueMessage } from '../lib/errors.js';
 import { lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { deriveWorkBranch, kindUsesWorkBranch } from '../lib/workBranch.js';
 import { buildWorkContext, probeMandatoryContextBudget } from './workContext.js';
@@ -49,12 +49,12 @@ import {
   type WorkContextResult,
 } from '../../shared/contracts.js';
 import type { AutomationsService } from './automations.js';
+import { isUniqueViolation } from '../db/client.js';
 
 export type AgentRow = typeof agents.$inferSelect;
 type RunRow = typeof agentRuns.$inferSelect;
 type WorkOrderRow = typeof workOrders.$inferSelect;
 type IssueRow = typeof issues.$inferSelect;
-type RepositoryRow = typeof repositories.$inferSelect;
 
 /** Poll hint returned with an empty acquisition (no receipt is recorded). */
 export const EMPTY_ACQUISITION_RETRY_AFTER_MS = 30_000;
@@ -78,8 +78,6 @@ export interface WorkQueueServiceDeps {
    * polling. Default off — the feature is advertised only when on.
    */
   waitEnabled?: boolean;
-  /** Server-side revision poll cadence while a wait is pending. */
-  waitPollIntervalMs?: number;
   /** Post-commit `run_started` automation hook (7D); absent = no firing. */
   automations?: Pick<AutomationsService, 'runForEvent'>;
 }
@@ -127,15 +125,6 @@ type Executor = Pick<Db, 'select' | 'insert' | 'update' | 'delete'>;
 class LostRace extends Error {}
 class CapacityFull extends Error {}
 class EmptyPoll extends Error {}
-
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
-}
-
-function isUniqueViolation(err: unknown): boolean {
-  const carrier = (err as { code?: unknown; cause?: { code?: unknown } }) ?? {};
-  return carrier.code === '23505' || carrier.cause?.code === '23505';
-}
 
 /**
  * Deterministic receipt request id for one poll's quarantine of one
@@ -351,7 +340,8 @@ const pendingWaits = new Map<string, number>();
 export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): WorkQueueService {
   const now = deps?.now ?? (() => new Date());
   const waitEnabled = deps?.waitEnabled ?? false;
-  const waitPollIntervalMs = Math.max(10, deps?.waitPollIntervalMs ?? 250);
+  // Server-side revision poll cadence while a wait is pending.
+  const waitPollIntervalMs = 250;
   const automationsHook = deps?.automations;
 
   /**

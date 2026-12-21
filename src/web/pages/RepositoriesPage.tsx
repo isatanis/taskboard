@@ -8,24 +8,12 @@ import type {
   RepositoryResponse,
   UpdateRepositoryRequest,
 } from '../../shared/contracts.js';
-import { api, ApiError } from '../api/client.js';
+import { api, errorMessage, jsonInit } from '../api/client.js';
 import Markdown from '../components/Markdown.js';
 import MarkdownEditor from '../components/MarkdownEditor.js';
 import Slip from '../components/Slip.js';
 import { githubInstallationLabel } from '../lib/githubInstallationLabel.js';
 import { replaceById, repositoryPath } from '../lib/recordPages.js';
-
-function errorMessage(err: unknown): string {
-  return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
-}
-
-function jsonInit(method: string, body: unknown): RequestInit {
-  return {
-    method,
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  };
-}
 
 const FOLDER_HINT_TEXT =
   'Where agents should look for this repository on their machine (e.g. ~/Projects/web-app). Agents use this local-folder mapping to work in the right checkout.';

@@ -8,7 +8,6 @@ import {
   comments,
   deliveries,
   deliveryArtifacts,
-  issueQuestions,
   issues,
   projectFactoryProfiles,
   pullRequests,
@@ -16,7 +15,7 @@ import {
   reviewRequests,
   workOrders,
 } from '../db/schema.js';
-import { ApiError } from '../lib/errors.js';
+import { ApiError, firstIssueMessage, invalidResult } from '../lib/errors.js';
 import { factoryRoleAllowsKind } from '../lib/factoryRole.js';
 import { agentMatchesModelPolicy } from '../lib/modelPolicy.js';
 import { insertIssueTx } from './issues.js';
@@ -103,10 +102,6 @@ export interface ReviewsService {
   createForPreapprovedDelivery(deliveryId: number): Promise<ReviewRecord | null>;
 }
 
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
-}
-
 /** Full-tuple equality for strict policies (Fix D I5): mode, profile
  * identity, and every resolved tuple field must match — an explicit
  * policy that names the same profile with a different tuple is a
@@ -126,10 +121,6 @@ function modelPoliciesEqual(a: ModelPolicy, b: ModelPolicy): boolean {
           pricingSupported: p.pricingSupported ?? null,
         };
   return JSON.stringify(tupleOf(a)) === JSON.stringify(tupleOf(b));
-}
-
-function invalidResult(message: string): ApiError {
-  return new ApiError(400, message, 'INVALID_RESULT');
 }
 
 function assertHumanOwner(ownerKey: string): void {

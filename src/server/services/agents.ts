@@ -1,7 +1,7 @@
 import { eq, inArray } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import { agents, apiTokens, projects, repositories } from '../db/schema.js';
-import { ApiError } from '../lib/errors.js';
+import { ApiError, firstIssueMessage } from '../lib/errors.js';
 import { modelProfileCapabilityLabel } from '../lib/modelPolicy.js';
 import {
   registerAgentRequestSchema,
@@ -30,10 +30,6 @@ export interface AgentsService {
 
 /** Minimal executor surface shared by the Db and a transaction handle. */
 type Executor = Pick<Db, 'select' | 'insert' | 'update' | 'delete'>;
-
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
-}
 
 function dedupe<T>(values: readonly T[]): T[] {
   return [...new Set(values)];

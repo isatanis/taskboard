@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, realpath, rm, rmdir } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join, resolve, sep } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { RUNNER_DEFAULTS, type RunnerConfig } from './config.js';
 import {
   buildOutcomeInstructions,
@@ -17,7 +17,7 @@ import {
   type MaterializeSkillsResult,
 } from './skills.js';
 import { consoleLogger, type RunnerLogger } from './runner.js';
-import type { AgentSpawner, SpawnOutcome, SpawnRequest } from './spawner.js';
+import type { AgentSpawner, SpawnOutcome } from './spawner.js';
 import {
   managedErrorCodeOf,
   type CapabilitiesPayload,
@@ -30,6 +30,7 @@ import { createUsageWindow, usageFilePath, type UsageWindow } from './usageWindo
 import {
   cleanupIssueWorkspace as defaultCleanupIssueWorkspace,
   prepareWorkspace as defaultPrepareWorkspace,
+  isInside,
   isSafeProjectSlug,
   WorkspaceSetupError,
   type PreparedWorkspace,
@@ -87,7 +88,6 @@ export interface ManagedRunnerDeps {
   childEnv?: Record<string, string | undefined>;
   agentId?: number;
   projectKey?: string;
-  heartbeatIntervalMs?: number;
   requestTimeoutMs?: number;
   /** Root for per-run outcome dirs; defaults to config / managed root. */
   outcomeRoot?: string;
@@ -375,10 +375,6 @@ function usesWorkBranch(kind: string | undefined): boolean {
   return kind !== 'review' && kind !== 'refine' && kind !== 'qa';
 }
 
-function isInsidePath(child: string, parent: string): boolean {
-  return child === parent || child.startsWith(parent + sep);
-}
-
 type DispatchResult<T> =
   | { status: 'acked'; value: T; requestId: string }
   | { status: 'definite'; error: unknown; requestId: string }
@@ -401,7 +397,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
   const logger = deps.logger ?? consoleLogger;
   const now = deps.now ?? Date.now;
   const heartbeatIntervalMs =
-    deps.heartbeatIntervalMs ?? config.managedHeartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+    config.managedHeartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
   const requestTimeoutMs =
     deps.requestTimeoutMs ?? config.managedRequestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const safetyMarginMs = Math.max(1000, requestTimeoutMs);
@@ -944,9 +940,8 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           // human instead of retrying into a possibly dirty checkout.
           await dispatchRelease('workspace_uncertain', false);
         } else {
-          // Typed setup block (e.g. missing folder/mapping): the same
-          // structured-question path the legacy runner uses, but with
-          // no local paths sent to the server.
+          // Typed setup block (e.g. missing folder/mapping): ask a
+          // structured question, with no local paths sent to the server.
           const repoNote =
             setupErr.repositoryId !== undefined
               ? ` for repository ${setupErr.repositoryId}`
@@ -1088,7 +1083,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         ? resolve(outcomeRootOption)
         : resolve(cwdBase, outcomeRootOption);
       const workspaceCwdResolved = resolve(workspace.cwd);
-      if (isInsidePath(outcomeRootResolved, workspaceCwdResolved)) {
+      if (isInside(outcomeRootResolved, workspaceCwdResolved)) {
         entry.setupBlocked = 1;
         logger.error(
           `run ${control.runId}: outcome root is inside the provisioned workspace; refusing to spawn`,
@@ -1219,7 +1214,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           for (const worktree of Object.values(workspace.pathsByRepositoryId)) {
             const worktreeAbs = resolve(worktree);
             const destAbs = resolve(destDir);
-            if (destAbs === worktreeAbs || isInsidePath(destAbs, worktreeAbs)) {
+            if (destAbs === worktreeAbs || isInside(destAbs, worktreeAbs)) {
               throw new WorkspaceSetupError(
                 `skill destination ${destDir} is inside a git worktree; refusing to dirty the checkout`,
               );

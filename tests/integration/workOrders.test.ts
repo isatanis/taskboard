@@ -18,7 +18,6 @@ import {
 } from '../../src/server/db/schema.js';
 import { createAgentsService } from '../../src/server/services/agents.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
-import { createAutomationsService } from '../../src/server/services/automations.js';
 import { createPullRequestsService } from '../../src/server/services/pullRequests.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
 import {
@@ -152,7 +151,6 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     const project = await seedProject('managed');
     const repo = await seedRepo();
     const user = await seedUser();
-    const issuesSvc = createIssuesService(testDb);
     const created = await insertUnqueuedIssue(testDb, {
       projectId: project.id,
       title: 'Managed task',
@@ -198,7 +196,6 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
   it('I8: approval rejects >32 criteria / >16 roles with zero orders; 32/16 approves', async () => {
     const project = await seedProject('managed');
     const user = await seedUser();
-    const issuesSvc = createIssuesService(testDb);
     const created = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Big scope' });
     const ordersSvc = createWorkOrdersService(testDb);
     const manyCriteria = Array.from({ length: 33 }, (_, i) => ({ id: `c${i + 1}`, text: `Criterion ${i + 1}` }));
@@ -238,7 +235,6 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     const project = await seedProject('managed');
     const repo = await seedRepo();
     const user = await seedUser();
-    const issuesSvc = createIssuesService(testDb);
     const created = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'T', repositoryIds: [repo.id] });
     const ordersSvc = createWorkOrdersService(testDb);
     const snapshot = implementSnapshot(repo.id);
@@ -288,7 +284,6 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     const project = await seedProject('managed');
     const repo = await seedRepo();
     const user = await seedUser();
-    const issuesSvc = createIssuesService(testDb);
     const ordersSvc = createWorkOrdersService(testDb);
 
     const impl = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Impl', repositoryIds: [repo.id] });
@@ -329,7 +324,6 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
   it('allows exactly one concurrent approval per issue', async () => {
     const project = await seedProject('managed');
     const user = await seedUser();
-    const issuesSvc = createIssuesService(testDb);
     const created = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Race' });
     const ordersSvc = createWorkOrdersService(testDb);
     const attempt = () =>
@@ -342,7 +336,6 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
   it('replays approve from the receipt without duplicating effects; conflicting body conflicts', async () => {
     const project = await seedProject('managed');
     const user = await seedUser();
-    const issuesSvc = createIssuesService(testDb);
     const created = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Replay' });
     const ordersSvc = createWorkOrdersService(testDb);
     const ownerKey = `user:${user.id}`;
@@ -522,29 +515,6 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     await issuesSvc.addComment(created.id, { authorKind: 'user', bodyMd: 'Note' });
   });
 
-  it('Fix A: a completion-marked comment cannot land on managed work (addComment rechecks mode under the project lock)', async () => {
-    // completeIssue checks the mode in its own short transaction and
-    // writes the completion through addComment afterwards; the guard
-    // inside addComment's project-locked transaction is what stops a
-    // mode flip in that gap from recording a legacy completion
-    // (`agent_completed`) on managed work.
-    const project = await seedProject('managed');
-    const issuesSvc = createIssuesService(testDb);
-    const created = await issuesSvc.createIssue({ projectId: project.id, title: 'No legacy completion' });
-
-    await expectApiError(
-      issuesSvc.addComment(created.id, { authorKind: 'agent', bodyMd: 'done by legacy', completion: true }),
-      409,
-    );
-    expect(await testDb.select().from(comments).where(eq(comments.issueId, created.id))).toEqual([]);
-    expect(
-      await testDb
-        .select()
-        .from(activities)
-        .where(and(eq(activities.issueId, created.id), eq(activities.kind, 'agent_completed'))),
-    ).toEqual([]);
-  });
-
   it('denies managed completion-like updates without an order; scope edits bump scopeVersion only on real change', async () => {
     const project = await seedProject('managed');
     const issuesSvc = createIssuesService(testDb);
@@ -596,7 +566,6 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
       allowedProjectIds: [project.id],
       allowedRepositoryIds: [repo.id],
     });
-    const issuesSvc = createIssuesService(testDb);
     const ordersSvc = createWorkOrdersService(testDb);
     const created = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Lifecycle', repositoryIds: [repo.id] });
     const ownerKey = `user:${user.id}`;
@@ -664,7 +633,6 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
   it('refuses retry/stop of submitted work and stop retires an open question', async () => {
     const project = await seedProject('managed');
     const user = await seedUser();
-    const issuesSvc = createIssuesService(testDb);
     const ordersSvc = createWorkOrdersService(testDb);
     const ownerKey = `user:${user.id}`;
 
@@ -824,7 +792,6 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
       kind: 'runner',
       allowedProjectIds: [project.id],
     });
-    const issuesSvc = createIssuesService(testDb);
     const ordersSvc = createWorkOrdersService(testDb);
     const created = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Has run' });
     const order = await ordersSvc.approve(created.id, 1, researchSnapshot(), `user:${user.id}`, randomUUID());
@@ -916,7 +883,6 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
       allowedProjectIds: [project.id],
       allowedRepositoryIds: [],
     });
-    const issuesSvc = createIssuesService(testDb);
     const ordersSvc = createWorkOrdersService(testDb);
     const ownerKey = `user:${user.id}`;
     const created = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Waiting answer run' });

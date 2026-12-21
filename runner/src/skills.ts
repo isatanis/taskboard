@@ -1,8 +1,7 @@
-import { execFile } from 'node:child_process';
 import { cp, lstat, mkdir, mkdtemp, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { promisify } from 'node:util';
+import { git, isInside } from './workspace.js';
 
 /**
  * Materialize a pinned skill pack into a destination the child can read.
@@ -35,32 +34,8 @@ export interface MaterializeSkillsResult {
   skillPaths: Record<string, string>;
 }
 
-const execFileAsync = promisify(execFile);
 const SKILL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const PIN_SHA_PATTERN = /^[0-9a-f]{40}$/i;
-
-async function git(cwd: string, args: string[]): Promise<string> {
-  try {
-    const { stdout } = await execFileAsync('git', args, {
-      cwd,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
-      maxBuffer: 4 * 1024 * 1024,
-    });
-    return stdout.trim();
-  } catch (err) {
-    const detail =
-      err && typeof err === 'object' && 'stderr' in err
-        ? String((err as { stderr?: unknown }).stderr ?? '').trim()
-        : err instanceof Error
-          ? err.message
-          : String(err);
-    throw new Error(`git ${args.join(' ')} failed: ${detail || 'unknown error'}`);
-  }
-}
-
-function isInside(child: string, parent: string): boolean {
-  return child === parent || child.startsWith(parent + sep);
-}
 
 function refuseGlobalSkillHome(destDir: string): void {
   const home = homedir();

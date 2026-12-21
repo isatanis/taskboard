@@ -21,7 +21,7 @@ import {
   workEvents,
   workOrders,
 } from '../db/schema.js';
-import { ApiError } from '../lib/errors.js';
+import { ApiError, firstIssueMessage } from '../lib/errors.js';
 import type { ReviewFinding } from '../../shared/contracts.js';
 import {
   assemblePromptSections,
@@ -102,10 +102,6 @@ type Executor = Pick<Db, 'select' | 'insert' | 'update' | 'delete'>;
 export const RECENT_COMMENT_SELECT_LIMIT = 20;
 /** Cap on known-good commit references carried into the context. */
 export const KNOWN_GOOD_COMMIT_LIMIT = 10;
-
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
-}
 
 /**
  * The skill stage of a run: the order kind decides, and an implement
@@ -1290,7 +1286,6 @@ export interface WorkContextService {
     input: Omit<AppendIssueDecisionRequest, 'requestId'>,
   ): Promise<IssueDecisionRow>;
   listDecisions(issueId: number, ownerKey: string): Promise<IssueDecisionRow[]>;
-  buildWorkContext(orderId: number, runId: number): Promise<BuiltWorkContext>;
 }
 
 /**
@@ -1464,6 +1459,5 @@ export function createWorkContextService(db: Db, _deps?: WorkContextServiceDeps)
   return {
     appendDecision,
     listDecisions,
-    buildWorkContext: (orderId, runId) => buildWorkContext(db, orderId, runId),
   };
 }

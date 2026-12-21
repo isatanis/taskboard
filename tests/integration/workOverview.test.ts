@@ -281,7 +281,6 @@ describe.skipIf(!url)('work overview (6A)', () => {
     const repo = await seedRepo();
     const user = await seedUser();
     const agentRec = await seedAgent(project.id, repo.id);
-    const issuesSvc = createIssuesService(testDb);
     const queue = createWorkQueueService(testDb);
     const runsSvc = createRunsService(testDb);
 
@@ -474,7 +473,6 @@ describe.skipIf(!url)('work overview (6A)', () => {
   it('bounds each section at 25 with totals and a stable per-section continuation', async () => {
     const project = await seedProject();
     const user = await seedUser();
-    const issuesSvc = createIssuesService(testDb);
     const keys: string[] = [];
     for (let i = 0; i < 26; i += 1) {
       const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: `Ready ${i}` });
@@ -514,7 +512,6 @@ describe.skipIf(!url)('work overview (6A)', () => {
     const project = await seedProject();
     const user = await seedUser();
     const agentRec = await seedAgent(project.id);
-    const issuesSvc = createIssuesService(testDb);
     const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Huge decisions' });
     const order = await approve(issue.id, user.id, researchSnapshot());
 

@@ -19,3 +19,12 @@ export class ApiError extends Error {
     this.code = code;
   }
 }
+
+/** The message a failed Zod parse answers with: its first issue. */
+export function firstIssueMessage(error: { issues: { message: string }[] }): string {
+  return error.issues[0]?.message ?? 'Invalid request';
+}
+
+export function invalidResult(message: string): ApiError {
+  return new ApiError(400, message, 'INVALID_RESULT');
+}

@@ -187,7 +187,6 @@ async function approvedIssue(
   project: typeof projects.$inferSelect,
   snapshot: WorkOrderSnapshot = RESEARCH_SNAPSHOT,
 ) {
-  const issuesSvc = createIssuesService(testDb);
   const issue = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Managed task' });
   const [user] = await testDb
     .insert(users)

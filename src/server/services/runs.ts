@@ -1,7 +1,7 @@
 import { and, asc, eq, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import { agentRuns, apiTokens, issueLinks, issueQuestions, issueRepositories, issues, reviewRequests, workOrders } from '../db/schema.js';
-import { ApiError } from '../lib/errors.js';
+import { ApiError, firstIssueMessage } from '../lib/errors.js';
 import type { AgentTokenActor } from '../lib/attribution.js';
 import { insertIssueQuestionRow, type IssueQuestionRow } from '../lib/questions.js';
 import { retryDelayMs } from '../lib/retryPolicy.js';
@@ -136,10 +136,6 @@ export interface LockedRunContext {
   issue: IssueRow;
   order: WorkOrderRow;
   run: RunRow;
-}
-
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
 }
 
 function parseRef(ref: RunRef): RunRef {

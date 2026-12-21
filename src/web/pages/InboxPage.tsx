@@ -8,28 +8,12 @@ import type {
   WorkOverviewItem,
   WorkOverviewResponse,
 } from '../../shared/contracts.js';
-import { api, ApiError } from '../api/client.js';
+import { api, errorMessage, jsonInit } from '../api/client.js';
 import { dispatchInboxChanged } from '../lib/inboxEvents.js';
 import { plainSnippet } from '../lib/inboxSnippet.js';
 import { statusLabel } from '../components/StatusPill.js';
 import WorkOverviewItemRow from '../components/WorkOverviewItem.js';
-
-function errorMessage(err: unknown): string {
-  return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
-}
-
-function jsonInit(method: string, body: unknown): RequestInit {
-  return {
-    method,
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  };
-}
-
-function formatDate(iso: string): string {
-  const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
-}
+import { formatDate } from '../lib/workLabels.js';
 
 function kindLabel(item: InboxItemResponse): string {
   switch (item.kind) {

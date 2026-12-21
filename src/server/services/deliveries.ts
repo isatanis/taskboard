@@ -12,7 +12,7 @@ import {
   workOrders,
   workProposals,
 } from '../db/schema.js';
-import { ApiError } from '../lib/errors.js';
+import { ApiError, firstIssueMessage, invalidResult } from '../lib/errors.js';
 import {
   requiredTupleForRun,
   resolveRequiredProfileId,
@@ -72,7 +72,6 @@ import {
 export { parsePullRequestNumber } from './pullRequests.js';
 
 export type DeliveryRow = typeof deliveries.$inferSelect;
-export type DeliveryArtifactRow = typeof deliveryArtifacts.$inferSelect;
 
 /**
  * Evidence bounds from CONTRACT/4A, enforced server-side on every submit.
@@ -109,14 +108,6 @@ export interface DeliveriesService {
     submission: DeliverySubmission,
     usage?: ObservedUsage,
   ): Promise<SubmitWorkResponse>;
-}
-
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
-}
-
-function invalidResult(message: string): ApiError {
-  return new ApiError(400, message, 'INVALID_RESULT');
 }
 
 function byteLength(text: string): number {

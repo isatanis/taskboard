@@ -1,10 +1,8 @@
-import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { parseRunnerConfig } from './config.js';
 import { loadRunnerEnv } from './envFile.js';
 import { createManagedRunner } from './managedRunner.js';
-import { createRunner } from './runner.js';
 import { NodeAgentSpawner } from './spawner.js';
 import { HttpMcpClient } from './taskboardClient.js';
 
@@ -25,11 +23,11 @@ import { HttpMcpClient } from './taskboardClient.js';
  * still stripped from agent children by the runner core. The token is
  * never logged.
  *
- * `RUNNER_MODE` defaults to `managed` and runs the managed supervisor,
- * which claims queued backlog work and supervises each attempt
- * (isolated worktrees, lease renewal, one structured outcome per run).
- * `legacy` refuses to start. `--once` is a real execution cycle: it
- * fills capacity, drains, and exits; it is never a dry run.
+ * The managed supervisor claims queued backlog work and supervises each
+ * attempt (isolated worktrees, lease renewal, one structured outcome per
+ * run). `RUNNER_MODE=legacy` refuses to start. `--once` is a real
+ * execution cycle: it fills capacity, drains, and exits; it is never a
+ * dry run.
  */
 
 const USAGE = 'Usage: runner [--once] [--env-file <path>]';
@@ -66,28 +64,17 @@ export async function main(
   const config = parseRunnerConfig(
     loadRunnerEnv(env, args.envFile !== undefined ? { envFile: args.envFile } : undefined),
   );
-  const mode = config.mode ?? 'managed';
   const client = new HttpMcpClient({ baseUrl: config.baseUrl, token: config.apiToken });
   const spawner = new NodeAgentSpawner();
-  const runner =
-    mode === 'managed'
-      ? createManagedRunner({
-          client,
-          spawner,
-          config,
-          agentId: config.managedAgentId,
-          projectKey: config.managedProjectKey,
-          homeDir: homedir(),
-          cwd: process.cwd(),
-        })
-      : createRunner({
-          client,
-          spawner,
-          config,
-          exists: existsSync,
-          homeDir: homedir(),
-          cwd: process.cwd(),
-        });
+  const runner = createManagedRunner({
+    client,
+    spawner,
+    config,
+    agentId: config.managedAgentId,
+    projectKey: config.managedProjectKey,
+    homeDir: homedir(),
+    cwd: process.cwd(),
+  });
 
   let signals = 0;
   const onSignal = (): void => {
@@ -108,10 +95,10 @@ export async function main(
   try {
     if (args.once) {
       const summary = await runner.pollOnce();
-      console.log(`[runner] one ${mode} poll cycle: ${JSON.stringify(summary)}`);
+      console.log(`[runner] one managed poll cycle: ${JSON.stringify(summary)}`);
     } else {
       console.log(
-        `[runner:${mode}] polling ${config.baseUrl}/mcp every ${config.pollIntervalMs} ms (maxConcurrent=${config.maxConcurrent}, timeout=${config.runTimeoutMs} ms)`,
+        `[runner:managed] polling ${config.baseUrl}/mcp every ${config.pollIntervalMs} ms (maxConcurrent=${config.maxConcurrent}, timeout=${config.runTimeoutMs} ms)`,
       );
       await runner.run();
     }

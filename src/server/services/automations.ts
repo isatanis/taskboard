@@ -8,7 +8,7 @@ import {
   prMergeRuleReceipts,
   projects,
 } from '../db/schema.js';
-import { ApiError } from '../lib/errors.js';
+import { ApiError, firstIssueMessage } from '../lib/errors.js';
 import { lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { bumpContext } from './workContext.js';
 import {
@@ -113,10 +113,6 @@ export interface AutomationsService {
 }
 
 type IssueRow = typeof issues.$inferSelect;
-
-function firstIssueMessage(errorObj: { issues: { message: string }[] }): string {
-  return errorObj.issues[0]?.message ?? 'Invalid request';
-}
 
 /**
  * Immutable source identity for the 7D typed events, or null for the
