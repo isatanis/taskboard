@@ -32,14 +32,31 @@ function isHtmlResponse(response) {
   return (response.headers.get('content-type') || '').includes('text/html');
 }
 
-// The first page load happens before the worker controls it, so the hashed
-// bundles the shell references have to be fetched here or offline is blank.
+// The shell and the bundles it references are replaced together: a failed
+// download keeps the previous pair usable offline. sw.js is identical between
+// deploys, so this is also the only place old bundles get pruned.
+async function cacheShell(cache, shell) {
+  const html = await shell.clone().text();
+  const assets = Array.from(html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g), (found) => found[1]);
+  const missing = [];
+  for (const asset of assets) {
+    if (!(await cache.match(asset))) missing.push(asset);
+  }
+  await cache.addAll(missing);
+  await cache.put('/index.html', shell);
+  for (const request of await cache.keys()) {
+    const { pathname } = new URL(request.url);
+    if (pathname.startsWith('/assets/') && !assets.includes(pathname)) await cache.delete(request);
+  }
+}
+
+// The first page load happens before the worker controls it, so the bundles
+// have to be fetched here or offline is blank.
 async function precache() {
   const cache = await caches.open(CACHE);
   await cache.addAll(PRECACHE);
   const shell = await cache.match('/index.html');
-  const html = shell ? await shell.text() : '';
-  await cache.addAll(Array.from(html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g), (found) => found[1]));
+  if (shell) await cacheShell(cache, shell);
 }
 
 self.addEventListener('install', (event) => {
@@ -65,12 +82,11 @@ async function store(cache, key, response) {
   }
 }
 
-// `key` is fixed for navigations: every route shares the one /index.html shell.
-async function networkFirst(request, key, accepts) {
+async function networkFirst(request, key) {
   const cache = await caches.open(CACHE);
   try {
     const response = await fetch(request);
-    if (response.ok && accepts(response)) {
+    if (response.ok) {
       await store(cache, key, response);
     }
     return response;
@@ -79,6 +95,13 @@ async function networkFirst(request, key, accepts) {
     if (cached) return cached;
     throw error;
   }
+}
+
+async function offlineShell(error) {
+  const cache = await caches.open(CACHE);
+  const cached = await cache.match('/index.html');
+  if (cached) return cached;
+  throw error;
 }
 
 // Only for /assets/: Vite content-hashes those names, so a copy cannot go stale.
@@ -102,9 +125,21 @@ self.addEventListener('fetch', (event) => {
   if (isNetworkOnly(url.pathname)) return;
 
   if (isDocumentNavigation(request, url.pathname)) {
+    const network = fetch(request);
     // Address-bar visits to /sw.js or /manifest.webmanifest are also
     // navigations; caching those as /index.html would poison the offline shell.
-    event.respondWith(networkFirst(request, '/index.html', isHtmlResponse));
+    // Cloned before the page consumes the body.
+    const shell = network.then((response) =>
+      response.ok && isHtmlResponse(response) ? response.clone() : null,
+    );
+    event.respondWith(shell.then(() => network).catch(offlineShell));
+    event.waitUntil(
+      shell
+        .then(async (copy) => {
+          if (copy) await cacheShell(await caches.open(CACHE), copy);
+        })
+        .catch(() => {}),
+    );
     return;
   }
 
@@ -116,6 +151,6 @@ self.addEventListener('fetch', (event) => {
   // Manifest and icons keep their names across deploys, so cache-first would
   // pin the first version forever.
   if (PRECACHE.includes(url.pathname)) {
-    event.respondWith(networkFirst(request, url.pathname, () => true));
+    event.respondWith(networkFirst(request, url.pathname));
   }
 });

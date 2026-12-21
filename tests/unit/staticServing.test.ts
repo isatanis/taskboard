@@ -73,6 +73,22 @@ describe('SPA static serving', () => {
     expect(await res.text()).toBe('png-bytes');
   });
 
+  it.each(['/', '/index.html', '/issues', '/projects/1'])(
+    'GET %s revalidates the HTML shell',
+    async (path) => {
+      const res = await appWithWebRoot().request(path);
+      expect(res.headers.get('content-type')).toContain('text/html');
+      expect(res.headers.get('cache-control')).toBe('no-cache');
+    },
+  );
+
+  it('leaves hashed assets and non-page responses without the shell cache header', async () => {
+    for (const path of ['/assets/app.js', '/healthz', '/api/v1/unknown']) {
+      const res = await appWithWebRoot().request(path);
+      expect(res.headers.get('cache-control')).toBeNull();
+    }
+  });
+
   it('HEAD / returns headers without a body', async () => {
     const res = await appWithWebRoot().request('/', { method: 'HEAD' });
     expect(res.status).toBe(200);

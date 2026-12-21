@@ -28,6 +28,10 @@ function loadWorker(fetchImpl: typeof fetch) {
       const key = typeof request === 'string' ? request : new URL(request.url).pathname;
       return cacheStore.get(key);
     }),
+    keys: vi.fn(async () =>
+      [...cacheStore.keys()].map((path) => ({ url: `https://taskboard.test${path}` })),
+    ),
+    delete: vi.fn(async (request: { url: string }) => cacheStore.delete(new URL(request.url).pathname)),
     put: vi.fn(async (request: RequestInfo, response: Response) => {
       const key = typeof request === 'string' ? request : new URL((request as Request).url).pathname;
       cacheStore.set(key, response);
@@ -195,5 +199,43 @@ describe('service worker', () => {
       request: { method: 'GET', url: 'https://taskboard.test/sw.js', mode: 'navigate' },
     });
     expect(pending).toEqual([]);
+  });
+
+  async function navigateTo(worker: ReturnType<typeof loadWorker>) {
+    const [response] = (await dispatch(worker.listeners, 'fetch', {
+      request: { method: 'GET', url: 'https://taskboard.test/issues', mode: 'navigate' },
+    })) as Response[];
+    return response;
+  }
+
+  const newShell = () =>
+    new Response('<script src="/assets/index-new.js"></script>', {
+      headers: { 'content-type': 'text/html' },
+    });
+
+  it('prunes bundles the new shell no longer references', async () => {
+    const worker = loadWorker(vi.fn(async () => newShell()));
+    worker.cacheStore.set('/assets/index-old.js', new Response('old'));
+    worker.cacheStore.set('/icons/icon-192.png', new Response('icon'));
+
+    const response = await navigateTo(worker);
+
+    expect(await response.text()).toContain('index-new.js');
+    expect(worker.cacheStore.has('/assets/index-old.js')).toBe(false);
+    expect(worker.cacheStore.has('/assets/index-new.js')).toBe(true);
+    expect(worker.cacheStore.has('/icons/icon-192.png')).toBe(true);
+    expect(await worker.cacheStore.get('/index.html')!.text()).toContain('index-new.js');
+  });
+
+  it('keeps the previous shell and bundles when the new bundles fail to download', async () => {
+    const worker = loadWorker(vi.fn(async () => newShell()));
+    worker.cache.addAll.mockRejectedValue(new Error('network'));
+    worker.cacheStore.set('/index.html', new Response('old-shell'));
+    worker.cacheStore.set('/assets/index-old.js', new Response('old'));
+
+    await navigateTo(worker);
+
+    expect(await worker.cacheStore.get('/index.html')!.text()).toBe('old-shell');
+    expect(worker.cacheStore.has('/assets/index-old.js')).toBe(true);
   });
 });

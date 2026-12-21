@@ -70,6 +70,17 @@ function hasTraversalSegment(path: string): boolean {
   return decoded.split('/').some((segment) => segment === '..' || segment === '.');
 }
 
+// The HTML shell names the hashed bundles and sw.js drives updates, so a
+// heuristically cached copy of either would pin clients to an old deploy.
+// serveStatic finalizes the body before onFound, hence the header is set on
+// the returned Response.
+function revalidated(path: string, response: Response): Response {
+  if (path === '/sw.js' || response.headers.get('content-type')?.startsWith('text/html')) {
+    response.headers.set('Cache-Control', 'no-cache');
+  }
+  return response;
+}
+
 export function createApp(deps: AppDeps): Hono<AuthEnv> {
   const app = new Hono<AuthEnv>();
   const githubClient = deps.githubClient ?? createGitHubAppClient(null);
@@ -133,18 +144,10 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
       if (c.req.method !== 'GET' && c.req.method !== 'HEAD') return next();
       if (isNonPagePath(c.req.path) || hasTraversalSegment(c.req.path)) return next();
       const file = await staticMiddleware(c, async () => undefined);
-      if (file) {
-        // serveStatic finalizes the body before onFound, so Cache-Control has
-        // to be set on the returned Response. A cached worker script would pin
-        // clients to a stale shell after a deploy.
-        if (c.req.path === '/sw.js') {
-          file.headers.set('Cache-Control', 'no-cache');
-        }
-        return file;
-      }
+      if (file) return revalidated(c.req.path, file);
       if (hasFileExtension(c.req.path)) return next();
       const index = await indexMiddleware(c, async () => undefined);
-      if (index) return index;
+      if (index) return revalidated(c.req.path, index);
       return next();
     });
   }
