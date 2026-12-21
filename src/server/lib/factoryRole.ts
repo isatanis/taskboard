@@ -1,8 +1,9 @@
 import type { FactoryRole, WorkOrderKind } from '../../shared/contracts.js';
 
 /**
- * Factory roles partition order kinds. A null role keeps the pre-factory
- * eligibility rules so existing registrations stay usable. `qa` orders go
+ * Factory roles partition order kinds. A null role takes any kind (the
+ * registered model profile's `allowedKinds` still narrows it), which is how
+ * one agent serves several stages, e.g. refine + review. `qa` orders go
  * only to the `qa` role (or an unset role); implementers and reviewers
  * never take them.
  */

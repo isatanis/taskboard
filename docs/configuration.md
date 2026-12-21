@@ -49,7 +49,7 @@ When you set `DATABASE_URL` yourself (no Compose), percent-encode any reserved c
 
 ## Agent runner variables
 
-The standalone runner (`runner/`) reads `RUNNER_*` keys from `runner.env`, then `runner.env.local`, in its working directory. A non-blank process value overrides the file. Any other key in those files is ignored, so a server secret pasted there never reaches the runner or an agent. The server does not read `runner.env`, and the runner does not read `.env`. Copy [`runner.env.example`](../runner.env.example) to `runner.env` (gitignored) on the machine that runs the runner.
+The standalone runner (`runner/`) reads `RUNNER_*` keys from `runner.env`, then `runner.env.local`, in its working directory, or only from the file named by `--env-file <path>` (or `RUNNER_ENV_FILE` in the process environment; the flag wins), which lets two runners share one checkout with different files. A non-blank process value overrides the file. Any other key in those files is ignored, so a server secret pasted there never reaches the runner or an agent. The server does not read `runner.env`, and the runner does not read `.env`. Copy [`runner.env.example`](../runner.env.example) to `runner.env` (gitignored) on the machine that runs the runner.
 
 | Variable | Required? | Default | Notes |
 |---|---|---|---|
@@ -74,6 +74,8 @@ The standalone runner (`runner/`) reads `RUNNER_*` keys from `runner.env`, then 
 | `RUNNER_MODEL` | With `RUNNER_MODEL_PROFILE_ID` + `RUNNER_MODEL_PROVIDER` | None | Exact model/version the agent command runs. An alias or unknown model is not evidence of equivalence. |
 | `RUNNER_MODEL_REASONING_EFFORT` | No | None | Reasoning setting of the local profile, where the provider supports one. |
 | `RUNNER_SKILL_PACK_GIT_URL` | When claimed work carries a `skillIndex` | None | Git URL of the skill pack this machine clones for factory runs. Set it to the same URL registered for that pack (`https://` or `git@` on the server). Unused for managed work with no skill index; the supervisor refuses to spawn if a skill index is present and this is unset, or if the index pin SHA is missing. Skills are never copied into `~/.cursor/skills` or `~/.claude/skills`. See [Agent runner](runner.md#project-workspaces-and-skill-packs). |
+| `RUNNER_MAX_RUNS_PER_WINDOW` | No | None (no cap) | Positive integer. At most this many run starts (spawned children only) per sliding `RUNNER_USAGE_WINDOW_MS`; when full the runner stops claiming until the oldest start ages out, and never switches model. Requires `RUNNER_MANAGED_WORKSPACE_ROOT`: the count is persisted in `<root>/.usage/<agentId>.json` so a restart does not reset it. |
+| `RUNNER_USAGE_WINDOW_MS` | No | `18000000` (5 h) | Sliding window for `RUNNER_MAX_RUNS_PER_WINDOW`. Minimum `60000`. |
 | `RUNNER_MAX_RETRIES` | No | `3` | Consecutive crash/timeout attempts before retrying stops. |
 | `RUNNER_RETRY_BACKOFF_MS` / `RUNNER_RETRY_MAX_BACKOFF_MS` | No | `60000` / `900000` | Exponential retry backoff and its cap. |
 

@@ -26,11 +26,11 @@ npm run runner            # poll forever
 npm run runner -- --once  # a single poll cycle, then exit
 ```
 
-`npm run runner` and the compiled entry both read `runner.env`, then `runner.env.local`, from the working directory. Only `RUNNER_*` keys are loaded. A non-blank process variable overrides the file, which is how you change one value for a single run without editing the file. The server never reads `runner.env`, and the runner never reads `.env`. `runner.env` is gitignored; do not commit the token.
+`npm run runner` and the compiled entry both read `runner.env`, then `runner.env.local`, from the working directory. `--env-file <path>` (or `--env-file=<path>`, or `RUNNER_ENV_FILE` in the process environment; the flag wins) reads only that file instead, and it must exist; relative paths resolve against the working directory. Only `RUNNER_*` keys are loaded. A non-blank process variable overrides the file, which is how you change one value for a single run without editing the file. The server never reads `runner.env`, and the runner never reads `.env`. `runner.env` is gitignored; do not commit the token.
 
 A compiled build is also available: `npm run build:runner` emits `dist-runner/`, runnable with `node dist-runner/index.js` from the same directory (it reads `runner.env` the same way).
 
-One runner process has one `RUNNER_AGENT_ID` and one token. A factory machine runs one process per role: implementer and reviewer need distinct tokens, agent ids, and runner processes. Running two runners against the same Taskboard is safe because acquisition is atomic; mixing factory roles in one process is out of this slice.
+One runner process has one `RUNNER_AGENT_ID`, one token, and one local model profile (`RUNNER_MODEL_*`). What it takes is decided by that agent's registered model profile `allowedKinds` together with its factory role. The recommended factory setup leaves the role unset and runs two processes from one checkout: a Claude agent whose profile allows `refine` and `review`, and a Grok agent whose profile allows `implement`, `research` and `qa`. The two need distinct tokens and agent ids, which is also what keeps independent review from being self-review. Running several runners against the same Taskboard is safe because acquisition is atomic. Legacy single-role registrations (`implementer`, `reviewer`, `qa`) keep working unchanged.
 
 ## Agent command template
 
@@ -122,7 +122,7 @@ Factory slice 1 lays managed runs under the project workspace and materializes a
 
 Provisioning ensures `<root>/projects/<slug>/repos/`, `issues/` (or `runs/` for review and refine orders) stay inside `RUNNER_MANAGED_WORKSPACE_ROOT` (symlink components that would escape the root are refused). Each linked repository gets a durable clone at `repos/<repoSlug>/`, created as described under Managed workspaces; worktrees are added from the durable clone. `RUNNER_REPOSITORIES` remains the identity source, and the operator checkout stays untouched. Skill copies are written into the workspace directory under `.skills/<stage>/` (`refine`, `implementer`, `fix`, `reviewer` or `qa`), beside the worktrees. A slug must match `^[A-Za-z0-9][A-Za-z0-9._-]*$`. The claimed `projectSlug` is used for both the workspace and the skill copy. Before spawn, the runner revalidates the lease and refuses the run when the fresh `projectSlug` differs from the claim, including runs without a skill index.
 
-When the acquiring agent has a factory role, work carries `skillIndex` (`role`, `skillIds` for that role, `alwaysOnRulePath`, `pinSha` — pin is null when the snapshot has no pack, or when the pack id or pin SHA is missing). The work payload does not include the pack git URL; the operator sets `RUNNER_SKILL_PACK_GIT_URL` to the same URL registered for that pack:
+When the acquiring agent has a factory role, or the order snapshot carries a skill pin or skill ids (a role is not required), work carries `skillIndex` (`role` is the order's stage, `skillIds` for that stage, `alwaysOnRulePath`, `pinSha` — pin is null when the snapshot has no pack, or when the pack id or pin SHA is missing). The work payload does not include the pack git URL; the operator sets `RUNNER_SKILL_PACK_GIT_URL` to the same URL registered for that pack:
 
 1. `RUNNER_SKILL_PACK_GIT_URL` must be set. If it is unset, or `pinSha` is missing, the supervisor refuses to spawn and asks a setup question whose recommended default names the missing URL or pin. Skills are never copied into `~/.cursor/skills` or `~/.claude/skills`. An agent with a factory role on work whose snapshot has no pack therefore blocks until the project pack is pinned.
 2. `materializeSkills` (`runner/src/skills.ts`) clones that URL, checks out the 40-character pin, verifies `git rev-parse HEAD` equals the pin, and copies **only** the selected skill ids (plus the always-on rule path when set) into `<workspace dir>/.skills/<stage>/`. The workspace directory is the issue directory (the `.review` directory under the source issue for review orders, or the per-run directory for refine orders) — the parent of every repository worktree, so the copies stay outside every git tree and never dirty a checkout. The supervisor deletes `<workspace dir>/.skills/` at the start of every run and materializes it again, so a stale copy from an earlier attempt is never read. After a clean cleanup of a per-run checkout the supervisor also removes the copies so that directory can be removed; the issue workspace keeps them until the next run replaces them. Production clones; unit tests may copy from a local `sourceDir` that already matches the pin.
@@ -135,8 +135,6 @@ Skill-index work that cannot materialize never starts a child. Recovery depends 
 - `materializeSkills` throws a plain `Error` for clone failure, pin mismatch, a missing selected skill, and destination or symlink problems. The supervisor treats any error that is not a `WorkspaceSetupError` as a non-retryable `workspace_uncertain` release.
 
 Work without a skill index does not need `RUNNER_SKILL_PACK_GIT_URL`.
-
-One runner process still has one `RUNNER_AGENT_ID`; mixing factory roles in one process is out of this slice.
 
 ## Managed supervisor and child outcome protocol
 
@@ -207,6 +205,7 @@ All limits are environment variables; the full table is in the [README](../READM
 - `RUNNER_MAX_CONCURRENT` (default 1, max 16) — bounds parallel agent sessions per runner.
 - `RUNNER_MAX_RETRIES` + backoff (above) — a crashing issue cannot respawn in a tight loop.
 - `RUNNER_POLL_INTERVAL_MS` (default 30 s, min 1 s) — bounds how often the runner talks to the server.
+- `RUNNER_MAX_RUNS_PER_WINDOW` (optional; see [Usage cap](#usage-cap)) — bounds run starts per sliding window.
 
 And the structural ones:
 
@@ -215,9 +214,52 @@ And the structural ones:
 - **Hosts and credentials:** `RUNNER_BASE_URL` must be http(s) without embedded credentials, and the runner's logs never print the token.
 - **Signals:** Ctrl-C/SIGTERM stops polling after the current cycle finishes; a second signal exits immediately. An interrupted in-flight run therefore finishes (or times out) normally rather than being killed mid-write by shutdown.
 
+### Usage cap
+
+Set `RUNNER_MAX_RUNS_PER_WINDOW` (positive integer) to keep a subscription-backed runner from burning the operator's interactive window. The supervisor counts run starts, meaning spawned children only; a claim that spawns nothing (setup blocked, policy blocked) is not counted. Starts are kept in a sliding window of `RUNNER_USAGE_WINDOW_MS` (default 18000000, 5 h; minimum 60000) and persisted to `<RUNNER_MANAGED_WORKSPACE_ROOT>/.usage/<agentId>.json`, written atomically, so a restart does not reset the cap (the cap therefore requires `RUNNER_MANAGED_WORKSPACE_ROOT`). A missing or corrupt file starts empty and is logged. When the window is full the supervisor does not claim: it logs once per pause with the resume time and sleeps (at most 5 minutes per sleep, then re-checks) until the oldest start ages out. It never falls back to another model. Runs already in flight finish normally. `--once` reports the state in its summary as `usagePaused`, `usageStarts` and `usageMaxRuns`. Unset means no cap.
+
 ### No sandboxing in v1
 
 The runner, and every agent it spawns, runs **with your ordinary user permissions** — the same files, network, and credentials your shell has. There is deliberately no container, jail, or permission sandbox around agent runs in v1: your agent CLI is a general-purpose coding tool that needs your real checkouts. Treat queued backlog work as "execute this prompt on my machine" and only leave work queued that you would hand to an agent session yourself. If that trust model is wrong for your setup, do not run the runner — drive agents interactively over MCP instead.
+
+## Running on a server (Ubuntu)
+
+Two runners on one box: a Claude runner (refine and review) and a Grok runner (implement, research and QA). Both use the same checkout and build with separate env files and tokens.
+
+1. **User and Node.** Create a dedicated user with no production secrets on the machine: `sudo useradd --system --create-home --shell /bin/bash taskboard-runner`. Install Node 22 or newer (from NodeSource or `nvm` for that user) so that `/usr/bin/node` is the binary the units start.
+2. **Checkout and build,** as that user: `git clone <this repo> ~/taskboard && cd ~/taskboard && npm ci && npm run build:runner`. This produces `dist-runner/index.js`.
+3. **Repositories.** Map each factory repository in `RUNNER_REPOSITORIES` without `path`, for example `[{"id":1,"expectedRemote":"https://github.com/owner/repo.git"}]`; the runner clones from the remote into `RUNNER_MANAGED_WORKSPACE_ROOT` (see Managed workspaces).
+4. **Git push credentials.** Give the user a bot GitHub account or a fine-grained token scoped to the factory repositories only (contents and pull requests: read/write), stored in that user's git credential helper. Never put production deploy keys or application secrets on this machine.
+5. **Agent CLIs.** Install each CLI and log in as `taskboard-runner` so its credentials live under that user's `HOME`: `sudo -iu taskboard-runner`, then authenticate `claude` and the Grok CLI there. A systemd unit started as that user sees the same `HOME`.
+6. **Taskboard side.** Register two agents with distinct tokens (Settings → Managed agents), role unset: the Claude profile with `allowedKinds` `refine` and `review`, the Grok profile with `implement`, `research` and `qa`. Put each in its own env file, `/etc/taskboard-runner/claude.env` and `/etc/taskboard-runner/grok.env` (mode `0600`, owned by `taskboard-runner`), with its own `RUNNER_API_TOKEN`, `RUNNER_AGENT_ID`, `RUNNER_AGENT_COMMAND`, `RUNNER_MODEL_*`, `RUNNER_MANAGED_WORKSPACE_ROOT` (a different directory per runner), `RUNNER_REPOSITORIES` and `RUNNER_SKILL_PACK_GIT_URL`. Recommended for the Claude runner: `RUNNER_MAX_RUNS_PER_WINDOW=8` (per 5 h) and `RUNNER_MAX_CONCURRENT=1`.
+7. **systemd template.** Save as `/etc/systemd/system/taskboard-runner@.service` (the instance name selects `/etc/taskboard-runner/<name>.env`):
+
+```ini
+[Unit]
+Description=Taskboard runner (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=taskboard-runner
+WorkingDirectory=/home/taskboard-runner/taskboard
+ExecStart=/usr/bin/node dist-runner/index.js --env-file /etc/taskboard-runner/%i.env
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+```
+
+8. **Start and watch:**
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now taskboard-runner@claude taskboard-runner@grok
+journalctl -u taskboard-runner@claude -f
+```
+
+`systemctl stop` or `restart` sends SIGTERM: the runner stops polling and lets in-flight runs finish or time out before exiting (a second signal exits immediately), so raise `TimeoutStopSec` above `RUNNER_RUN_TIMEOUT_MS` if you want clean drains. To update, `git pull && npm ci && npm run build:runner`, then restart both units.
 
 ## Troubleshooting
 
@@ -233,6 +275,7 @@ The runner, and every agent it spawns, runs **with your ordinary user permission
 - **Factory run held as `workspace_uncertain` after skill materialization** — `materializeSkills` failed (clone, pin mismatch, missing selected skill, or destination/symlink refusal). The supervisor releases the run non-retryable and starts no child. Fix the pack URL, pin, selected skills, or destination on the runner machine, then retry the held work from Managed work controls.
 - **QA run held as `deploy_not_observed`** — the health URL never reported the merged commit within `deployTimeoutMs`. Check that the deploy finished and that the app exposes its commit on the health URL (Coolify: `SOURCE_COMMIT` must reach the running app; Taskboard itself reports it on `/healthz` when `SOURCE_COMMIT` is set), that `healthUrl` in the project's factory settings is reachable from the runner machine, and that the merged commit is the one deployed. Then retry the held QA order from the work controls.
 - **Managed provisioning refuses `projectSlug`** — the work's project slug is not a safe directory component. No child was started; the control plane must send a slug that is a single path segment.
+- **Runner logs `usage cap reached ... not claiming work until <time>`** — `RUNNER_MAX_RUNS_PER_WINDOW` starts have been used in the window. This is intended; the runner resumes by itself. Delete `<root>/.usage/<agentId>.json` only if you deliberately want to reset the count.
 - **Agent exits cleanly but the issue never completes** — the child must write a valid outcome file. The supervisor submits that outcome with `submit_work`. A missing or malformed file is released as `invalid_result` and held for a human.
 
 ## See also

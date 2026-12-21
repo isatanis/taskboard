@@ -2475,3 +2475,114 @@ describe('managed runner: post-deploy QA', () => {
     expect(summary.retainedWorkspacePaths).toContain('/w/IS-12/app');
   });
 });
+
+describe('usage cap', () => {
+  const HOUR = 3_600_000;
+
+  function capped(over: Partial<RunnerConfig> = {}, root?: string) {
+    const dir = root ?? mkdtempSync(join(tmpdir(), 'tb-usage-root-'));
+    if (root === undefined) dirsToClean.push(dir);
+    return {
+      dir,
+      h: harness({
+        config: { maxRunsPerWindow: 2, usageWindowMs: HOUR, managedWorkspaceRoot: dir, ...over },
+      }),
+    };
+  }
+
+  async function runOne(h: Harness, runId: number) {
+    h.client.claimQueue = [work(runId, h.clock)];
+    const p = h.runner.pollOnce();
+    await untilSpawnPending(h.spawner, runId);
+    h.spawner.resolveFor(runId, { exitCode: 1 });
+    return p;
+  }
+
+  it('stops claiming once the window is full and reports it in the summary', async () => {
+    const { h } = capped();
+    const first = await runOne(h, 1);
+    expect(first).toMatchObject({ spawned: 1, usagePaused: false, usageStarts: 1, usageMaxRuns: 2 });
+    const second = await runOne(h, 2);
+    expect(second).toMatchObject({ spawned: 1, usagePaused: true, usageStarts: 2 });
+    expect(h.client.claims).toHaveLength(2);
+
+    h.client.claimQueue = [work(3, h.clock)];
+    const third = await h.runner.pollOnce();
+    expect(third).toMatchObject({ claimed: 0, spawned: 0, usagePaused: true });
+    expect(h.client.claims).toHaveLength(2);
+    expect(h.logs.filter((l) => l.includes('usage cap reached'))).toHaveLength(1);
+  });
+
+  it('resumes when the oldest start ages out of the window', async () => {
+    const { h } = capped({ maxRunsPerWindow: 1 });
+    await runOne(h, 1);
+    h.clock.nowMs += HOUR - 1;
+    expect((await h.runner.pollOnce()).claimed).toBe(0);
+    h.clock.nowMs += 1;
+    const resumed = await runOne(h, 2);
+    expect(resumed.spawned).toBe(1);
+    expect(h.client.claims).toHaveLength(2);
+  });
+
+  it('does not count a claim that spawns nothing', async () => {
+    const { h } = capped({ maxRunsPerWindow: 1 });
+    h.client.claimQueue = [work(1, h.clock, { workBranch: null })];
+    const blocked = await h.runner.pollOnce();
+    expect(blocked).toMatchObject({ setupBlocked: 1, spawned: 0, usageStarts: 0, usagePaused: false });
+    const next = await runOne(h, 2);
+    expect(next.spawned).toBe(1);
+  });
+
+  it('keeps the count across a restart', async () => {
+    const first = capped({ maxRunsPerWindow: 1 });
+    await runOne(first.h, 1);
+    const restarted = capped({ maxRunsPerWindow: 1 }, first.dir);
+    restarted.h.client.claimQueue = [work(2, restarted.h.clock)];
+    const summary = await restarted.h.runner.pollOnce();
+    expect(summary).toMatchObject({ claimed: 0, usagePaused: true, usageStarts: 1 });
+    expect(restarted.h.client.claims).toHaveLength(0);
+    expect(existsSync(join(first.dir, '.usage', '9.json'))).toBe(true);
+  });
+
+  it('never caps a runner without RUNNER_MAX_RUNS_PER_WINDOW', async () => {
+    const h = harness();
+    const summary = await runOne(h, 1);
+    expect(summary).toMatchObject({ usagePaused: false, usageStarts: null, usageMaxRuns: null });
+  });
+
+  it('run() sleeps until the oldest start ages out, logging the pause once', async () => {
+    const sleeps: number[] = [];
+    const wakers: Array<() => void> = [];
+    const dir = mkdtempSync(join(tmpdir(), 'tb-usage-root-'));
+    dirsToClean.push(dir);
+    const h = harness({
+      config: { maxRunsPerWindow: 1, usageWindowMs: HOUR, managedWorkspaceRoot: dir },
+      sleep: (ms) => {
+        sleeps.push(ms);
+        return new Promise<void>((res) => wakers.push(res));
+      },
+    });
+    h.client.claimQueue = [work(42, h.clock), null];
+    const runPromise = h.runner.run();
+    await untilSpawnPending(h.spawner, 42);
+    h.spawner.resolveFor(42, { exitCode: 1 });
+    for (let i = 0; i < 200 && sleeps.length < 1; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(sleeps[0]).toBe(5 * 60_000);
+    expect(h.client.claims).toHaveLength(1);
+
+    wakers.shift()!();
+    for (let i = 0; i < 200 && sleeps.length < 2; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(sleeps).toHaveLength(2);
+    expect(h.client.claims).toHaveLength(1);
+    expect(h.logs.filter((l) => l.includes('usage cap reached'))).toHaveLength(1);
+    expect(h.logs.join('\n')).toContain(new Date(BASE + HOUR).toISOString());
+
+    h.clock.nowMs = BASE + HOUR;
+    wakers.shift()!();
+    for (let i = 0; i < 200 && h.client.claims.length < 2; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(h.client.claims).toHaveLength(2);
+    h.runner.stop();
+    for (const w of wakers) w();
+    await runPromise;
+  });
+});

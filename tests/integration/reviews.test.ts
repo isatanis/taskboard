@@ -807,6 +807,32 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     expect(acquired.work?.skillIndex?.role).toBe('reviewer');
   });
 
+  it('a null-role reviewer whose profile allows refine and review acquires the review and gets its skills', async () => {
+    const s = await setup({ requiresIndependentReview: true, withFactoryProfile: true });
+    await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+    await createAgentsService(testDb).updateAgent(s.reviewer.agent.id, {
+      modelProfile: { ...PROFILE_REVIEWER, allowedKinds: ['refine', 'review'] },
+    });
+    const [reviewerRow] = await testDb
+      .select()
+      .from(agentsTable)
+      .where(eq(agentsTable.id, s.reviewer.agent.id));
+    expect(reviewerRow!.factoryRole).toBeNull();
+
+    const acquired = await s.queue.acquire(s.reviewer.owner, {
+      agentId: s.reviewer.agent.id,
+      issueKey: reviewIssue.key,
+      requestId: randomUUID(),
+    });
+    expect(acquired.work?.kind).toBe('review');
+    expect(acquired.work?.skillIndex).toMatchObject({
+      role: 'reviewer',
+      skillIds: ['team-pr-review'],
+    });
+  });
+
   it('a reviewer whose profile excludes the review kind never receives the work and manual requirement is shown', async () => {
     const s = await setup({ requiresIndependentReview: true });
     await s.submitWork();

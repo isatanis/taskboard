@@ -128,9 +128,10 @@ export function skillIdsForStage(
 }
 
 /**
- * Skill index for a live run: stage from the order (only for agents that
- * carry a factory role), skill ids and pin from the order snapshot so a
- * later profile edit cannot change in-flight work. A fix stage without
+ * Skill index for a live run: stage from the order, skill ids and pin
+ * from the order snapshot so a later profile edit cannot change in-flight
+ * work. An agent without a factory role gets one only when the snapshot
+ * carries a pin or skill ids. A fix stage without
  * its own skill ids uses the implementer's. `alwaysOnRulePath` prefers the snapshotted path;
  * pre-factory snapshots that already carry a pin fall back to the live
  * project profile once.
@@ -142,7 +143,10 @@ async function skillIndexForWork(
   stage: SkillStage,
   snapshot: WorkOrderSnapshot,
 ): Promise<Work['skillIndex']> {
-  if (factoryRole === null) return null;
+  const snapshotHasSkills =
+    snapshot.skillPin != null ||
+    Object.values(snapshot.roleSkillIds ?? {}).some((ids) => ids.length > 0);
+  if (factoryRole === null && !snapshotHasSkills) return null;
   let alwaysOnRulePath = snapshot.alwaysOnRulePath ?? null;
   if (snapshot.alwaysOnRulePath === undefined && snapshot.skillPin != null) {
     const [profile] = await executor
