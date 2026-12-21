@@ -151,6 +151,7 @@ function factoryProfileOut(row: FactoryProfileRow): ProjectFactoryProfile {
     defaultStartMode: row.defaultStartMode,
     defaultModelPolicy: row.defaultModelPolicy ?? null,
     refineModelPolicy: row.refineModelPolicy ?? null,
+    reviewModelPolicy: row.reviewModelPolicy ?? null,
     cycleCap: row.cycleCap,
     wallTimeCapMs: row.wallTimeCapMs,
     requiresIndependentReview: row.requiresIndependentReview,

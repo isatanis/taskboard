@@ -987,6 +987,58 @@ function FactoryWorkspacePanel({
         </p>
         <div className="field-row">
           <div className="field">
+            <label htmlFor={`${idPrefix}-review-profile`}>Review model profile id</label>
+            <input
+              id={`${idPrefix}-review-profile`}
+              type="text"
+              autoComplete="off"
+              value={form.reviewModelProfileId}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('reviewModelProfileId', event.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-review-provider`}>Review model provider</label>
+            <input
+              id={`${idPrefix}-review-provider`}
+              type="text"
+              autoComplete="off"
+              value={form.reviewModelProvider}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('reviewModelProvider', event.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-review-model`}>Review exact model</label>
+            <input
+              id={`${idPrefix}-review-model`}
+              type="text"
+              autoComplete="off"
+              value={form.reviewModel}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('reviewModel', event.target.value)}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor={`${idPrefix}-review-reasoning`}>Review reasoning setting</label>
+            <input
+              id={`${idPrefix}-review-reasoning`}
+              type="text"
+              autoComplete="off"
+              placeholder="e.g. high"
+              value={form.reviewModelReasoningEffort}
+              disabled={fieldsDisabled}
+              onChange={(event) => patch('reviewModelReasoningEffort', event.target.value)}
+            />
+          </div>
+        </div>
+        <p className="field-hint">
+          Independent review orders run under this exact profile, so a different model than the
+          implementer can review the work (for example Claude reviewing Grok). With no review
+          model the review reuses the implementer's exact profile.
+        </p>
+        <div className="field-row">
+          <div className="field">
             <label htmlFor={`${idPrefix}-cycle-cap`}>Cycle cap</label>
             <input
               id={`${idPrefix}-cycle-cap`}

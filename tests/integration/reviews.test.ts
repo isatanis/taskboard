@@ -337,7 +337,19 @@ async function setup(opts: SetupOptions = {}) {
     );
   }
 
-  return { project: project!, repo: repo!, issue, order, snapshot, implementer, reviewer, queue, work, submitWork };
+  return {
+    project: project!,
+    repo: repo!,
+    issue,
+    order,
+    snapshot,
+    implementer,
+    reviewer,
+    queue,
+    work,
+    submitWork,
+    seedAgentRow,
+  };
 }
 
 async function submitVerdict(opts: {
@@ -1934,6 +1946,136 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
       profileId: 'profile-A',
       provider: 'openai',
       model: 'gpt-5.2-2026-01-01',
+    });
+  });
+
+  describe('project reviewModelPolicy', () => {
+    const PROFILE_CLAUDE: AgentModelProfile = {
+      profileId: 'profile-claude',
+      provider: 'anthropic',
+      model: 'claude-opus-5',
+      reasoningEffort: 'high',
+      allowedKinds: ['refine', 'review'],
+      pricingSupported: true,
+    };
+    const EXACT_CLAUDE = {
+      mode: 'exact' as const,
+      profileId: 'profile-claude',
+      provider: 'anthropic',
+      model: 'claude-opus-5',
+      reasoningEffort: 'high',
+      pricingSupported: true,
+    };
+
+    async function setReviewPolicy(projectId: number, policy: typeof EXACT_CLAUDE | null) {
+      await createFactoryProfilesService(testDb).upsert(projectId, {
+        roleSkillIds: { implementer: [], reviewer: [], qa: [] },
+        reviewModelPolicy: policy,
+      });
+    }
+
+    it('auto-created review snapshots the configured Claude tuple; only the Claude agent can acquire it', async () => {
+      const s = await setup({ requiresIndependentReview: true });
+      const claude = await s.seedAgentRow('Claude reviewer', PROFILE_CLAUDE);
+      await setReviewPolicy(s.project.id, EXACT_CLAUDE);
+      await s.submitWork();
+
+      const [row] = await testDb.select().from(reviewRequestsTable);
+      expect(row!.state).toBe('pending');
+      const reviewOrder = await orderRow(row!.reviewOrderId!);
+      expect(reviewOrder.snapshot.modelPolicy).toMatchObject({
+        mode: 'exact',
+        profileId: 'profile-claude',
+        provider: 'anthropic',
+        model: 'claude-opus-5',
+      });
+      const reviewIssue = await issueRow(row!.reviewIssueId);
+
+      await expectApiError(
+        s.queue.acquire(s.implementer.owner, {
+          agentId: s.implementer.agent.id,
+          issueKey: reviewIssue.key,
+          requestId: randomUUID(),
+        }),
+        409,
+      );
+      // The grok-style source tuple (profile-A) is not the review tuple either.
+      await expectApiError(
+        s.queue.acquire(s.reviewer.owner, {
+          agentId: s.reviewer.agent.id,
+          issueKey: reviewIssue.key,
+          requestId: randomUUID(),
+        }),
+        409,
+      );
+      const acquired = await s.queue.acquire(claude.owner, {
+        agentId: claude.agent.id,
+        issueKey: reviewIssue.key,
+        requestId: randomUUID(),
+      });
+      expect(acquired.work).not.toBeNull();
+    });
+
+    it('lets a source with an allowed policy be reviewed when reviewModelPolicy is set', async () => {
+      const s = await setup({
+        requiresIndependentReview: false,
+        modelPolicy: { mode: 'allowed', profileIds: ['profile-A'] },
+      });
+      await s.seedAgentRow('Claude reviewer', PROFILE_CLAUDE);
+      const submitted = await s.submitWork();
+      const reviews = createReviewsService(testDb);
+
+      await expectApiError(
+        reviews.requestReview(submitted.deliveryId, ownerKey, randomUUID(), {}),
+        409,
+      );
+      await setReviewPolicy(s.project.id, EXACT_CLAUDE);
+      const created = await reviews.requestReview(submitted.deliveryId, ownerKey, randomUUID(), {});
+      expect(created.state).toBe('pending');
+      const reviewOrder = await orderRow(created.reviewOrderId!);
+      expect(reviewOrder.snapshot.modelPolicy).toMatchObject({
+        mode: 'exact',
+        profileId: 'profile-claude',
+      });
+    });
+
+    it('an unresolvable id-only reviewModelPolicy fails the same approval gate; clearing restores source reuse', async () => {
+      const s = await setup({ requiresIndependentReview: false });
+      const submitted = await s.submitWork();
+      const reviews = createReviewsService(testDb);
+
+      // An id-only policy no agent registers cannot be resolved (a tuple is
+      // never guessed), exactly as for any other review approval.
+      await createFactoryProfilesService(testDb).upsert(s.project.id, {
+        roleSkillIds: { implementer: [], reviewer: [], qa: [] },
+        reviewModelPolicy: { mode: 'exact', profileId: 'profile-claude' },
+      });
+      await expectApiError(
+        reviews.requestReview(submitted.deliveryId, ownerKey, randomUUID(), {}),
+        409,
+      );
+      expect(await testDb.select().from(reviewRequestsTable)).toHaveLength(0);
+
+      await setReviewPolicy(s.project.id, null);
+      const created = await reviews.requestReview(submitted.deliveryId, ownerKey, randomUUID(), {});
+      const reviewOrder = await orderRow(created.reviewOrderId!);
+      expect(reviewOrder.snapshot.modelPolicy).toMatchObject({
+        mode: 'exact',
+        profileId: 'profile-A',
+      });
+    });
+
+    it('an explicit policy still must equal the source policy even when reviewModelPolicy is set', async () => {
+      const s = await setup({ requiresIndependentReview: false });
+      await s.seedAgentRow('Claude reviewer', PROFILE_CLAUDE);
+      await setReviewPolicy(s.project.id, EXACT_CLAUDE);
+      const submitted = await s.submitWork();
+      await expectApiError(
+        createReviewsService(testDb).requestReview(submitted.deliveryId, ownerKey, randomUUID(), {
+          modelPolicy: EXACT_CLAUDE,
+        }),
+        409,
+      );
     });
   });
 

@@ -863,6 +863,14 @@ export const upsertProjectFactoryProfileRequestSchema = z.object({
   defaultStartMode: startModeSchema.optional(),
   defaultModelPolicy: modelPolicySchema.nullable().optional(),
   refineModelPolicy: modelPolicySchema.nullable().optional(),
+  // A review order must name one exact profile (never an allowed list or
+  // inherit), so the owner-configured reviewer tuple is unambiguous.
+  reviewModelPolicy: modelPolicySchema
+    .refine((policy) => policy.mode === 'exact', {
+      message: 'Review model policy must be an exact profile (mode "exact")',
+    })
+    .nullable()
+    .optional(),
   cycleCap: z.number().int().min(1).max(20).optional(),
   wallTimeCapMs: z.number().int().positive().nullable().optional(),
   requiresIndependentReview: z.boolean().optional(),
@@ -895,6 +903,7 @@ export const projectFactoryProfileSchema = z.object({
   defaultStartMode: startModeSchema,
   defaultModelPolicy: modelPolicySchema.nullable(),
   refineModelPolicy: modelPolicySchema.nullable(),
+  reviewModelPolicy: modelPolicySchema.nullable(),
   cycleCap: z.number().int().min(1).max(20),
   wallTimeCapMs: z.number().int().positive().nullable(),
   requiresIndependentReview: z.boolean(),

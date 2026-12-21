@@ -532,6 +532,44 @@ describe.skipIf(!url)('factory settings: owner agent updates', () => {
     expect([401, 403]).toContain(unauth.status);
   });
 
+  it('persists an exact reviewModelPolicy, refuses non-exact modes, keeps it when omitted, and clears it with null', async () => {
+    const project = await seedProject();
+    const path = `/api/v1/work/projects/${project.id}/factory-profile`;
+    const roleSkillIds = { implementer: [], reviewer: [], qa: [] };
+    const exact = {
+      mode: 'exact',
+      profileId: 'claude-opus',
+      provider: 'anthropic',
+      model: 'claude-opus-5',
+    };
+
+    const saved = await req('PUT', path, { roleSkillIds, reviewModelPolicy: exact });
+    expect(saved.status).toBe(200);
+    expect(saved.body.reviewModelPolicy).toMatchObject(exact);
+
+    const inherit = await req('PUT', path, {
+      roleSkillIds,
+      reviewModelPolicy: { mode: 'inherit', parent: 'claude-opus' },
+    });
+    expect(inherit.status).toBe(400);
+    expect(inherit.body.error).toMatch(/exact/i);
+    const allowed = await req('PUT', path, {
+      roleSkillIds,
+      reviewModelPolicy: { mode: 'allowed', profileIds: ['claude-opus'] },
+    });
+    expect(allowed.status).toBe(400);
+
+    const kept = await req('PUT', path, { roleSkillIds });
+    expect(kept.status).toBe(200);
+    expect(kept.body.reviewModelPolicy).toMatchObject(exact);
+
+    const cleared = await req('PUT', path, { roleSkillIds, reviewModelPolicy: null });
+    expect(cleared.status).toBe(200);
+    expect(cleared.body.reviewModelPolicy).toBeNull();
+    const got = await req('GET', path);
+    expect(got.body.reviewModelPolicy).toBeNull();
+  });
+
   it('validates pin SHA and git URL, refuses a mismatched pin unless the pack pin is updated, and 404s unknown projects', async () => {
     const project = await seedProject();
     const skillPacks = createSkillPacksService(testDb);

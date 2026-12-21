@@ -38,6 +38,7 @@ function profile(over: Partial<ProjectFactoryProfile> = {}): ProjectFactoryProfi
     defaultStartMode: 'autonomous',
     defaultModelPolicy: null,
     refineModelPolicy: null,
+    reviewModelPolicy: null,
     cycleCap: 5,
     wallTimeCapMs: null,
     requiresIndependentReview: true,
@@ -246,6 +247,7 @@ describe('buildFactoryProfilePayload', () => {
       qaProfile: null,
       defaultModelPolicy: null,
       refineModelPolicy: null,
+      reviewModelPolicy: null,
     });
     expect(result.payload.updatePackPin).toBeUndefined();
   });
@@ -409,6 +411,7 @@ describe('buildFactoryProfilePayload', () => {
       qaProfile: null,
       defaultModelPolicy: null,
       refineModelPolicy: null,
+      reviewModelPolicy: null,
     });
   });
 
@@ -445,5 +448,40 @@ describe('buildFactoryProfilePayload', () => {
     const partial = buildFactoryProfilePayload(form, [PACK]);
     expect(partial.ok).toBe(false);
     if (!partial.ok) expect(partial.error).toContain('refine model policy');
+  });
+
+  it('round-trips the review model policy and refuses a partial tuple', () => {
+    const form = factoryWorkspaceFormFromProfile(profile());
+    form.reviewModelProfileId = 'claude-opus-review';
+    form.reviewModelProvider = 'anthropic';
+    form.reviewModel = 'claude-opus-5';
+    form.reviewModelReasoningEffort = 'high';
+    const built = buildFactoryProfilePayload(form, [PACK]);
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+    expect(built.payload.reviewModelPolicy).toEqual({
+      mode: 'exact',
+      profileId: 'claude-opus-review',
+      provider: 'anthropic',
+      model: 'claude-opus-5',
+      reasoningEffort: 'high',
+    });
+    expect(built.payload.refineModelPolicy).toBeNull();
+    const again = factoryWorkspaceFormFromProfile(
+      profile({ reviewModelPolicy: built.payload.reviewModelPolicy ?? null }),
+    );
+    expect(again.reviewModelProfileId).toBe('claude-opus-review');
+    expect(again.reviewModel).toBe('claude-opus-5');
+    expect(again.reviewModelReasoningEffort).toBe('high');
+
+    form.reviewModel = '';
+    const partial = buildFactoryProfilePayload(form, [PACK]);
+    expect(partial.ok).toBe(false);
+    if (!partial.ok) expect(partial.error).toContain('review model policy');
+
+    const cleared = factoryWorkspaceFormFromProfile(profile());
+    const clearedBuilt = buildFactoryProfilePayload(cleared, [PACK]);
+    expect(clearedBuilt.ok).toBe(true);
+    if (clearedBuilt.ok) expect(clearedBuilt.payload.reviewModelPolicy).toBeNull();
   });
 });

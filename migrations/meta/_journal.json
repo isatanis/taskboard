@@ -183,6 +183,13 @@
       "when": 1797822884029,
       "tag": "0025_daily_prism",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1797837652171,
+      "tag": "0026_quick_spyke",
+      "breakpoints": true
     }
   ]
 }
