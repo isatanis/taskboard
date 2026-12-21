@@ -1313,7 +1313,7 @@ export default function ProjectsPage() {
                         disabled={modeBusyId !== null}
                         onClick={() => void switchMode(project, 'paused')}
                       >
-                        {modeBusyId === project.id ? 'Pausing…' : 'Pause managed work'}
+                        {modeBusyId === project.id ? 'Pausing…' : 'Pause agent work'}
                       </button>
                     )}
                     {project.executionMode === 'paused' && (
@@ -1323,7 +1323,7 @@ export default function ProjectsPage() {
                         disabled={modeBusyId !== null}
                         onClick={() => void switchMode(project, 'managed')}
                       >
-                        {modeBusyId === project.id ? 'Resuming…' : 'Resume managed work'}
+                        {modeBusyId === project.id ? 'Resuming…' : 'Resume agent work'}
                       </button>
                     )}
                   </div>

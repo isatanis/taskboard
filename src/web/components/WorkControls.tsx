@@ -7,6 +7,7 @@ import type {
 import { api, ApiError } from '../api/client.js';
 import { dispatchInboxChanged } from '../lib/inboxEvents.js';
 import { registeredReviewProfiles, reviewRequestSelection } from '../lib/reviewRequest.js';
+import { WORK_KIND_LABELS, WORK_STATE_LABELS } from '../lib/workLabels.js';
 import Markdown from './Markdown.js';
 import MarkdownEditor from './MarkdownEditor.js';
 
@@ -35,46 +36,6 @@ function modelPolicyLabel(policy: ModelPolicy | undefined): string {
       return policy.profileId;
     case 'allowed':
       return `one of ${policy.profileIds.join(', ')}`;
-  }
-}
-
-function orderStateLabel(state: string): string {
-  switch (state) {
-    case 'queued':
-      return 'Queued';
-    case 'running':
-      return 'Running';
-    case 'waiting_answer':
-      return 'Waiting for your answer';
-    case 'retry_wait':
-      return 'Retry scheduled';
-    case 'held':
-      return 'Paused';
-    case 'submitted':
-      return 'Waiting for your review';
-    case 'accepted':
-      return 'Accepted';
-    case 'superseded':
-      return 'Replaced';
-    case 'cancelled':
-      return 'Cancelled';
-    default:
-      return state;
-  }
-}
-
-function workKindLabel(kind: string): string {
-  switch (kind) {
-    case 'implement':
-      return 'Implementation';
-    case 'research':
-      return 'Research';
-    case 'refine':
-      return 'Refinement';
-    case 'review':
-      return 'Review';
-    default:
-      return kind;
   }
 }
 
@@ -311,7 +272,7 @@ export default function WorkControls({ issueId, onChanged }: WorkControlsProps) 
   const statusLine =
     order === null
       ? 'No agent work is queued for this issue.'
-      : `${workKindLabel(order.kind)} · ${orderStateLabel(order.state)}`;
+      : `${WORK_KIND_LABELS[order.kind]} · ${WORK_STATE_LABELS[order.state]}`;
 
   return (
     <section className="detail-section" aria-labelledby="work-controls-title">

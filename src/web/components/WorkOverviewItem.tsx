@@ -4,6 +4,7 @@ import {
   workItemActionLabel,
   workItemKindLabel,
 } from '../lib/workOverview.js';
+import { WORK_KIND_LABELS, WORK_STATE_LABELS } from '../lib/workLabels.js';
 import Markdown from './Markdown.js';
 import StatusPill from './StatusPill.js';
 
@@ -56,13 +57,14 @@ export default function WorkOverviewItem({ item }: { item: WorkOverviewItemData 
             )}
             {item.run !== null && (
               <li>
-                Last heartbeat {formatInstant(item.run.heartbeatAt)} · lease until{' '}
+                Last heartbeat {formatInstant(item.run.heartbeatAt)} · active until{' '}
                 {formatInstant(item.run.expiresAt)}
               </li>
             )}
             {item.order !== null && (
               <li>
-                Plan #{String(item.order.id)} · {item.order.kind} · {item.order.state} · version{' '}
+                Plan #{String(item.order.id)} · {WORK_KIND_LABELS[item.order.kind]} ·{' '}
+                {WORK_STATE_LABELS[item.order.state]} · version{' '}
                 {String(item.order.scopeVersion)}
               </li>
             )}

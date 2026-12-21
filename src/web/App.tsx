@@ -243,30 +243,35 @@ function MoreNav({ mobile }: { mobile: boolean }) {
   }, [open]);
 
   return (
-    <div className={`nav-more${mobile ? ' nav-more--mobile' : ''}`} ref={wrapRef}>
+    <div
+      className={`nav-more${mobile ? ' nav-more--mobile' : ''}`}
+      ref={wrapRef}
+      onBlur={(event) => {
+        // A null target is a pointer press (Safari does not focus links);
+        // closing then would swallow the click.
+        const next = event.relatedTarget;
+        if (next !== null && !event.currentTarget.contains(next)) setOpen(false);
+      }}
+    >
       <button
         ref={buttonRef}
         type="button"
         className={active ? 'nav-link active' : 'nav-link'}
         aria-label="More pages"
-        aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
       >
-        <NavIcon path="M5 12h.01M12 12h.01M19 12h.01" />
+        <NavIcon path="M4 12h2M11 12h2M18 12h2" />
         <span>More</span>
       </button>
       {open && (
         <div
           className={`nav-more-menu nav-more-menu--${mobile ? 'above' : 'below'}`}
-          role="menu"
-          aria-label="More pages"
         >
           {MORE_NAV_ITEMS.map((item) => (
             <NavLink
               key={item.to}
               to={item.to}
-              role="menuitem"
               className={({ isActive }) =>
                 isActive ? 'nav-more-item active' : 'nav-more-item'
               }

@@ -206,9 +206,9 @@ export default function ProposalReview({
     <section className="detail-section" aria-labelledby="proposal-review-title">
       <h2 id="proposal-review-title">Suggested rewrite</h2>
       <p className="state-message">
-        An agent suggested a clearer objective, criteria, and child drafts. Nothing changes until
-        you apply or reject it. Applying creates the child drafts; each child still starts on its
-        own.
+        An agent suggested a clearer objective, criteria, and child drafts. A pending suggestion
+        changes nothing until it is applied or rejected; projects with factory settings can apply a
+        clear one automatically. Applying creates the child drafts and queues the eligible ones.
       </p>
       {loadError !== null && (
         <p className="inline-error" role="alert">
