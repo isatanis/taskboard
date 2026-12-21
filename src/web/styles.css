@@ -35,6 +35,9 @@
   --gutter: clamp(16px, 4vw, 60px);
   --topbar: 64px;
   --bottombar: calc(66px + env(safe-area-inset-bottom));
+  /* viewport-fit=cover lets content reach under a landscape notch. */
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
   --hatch: repeating-linear-gradient(115deg, currentColor 0 2px, transparent 2px 6px);
 }
 
@@ -111,7 +114,7 @@ code, kbd, time {
   top: 0;
   gap: 16px;
   min-height: var(--topbar);
-  padding-inline: var(--gutter);
+  padding-inline: max(var(--gutter), var(--safe-left)) max(var(--gutter), var(--safe-right));
 }
 
 .wordmark, .auth-wordmark {
@@ -195,7 +198,7 @@ code, kbd, time {
   position: fixed;
   inset: auto 0 0;
   min-height: var(--bottombar);
-  padding: 0 8px env(safe-area-inset-bottom) 2px;
+  padding: 0 max(8px, var(--safe-right)) env(safe-area-inset-bottom) max(2px, var(--safe-left));
 }
 
 .nav-link {
@@ -306,7 +309,8 @@ code, kbd, time {
 .page {
   max-width: 1180px;
   margin-inline: auto;
-  padding: clamp(24px, 4vw, 48px) var(--gutter) calc(var(--bottombar) + 48px);
+  padding: clamp(24px, 4vw, 48px) max(var(--gutter), var(--safe-right))
+    calc(var(--bottombar) + 48px) max(var(--gutter), var(--safe-left));
   overflow-wrap: anywhere;
   counter-reset: section;
 }
@@ -385,7 +389,7 @@ h2 .insights-tag {
   display: grid;
   place-items: center;
   min-height: 100dvh;
-  padding: 24px 16px;
+  padding: 24px max(16px, var(--safe-right)) 24px max(16px, var(--safe-left));
   background-color: var(--ink);
   background-image: radial-gradient(var(--ink-line) 0.8px, transparent 1px);
   background-size: 16px 16px;
@@ -433,7 +437,7 @@ h2 .insights-tag {
 }
 
 .auth-loading {
-  padding: var(--gutter);
+  padding: var(--gutter) max(var(--gutter), var(--safe-right)) var(--gutter) max(var(--gutter), var(--safe-left));
 }
 
 .auth-switch {
@@ -458,7 +462,7 @@ h2 .insights-tag {
   justify-content: center;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 16px 16px 32px;
+  padding: 16px max(16px, var(--safe-right)) 32px max(16px, var(--safe-left));
   background: rgb(10 28 22 / 68%);
 }
 
@@ -2063,7 +2067,7 @@ a.entity-title:hover {
   justify-content: center;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 16px 16px 32px;
+  padding: 16px max(16px, var(--safe-right)) 32px max(16px, var(--safe-left));
   background: rgb(10 28 22 / 68%);
 }
 

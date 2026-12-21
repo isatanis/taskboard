@@ -3,6 +3,7 @@ import {
   defaultRepositoriesLabel,
   parseSettingsSubject,
   projectPath,
+  replaceById,
   repositoryPath,
 } from '../../src/web/lib/recordPages.js';
 
@@ -10,6 +11,16 @@ describe('record paths', () => {
   it('encodes slugs that contain reserved characters', () => {
     expect(projectPath('web app')).toBe('/projects/web%20app');
     expect(repositoryPath('owner/repo?x')).toBe('/repositories/owner%2Frepo%3Fx');
+  });
+});
+
+describe('replaceById', () => {
+  it('swaps in the saved row and keeps the others', () => {
+    const rows = [
+      { id: 1, name: 'a' },
+      { id: 2, name: 'b' },
+    ];
+    expect(replaceById(rows, { id: 2, name: 'saved' })).toEqual([rows[0], { id: 2, name: 'saved' }]);
   });
 });
 

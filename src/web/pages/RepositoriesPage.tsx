@@ -13,7 +13,7 @@ import Markdown from '../components/Markdown.js';
 import MarkdownEditor from '../components/MarkdownEditor.js';
 import Slip from '../components/Slip.js';
 import { githubInstallationLabel } from '../lib/githubInstallationLabel.js';
-import { repositoryPath } from '../lib/recordPages.js';
+import { replaceById, repositoryPath } from '../lib/recordPages.js';
 
 function errorMessage(err: unknown): string {
   return err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
@@ -645,8 +645,10 @@ function RepositoryRecord({ slug }: { slug: string }) {
     try {
       setRepositories(await api<RepositoryResponse[]>('/api/v1/repositories'));
       setError(null);
+      return true;
     } catch (err) {
       setError(errorMessage(err));
+      return false;
     } finally {
       setLoading(false);
     }
@@ -693,8 +695,12 @@ function RepositoryRecord({ slug }: { slug: string }) {
       navigate(repositoryPath(saved.slug), { replace: true });
       return;
     }
+    // The write landed: show it even if the reload below fails.
+    setRepositories((rows) => replaceById(rows, saved));
+    if (!(await load())) {
+      setError((message) => `${message ?? ''} The change was saved; retry to reload.`);
+    }
     setEditing(false);
-    await load();
   }
 
   function closeEdit() {

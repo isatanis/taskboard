@@ -16,6 +16,10 @@ beforeAll(async () => {
   await mkdir(join(webRoot, 'assets'), { recursive: true });
   await writeFile(join(webRoot, 'index.html'), INDEX_HTML);
   await writeFile(join(webRoot, 'assets', 'app.js'), 'console.log("app");\n');
+  await writeFile(join(webRoot, 'manifest.webmanifest'), '{"name":"Taskboard"}\n');
+  await writeFile(join(webRoot, 'sw.js'), 'self.addEventListener("fetch", () => {});\n');
+  await mkdir(join(webRoot, 'icons'), { recursive: true });
+  await writeFile(join(webRoot, 'icons', 'icon-192.png'), 'png-bytes');
   await writeFile(join(tempRoot, 'secret.txt'), SECRET);
 });
 
@@ -46,6 +50,43 @@ describe('SPA static serving', () => {
     const res = await appWithWebRoot().request('/assets/app.js');
     expect(res.status).toBe(200);
     expect(await res.text()).toContain('console.log("app")');
+  });
+
+  it('GET /manifest.webmanifest serves the web app manifest', async () => {
+    const res = await appWithWebRoot().request('/manifest.webmanifest');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toContain('application/manifest+json');
+    expect(await res.json()).toEqual({ name: 'Taskboard' });
+  });
+
+  it('GET /sw.js serves the service worker and disables caching', async () => {
+    const res = await appWithWebRoot().request('/sw.js');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toContain('javascript');
+    expect(res.headers.get('cache-control')).toBe('no-cache');
+    expect(await res.text()).toContain('addEventListener("fetch"');
+  });
+
+  it('GET /icons/icon-192.png serves the install icon', async () => {
+    const res = await appWithWebRoot().request('/icons/icon-192.png');
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('png-bytes');
+  });
+
+  it.each(['/', '/index.html', '/issues', '/projects/1'])(
+    'GET %s revalidates the HTML shell',
+    async (path) => {
+      const res = await appWithWebRoot().request(path);
+      expect(res.headers.get('content-type')).toContain('text/html');
+      expect(res.headers.get('cache-control')).toBe('no-cache');
+    },
+  );
+
+  it('leaves hashed assets and non-page responses without the shell cache header', async () => {
+    for (const path of ['/assets/app.js', '/healthz', '/api/v1/unknown']) {
+      const res = await appWithWebRoot().request(path);
+      expect(res.headers.get('cache-control')).toBeNull();
+    }
   });
 
   it('HEAD / returns headers without a body', async () => {
