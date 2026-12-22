@@ -58,7 +58,9 @@ content() {
   pg_restore -f - "$1" | grep -v '^\\[a-z]*restrict ' | sha256sum
 }
 if [ "$kind" = premigrate ]; then
-  previous=$(ls -1 "$dir"/premigrate-*.dump | grep -vxF "$dir/$name" | sort | tail -n 1)
+  # Only an older name qualifies: two containers booting together would otherwise
+  # each delete the other's dump and leave none.
+  previous=$(ls -1 "$dir"/premigrate-*.dump | awk -v new="$dir/$name" '$0 < new' | sort | tail -n 1)
   if [ -n "$previous" ] && [ "$(content "$previous")" = "$(content "$dir/$name")" ]; then
     rm -f "$previous" "$previous.sha256"
     echo "backup: removed $previous (same content as the new backup)"

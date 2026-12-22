@@ -142,6 +142,8 @@ docker exec -i <backup-container> sh -c 'cat > /backups/offsite.dmp' < downloade
 4. Restart the application.
 5. Sign in and check your data. The old database is kept as `taskboard_before_restore_<time>`; drop it with `dropdb <name>` once you no longer need it.
 
+If `apply` is killed outright during the swap, the app can log `database "taskboard" is not currently accepting connections`. Your data is intact; reopen it from the `backup` container with `psql -d postgres -c 'ALTER DATABASE "taskboard" WITH ALLOW_CONNECTIONS true'` (use your `POSTGRES_DB`).
+
 **Lost server or volume:** deploy the app on the new server with the same environment variables, copy the off-site file in as above, then follow steps 2–5. Restore before creating an account on `/setup`.
 
 ## Verify after deploy

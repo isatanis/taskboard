@@ -30,7 +30,7 @@ pg_restore -f /dev/null "$file" || fail "$file is not a complete pg_dump custom 
 target="restore_$(date -u +%Y%m%d%H%M%S)_$$"
 createdb -T template0 "$target"
 trap 'dropdb --if-exists --force "$target"' EXIT
-trap 'exit 1' INT TERM
+trap 'exit 1' HUP INT TERM
 pg_restore --exit-on-error --single-transaction --no-owner --no-privileges -d "$target" "$file" ||
   fail "pg_restore could not load $file"
 
@@ -78,7 +78,12 @@ fi
 previous="${live}_before_$target"
 exists=$(echo "SELECT 1 FROM pg_database WHERE datname = :'live'" |
   psql -X -q -t -A -v ON_ERROR_STOP=1 -v live="$live" -d postgres)
+reopen() {
+  echo 'ALTER DATABASE :"live" WITH ALLOW_CONNECTIONS true' | psql -X -q -v live="$live" -d postgres
+}
 if [ -n "$exists" ]; then
+  # Any exit from here on must not leave the live database closed.
+  trap 'reopen; dropdb --if-exists --force "$target"' EXIT
   # Refuse new connections first so the app cannot reconnect mid-swap. The two
   # renames commit together.
   psql -X -q -v ON_ERROR_STOP=1 -v live="$live" -d postgres >/dev/null <<'SQL'
@@ -90,8 +95,6 @@ ALTER DATABASE :"live" RENAME TO :"previous";
 ALTER DATABASE :"target" RENAME TO :"live";
 SQL
   then
-    echo 'ALTER DATABASE :"live" WITH ALLOW_CONNECTIONS true' |
-      psql -X -q -v live="$live" -d postgres
     fail "could not swap the databases; $live is unchanged"
   fi
 else
