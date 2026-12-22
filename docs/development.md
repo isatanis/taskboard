@@ -40,6 +40,16 @@ TEST_DATABASE_URL=postgres://test:test@localhost:5433/taskboard_test npm test
 
 Integration files share that database, truncate it between tests, and run serially. Run `npm run typecheck` and `npm test` before considering a change done, and use the command above whenever the change touches routes, services, auth, MCP, or webhooks.
 
+## Continuous integration
+
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs on pull requests only, with a read-only token and no secrets; actions are pinned to commit SHAs. It runs `npm run typecheck`, both builds, and the full test suite in four `vitest --shard` jobs, each with its own Postgres 16 service. The `ci` job fails unless all of those succeeded, so it is the one check to require in branch protection. A new push to a pull request cancels the run it supersedes. A pull request with merge conflicts gets no run until the conflict is resolved.
+
+The workflow sets `TEST_DATABASE_REQUIRED=true`, which makes vitest refuse to start without `TEST_DATABASE_URL` instead of skipping the integration tests. With `CI=true` the test and hook timeouts are 30 seconds. To reproduce one shard:
+
+```bash
+TEST_DATABASE_URL=postgres://test:test@localhost:5433/taskboard_test npm test -- --shard=1/4
+```
+
 ## Migrations
 
 `src/server/db/schema.ts` is the schema source. After a schema change:

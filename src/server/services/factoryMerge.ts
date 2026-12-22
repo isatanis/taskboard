@@ -20,6 +20,7 @@ import type {
   GitHubCombinedStatus,
 } from '../github/client.js';
 import { applyFactoryRepairTx } from './factoryCycles.js';
+import { clearNoChecksWait, NO_CHECKS_OUTCOME, recordNoChecksWait } from './mergeWait.js';
 import { createReconcileDeliveryService } from './reconcileDelivery.js';
 import { loadReviewGateState } from './reviews.js';
 import { bumpContext } from './workContext.js';
@@ -32,6 +33,10 @@ const PASSING_CONCLUSIONS: ReadonlySet<string> = new Set(['success', 'neutral', 
 export const MAX_CI_FAILURES = 10;
 export const CI_FAILURE_DETAIL_CHARS = 2048;
 export const MERGE_SWEEP_LIMIT = 25;
+/** GitHub computes mergeability lazily; a first read of a new head is often unknown. */
+const MERGEABILITY_RETRY_MS = [1_000, 2_000];
+/** Later looks at a head whose mergeability stayed unknown: no event reports it. */
+export const MERGEABILITY_RECHECK_MS = [30_000, 120_000, 600_000];
 /** An attempt that never recorded an outcome (crash) may be claimed again after this long. */
 const ATTEMPT_STALE_MS = 10 * 60 * 1000;
 
@@ -44,9 +49,11 @@ export interface ChecksSummary {
   /**
    * `red` covers repairable failures (listed in `failures`) and blocking
    * conclusions with nothing to repair (cancelled, action required);
-   * `pending` means something is still queued or running.
+   * `pending` means something is still queued or running; `none` means
+   * nothing is wrong but nothing passed either (no checks registered, or
+   * only skipped and neutral runs), which must never merge.
    */
-  state: 'green' | 'pending' | 'red';
+  state: 'green' | 'pending' | 'red' | 'none';
   failures: FailedCheck[];
 }
 
@@ -56,7 +63,8 @@ function truncate(text: string, maxChars: number): string {
 
 /**
  * Fold the check runs and the combined commit status of one head SHA into
- * a single verdict. A commit with no checks and no statuses is green.
+ * a single verdict. Green needs at least one successful run or status: a
+ * commit is unchecked for a while after every push.
  */
 export function summarizeChecks(
   runs: GitHubCheckRunList,
@@ -65,6 +73,7 @@ export function summarizeChecks(
   const failures: FailedCheck[] = [];
   let blocked = false;
   let pending = runs.totalCount > runs.runs.length;
+  let succeeded = combined.totalCount > 0 && combined.state === 'success';
 
   for (const run of runs.runs) {
     if (run.status !== 'completed') {
@@ -72,6 +81,7 @@ export function summarizeChecks(
       continue;
     }
     const conclusion = run.conclusion ?? '';
+    if (conclusion === 'success') succeeded = true;
     if (PASSING_CONCLUSIONS.has(conclusion)) continue;
     if (REPAIRABLE_CONCLUSIONS.has(conclusion)) {
       const detail = [run.outputTitle, run.outputSummary]
@@ -106,12 +116,14 @@ export function summarizeChecks(
   if (failures.length > 0 || blocked) {
     return { state: 'red', failures: failures.slice(0, MAX_CI_FAILURES) };
   }
-  return { state: pending ? 'pending' : 'green', failures: [] };
+  if (pending) return { state: 'pending', failures: [] };
+  return { state: succeeded ? 'green' : 'none', failures: [] };
 }
 
 export type FactoryMergeOutcome =
   | 'skipped'
   | 'pending'
+  | 'no_checks'
   | 'merged'
   | 'repaired'
   | 'held'
@@ -137,6 +149,9 @@ export interface FactoryMergeServiceDeps {
   /** Partial fakes (review-only clients) simply disable merging. */
   githubClient?: Partial<FactoryMergeGitHubClient> | null;
   now?: () => Date;
+  sleep?: (ms: number) => Promise<void>;
+  /** Runs a deferred re-evaluation; the default timer does not outlive the process. */
+  schedule?: (task: () => Promise<unknown>, ms: number) => void;
 }
 
 export interface FactoryMergeService {
@@ -148,8 +163,8 @@ export interface FactoryMergeService {
   evaluateOrder(orderId: number, options?: { retryErrors?: boolean }): Promise<FactoryMergeOutcome>;
   /** Trigger after a review verdict: only a `pass` can lead to a merge. */
   mergeForReviewRequest(reviewRequestId: number): Promise<FactoryMergeOutcome>;
-  /** `check_suite` completed for a head SHA of a registered repository. */
-  handleCheckSuiteCompleted(args: { githubRepoId: number; headSha: string }): Promise<number>;
+  /** A check suite or commit status finished for a head SHA of a registered repository. */
+  handleHeadChecksReported(args: { githubRepoId: number; headSha: string }): Promise<number>;
   /** Bounded reconcile sweep of one project's submitted implement orders. */
   sweepProject(projectId: number, limit?: number): Promise<{ scanned: number; merged: number }>;
 }
@@ -178,6 +193,13 @@ export function createFactoryMergeService(
 ): FactoryMergeService {
   const client = asMergeClient(deps?.githubClient);
   const now = deps?.now ?? (() => new Date());
+  const sleep =
+    deps?.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const schedule =
+    deps?.schedule ??
+    ((task: () => Promise<unknown>, ms: number) => {
+      setTimeout(() => void task(), ms).unref();
+    });
   const reconcile = createReconcileDeliveryService(db, { now });
 
   async function postSystemComment(issueId: number, bodyMd: string): Promise<void> {
@@ -194,32 +216,31 @@ export function createFactoryMergeService(
     retryErrors: boolean,
   ): Promise<{ id: number; fresh: boolean } | null> {
     const at = now();
-    const [inserted] = await db
-      .insert(pullRequestMergeRequests)
-      .values({ pullRequestId, headSha, outcome: 'attempting', createdAt: at, updatedAt: at })
-      .onConflictDoNothing()
-      .returning({ id: pullRequestMergeRequests.id });
-    if (inserted) return { id: inserted.id, fresh: true };
-
-    const stale = new Date(at.getTime() - ATTEMPT_STALE_MS);
+    const table = pullRequestMergeRequests;
     const reclaimable = and(
-      eq(pullRequestMergeRequests.outcome, 'attempting'),
-      lt(pullRequestMergeRequests.updatedAt, stale),
+      eq(table.outcome, 'attempting'),
+      lt(table.updatedAt, new Date(at.getTime() - ATTEMPT_STALE_MS)),
     );
-    const [reclaimed] = await db
-      .update(pullRequestMergeRequests)
-      .set({ outcome: 'attempting', errorClass: null, updatedAt: at })
-      .where(
-        and(
-          eq(pullRequestMergeRequests.pullRequestId, pullRequestId),
-          eq(pullRequestMergeRequests.headSha, headSha),
-          retryErrors
-            ? or(eq(pullRequestMergeRequests.outcome, 'error'), reclaimable)
-            : reclaimable,
+    // One statement, so no concurrent wait record can slip in and swallow this
+    // trigger. A `no_checks` row is not an attempt: taking it over is fresh.
+    const [claimed] = await db
+      .insert(table)
+      .values({ pullRequestId, headSha, outcome: 'attempting', createdAt: at, updatedAt: at })
+      .onConflictDoUpdate({
+        target: [table.pullRequestId, table.headSha],
+        set: {
+          outcome: 'attempting',
+          errorClass: null,
+          createdAt: sql`case when ${table.outcome} = ${NO_CHECKS_OUTCOME} then excluded.created_at else ${table.createdAt} end`,
+          updatedAt: at,
+        },
+        setWhere: or(
+          eq(table.outcome, NO_CHECKS_OUTCOME),
+          retryErrors ? or(eq(table.outcome, 'error'), reclaimable) : reclaimable,
         ),
-      )
-      .returning({ id: pullRequestMergeRequests.id });
-    return reclaimed ? { id: reclaimed.id, fresh: false } : null;
+      })
+      .returning({ id: table.id, createdAt: table.createdAt });
+    return claimed ? { id: claimed.id, fresh: claimed.createdAt.getTime() === at.getTime() } : null;
   }
 
   async function recordMergeOutcome(
@@ -271,6 +292,71 @@ export function createFactoryMergeService(
     return outcome === 'revised' ? 'repaired' : outcome === 'held' ? 'held' : 'skipped';
   }
 
+  /** True when the pull request is no longer the open head the delivery claims. */
+  function isSuperseded(
+    info: { state: string; headSha?: string },
+    target: PrTarget,
+  ): boolean {
+    if (info.state !== 'open') return true;
+    return info.headSha !== undefined && info.headSha.toLowerCase() !== target.headSha.toLowerCase();
+  }
+
+  function mergeabilityUnknown(info: { mergeableState?: string | null }): boolean {
+    return info.mergeableState == null || info.mergeableState === 'unknown';
+  }
+
+  async function readMergeability(github: FactoryMergeGitHubClient, target: PrTarget) {
+    let info = await github.getPullRequest(target.fullName, target.number);
+    for (const delay of MERGEABILITY_RETRY_MS) {
+      if (isSuperseded(info, target) || !mergeabilityUnknown(info)) break;
+      await sleep(delay);
+      info = await github.getPullRequest(target.fullName, target.number);
+    }
+    return info;
+  }
+
+  /**
+   * The gate holds except that no check passed: leave the merge to a later
+   * check trigger or to the owner. A conflicting branch is still repaired,
+   * because GitHub runs no `pull_request` workflows on it and waiting for
+   * checks would never end.
+   */
+  async function waitForChecks(
+    github: FactoryMergeGitHubClient,
+    args: {
+      orderId: number;
+      deliveryId: number;
+      issueId: number;
+      workBranch: string;
+      targets: PrTarget[];
+      recheck: number;
+    },
+  ): Promise<FactoryMergeOutcome> {
+    let outcome: FactoryMergeOutcome = 'skipped';
+    let unresolved = false;
+    for (const target of args.targets) {
+      const info = await readMergeability(github, target);
+      if (isSuperseded(info, target)) {
+        await clearNoChecksWait(db, target);
+        continue;
+      }
+      if (info.mergeableState === 'dirty') {
+        const claim = await claimMerge(target.pullRequestId, target.headSha, false);
+        if (claim === null) continue;
+        await recordMergeOutcome(claim.id, 'conflict');
+        return repairFromConflict({ ...args, target });
+      }
+      await recordNoChecksWait(db, target, now());
+      outcome = 'no_checks';
+      if (mergeabilityUnknown(info)) unresolved = true;
+    }
+    const delay = MERGEABILITY_RECHECK_MS[args.recheck];
+    if (unresolved && delay !== undefined) {
+      schedule(() => evaluateOrder(args.orderId, { recheck: args.recheck + 1 }), delay);
+    }
+    return outcome;
+  }
+
   async function mergeTarget(
     github: FactoryMergeGitHubClient,
     args: {
@@ -284,12 +370,9 @@ export function createFactoryMergeService(
   ): Promise<FactoryMergeOutcome> {
     const { target } = args;
     const info = await github.getPullRequest(target.fullName, target.number);
-    if (info.state !== 'open') return 'skipped';
-    // The claimed head moved after submission: the delivery is stale and the
+    // A claimed head that moved after submission makes the delivery stale; the
     // implementer's next submission carries the new head.
-    if (info.headSha !== undefined && info.headSha.toLowerCase() !== target.headSha.toLowerCase()) {
-      return 'skipped';
-    }
+    if (isSuperseded(info, target)) return 'skipped';
 
     const claim = await claimMerge(target.pullRequestId, target.headSha, args.retryErrors);
     if (claim === null) return 'skipped';
@@ -346,6 +429,7 @@ export function createFactoryMergeService(
     github: FactoryMergeGitHubClient,
     orderId: number,
     retryErrors: boolean,
+    recheck: number,
   ): Promise<FactoryMergeOutcome> {
     const [row] = await db
       .select({ order: workOrders, issue: issues })
@@ -409,14 +493,19 @@ export function createFactoryMergeService(
     if (targets.length === 0) return 'skipped';
 
     const summaries: ChecksSummary[] = [];
-    for (const target of targets) summaries.push(await readChecks(github, target));
+    for (const target of targets) {
+      const summary = await readChecks(github, target);
+      if (summary.state !== 'none') await clearNoChecksWait(db, target);
+      summaries.push(summary);
+    }
 
-    const failingIndex = summaries.findIndex(
-      (summary) => summary.state === 'red' && summary.failures.length > 0,
-    );
-    if (failingIndex >= 0) {
-      const target = targets[failingIndex]!;
-      const failures = summaries[failingIndex]!.failures;
+    for (const [index, target] of targets.entries()) {
+      const { state, failures } = summaries[index]!;
+      if (state !== 'red' || failures.length === 0) continue;
+      // A push cancels the older CI run, which then reports failure for a head
+      // the pull request has left; there is nothing to repair there.
+      const info = await github.getPullRequest(target.fullName, target.number);
+      if (isSuperseded(info, target)) continue;
       const names = failures.map((failure) => failure.name).join(', ');
       const outcome = await db.transaction((tx) =>
         applyFactoryRepairTx(tx, {
@@ -442,6 +531,17 @@ export function createFactoryMergeService(
     if (summaries.some((summary) => summary.state === 'pending')) return 'pending';
 
     const workBranch = issue.workBranch ?? deriveWorkBranch(issue.key, issue.title);
+    const unchecked = targets.filter((_, index) => summaries[index]!.state === 'none');
+    if (unchecked.length > 0) {
+      return waitForChecks(github, {
+        orderId: order.id,
+        deliveryId: delivery.id,
+        issueId: issue.id,
+        workBranch,
+        targets: unchecked,
+        recheck,
+      });
+    }
     let result: FactoryMergeOutcome = 'skipped';
     for (const target of targets) {
       result = await mergeTarget(github, {
@@ -459,11 +559,16 @@ export function createFactoryMergeService(
 
   async function evaluateOrder(
     orderId: number,
-    options?: { retryErrors?: boolean },
+    options?: { retryErrors?: boolean; recheck?: number },
   ): Promise<FactoryMergeOutcome> {
     if (client === null) return 'skipped';
     try {
-      return await evaluateOrderUnsafe(client, orderId, options?.retryErrors ?? false);
+      return await evaluateOrderUnsafe(
+        client,
+        orderId,
+        options?.retryErrors ?? false,
+        options?.recheck ?? 0,
+      );
     } catch (err) {
       // An unconfigured App is a normal deployment, not an error.
       if (err instanceof ApiError && err.status === 503) return 'skipped';
@@ -493,7 +598,7 @@ export function createFactoryMergeService(
     }
   }
 
-  async function handleCheckSuiteCompleted(args: {
+  async function handleHeadChecksReported(args: {
     githubRepoId: number;
     headSha: string;
   }): Promise<number> {
@@ -519,7 +624,7 @@ export function createFactoryMergeService(
       for (const { orderId } of rows) await evaluateOrder(orderId);
       return rows.length;
     } catch (err) {
-      console.error(`Check suite handling failed: ${describeError(err)}`);
+      console.error(`Head check handling failed: ${describeError(err)}`);
       return 0;
     }
   }
@@ -550,5 +655,5 @@ export function createFactoryMergeService(
     return { scanned: rows.length, merged };
   }
 
-  return { evaluateOrder, mergeForReviewRequest, handleCheckSuiteCompleted, sweepProject };
+  return { evaluateOrder, mergeForReviewRequest, handleHeadChecksReported, sweepProject };
 }

@@ -2569,7 +2569,8 @@ export type ReviewVerdictDocument = z.infer<typeof reviewVerdictDocumentSchema>;
 // server says are currently available. `blockedReasons` is the 4B
 // automatic-acceptance verdict; `acceptBlockedReasons` is the manual
 // subset (human-review/policy/kind gates drop out, evidence gates do
-// not). Views are reads only — no GET here launches or mutates work.
+// not). `mergeWaitReason` says why auto-merge is waiting when only the
+// merge evidence is missing. Views are reads only — no GET here launches or mutates work.
 export const workIssueViewResponseSchema = z.object({
   issue: z.object({
     id: z.number(),
@@ -2595,6 +2596,7 @@ export const workIssueViewResponseSchema = z.object({
   openQuestion: issueQuestionResponseSchema.nullable(),
   blockedReasons: z.array(z.string()),
   acceptBlockedReasons: z.array(z.string()),
+  mergeWaitReason: z.enum(['no_checks']).nullable(),
   availableActions: z.array(workActionSchema),
   children: z.array(workIssueChildViewSchema),
   subIssueCounts: subIssueCountsSchema,

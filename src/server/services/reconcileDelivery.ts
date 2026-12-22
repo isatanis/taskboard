@@ -38,6 +38,7 @@ import {
   type ReviewGateState,
   type ReviewRecord,
 } from './reviews.js';
+import { loadNoChecksDeliveryIds } from './mergeWait.js';
 import { dependencyBlockedReasons } from './issueLinks.js';
 import { bumpContext } from './workContext.js';
 import { createQaService } from './qa.js';
@@ -135,6 +136,8 @@ export interface WorkIssueView {
   openQuestion: typeof issueQuestions.$inferSelect | null;
   blockedReasons: string[];
   acceptBlockedReasons: string[];
+  /** Why auto-merge is waiting when only the merge evidence is missing. */
+  mergeWaitReason: 'no_checks' | null;
   availableActions: WorkAction[];
   children: Array<{ id: number; key: string; title: string; status: string }>;
   subIssueCounts: ReturnType<typeof countSubIssues>;
@@ -1013,6 +1016,14 @@ export function createReconcileDeliveryService(
         acceptBlockedReasons = manualAcceptBlockedReasons(blockedReasons);
       }
 
+      const mergeWaitReason: 'no_checks' | null =
+        delivery &&
+        acceptBlockedReasons.length === 1 &&
+        acceptBlockedReasons[0] === 'required_pr_unverified' &&
+        (await loadNoChecksDeliveryIds(tx, [delivery.id])).has(delivery.id)
+          ? 'no_checks'
+          : null;
+
       const actions: WorkAction[] = [];
       if (managedFamily) {
         const hasOpenQuestion = openQuestionRow !== undefined;
@@ -1126,6 +1137,7 @@ export function createReconcileDeliveryService(
         openQuestion: openQuestionRow ?? null,
         blockedReasons,
         acceptBlockedReasons,
+        mergeWaitReason,
         availableActions: actions,
         children: childRows,
         subIssueCounts,

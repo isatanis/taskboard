@@ -4,6 +4,7 @@ import type { AuthEnv } from '../auth/middleware.js';
 import { issues, repositories } from '../db/schema.js';
 import { verifyGithubSignature, type GitHubAppClient } from '../github/client.js';
 import { classifyPrIssueKeys } from '../lib/prLink.js';
+import { clearObsoleteNoChecksWaits } from '../services/mergeWait.js';
 import { createFactoryMergeService } from '../services/factoryMerge.js';
 import { createProjectsService } from '../services/projects.js';
 import { createPullRequestsService } from '../services/pullRequests.js';
@@ -27,7 +28,7 @@ function stringOrNull(value: unknown): string | null {
 }
 
 /**
- * GitHub `pull_request` and `check_suite` webhook. Mounted outside `/api/v1` (no session or
+ * GitHub `pull_request`, `check_suite` and `status` webhook. Mounted outside `/api/v1` (no session or
  * CSRF): authenticity comes solely from the HMAC signature over the raw
  * body, which is read before any JSON parsing. An unconfigured secret fails
  * closed (401) rather than accepting unsigned deliveries.
@@ -38,14 +39,16 @@ export function createWebhookRoutes(
 ): Hono<AuthEnv> {
   const routes = new Hono<AuthEnv>();
 
-  // A completed check suite re-evaluates the submitted deliveries that claim
-  // its head SHA: merge when the gate holds, repair when CI failed. Failures
-  // are logged; the reconcile sweep converges anything missed.
-  async function handleCheckSuite(c: Context<AuthEnv>, payload: Record<string, unknown>) {
-    if (payload.action !== 'completed') return c.body(null, 204);
-    const suite = payload.check_suite;
+  // A finished check suite or commit status re-evaluates the submitted
+  // deliveries that claim its head SHA: merge when the gate holds, repair when
+  // CI failed. Failures are logged; the reconcile sweep converges anything
+  // missed.
+  async function handleHeadChecks(
+    c: Context<AuthEnv>,
+    payload: Record<string, unknown>,
+    headSha: string | null,
+  ) {
     const repository = payload.repository;
-    const headSha = isRecord(suite) ? stringOrNull(suite.head_sha) : null;
     const githubRepoId = isRecord(repository) ? repository.id : undefined;
     if (
       headSha === null ||
@@ -57,7 +60,7 @@ export function createWebhookRoutes(
     }
     const db = c.get('db');
     if (!db) return c.json({ error: 'Internal server error' }, 500);
-    await createFactoryMergeService(db, { githubClient }).handleCheckSuiteCompleted({
+    await createFactoryMergeService(db, { githubClient }).handleHeadChecksReported({
       githubRepoId,
       headSha,
     });
@@ -104,7 +107,7 @@ export function createWebhookRoutes(
     }
 
     const event = c.req.header('x-github-event');
-    if (event !== 'pull_request' && event !== 'check_suite') {
+    if (event !== 'pull_request' && event !== 'check_suite' && event !== 'status') {
       return c.body(null, 204);
     }
 
@@ -117,7 +120,14 @@ export function createWebhookRoutes(
     if (!isRecord(payload)) return c.body(null, 204);
 
     if (event === 'check_suite') {
-      return handleCheckSuite(c, payload);
+      const suite = payload.check_suite;
+      if (payload.action !== 'completed' || !isRecord(suite)) return c.body(null, 204);
+      return handleHeadChecks(c, payload, stringOrNull(suite.head_sha));
+    }
+    // Commit-status CI raises no check suite; `pending` cannot change a verdict.
+    if (event === 'status') {
+      if (payload.state === 'pending') return c.body(null, 204);
+      return handleHeadChecks(c, payload, stringOrNull(payload.sha));
     }
 
     const action = payload.action;
@@ -213,6 +223,11 @@ export function createWebhookRoutes(
     // application — rather than letting it resurrect the PR. Merged
     // redeliveries are unaffected (the upsert updates the stored row).
     const staleAfterMerge = pr.state === 'merged' && state !== 'merged';
+
+    // A closed pull request or a moved head is no longer waiting on checks.
+    if (!staleAfterMerge) {
+      await clearObsoleteNoChecksWaits(db, pr.id, state === 'open' ? headSha : null);
+    }
 
     // Verified merge observation (4B): persisted on every valid merged
     // delivery for a registered repository, even when no issue is

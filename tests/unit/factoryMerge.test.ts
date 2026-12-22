@@ -29,8 +29,23 @@ function runs(list: GitHubCheckRun[], totalCount = list.length) {
 const NO_STATUS: GitHubCombinedStatus = { state: 'pending', totalCount: 0, statuses: [] };
 
 describe('summarizeChecks', () => {
-  it('treats a commit without any check or status as green', () => {
-    expect(summarizeChecks(runs([]), NO_STATUS)).toEqual({ state: 'green', failures: [] });
+  it('is not green for a commit without any check or status', () => {
+    expect(summarizeChecks(runs([]), NO_STATUS)).toEqual({ state: 'none', failures: [] });
+  });
+
+  it('is not green when every run was skipped or neutral', () => {
+    expect(
+      summarizeChecks(
+        runs([run({ conclusion: 'neutral' }), run({ conclusion: 'skipped' })]),
+        NO_STATUS,
+      ).state,
+    ).toBe('none');
+  });
+
+  it('is green on a successful commit status alone', () => {
+    expect(
+      summarizeChecks(runs([]), { state: 'success', totalCount: 1, statuses: [] }).state,
+    ).toBe('green');
   });
 
   it('is green when every run passed, was neutral or skipped and statuses succeeded', () => {

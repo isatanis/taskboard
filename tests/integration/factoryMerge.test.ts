@@ -10,6 +10,7 @@ import {
   factoryCycles as factoryCyclesTable,
   projects,
   pullRequestMergeRequests,
+  pullRequests,
   repositories,
   reviewRequests as reviewRequestsTable,
   users,
@@ -18,6 +19,7 @@ import {
 import { createAgentsService } from '../../src/server/services/agents.js';
 import { createDeliveriesService } from '../../src/server/services/deliveries.js';
 import { createFactoryMergeService } from '../../src/server/services/factoryMerge.js';
+import { recordNoChecksWait } from '../../src/server/services/mergeWait.js';
 import { createFactoryProfilesService } from '../../src/server/services/factoryProfiles.js';
 import { createSkillPacksService } from '../../src/server/services/skillPacks.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
@@ -31,7 +33,12 @@ import type {
 } from '../../src/server/github/client.js';
 import { hashToken } from '../../src/server/auth/tokens.js';
 import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
-import type { AgentModelProfile, WorkOrderSnapshot } from '../../src/shared/contracts.js';
+import type {
+  AgentModelProfile,
+  WorkIssueViewResponse,
+  WorkOrderSnapshot,
+  WorkOverviewResponse,
+} from '../../src/shared/contracts.js';
 
 const url = process.env.TEST_DATABASE_URL;
 const SECRET = 'test-webhook-secret';
@@ -89,7 +96,7 @@ interface FakeState {
 
 function fakeGithub(over: Partial<FakeState> = {}) {
   const state: FakeState = {
-    runs: [],
+    runs: [run()],
     combined: { state: 'pending', totalCount: 0, statuses: [] },
     pr: {
       title: 't',
@@ -335,10 +342,182 @@ describe.skipIf(!url)('factory merge and CI repair', () => {
     expect(github.state.merges).toHaveLength(1);
   });
 
-  it('merges a commit with no checks at all', async () => {
+  async function ownerView(issueId: number) {
+    const login = await app.request('/api/v1/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: EMAIL, password: PASSWORD }),
+    });
+    const cookie = login.headers
+      .getSetCookie()
+      .map((value) => value.split(';')[0])
+      .join('; ');
+    const issue = await app.request(`/api/v1/work/issues/${String(issueId)}`, { headers: { cookie } });
+    const overview = await app.request('/api/v1/work/overview', { headers: { cookie } });
+    return {
+      issue: (await issue.json()) as WorkIssueViewResponse,
+      overview: (await overview.json()) as WorkOverviewResponse,
+    };
+  }
+
+  it('does not merge a commit with no checks, says why, and merges once checks pass', async () => {
+    github.state.runs = [];
     const s = await setup();
     await s.submitAndPass(github.client);
+    const service = createFactoryMergeService(testDb, { githubClient: github.client });
+    expect(await service.sweepProject(s.project.id)).toEqual({ scanned: 1, merged: 0 });
+    expect(github.state.merges).toHaveLength(0);
+    const waiting = await ownerView(s.issue.id);
+    expect(waiting.issue.mergeWaitReason).toBe('no_checks');
+    expect(waiting.overview.sections.needsAttention.items).toEqual([
+      expect.objectContaining({ issueId: s.issue.id, attentionKind: 'owner_review' }),
+    ]);
+
+    // Checks that register and run clear the reason before they pass.
+    github.state.runs = [run({ status: 'in_progress', conclusion: null })];
+    await postWebhook('check_suite', fixture('check-suite-success.json'));
+    expect((await ownerView(s.issue.id)).issue.mergeWaitReason).toBeNull();
+
+    github.state.runs = [run()];
+    await postWebhook('check_suite', fixture('check-suite-success.json'));
     expect(github.state.merges).toHaveLength(1);
+    const [claim] = await testDb.select().from(pullRequestMergeRequests);
+    expect(claim).toMatchObject({ outcome: 'merged' });
+  });
+
+  it('merges a waiting head when a commit status later succeeds', async () => {
+    github.state.runs = [];
+    const s = await setup();
+    await s.submitAndPass(github.client);
+    expect(github.state.merges).toHaveLength(0);
+
+    const event = (state: string) =>
+      JSON.stringify({ state, sha: HEAD, repository: { id: 111_001 } });
+    expect((await postWebhook('status', event('pending'))).status).toBe(204);
+    github.state.combined = { state: 'success', totalCount: 1, statuses: [] };
+    expect((await postWebhook('status', event('success'))).status).toBe(200);
+    expect(github.state.merges).toHaveLength(1);
+  });
+
+  it('still repairs a conflicting branch that gets no checks', async () => {
+    github.state.runs = [];
+    github.state.pr = { ...github.state.pr, mergeableState: 'dirty' };
+    const s = await setup();
+    await s.submitAndPass(github.client);
+
+    expect(github.state.merges).toHaveLength(0);
+    expect((await orderStates(s.issue.id)).map((o) => o.state)).toEqual(['superseded', 'queued']);
+  });
+
+  /** A submitted, review-passed delivery that no evaluation has merged yet. */
+  async function passedAndWaiting() {
+    github.state.runs = [run({ status: 'in_progress', conclusion: null })];
+    const s = await setup();
+    await s.submitAndPass(github.client);
+    github.state.runs = [];
+    return s;
+  }
+
+  function deferredService() {
+    const sleeps: number[] = [];
+    const scheduled: Array<{ task: () => Promise<unknown>; ms: number }> = [];
+    const service = createFactoryMergeService(testDb, {
+      githubClient: github.client,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      schedule: (task, ms) => {
+        scheduled.push({ task, ms });
+      },
+    });
+    return { service, sleeps, scheduled };
+  }
+
+  it('looks again at a conflicting head whose mergeability is not computed yet', async () => {
+    const s = await passedAndWaiting();
+    github.state.pr = { ...github.state.pr, mergeableState: 'unknown' };
+    const { service, sleeps, scheduled } = deferredService();
+
+    expect(await service.evaluateOrder(s.order.id)).toBe('no_checks');
+    expect(sleeps).toEqual([1_000, 2_000]);
+    expect(scheduled.map((entry) => entry.ms)).toEqual([30_000]);
+
+    github.state.pr = { ...github.state.pr, mergeableState: 'dirty' };
+    await scheduled[0]!.task();
+    expect((await orderStates(s.issue.id)).map((o) => o.state)).toEqual(['superseded', 'queued']);
+    expect(scheduled).toHaveLength(1);
+  });
+
+  it('stops looking after a bounded number of unknown mergeability reads', async () => {
+    const s = await passedAndWaiting();
+    github.state.pr = { ...github.state.pr, mergeableState: null };
+    const { service, scheduled } = deferredService();
+
+    await service.evaluateOrder(s.order.id);
+    for (let i = 0; i < scheduled.length && i < 10; i++) await scheduled[i]!.task();
+    expect(scheduled.map((entry) => entry.ms)).toEqual([30_000, 120_000, 600_000]);
+    expect((await orderStates(s.issue.id)).map((o) => o.state)).toEqual(['submitted']);
+  });
+
+  it('takes over a wait recorded just before the merge claim', async () => {
+    const s = await passedAndWaiting();
+    github.state.runs = [run()];
+    const service = createFactoryMergeService(testDb, {
+      githubClient: {
+        ...github.client,
+        async getPullRequest() {
+          const [pr] = await testDb.select().from(pullRequests);
+          await recordNoChecksWait(testDb, { pullRequestId: pr!.id, headSha: HEAD }, new Date());
+          return github.state.pr;
+        },
+      },
+    });
+
+    expect(await service.evaluateOrder(s.order.id)).toBe('merged');
+    expect(await testDb.select().from(pullRequestMergeRequests)).toEqual([
+      expect.objectContaining({ outcome: 'merged' }),
+    ]);
+  });
+
+  it('does not repair a failed head the pull request has already left', async () => {
+    github.state.runs = [run({ name: 'ci', conclusion: 'failure' })];
+    github.state.pr = { ...github.state.pr, headSha: 'c'.repeat(40) };
+    const s = await setup();
+    await s.submitWork();
+    expect((await postWebhook('check_suite', fixture('check-suite-failure.json'))).status).toBe(200);
+
+    expect((await orderStates(s.issue.id)).map((o) => o.state)).toEqual(['submitted']);
+    expect(await testDb.select().from(factoryCyclesTable)).toHaveLength(0);
+  });
+
+  it.each([
+    ['closed unmerged', 'closed', 'closed', HEAD],
+    ['moved to another head', 'synchronize', 'open', 'c'.repeat(40)],
+  ])('drops the no-checks note once the pull request is %s', async (_, action, state, sha) => {
+    github.state.runs = [];
+    const s = await setup();
+    await s.submitAndPass(github.client);
+    expect((await ownerView(s.issue.id)).issue.mergeWaitReason).toBe('no_checks');
+
+    const res = await postWebhook(
+      'pull_request',
+      JSON.stringify({
+        action,
+        repository: { id: 111_001 },
+        pull_request: {
+          number: 11,
+          html_url: 'https://github.com/owner/repo-a/pull/11',
+          title: 't',
+          state,
+          merged: false,
+          head: { ref: 'IS-1-managed-task', sha },
+          user: { login: 'dev' },
+        },
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect((await ownerView(s.issue.id)).issue.mergeWaitReason).toBeNull();
+    expect(await testDb.select().from(pullRequestMergeRequests)).toHaveLength(0);
   });
 
   it('waits while checks are pending and merges on the later successful check_suite', async () => {
