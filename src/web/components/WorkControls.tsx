@@ -268,9 +268,10 @@ export default function WorkControls({ issueId, issueStatus, onChanged }: WorkCo
           kind: order.kind,
           canAccept: actions.has('accept'),
           acceptBlockedReasons: view.acceptBlockedReasons,
+          mergeWaitReason: view.mergeWaitReason,
         })
       : null;
-  const mergeNote = mergeWaitNote(view.acceptBlockedReasons);
+  const mergeNote = mergeWaitNote(view.acceptBlockedReasons, view.mergeWaitReason);
   const reviewProfiles = registeredReviewProfiles(agents);
   const reviewSelection = reviewRequestSelection({
     sourceModelPolicy: order?.snapshot.modelPolicy,

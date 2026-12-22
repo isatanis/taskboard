@@ -37,8 +37,14 @@ export function awaitsVerifiedMergeOnly(acceptBlockedReasons: readonly string[])
  * missing. The client cannot tell whether Taskboard will auto-merge, or whether
  * the pull request was closed or merged at another commit, so it claims neither.
  */
-export function mergeWaitNote(acceptBlockedReasons: readonly string[]): string | null {
+export function mergeWaitNote(
+  acceptBlockedReasons: readonly string[],
+  mergeWaitReason: WorkIssueViewResponse['mergeWaitReason'],
+): string | null {
   if (!awaitsVerifiedMergeOnly(acceptBlockedReasons)) return null;
+  if (mergeWaitReason === 'no_checks') {
+    return 'No check has passed on the pull request head (none ran, or all were skipped or neutral), so Taskboard has not auto-merged it. It merges if a check passes later; if no checks are coming, merge it yourself.';
+  }
   return 'The pull request must be merged before this can be accepted (required_pr_unverified). Merging it is up to you unless Taskboard auto-merges it. If it is already merged or closed and this still shows, revise with feedback.';
 }
 
@@ -51,11 +57,15 @@ export function submittedChipLabel(input: {
   kind: WorkOrderKind;
   canAccept: boolean;
   acceptBlockedReasons: readonly string[];
+  mergeWaitReason: WorkIssueViewResponse['mergeWaitReason'];
 }): string | null {
   if (input.kind === 'review') return null;
   // A refinement is a proposal the owner previews; it is never accepted as a delivery.
   if (input.canAccept || input.kind === 'refine') return 'Delivery awaiting your review';
-  return awaitsVerifiedMergeOnly(input.acceptBlockedReasons) ? 'Waiting on verified merge' : null;
+  if (!awaitsVerifiedMergeOnly(input.acceptBlockedReasons)) return null;
+  return input.mergeWaitReason === 'no_checks'
+    ? 'No passing checks, not auto-merged'
+    : 'Waiting on verified merge';
 }
 
 export function formatDate(iso: string): string {

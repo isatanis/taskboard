@@ -24,23 +24,46 @@ describe('work labels', () => {
 
   it('asks for the owner on a submitted order only when there is something to decide', () => {
     const chip = (canAccept: boolean, ...acceptBlockedReasons: string[]) =>
-      submittedChipLabel({ kind: 'implement', canAccept, acceptBlockedReasons });
+      submittedChipLabel({
+        kind: 'implement',
+        canAccept,
+        acceptBlockedReasons,
+        mergeWaitReason: null,
+      });
 
     expect(chip(true)).toBe('Delivery awaiting your review');
     expect(chip(false, 'required_pr_unverified')).toBe('Waiting on verified merge');
     expect(chip(false, 'checks_not_passing', 'required_pr_unverified')).toBeNull();
     expect(
-      submittedChipLabel({ kind: 'review', canAccept: false, acceptBlockedReasons: [] }),
+      submittedChipLabel({
+        kind: 'review',
+        canAccept: false,
+        acceptBlockedReasons: [],
+        mergeWaitReason: null,
+      }),
     ).toBeNull();
   });
 
   it('does not tell the owner that a merge wait needs nothing from them', () => {
-    const note = mergeWaitNote(['required_pr_unverified']);
+    const note = mergeWaitNote(['required_pr_unverified'], null);
     expect(note).toContain('Merging it is up to you unless Taskboard auto-merges it');
     expect(note).toContain('already merged or closed');
     expect(note).not.toMatch(/nothing is needed/i);
-    expect(mergeWaitNote(['checks_not_passing', 'required_pr_unverified'])).toBeNull();
-    expect(mergeWaitNote([])).toBeNull();
+    expect(mergeWaitNote(['checks_not_passing', 'required_pr_unverified'], 'no_checks')).toBeNull();
+    expect(mergeWaitNote([], null)).toBeNull();
+  });
+
+  it('tells the owner a head without passing checks is theirs to merge', () => {
+    const acceptBlockedReasons = ['required_pr_unverified'];
+    expect(mergeWaitNote(acceptBlockedReasons, 'no_checks')).toContain('merge it yourself');
+    expect(
+      submittedChipLabel({
+        kind: 'implement',
+        canAccept: false,
+        acceptBlockedReasons,
+        mergeWaitReason: 'no_checks',
+      }),
+    ).toBe('No passing checks, not auto-merged');
   });
 
   it('names every work order state in operator wording', () => {

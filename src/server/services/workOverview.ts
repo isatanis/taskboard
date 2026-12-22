@@ -18,6 +18,7 @@ import {
   agentMatchesModelPolicy,
   requiredProfileIds,
 } from '../lib/modelPolicy.js';
+import { loadNoChecksDeliveryIds } from './mergeWait.js';
 import { isExpiredByClock } from './runs.js';
 import { createReconcileDeliveryService, manualAcceptBlockedReasons } from './reconcileDelivery.js';
 import {
@@ -145,6 +146,11 @@ export interface WorkOverviewFacts {
     artifacts: { role: string; kind: string; value: string }[];
   } | null;
   manualBlockedReasons: string[] | null;
+  /**
+   * Auto-merge is waiting because no check passed on the delivered head.
+   * Optional so hand-built facts in tests need not provide it.
+   */
+  mergeNeedsChecks?: boolean;
   unmetPredecessors: { id: number; key: string; title: string; status: IssueStatus }[];
   duplicateOf: { id: number; key: string; title: string; status: IssueStatus } | null;
   missingRepositoryIds: number[];
@@ -360,8 +366,19 @@ export function classifyWorkOverviewItem(
         blocker: 'Owner acceptance',
       };
     }
-    // Only `required_pr_unverified` remains: checks pass, evidence is
-    // complete, and the merge simply has not been verified yet.
+    // Only `required_pr_unverified` remains. A head no check passed on will
+    // not be auto-merged, so it needs the owner rather than patience.
+    if (facts.mergeNeedsChecks === true) {
+      return {
+        section: 'needsAttention',
+        attentionKind: 'owner_review',
+        summary:
+          'No check has passed on the pull request head, so it will not be auto-merged; merge it yourself if no checks are coming',
+        blocker: 'No passing checks',
+      };
+    }
+    // Checks pass, evidence is complete, and the merge simply has not been
+    // verified yet.
     return {
       section: 'delivered',
       attentionKind: null,
@@ -684,6 +701,8 @@ export function createWorkOverviewService(
       artifactsByDelivery.set(artifact.deliveryId, list);
     }
 
+    const noChecksDeliveryIds = await loadNoChecksDeliveryIds(db, deliveryIds);
+
     const unmetByIssue = new Map<number, IssueRow[]>();
     const duplicateByIssue = new Map<number, IssueRow>();
     for (const link of linkRows) {
@@ -804,6 +823,7 @@ export function createWorkOverviewService(
               }
             : null,
         manualBlockedReasons: order !== null ? (manualByOrder.get(order.id) ?? null) : null,
+        mergeNeedsChecks: deliveryRow !== null && noChecksDeliveryIds.has(deliveryRow.id),
         unmetPredecessors: unmet.map((p) => ({
           id: p.id,
           key: p.key,

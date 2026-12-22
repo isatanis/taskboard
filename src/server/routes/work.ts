@@ -244,6 +244,7 @@ function issueViewOut(view: WorkIssueView) {
       : null,
     blockedReasons: view.blockedReasons,
     acceptBlockedReasons: view.acceptBlockedReasons,
+    mergeWaitReason: view.mergeWaitReason,
     availableActions: view.availableActions,
     children: view.children,
     subIssueCounts: view.subIssueCounts,
