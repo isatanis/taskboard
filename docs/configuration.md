@@ -81,6 +81,22 @@ The standalone runner (`runner/`) reads `RUNNER_*` keys from `runner.env`, then 
 
 Setup, safety limits, and examples: [Agent runner](runner.md) and the README [Agent runner](../README.md#agent-runner) section. Never put `RUNNER_API_TOKEN` in the server's `.env`, in Compose, in Coolify, or in git.
 
+### Docker sandbox keys
+
+Read only by the [Docker sandbox](runner.md#docker-sandbox), from the same per-instance env file. The runner itself ignores them. Quoting, `export` and ` #` comments work as they do for `RUNNER_*` keys. For the `TB_*` keys, a non-blank variable in the shell that runs `runner/sandbox.sh` overrides the file.
+
+| Key | Required? | Default | Notes |
+|---|---|---|---|
+| `GH_TOKEN` | For private clones, push, and pull requests | None | Fine-grained GitHub token limited to the factory repositories. Used by `git` over HTTPS and by `gh`. |
+| `GIT_USER_NAME`, `GIT_USER_EMAIL` | For agent commits | None | Commit identity written to the container's git configuration at start. |
+| `TB_MEMORY` | No | `4g` | Memory limit, swap included. `/tmp` counts against it. |
+| `TB_CPUS` | No | `2` | CPU limit. |
+| `TB_PIDS` | No | `1024` | Process and thread limit. |
+| `TB_TMP_SIZE` | No | `1g` | Size of the `/tmp` tmpfs. |
+| `TB_STOP_GRACE` | No | `35m` | Time `stop` allows for draining before the container is killed. Keep it above `RUNNER_RUN_TIMEOUT_MS`. |
+
+Set `TB_ENV_DIR` in the shell to keep the per-instance files (`runner.<name>.env`) outside the repository root.
+
 ## What not to set where
 
 - **Compose and Coolify:** set `SESSION_SECRET`, `POSTGRES_PASSWORD`, and optionally `POSTGRES_USER`, `POSTGRES_DB`, `PORT`, and the `GITHUB_*` variables. Do not set `DATABASE_URL`. Do not commit a `.env` file. Coolify steps: [Deployment](deployment.md).

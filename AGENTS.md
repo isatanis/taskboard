@@ -64,7 +64,8 @@ explicitly calls for one.
   `runner/tsconfig.json`, built to `dist-runner/`). Polls `/mcp`, acquires
   managed work, and spawns agent CLIs. Imports nothing from `src/server`,
   `src/shared`, or `src/web`. Config lives in `runner.env` /
-  `runner.env.example`, never in the server `.env`.
+  `runner.env.example`, never in the server `.env`. `sandbox.sh`,
+  `Dockerfile`, `compose.yaml`, and `cli/` run it in Docker.
 - `tests/unit/` — infrastructure-free tests; `tests/integration/` — HTTP /
   service tests against a real Postgres (`tests/setup/testDb.ts`).
 - `migrations/` — Drizzle-generated SQL + meta snapshots. Committed.

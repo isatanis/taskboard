@@ -1,0 +1,9 @@
+{
+  "name": "taskboard-runner-clis",
+  "private": true,
+  "description": "Agent CLIs installed into the runner sandbox image (runner/Dockerfile).",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.355",
+    "@xai-official/grok": "1.0.116"
+  }
+}

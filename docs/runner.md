@@ -114,7 +114,7 @@ Before creating anything, the provisioner canonicalizes every mapped path, rejec
 
 **Per-run checkouts.** `cleanup()` removes worktrees only when they are clean and pushed — dirty, unpushed, or uncertain worktrees are retained and reported in `retainedPaths` as the operator's recovery location; nothing is ever force-deleted (no `worktree remove --force`, no `branch -D`). Each created directory is recorded before the next repository, and a partial failure unwinds only the clean worktrees that attempt created. A known-good commit is used only after it is fetched into and verified in the durable clone.
 
-Worktrees isolate files, **not** OS permissions: the agent still runs with your ordinary user rights inside its worktree (see [No sandboxing in v1](#no-sandboxing-in-v1)).
+Worktrees isolate files, **not** OS permissions: the agent still runs with your ordinary user rights inside its worktree (see [Isolation](#isolation)).
 
 ## Project workspaces and skill packs
 
@@ -218,13 +218,99 @@ And the structural ones:
 
 Set `RUNNER_MAX_RUNS_PER_WINDOW` (positive integer) to keep a subscription-backed runner from burning the operator's interactive window. The supervisor counts run starts, meaning spawned children only; a claim that spawns nothing (setup blocked, policy blocked) is not counted. Starts are kept in a sliding window of `RUNNER_USAGE_WINDOW_MS` (default 18000000, 5 h; minimum 60000) and persisted to `<RUNNER_MANAGED_WORKSPACE_ROOT>/.usage/<agentId>.json`, written atomically, so a restart does not reset the cap (the cap therefore requires `RUNNER_MANAGED_WORKSPACE_ROOT`). A missing or corrupt file starts empty and is logged. When the window is full the supervisor does not claim: it logs once per pause with the resume time and sleeps (at most 5 minutes per sleep, then re-checks) until the oldest start ages out. It never falls back to another model. Runs already in flight finish normally. `--once` reports the state in its summary as `usagePaused`, `usageStarts` and `usageMaxRuns`. Unset means no cap.
 
-### No sandboxing in v1
+### Isolation
 
-The runner, and every agent it spawns, runs **with your ordinary user permissions** — the same files, network, and credentials your shell has. There is deliberately no container, jail, or permission sandbox around agent runs in v1: your agent CLI is a general-purpose coding tool that needs your real checkouts. Treat queued backlog work as "execute this prompt on my machine" and only leave work queued that you would hand to an agent session yourself. If that trust model is wrong for your setup, do not run the runner — drive agents interactively over MCP instead.
+Started with `npm run runner` (or systemd), the runner and every agent it spawns run **with your ordinary user permissions**: the same files, network, and credentials your shell has. Nothing confines them. The optional [Docker sandbox](#docker-sandbox) limits the files and privileges an agent has. It does not limit its network, and it does not hide the credentials you give the container. In both cases, treat queued backlog work as "execute this prompt with these credentials" and only leave work queued that you would hand to an agent session yourself.
+
+## Docker sandbox
+
+`runner/sandbox.sh` runs one runner, and the agent CLIs it spawns, in one container per instance. It needs Docker with Compose v2 on macOS (Docker Desktop) or Linux (amd64 or arm64). The image (`runner/Dockerfile`) carries Node 22, git, `gh`, a C/C++ toolchain, Python 3, and Claude Code (`@anthropic-ai/claude-code`) and Grok (`@xai-official/grok`) with self-update disabled. Their versions and integrity hashes are locked in `runner/cli/package-lock.json`. To change a version, edit `runner/cli/package.json`, run `npm install --package-lock-only --ignore-scripts` in `runner/cli`, commit both files, and start again.
+
+Rootless Docker and user namespace remapping are not supported: the env file and volume ownership assume container uids are host uids.
+
+Each instance `<name>` has its own env file (`runner.<name>.env` in the repository root, or in the directory `TB_ENV_DIR`), container, network, and two named volumes:
+
+| Volume | Mounted at | Holds |
+|---|---|---|
+| `tb-runner-<name>_data` | `/data` | Workspaces, repository clones, outcome files, usage window |
+| `tb-runner-<name>_home` | `/home/runner` | CLI logins and CLI configuration |
+
+The only host path in the container is that env file, mounted read-only. There is no host home directory, Docker socket, privileged mode, host network, or published port. The process is non-root with every capability dropped, `no-new-privileges`, and a read-only root filesystem with a `/tmp` tmpfs.
+
+### Set up an instance
+
+1. **GitHub token.** Create a [fine-grained token](https://github.com/settings/personal-access-tokens/new), preferably owned by a bot account that is not a repository admin. Select only the factory repositories (and the skill pack repository if it is private), with **Contents** and **Pull requests** read and write. Such a token can push any unprotected branch and merge pull requests. Protect the default branch first, and require a review from someone other than the token's account if agents must not merge.
+2. **Agent and env file.** Register an agent with its own API token (Settings → Managed agents), as for a host runner. Then, in the repository root, `cp runner.env.example runner.claude.env && chmod 600 runner.claude.env`, and set the usual `RUNNER_*` keys and the [sandbox keys](configuration.md#docker-sandbox-keys), at least `GH_TOKEN`, `GIT_USER_NAME`, and `GIT_USER_EMAIL`. Differences from a host env file:
+   - `RUNNER_MANAGED_WORKSPACE_ROOT` and `RUNNER_OUTCOME_ROOT` are fixed by the compose file; values in the file are ignored.
+   - `RUNNER_REPOSITORIES` entries take no `path`, and `expectedRemote` must be an `https://` URL. There are no SSH keys in the container.
+   - `RUNNER_AGENT_COMMAND` cannot name a script on the host.
+   - `localhost` in `RUNNER_BASE_URL` is the container itself.
+
+   For a second instance, repeat this with its own agent, token, and file, for example `runner.grok.env`.
+3. **Log in once** per CLI and instance. The login is stored in the home volume:
+
+Run these from the repository root:
+
+```bash
+runner/sandbox.sh login claude claude   # instance "claude", Claude Code CLI
+runner/sandbox.sh login grok grok       # instance "grok", Grok device code flow
+```
+
+4. **Run.**
+
+```bash
+runner/sandbox.sh start claude    # build if needed, start, check that it stays up
+runner/sandbox.sh status claude
+runner/sandbox.sh logs claude     # Ctrl-C leaves the runner running
+runner/sandbox.sh stop claude     # waits for the current run
+runner/sandbox.sh shell claude    # a shell with the same mounts and limits
+```
+
+`start` waits 10 seconds. If the runner exits or restarts in that time, it prints the last log lines, stops the container, and exits non-zero. Success means only that the process is up: check `logs` for a rejected token or an unreachable server.
+
+Do not run a host runner and a sandboxed runner with the same token and agent id at once. The container starts with empty workspaces; push or finish work retained on the host first.
+
+### Stop, restart, and upgrades
+
+`stop` sends one SIGTERM; the entrypoint ignores repeats, so a second `stop`, or interrupting the first one, does not cut the run short. Compose kills the container after `TB_STOP_GRACE` (default `35m`), which must stay above `RUNNER_RUN_TIMEOUT_MS`. An idle runner can take up to its poll or retry wait to exit. `start` after a code change recreates the container and drains the old one first. A changed env file needs `stop` and then `start`.
+
+A crashed runner is restarted automatically (`restart: unless-stopped`) and its workspaces are still in the data volume. The interrupted run is retried once the server expires its lease.
+
+Restarting the Docker daemon (including a Docker Desktop restart or update, or a reboot) cuts a current run, which is then handled like a crash. Instances that were running come back when the daemon starts, on Docker Desktop only once Docker Desktop itself is running. Instances you stopped stay stopped, so after stopping them for a reboot, run `start` again.
+
+Volumes survive `stop`, `start`, and image rebuilds. `runner/sandbox.sh reset <name>` removes the instance's container, network, and both volumes, which loses its logins and unpushed work.
+
+The image runs as the uid and gid of the user who runs `sandbox.sh`. Under `sudo` it uses the invoking user; from a root shell, the owner of the env file, or 1000 if root owns it. `start`, `login`, and `shell` refuse if that uid cannot read the env file and print the `chown` to run. Volumes keep the ownership they were created with, so keep using the same user. `sudo` normally drops variables such as `TB_ENV_DIR`; pass them after it: `sudo TB_ENV_DIR=/path runner/sandbox.sh start claude`.
+
+### On a Linux server
+
+Use this instead of the unconfined recipe under [Running on a server](#running-on-a-server-ubuntu).
+
+1. Install Docker Engine with the Compose plugin. A user who can talk to the Docker daemon is effectively root on the host.
+2. Clone this repository. Node is not needed on the host.
+3. Set up each instance as above, for example `claude` and `grok`, with the agent roles and model policies from step 6 of the server recipe. Map repositories without `path`.
+4. `runner/sandbox.sh login claude claude` and `runner/sandbox.sh login grok grok`.
+5. `runner/sandbox.sh start claude` and `runner/sandbox.sh start grok`. Docker restarts them after a reboot if the daemon is enabled (`sudo systemctl enable docker`); no systemd unit is needed.
+
+To update, `git pull`, then run `start` for each instance.
+
+### What the sandbox does not protect
+
+- **The network is open.** Outbound traffic is not filtered. An agent can send anything it can read to any host.
+- **Host and LAN services may be reachable.** On Docker Desktop, a service listening only on the Mac's `127.0.0.1` is reachable from the container as `host.docker.internal:<port>`. On Linux, expect that services listening on the host's non-loopback addresses, other containers' published ports, LAN machines, and a cloud metadata endpoint (`169.254.169.254`) are reachable.
+- **No firewall is shipped.** On a shared Linux server, host firewall rules can restrict the container's traffic, but they must cover both forwarded traffic (the `DOCKER-USER` chain) and traffic to the host itself (`INPUT`); none are provided or tested here. A dedicated VM with a network firewall is the stronger answer. Docker Desktop offers [air-gapped containers](https://docs.docker.com/enterprise/security/hardened-desktop/air-gapped-containers/) on business plans (not tested here).
+- **Agents can read every credential in the container:** the env file (including `RUNNER_API_TOKEN` and `GH_TOKEN`) and the CLI logins. With `GH_TOKEN` an agent can push branches and merge pull requests that branch protection allows. Use tokens you can revoke, scoped as narrowly as possible.
+- **State persists between runs.** An agent can change anything in both volumes, including CLI settings, hooks, git configuration, other issues' workspaces, and the usage window file. Reset the instance if a run is suspect.
+- **The runner runs git in agent-writable clones.** In the sandbox its git ignores the global configuration, hooks, and `core.fsmonitor`, but still honors the rest of each clone's configuration, which can name commands to run. The runner and agents share a uid, so treat this as no boundary between them.
+- **Processes can outlive a run.** A process an agent detaches keeps running, with the same access, until the container stops.
+- **Disk and network use are not limited.** Volumes can fill the Docker disk and take down other containers on the host, and bandwidth is not capped.
+- **It is a container, not a VM.** It shares the kernel of the Docker host.
+
+Agents in the sandbox also cannot use what only your machine had: your global agent instructions, skills and MCP servers, Docker (so tests that need it, or a database you start with it, cannot run), or system package installs.
 
 ## Running on a server (Ubuntu)
 
-Two runners on one box: a Claude runner (refine and review) and a Grok runner (implement, research and QA). Both use the same checkout and build with separate env files and tokens.
+Two runners on one box: a Claude runner (refine and review) and a Grok runner (implement, research and QA). Both use the same checkout and build with separate env files and tokens. This recipe runs them unconfined as a dedicated user; to confine them, follow [On a Linux server](#on-a-linux-server) instead.
 
 1. **User and Node.** Create a dedicated user with no production secrets on the machine: `sudo useradd --system --create-home --shell /bin/bash taskboard-runner`. Install Node 22 or newer (from NodeSource or `nvm` for that user) so that `/usr/bin/node` is the binary the units start.
 2. **Checkout and build,** as that user: `git clone <this repo> ~/taskboard && cd ~/taskboard && npm ci && npm run build:runner`. This produces `dist-runner/index.js`.
