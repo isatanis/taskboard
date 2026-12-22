@@ -54,7 +54,7 @@ describe('runner/sandbox.sh', () => {
     join(bin, 'docker'),
     `#!/bin/sh
 if [ "$1" = inspect ]; then echo "$FAKE_STATE"; exit 0; fi
-echo "$* uid=$TB_UID file=$TB_ENV_FILE mem=$TB_MEMORY" >> "${log}"
+echo "$* uid=$TB_UID gid=$TB_GID file=$TB_ENV_FILE mem=$TB_MEMORY" >> "${log}"
 case "$*" in *" ps -a -q "*) echo cid ;; esac
 `,
     { mode: 0o755 },
@@ -116,6 +116,15 @@ case "$*" in *" ps -a -q "*) echo cid ;; esac
       const result = asRoot();
       expect(result.status).toBe(0);
       expect(result.calls).toContain(`uid=${process.getuid!()} `);
+    });
+
+    it("does not adopt root's group from the file", () => {
+      file('runner.one.env', '');
+      const statBin = mkdtempSync(join(root, 'stat-'));
+      writeFileSync(join(statBin, 'stat'), '#!/bin/sh\necho 1000 0 600\n', { mode: 0o755 });
+      const result = asRoot({ PATH: `${statBin}:${rootBin}:${bin}:${process.env.PATH}` });
+      expect(result.status).toBe(0);
+      expect(result.calls).toContain('uid=1000 gid=1000 ');
     });
 
     it('refuses when the sudo user cannot read the file', () => {

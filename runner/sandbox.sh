@@ -51,6 +51,8 @@ if [ "$TB_UID" = 0 ]; then
   elif [ "${owner:-0}" != 0 ]; then
     TB_UID=$owner
     TB_GID=$group
+    # `chown 1000 file` leaves the group at root's.
+    [ "$TB_GID" != 0 ] || TB_GID=$owner
   else
     TB_UID=1000
     TB_GID=1000

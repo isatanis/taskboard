@@ -245,6 +245,8 @@ The only host path in the container is that env file, mounted read-only. There i
    - `RUNNER_REPOSITORIES` entries take no `path`, and `expectedRemote` must be an `https://` URL. There are no SSH keys in the container.
    - `RUNNER_AGENT_COMMAND` cannot name a script on the host.
    - `localhost` in `RUNNER_BASE_URL` is the container itself.
+
+   For a second instance, repeat this with its own agent, token, and file, for example `runner.grok.env`.
 3. **Log in once** per CLI and instance. The login is stored in the home volume:
 
 Run these from the repository root:
@@ -278,7 +280,7 @@ Restarting the Docker daemon (including a Docker Desktop restart or update, or a
 
 Volumes survive `stop`, `start`, and image rebuilds. `runner/sandbox.sh reset <name>` removes the instance's container, network, and both volumes, which loses its logins and unpushed work.
 
-The image runs as the uid and gid of the user who runs `sandbox.sh`. Under `sudo` it uses the invoking user; from a root shell, the owner of the env file, or 1000 if root owns it. `start`, `login`, and `shell` refuse if that uid cannot read the env file and print the `chown` to run. Volumes keep the ownership they were created with, so keep using the same user.
+The image runs as the uid and gid of the user who runs `sandbox.sh`. Under `sudo` it uses the invoking user; from a root shell, the owner of the env file, or 1000 if root owns it. `start`, `login`, and `shell` refuse if that uid cannot read the env file and print the `chown` to run. Volumes keep the ownership they were created with, so keep using the same user. `sudo` normally drops variables such as `TB_ENV_DIR`; pass them after it: `sudo TB_ENV_DIR=/path runner/sandbox.sh start claude`.
 
 ### On a Linux server
 
