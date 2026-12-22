@@ -47,15 +47,31 @@ function transient(message = 'network lost'): Error {
   return Object.assign(new Error(message), { transient: true });
 }
 
-async function flush(times = 6): Promise<void> {
-  for (let i = 0; i < times; i++) {
-    await new Promise((r) => setTimeout(r, 0));
+/**
+ * One macrotask turn drains every pending promise callback, but not filesystem
+ * work. Use it only between fake timers; to observe the runner, use `waitUntil`.
+ */
+async function drainMicrotasks(): Promise<void> {
+  await new Promise((r) => setTimeout(r, 0));
+}
+
+// Below vitest's test timeout, so an expiry names the condition that never held.
+const WAIT_DEADLINE_MS = process.env.CI === 'true' ? 20_000 : 4_000;
+
+/** Wait in real time: the runner does real filesystem work before it spawns. */
+async function waitUntil(what: string, condition: () => boolean): Promise<void> {
+  const deadline = Date.now() + WAIT_DEADLINE_MS;
+  while (!condition()) {
+    if (Date.now() > deadline) {
+      throw new Error(`timed out after ${WAIT_DEADLINE_MS} ms waiting for ${what}`);
+    }
+    await new Promise((r) => setTimeout(r, 1));
   }
 }
 
-async function untilSpawnPending(spawner: ControllableSpawner, runId: number): Promise<void> {
-  for (let i = 0; i < 200 && !spawner.pendingFor(runId); i++) {
-    await new Promise((r) => setTimeout(r, 0));
+async function untilSpawnPending(spawner: ControllableSpawner, ...runIds: number[]): Promise<void> {
+  for (const runId of runIds) {
+    await waitUntil(`a pending spawn for run ${runId}`, () => spawner.pendingFor(runId));
   }
 }
 
@@ -80,7 +96,7 @@ class FakeClock {
   async advance(ms: number): Promise<void> {
     const target = this.nowMs + ms;
     for (;;) {
-      await flush(2);
+      await drainMicrotasks();
       let nextId: number | undefined;
       let nextAt = Number.POSITIVE_INFINITY;
       for (const [id, t] of this.#timers) {
@@ -96,7 +112,12 @@ class FakeClock {
       timer.cb();
     }
     this.nowMs = target;
-    await flush(3);
+    await drainMicrotasks();
+  }
+
+  /** Whether a timer is armed to fire exactly `ms` from now. */
+  dueIn(ms: number): boolean {
+    return [...this.#timers.values()].some((t) => t.at === this.nowMs + ms);
   }
 }
 
@@ -555,7 +576,7 @@ describe('managed runner supervisor', () => {
     h.client.claimQueue = [work(42, h.clock)];
     h.spawner.onSpawn = (req) => writeOutcome(req, questionDoc(42));
     const p = h.runner.pollOnce();
-    await flush();
+    await untilSpawnPending(h.spawner, 42);
     h.spawner.resolveFor(42, { exitCode: 0 });
     const summary = await p;
     expect(summary.questioned).toBe(1);
@@ -618,7 +639,7 @@ describe('managed runner supervisor', () => {
     h.client.claimQueue = [work(42, h.clock)];
     h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(42));
     const p = h.runner.pollOnce();
-    await flush();
+    await untilSpawnPending(h.spawner, 42);
     h.spawner.resolveFor(42, { exitCode: 3, stderrTail: 'raw secret tail must not be sent' });
     const summary = await p;
     expect(summary.submitted).toBe(0);
@@ -635,7 +656,7 @@ describe('managed runner supervisor', () => {
     h.client.claimQueue = [work(42, h.clock)];
     h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(42));
     const p = h.runner.pollOnce();
-    await flush();
+    await untilSpawnPending(h.spawner, 42);
     h.spawner.resolveFor(42, { exitCode: null, timedOut: true, signal: 'SIGTERM' });
     await p;
     expect(h.client.releases).toEqual([
@@ -650,7 +671,7 @@ describe('managed runner supervisor', () => {
       h.client.claimQueue = [work(42, h.clock)];
       if (doc !== null) h.spawner.onSpawn = (req) => writeOutcome(req, doc);
       const p = h.runner.pollOnce();
-      await flush();
+      await untilSpawnPending(h.spawner, 42);
       h.spawner.resolveFor(42, { exitCode: 0 });
       const summary = await p;
       expect(summary.invalidResult).toBe(1);
@@ -672,8 +693,7 @@ describe('managed runner supervisor', () => {
       return { expiresAt: new Date(h.clock.nowMs + 15 * 60_000).toISOString(), contextVersion: 1 };
     };
     const p = h.runner.pollOnce();
-    await flush();
-    expect(h.spawner.pendingFor(42)).toBe(true);
+    await untilSpawnPending(h.spawner, 42);
     await h.clock.advance(180_000);
     expect(h.client.heartbeats.filter((x) => x.runId === 42)).toHaveLength(1);
     await h.clock.advance(180_000);
@@ -701,7 +721,7 @@ describe('managed runner supervisor', () => {
     let cleaned = false;
     h.setWorkspaceImpl(async () => gate);
     const p = h.runner.pollOnce();
-    await flush();
+    await waitUntil('workspace setup to start', () => h.workspaceOptions.length === 1);
     // Lease expires at +15m; cutoff passes while setup is still blocked.
     await h.clock.advance(16 * 60_000);
     releaseWorkspace({
@@ -729,8 +749,8 @@ describe('managed runner supervisor', () => {
     h.client.claimQueue = [w, w];
     h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(42));
     const p = h.runner.pollOnce();
-    await flush();
-    expect(h.client.claims).toHaveLength(2);
+    await untilSpawnPending(h.spawner, 42);
+    await waitUntil('the replayed claim', () => h.client.claims.length === 2);
     expect(h.spawner.requests.filter((r) => r.runId === 42)).toHaveLength(1);
     h.spawner.resolveFor(42, { exitCode: 0 });
     const summary = await p;
@@ -749,21 +769,19 @@ describe('managed runner supervisor', () => {
     };
     h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId ?? 0));
     const runPromise = h.runner.run();
-    await flush();
+    await untilSpawnPending(h.spawner, 1, 2);
+    expect(h.client.claims).toHaveLength(2);
     expect(new Set(h.spawner.requests.map((r) => r.runId))).toEqual(new Set([1, 2]));
     h.spawner.resolveFor(2, { exitCode: 0 });
-    await flush();
+    await untilSpawnPending(h.spawner, 3);
     // Run 3 must have been claimed/spawned although run 1 is still pending.
     expect(h.spawner.requests.map((r) => r.runId)).toContain(3);
     expect(h.spawner.pendingFor(1)).toBe(true);
     h.runner.stop();
     h.spawner.resolveFor(1, { exitCode: 0 });
-    // Drain may spawn nothing new after stop; resolve any later spawns.
-    await flush();
-    for (const req of [...h.spawner.requests]) {
-      if (h.spawner.pendingFor(req.runId ?? -1)) h.spawner.resolveFor(req.runId ?? -1, { exitCode: 0 });
-    }
+    h.spawner.resolveFor(3, { exitCode: 0 });
     await runPromise;
+    expect(h.client.claims).toHaveLength(3);
     expect(h.submitCalls.map((c) => c.runId)).toContain(1);
   });
 
@@ -817,7 +835,7 @@ describe('managed runner supervisor', () => {
     h.client.claimQueue = [work(42, h.clock), work(43, h.clock)];
     h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId ?? 0));
     const runPromise = h.runner.run();
-    await flush();
+    await untilSpawnPending(h.spawner, 42);
     expect(h.spawner.requests).toHaveLength(1);
     h.runner.stop();
     expect(h.spawner.abortedRunIds).not.toContain(42);
@@ -831,7 +849,7 @@ describe('managed runner supervisor', () => {
     const h = harness();
     h.client.claimQueue = [work(42, h.clock)];
     const p = h.runner.pollOnce();
-    await flush();
+    await untilSpawnPending(h.spawner, 42);
     expect(h.spawner.requests).toHaveLength(1);
     const req = h.spawner.requests[0]!;
     expect(req.env.RUNNER_API_TOKEN).toBeUndefined();
@@ -962,7 +980,7 @@ describe('managed runner supervisor', () => {
     h.client.claimQueue = [work(42, h.clock, { requiredModelProfileId: 'profile-A' })];
     h.spawner.onSpawn = (req) => writeOutcome(req, questionDoc(42));
     const p = h.runner.pollOnce();
-    await flush();
+    await untilSpawnPending(h.spawner, 42);
     h.spawner.resolveFor(42, { exitCode: 0 });
     const summary = await p;
     expect(summary.questioned).toBe(1);
@@ -1024,7 +1042,7 @@ describe('managed runner supervisor', () => {
     ];
     h.spawner.onSpawn = (req) => writeOutcome(req, questionDoc(42));
     const p = h.runner.pollOnce();
-    await flush();
+    await untilSpawnPending(h.spawner, 42);
     h.spawner.resolveFor(42, { exitCode: 0 });
     const summary = await p;
     expect(summary.questioned).toBe(1);
@@ -1071,7 +1089,7 @@ describe('managed runner supervisor', () => {
     });
     h.client.claimQueue = [null];
     const runPromise = h.runner.run();
-    await flush();
+    await waitUntil('the idle sleep', () => sleeps.length >= 1);
     expect(h.client.claims).toHaveLength(1);
     h.runner.stop();
     await runPromise;
@@ -1351,7 +1369,7 @@ describe('workspace appendix in the child prompt', () => {
       }),
     ];
     const p = h.runner.pollOnce();
-    await flush();
+    await untilSpawnPending(h.spawner, 42);
     const req = h.spawner.requests[0]!;
     expect(req.prompt).toContain('repository 7 (app):');
     expect(req.prompt).toContain('branch IS-42-work');
@@ -1374,7 +1392,7 @@ describe('project workspace and skill materialization', () => {
     const h = harness();
     h.client.claimQueue = [work(42, h.clock, { projectSlug: 'taskboard' })];
     const p = h.runner.pollOnce();
-    await flush();
+    await untilSpawnPending(h.spawner, 42);
     expect(h.workspaceOptions[0]?.projectSlug).toBe('taskboard');
     h.spawner.resolveFor(42, { exitCode: 1 });
     await p;
@@ -1395,7 +1413,7 @@ describe('project workspace and skill materialization', () => {
       work(44, h.clock, { projectSlug: 'taskboard', kind: 'refine', workBranch: null, repositories }),
     ];
     const p = h.runner.pollOnce();
-    await flush();
+    await untilSpawnPending(h.spawner, 42, 43, 44);
     expect(h.workspaceOptions.map((o) => o?.workBranch ?? null).sort()).toEqual([
       'IS-42-stable',
       null,
@@ -1460,7 +1478,7 @@ describe('project workspace and skill materialization', () => {
       }),
     ];
     const p = h.runner.pollOnce();
-    await flush();
+    await untilSpawnPending(h.spawner, 42);
     expect(h.skillCalls[0]!.destDir).toBe(join(issueDir, '.skills', 'implementer'));
     expect(h.spawner.requests[0]!.prompt).toContain('Runner note: repository 7 (app): local branch IS-42-work has diverged');
     h.spawner.resolveFor(42, { exitCode: 1 });
@@ -1491,7 +1509,7 @@ describe('project workspace and skill materialization', () => {
       work(42, h.clock, { projectSlug: 'taskboard', factoryRole: 'implementer', skillIndex }),
     ];
     const p = h.runner.pollOnce();
-    await flush();
+    await untilSpawnPending(h.spawner, 42);
     expect(h.spawner.requests).toHaveLength(1);
     const prompt = h.spawner.requests[0]!.prompt;
     expect(prompt).toContain('implementer');
@@ -1537,7 +1555,7 @@ describe('project workspace and skill materialization', () => {
       }),
     ];
     const p = h.runner.pollOnce();
-    await flush();
+    await untilSpawnPending(h.spawner, 42);
     expect(h.skillCalls).toHaveLength(1);
     expect(h.skillCalls[0]!.destDir).toBe(join(runDir, '.skills', 'implementer'));
     expect(
@@ -1580,7 +1598,7 @@ describe('project workspace and skill materialization', () => {
       }),
     ];
     const p = h.runner.pollOnce();
-    await flush();
+    await untilSpawnPending(h.spawner, 42);
     expect(h.skillCalls).toHaveLength(1);
     expect(h.skillCalls[0]!.destDir).toBe(join(runDir, '.skills', 'implementer'));
     h.spawner.resolveFor(42, { exitCode: 1 });
@@ -1615,7 +1633,7 @@ describe('project workspace and skill materialization', () => {
       }),
     ];
     const p = h.runner.pollOnce();
-    await flush();
+    await untilSpawnPending(h.spawner, 42);
     expect(h.skillCalls).toHaveLength(1);
     expect(h.skillCalls[0]!.destDir).toBe(join(runDir, '.skills', 'implementer'));
     h.spawner.resolveFor(42, { exitCode: 1 });
@@ -1636,10 +1654,12 @@ describe('project workspace and skill materialization', () => {
       projectSlug: 'renamed',
     });
     const p = h.runner.pollOnce();
-    await flush();
-    if (h.spawner.requests.length > 0) {
-      h.spawner.resolveFor(42, { exitCode: 1 });
-    }
+    let settled = false;
+    void p.finally(() => {
+      settled = true;
+    });
+    await waitUntil('the run to end or spawn', () => settled || h.spawner.pendingFor(42));
+    if (h.spawner.pendingFor(42)) h.spawner.resolveFor(42, { exitCode: 1 });
     const summary = await p;
     expect(h.spawner.requests).toHaveLength(0);
     expect(h.skillCalls).toHaveLength(0);
@@ -1699,7 +1719,7 @@ describe('project workspace and skill materialization', () => {
       }),
     ];
     const p = h.runner.pollOnce();
-    await flush();
+    await untilSpawnPending(h.spawner, 42, 43);
     expect(h.skillCalls).toHaveLength(2);
     const dests = h.skillCalls.map((call) => call.destDir).sort();
     expect(dests).toEqual([join(first.runDir, '.skills', 'implementer'), join(second.runDir, '.skills', 'implementer')].sort());
@@ -1752,7 +1772,7 @@ describe('project workspace and skill materialization', () => {
       }),
     ];
     const p = h.runner.pollOnce();
-    await flush();
+    await untilSpawnPending(h.spawner, 42);
     expect(existsSync(join(runDir, '.skills', 'implementer', 'skills', 'pre-pr-gate', 'SKILL.md'))).toBe(true);
     h.spawner.resolveFor(42, { exitCode: 1 });
     await p;
@@ -1794,7 +1814,7 @@ describe('project workspace and skill materialization', () => {
       }),
     ];
     const p = h.runner.pollOnce();
-    await flush();
+    await untilSpawnPending(h.spawner, 42);
     h.spawner.resolveFor(42, { exitCode: 1 });
     await p;
     expect(existsSync(join(runDir, '.skills', 'implementer', 'skills', 'pre-pr-gate', 'SKILL.md'))).toBe(true);
@@ -1827,10 +1847,12 @@ describe('project workspace and skill materialization', () => {
     h.client.claimQueue = [claimed];
     h.client.getWorkContextImpl = async () => claimed;
     const p = h.runner.pollOnce();
-    await flush();
-    if (h.spawner.requests.length > 0) {
-      h.spawner.resolveFor(42, { exitCode: 1 });
-    }
+    let settled = false;
+    void p.finally(() => {
+      settled = true;
+    });
+    await waitUntil('the run to end or spawn', () => settled || h.spawner.pendingFor(42));
+    if (h.spawner.pendingFor(42)) h.spawner.resolveFor(42, { exitCode: 1 });
     const summary = await p;
     expect(h.spawner.requests).toHaveLength(0);
     expect(h.skillCalls).toHaveLength(0);
@@ -2068,16 +2090,13 @@ describe('wake hints (7D): wait_for_work idle loop', () => {
     h.client.waitImpl = () => new Promise((res) => { flipWait = res; });
     h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId ?? 0));
     const runPromise = h.runner.run();
-    await flush(10);
-    await untilSpawnPending(h.spawner, 42).catch(() => undefined);
+    await waitUntil('the idle wait', () => h.client.waits.length === 1);
     expect(h.client.claims).toHaveLength(1);
     expect(h.client.waits).toHaveLength(1);
     expect(h.client.waits[0]).toMatchObject({ agentId: 9, afterRevision: {}, timeoutMs: 15_000 });
     expect(flipWait).toBeTypeOf('function');
     flipWait!({ revision: { '3': 1 }, changed: true });
-    await flush(10);
-    for (let i = 0; i < 200 && !h.spawner.pendingFor(42); i++) await new Promise((r) => setTimeout(r, 0));
-    expect(h.spawner.pendingFor(42)).toBe(true);
+    await untilSpawnPending(h.spawner, 42);
     expect(h.clock.nowMs).toBe(BASE);
     expect(h.client.claims).toHaveLength(2);
     h.runner.stop();
@@ -2101,14 +2120,12 @@ describe('wake hints (7D): wait_for_work idle loop', () => {
     };
     h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId ?? 0));
     const runPromise = h.runner.run();
-    for (let i = 0; i < 200 && !h.spawner.pendingFor(42); i++) await new Promise((r) => setTimeout(r, 0));
-    expect(h.spawner.pendingFor(42)).toBe(true);
-    for (let i = 0; i < 200 && waitCalls < 2; i++) await new Promise((r) => setTimeout(r, 0));
-    expect(waitCalls).toBeGreaterThanOrEqual(2);
+    await untilSpawnPending(h.spawner, 42);
+    await waitUntil('the wait after the duplicate hint', () => waitCalls >= 2);
     expect(h.spawner.requests.filter((r) => r.runId === 42)).toHaveLength(1);
     expect(h.logs.join('\n')).toContain('duplicate');
     h.runner.stop();
-    if (h.spawner.pendingFor(42)) h.spawner.resolveFor(42, { exitCode: 0 });
+    h.spawner.resolveFor(42, { exitCode: 0 });
     await runPromise;
     expect(h.spawner.requests.filter((r) => r.runId === 42)).toHaveLength(1);
   });
@@ -2124,14 +2141,14 @@ describe('wake hints (7D): wait_for_work idle loop', () => {
     };
     h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId ?? 0));
     const runPromise = h.runner.run();
-    await flush(10);
+    await waitUntil('the idle wait', () => h.client.waits.length >= 1);
     expect(h.client.waits).toHaveLength(1);
     await h.clock.advance(30_000);
-    await flush(6);
+    await untilSpawnPending(h.spawner, 42);
     expect(h.client.waits.length).toBeGreaterThanOrEqual(2);
     expect(h.spawner.requests.map((r) => r.runId)).toContain(42);
     h.runner.stop();
-    if (h.spawner.pendingFor(42)) h.spawner.resolveFor(42, { exitCode: 0 });
+    h.spawner.resolveFor(42, { exitCode: 0 });
     await runPromise;
   });
 
@@ -2147,13 +2164,13 @@ describe('wake hints (7D): wait_for_work idle loop', () => {
     h.client.waitImpl = async () => { throw coded('UNSUPPORTED_PROTOCOL', 'wait_for_work is disabled'); };
     h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId ?? 0));
     const runPromise = h.runner.run();
-    await flush(10);
+    await waitUntil('the refused wait', () => h.client.waits.length === 1);
     await h.clock.advance(30_000);
-    await flush(6);
+    await untilSpawnPending(h.spawner, 42);
     expect(h.client.waits).toHaveLength(1);
     expect(h.spawner.requests.map((r) => r.runId)).toContain(42);
     h.runner.stop();
-    if (h.spawner.pendingFor(42)) h.spawner.resolveFor(42, { exitCode: 0 });
+    h.spawner.resolveFor(42, { exitCode: 0 });
     await runPromise;
   });
 
@@ -2168,13 +2185,13 @@ describe('wake hints (7D): wait_for_work idle loop', () => {
     };
     h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId ?? 0));
     const runPromise = h.runner.run();
-    await flush(10);
+    await waitUntil('the first claim', () => h.client.claims.length === 1);
     await h.clock.advance(30_000);
-    await flush(6);
+    await untilSpawnPending(h.spawner, 42);
     expect(h.client.waits).toHaveLength(0);
     expect(h.spawner.requests.map((r) => r.runId)).toContain(42);
     h.runner.stop();
-    if (h.spawner.pendingFor(42)) h.spawner.resolveFor(42, { exitCode: 0 });
+    h.spawner.resolveFor(42, { exitCode: 0 });
     await runPromise;
   });
 
@@ -2188,16 +2205,16 @@ describe('wake hints (7D): wait_for_work idle loop', () => {
     };
     h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId ?? 0));
     const runPromise = h.runner.run();
-    await flush(10);
+    await waitUntil('the first claim', () => h.client.claims.length === 1);
     expect(h.client.waits).toHaveLength(0);
     expect(h.clock.nowMs).toBe(BASE);
     await h.clock.advance(29_999);
     expect(h.spawner.requests).toHaveLength(0);
     await h.clock.advance(1);
-    await flush(6);
+    await untilSpawnPending(h.spawner, 42);
     expect(h.spawner.requests.map((r) => r.runId)).toContain(42);
     h.runner.stop();
-    if (h.spawner.pendingFor(42)) h.spawner.resolveFor(42, { exitCode: 0 });
+    h.spawner.resolveFor(42, { exitCode: 0 });
     await runPromise;
   });
 
@@ -2222,12 +2239,13 @@ describe('wake hints (7D): wait_for_work idle loop', () => {
       };
       h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId ?? 0));
       const runPromise = h.runner.run();
-      await flush(8);
+      await waitUntil('the first claim', () => claimTimes.length >= 1);
       await h.clock.advance(35_000);
-      await flush(6);
+      // Stopping before the spawn would leave run() draining a child nobody resolves.
+      await untilSpawnPending(h.spawner, 42);
       const hit = claimTimes.find((t) => t >= BASE + offsetMs);
       h.runner.stop();
-      if (h.spawner.pendingFor(42)) h.spawner.resolveFor(42, { exitCode: 0 });
+      h.spawner.resolveFor(42, { exitCode: 0 });
       await runPromise;
       expect(hit).toBeDefined();
       return hit! - (BASE + offsetMs);
@@ -2249,12 +2267,13 @@ describe('wake hints (7D): wait_for_work idle loop', () => {
       };
       h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId ?? 0));
       const runPromise = h.runner.run();
-      await flush(8);
+      await waitUntil('the first claim', () => claimTimes.length >= 1);
       await h.clock.advance(35_000);
-      await flush(6);
+      // Stopping before the spawn would leave run() draining a child nobody resolves.
+      await untilSpawnPending(h.spawner, 42);
       const hit = claimTimes.find((t) => t >= BASE + offsetMs);
       h.runner.stop();
-      if (h.spawner.pendingFor(42)) h.spawner.resolveFor(42, { exitCode: 0 });
+      h.spawner.resolveFor(42, { exitCode: 0 });
       await runPromise;
       expect(hit).toBeDefined();
       return hit! - (BASE + offsetMs);
@@ -2274,7 +2293,7 @@ describe('wake hints (7D): wait_for_work idle loop', () => {
       if (withWait) enableWait(h);
       h.client.claimImpl = async () => ({ work: null, retryAfterMs: 30_000 });
       const runPromise = h.runner.run();
-      await flush(8);
+      await waitUntil('the first claim', () => h.client.claims.length >= 1);
       await h.clock.advance(600_000);
       h.runner.stop();
       await runPromise;
@@ -2370,9 +2389,10 @@ describe('managed runner: post-deploy QA', () => {
     h.client.claimQueue = [qaWork(42, h.clock)];
     h.spawner.onSpawn = (req) => writeOutcome(req, qaSubmissionDoc(42));
     const p = h.runner.pollOnce();
-    await flush();
+    await waitUntil('the first deploy poll to sleep', () => h.clock.dueIn(15_000));
     expect(h.spawner.requests).toHaveLength(0);
     await h.clock.advance(15_000);
+    await waitUntil('the second deploy poll to sleep', () => h.clock.dueIn(15_000));
     await h.clock.advance(15_000);
     await untilSpawnPending(h.spawner, 42);
     expect(polled).toHaveLength(3);
@@ -2415,7 +2435,11 @@ describe('managed runner: post-deploy QA', () => {
     });
     h.client.claimQueue = [qaWork(42, h.clock)];
     const p = h.runner.pollOnce();
-    for (let i = 0; i < 6; i++) await h.clock.advance(15_000);
+    // The 60 s deploy timeout allows four 15 s sleeps.
+    for (let i = 0; i < 4; i++) {
+      await waitUntil('a deploy poll to sleep', () => h.clock.dueIn(15_000));
+      await h.clock.advance(15_000);
+    }
     const summary = await p;
 
     expect(h.client.releases).toEqual([
@@ -2440,9 +2464,10 @@ describe('managed runner: post-deploy QA', () => {
     h.client.claimQueue = [qaWork(42, h.clock)];
     h.spawner.onSpawn = (req) => writeOutcome(req, qaSubmissionDoc(42));
     const p = h.runner.pollOnce();
-    await flush();
-    await h.clock.advance(15_000);
-    await h.clock.advance(15_000);
+    for (let i = 0; i < 2; i++) {
+      await waitUntil('a deploy poll to sleep', () => h.clock.dueIn(15_000));
+      await h.clock.advance(15_000);
+    }
     await untilSpawnPending(h.spawner, 42);
     h.spawner.resolveFor(42, { exitCode: 0 });
     expect((await p).submitted).toBe(1);
@@ -2562,12 +2587,12 @@ describe('usage cap', () => {
     const runPromise = h.runner.run();
     await untilSpawnPending(h.spawner, 42);
     h.spawner.resolveFor(42, { exitCode: 1 });
-    for (let i = 0; i < 200 && sleeps.length < 1; i++) await new Promise((r) => setTimeout(r, 0));
+    await waitUntil('the usage pause', () => sleeps.length >= 1);
     expect(sleeps[0]).toBe(5 * 60_000);
     expect(h.client.claims).toHaveLength(1);
 
     wakers.shift()!();
-    for (let i = 0; i < 200 && sleeps.length < 2; i++) await new Promise((r) => setTimeout(r, 0));
+    await waitUntil('the second pause', () => sleeps.length >= 2);
     expect(sleeps).toHaveLength(2);
     expect(h.client.claims).toHaveLength(1);
     expect(h.logs.filter((l) => l.includes('usage cap reached'))).toHaveLength(1);
@@ -2575,7 +2600,7 @@ describe('usage cap', () => {
 
     h.clock.nowMs = BASE + HOUR;
     wakers.shift()!();
-    for (let i = 0; i < 200 && h.client.claims.length < 2; i++) await new Promise((r) => setTimeout(r, 0));
+    await waitUntil('the claim after the window', () => h.client.claims.length >= 2);
     expect(h.client.claims).toHaveLength(2);
     h.runner.stop();
     for (const w of wakers) w();
