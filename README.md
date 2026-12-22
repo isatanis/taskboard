@@ -62,6 +62,7 @@ One honest limitation: there is no realtime push (websocket/SSE) yet. Agent upda
 - **Self-hosted.** One Node process serves the API, the MCP endpoint, and the built SPA. PostgreSQL is the database. Docker Compose runs the app, Postgres, and a backup service together.
 - **Database backups.** Daily verified backups plus one before pending migrations. The off-site copy is yours to set up: [Backups and restore](docs/deployment.md#backups-and-restore).
 - **Installable web app.** The built UI is a progressive web app: a web app manifest, home-screen icons, and a service worker that caches the app shell. Browsers can install it from the HTTPS origin (or from `localhost`). Issue data still comes from the live API; the worker does not cache `/api`, `/mcp`, `/webhooks`, or `/healthz`. Details: [Getting started](docs/getting-started.md#install-as-an-app).
+- **Push notifications.** A phone or desktop browser can be notified when an issue needs you, or when a runner stops checking in while work is waiting. Turn it on per device under Settings → Notifications; no configuration is needed. Details: [Getting started](docs/getting-started.md#notifications).
 
 ## Quick start
 

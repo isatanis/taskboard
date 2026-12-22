@@ -84,6 +84,16 @@ The production UI (`npm run build` then `npm start`, or Docker Compose) is a pro
 
 Session and CSRF cookies are set with `Secure`. Non-browser clients talking to plain `http://localhost` must read `Set-Cookie` and send those cookies themselves. See [Deployment](deployment.md#verify-after-deploy).
 
+## Notifications
+
+Open **Settings → Notifications** on each device that should be notified and choose **Enable on this device**, then **Send test notification** to check it. It needs the production UI (the Vite dev server has no service worker) on an HTTPS origin or `localhost`. On iPhone and iPad (iOS 16.4 or later), first add Taskboard to the Home Screen and enable it from the installed app.
+
+You are notified when an issue stays in a state that needs you for two minutes (an expired run: ten), and when an enabled runner that has checked in before stays silent for 15 minutes while it has ready or running work. A runner that pauses itself at a usage limit stops checking in and is reported the same way. Waiting on a prerequisite, a duplicate link and a retry cooldown are not announced. Each problem is announced once, and again if it returns; more than three new ones at a time arrive as one summary. Whatever already needs you when the first device is enabled is not announced.
+
+Signing out removes that browser's device. A session that merely expires does not, and neither does changing the password: remove a lost device from the list.
+
+The server needs outbound HTTPS to the browser vendors' push services (`fcm.googleapis.com`, `*.push.services.mozilla.com`, `*.push.apple.com`, `*.notify.windows.com`). Payloads are encrypted to the device and contain the issue key and title, or the runner name.
+
 ## Health check
 
 `GET /healthz` returns `200` and `{"status":"ok","commit":null}` (`commit` is `SOURCE_COMMIT` when set). It does not check the database. The image `HEALTHCHECK` polls the same path inside the container.

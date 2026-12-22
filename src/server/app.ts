@@ -17,6 +17,8 @@ import { createInsightsRoutes } from './routes/insights.js';
 import { createInboxRoutes } from './routes/inbox.js';
 import { createIssuesRoutes } from './routes/issues.js';
 import { createProjectsRoutes } from './routes/projects.js';
+import { createPushRoutes } from './routes/push.js';
+import type { PushSender } from './services/push.js';
 import { createRepositoriesRoutes } from './routes/repositories.js';
 import { createSettingsRoutes } from './routes/settings.js';
 import { createWebhookRoutes } from './routes/webhook.js';
@@ -39,6 +41,8 @@ export interface AppDeps {
   // the built server works from any working directory; tests inject a
   // temporary web root. Omit it (unit tests) to disable static serving.
   webRoot?: string;
+  // Web push transport; tests inject a fake so nothing leaves the process.
+  pushSender?: PushSender;
 }
 
 function isNonPagePath(path: string): boolean {
@@ -113,6 +117,7 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
   app.route('/api/v1/insights', createInsightsRoutes());
   app.route('/api/v1/automations', createAutomationsRoutes());
   app.route('/api/v1/inbox', createInboxRoutes());
+  app.route('/api/v1/push', createPushRoutes(deps.pushSender));
   app.route('/api/v1/github', createGithubRoutes(githubClient));
   // Human work controls (4C): session + CSRF surface for managed-mode
   // activation and delivery decisions. Registered after csrfProtection

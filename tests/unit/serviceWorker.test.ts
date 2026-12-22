@@ -239,3 +239,94 @@ describe('service worker', () => {
     expect(worker.cacheStore.has('/assets/index-old.js')).toBe(true);
   });
 });
+
+describe('service worker push', () => {
+  function loadPushWorker(windows: { url: string; focus: () => unknown }[] = []) {
+    const listeners = new Map<string, (event: any) => void>();
+    const showNotification = vi.fn(async () => undefined);
+    const openWindow = vi.fn(async () => undefined);
+    const self = {
+      location: { origin: 'https://taskboard.test' },
+      addEventListener: (type: string, listener: (event: any) => void) => {
+        listeners.set(type, listener);
+      },
+      registration: { showNotification },
+      clients: { matchAll: vi.fn(async () => windows), openWindow },
+    };
+    vm.runInNewContext(SW_SOURCE, { self, URL, Promise });
+
+    async function fire(type: string, event: object) {
+      const pending: Promise<unknown>[] = [];
+      listeners.get(type)!({ ...event, waitUntil: (value: Promise<unknown>) => pending.push(value) });
+      await Promise.all(pending);
+    }
+    async function click(path: unknown) {
+      const close = vi.fn();
+      await fire('notificationclick', { notification: { close, data: { path } } });
+      expect(close).toHaveBeenCalled();
+    }
+    return { fire, click, showNotification, openWindow };
+  }
+
+  it('shows the payload with the app icon and tag', async () => {
+    const worker = loadPushWorker();
+    await worker.fire('push', {
+      data: { json: () => ({ title: 'T', body: 'B', path: '/issues/TB-1', tag: 'issue:TB-1' }) },
+    });
+    expect(worker.showNotification).toHaveBeenCalledWith(
+      'T',
+      expect.objectContaining({
+        body: 'B',
+        tag: 'issue:TB-1',
+        icon: '/icons/icon-192.png',
+        data: { path: '/issues/TB-1' },
+      }),
+    );
+  });
+
+  it.each([
+    ['no data', null],
+    [
+      'unreadable data',
+      {
+        json: () => {
+          throw new SyntaxError('bad');
+        },
+      },
+    ],
+    ['the wrong shape', { json: () => 42 }],
+  ])('shows a generic notification for %s', async (_name, data) => {
+    const worker = loadPushWorker();
+    await worker.fire('push', { data });
+    expect(worker.showNotification).toHaveBeenCalledWith(
+      'Taskboard',
+      expect.objectContaining({ body: 'Something needs your attention' }),
+    );
+  });
+
+  it('focuses a tab already on the target', async () => {
+    const focus = vi.fn();
+    const worker = loadPushWorker([{ url: 'https://taskboard.test/issues/TB-1', focus }]);
+    await worker.click('/issues/TB-1');
+    expect(focus).toHaveBeenCalled();
+    expect(worker.openWindow).not.toHaveBeenCalled();
+  });
+
+  it('opens the path when no tab is on it', async () => {
+    const worker = loadPushWorker();
+    await worker.click('/issues/TB-1');
+    expect(worker.openWindow).toHaveBeenCalledWith('https://taskboard.test/issues/TB-1');
+  });
+
+  it.each([
+    'https://evil.example/x',
+    '//evil.example/x',
+    '/\\evil.example/x',
+    'javascript:alert(1)',
+    undefined,
+  ])('refuses to leave the origin for %s', async (path) => {
+    const worker = loadPushWorker();
+    await worker.click(path);
+    expect(worker.openWindow).toHaveBeenCalledWith('https://taskboard.test/work');
+  });
+});

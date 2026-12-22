@@ -16,6 +16,7 @@ import type {
 } from '../../shared/contracts.js';
 import { api, errorMessage, jsonInit } from '../api/client.js';
 import MarkdownEditor from '../components/MarkdownEditor.js';
+import NotificationSettings from '../components/NotificationSettings.js';
 import Slip from '../components/Slip.js';
 import { githubInstallationLabel } from '../lib/githubInstallationLabel.js';
 import {
@@ -1824,6 +1825,8 @@ export default function SettingsPage() {
             ))}
         </section>
       )}
+
+      {subject === 'notifications' && <NotificationSettings />}
 
       {subject === 'password' && (
         <section className="detail-section" aria-labelledby="settings-password-title">
