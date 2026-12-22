@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, ne, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import {
   deliveries,
@@ -6,6 +6,7 @@ import {
   issues,
   projectFactoryProfiles,
   pullRequestMergeRequests,
+  pullRequests,
   workOrders,
 } from '../db/schema.js';
 
@@ -16,7 +17,7 @@ type Executor = Db | Parameters<Parameters<Db['transaction']>[0]>[0];
  * attempt: it records that the merge gate held for this head except that no
  * check had passed, so the owner can be told why nothing merged.
  */
-const NO_CHECKS_OUTCOME = 'no_checks';
+export const NO_CHECKS_OUTCOME = 'no_checks';
 
 export async function recordNoChecksWait(
   executor: Executor,
@@ -50,6 +51,28 @@ export async function clearNoChecksWait(
     );
 }
 
+/**
+ * Drop the waits a pull request event made obsolete: all of them once it is no
+ * longer open (`openHeadSha` null), otherwise those for a head it moved past.
+ */
+export async function clearObsoleteNoChecksWaits(
+  executor: Executor,
+  pullRequestId: number,
+  openHeadSha: string | null,
+): Promise<void> {
+  await executor
+    .delete(pullRequestMergeRequests)
+    .where(
+      and(
+        eq(pullRequestMergeRequests.pullRequestId, pullRequestId),
+        eq(pullRequestMergeRequests.outcome, NO_CHECKS_OUTCOME),
+        ...(openHeadSha === null
+          ? []
+          : [ne(pullRequestMergeRequests.headSha, openHeadSha.toLowerCase())]),
+      ),
+    );
+}
+
 /** Which of these deliveries are waiting because no check passed on a claimed head. */
 export async function loadNoChecksDeliveryIds(
   executor: Executor,
@@ -67,6 +90,11 @@ export async function loadNoChecksDeliveryIds(
         sql`${pullRequestMergeRequests.headSha} = lower(${deliveryArtifacts.headSha})`,
         eq(pullRequestMergeRequests.outcome, NO_CHECKS_OUTCOME),
       ),
+    )
+    // A pull request closed without a webhook event is no longer a merge to make.
+    .innerJoin(
+      pullRequests,
+      and(eq(pullRequests.id, pullRequestMergeRequests.pullRequestId), eq(pullRequests.state, 'open')),
     )
     .innerJoin(workOrders, eq(workOrders.id, deliveries.orderId))
     .innerJoin(issues, eq(issues.id, workOrders.issueId))

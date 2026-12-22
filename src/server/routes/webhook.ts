@@ -4,6 +4,7 @@ import type { AuthEnv } from '../auth/middleware.js';
 import { issues, repositories } from '../db/schema.js';
 import { verifyGithubSignature, type GitHubAppClient } from '../github/client.js';
 import { classifyPrIssueKeys } from '../lib/prLink.js';
+import { clearObsoleteNoChecksWaits } from '../services/mergeWait.js';
 import { createFactoryMergeService } from '../services/factoryMerge.js';
 import { createProjectsService } from '../services/projects.js';
 import { createPullRequestsService } from '../services/pullRequests.js';
@@ -222,6 +223,11 @@ export function createWebhookRoutes(
     // application — rather than letting it resurrect the PR. Merged
     // redeliveries are unaffected (the upsert updates the stored row).
     const staleAfterMerge = pr.state === 'merged' && state !== 'merged';
+
+    // A closed pull request or a moved head is no longer waiting on checks.
+    if (!staleAfterMerge) {
+      await clearObsoleteNoChecksWaits(db, pr.id, state === 'open' ? headSha : null);
+    }
 
     // Verified merge observation (4B): persisted on every valid merged
     // delivery for a registered repository, even when no issue is
