@@ -18,6 +18,9 @@ export const envSchema = z.object({
   // Commit this build runs; Coolify provides it as `SOURCE_COMMIT`. Exposed on
   // /healthz so post-deploy QA can tell when the new build is live.
   SOURCE_COMMIT: optionalEnvString,
+  // Set by Compose: where to write the backup taken before pending migrations.
+  BACKUP_DIR: optionalEnvString,
+  BACKUP_ALLOW_UNBACKED_MIGRATION: optionalEnvString,
 });
 
 export type Env = z.infer<typeof envSchema>;

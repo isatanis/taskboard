@@ -1,6 +1,6 @@
 # Getting started
 
-Two ways to run Taskboard: Docker Compose (app and Postgres together) or a local Node process with Postgres you already have.
+Two ways to run Taskboard: Docker Compose (app, Postgres, and backups together) or a local Node process with Postgres you already have.
 
 ## Prerequisites
 
