@@ -69,9 +69,6 @@ explicitly calls for one.
 - `tests/unit/` — infrastructure-free tests; `tests/integration/` — HTTP /
   service tests against a real Postgres (`tests/setup/testDb.ts`).
 - `migrations/` — Drizzle-generated SQL + meta snapshots. Committed.
-- `backup/` — backup, restore, and healthcheck shell scripts and the image of
-  the Compose `backup` service. The server runs `backup.sh` before pending
-  migrations. Usage: `docs/deployment.md`.
 - `docs/` — living documentation: `getting-started.md`, `configuration.md`,
   `deployment.md`, `mcp.md`, `runner.md`, `github-integration.md`,
   `architecture.md`, `development.md`. `docs/superpowers/` holds historical

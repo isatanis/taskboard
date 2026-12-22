@@ -23,8 +23,6 @@ These are the only variables `parseEnv` reads. Other names in the environment ar
 
 `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` configure the Octokit app client (installation listing and pull-request lookups). `GITHUB_WEBHOOK_SECRET` is independent: it only verifies webhook signatures. Enabling the integration means setting all three. See [GitHub integration](github-integration.md).
 
-`docker-compose.yml` also sets `BACKUP_DIR=/backups` on `app`; the server backs up there before applying pending migrations, and skips that step when the variable is unset (local development). `BACKUP_ALLOW_UNBACKED_MIGRATION` (default unset) set to exactly `true` lets the server migrate when that backup fails. See [Backups and restore](deployment.md#backups-and-restore).
-
 ## Compose-only variables
 
 `docker-compose.yml` reads these from the project `.env` (or from the Coolify environment). The Node process never sees `POSTGRES_USER`, `POSTGRES_PASSWORD`, or `POSTGRES_DB` unless you also put them in `DATABASE_URL` yourself.
@@ -34,7 +32,6 @@ These are the only variables `parseEnv` reads. Other names in the environment ar
 | `POSTGRES_USER` | No | `taskboard` | Compose `db` service and the interpolated `DATABASE_URL` | Postgres role name. |
 | `POSTGRES_PASSWORD` | Yes, for a real deploy | Empty in `.env.example` (`POSTGRES_PASSWORD:-` in Compose) | Compose `db` service and the interpolated `DATABASE_URL` | See the warning below. On a fresh volume the official Postgres image refuses to initialize without a password, so the `db` service exits and never becomes healthy, and the app (which waits for db health) never starts. |
 | `POSTGRES_DB` | No | `taskboard` | Compose `db` service and the interpolated `DATABASE_URL` | Database name created on first init of the `pgdata` volume. |
-| `BACKUP_KEEP_DAILY` | No | `14` | Compose `backup` service | Number of daily backups kept. Not a positive number falls back to 14. See [Backups and restore](deployment.md#backups-and-restore). |
 
 ### `POSTGRES_PASSWORD` must be URL-safe
 
