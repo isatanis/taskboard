@@ -1,3 +1,4 @@
+import { parse as parseLegacy } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { createDecipheriv, createECDH, hkdfSync, randomBytes, verify } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -45,6 +46,33 @@ describe('push endpoint validation', () => {
     'not a url',
   ])('rejects %s', (endpoint) => {
     expect(accepts(endpoint)).toBe(false);
+  });
+
+  // web-push connects to the host that `url.parse` finds.
+  it('never accepts an endpoint whose host the send library reads differently', () => {
+    const disagreements: string[] = [];
+    for (let code = 1; code < 0x180; code += 1) {
+      const char = String.fromCharCode(code);
+      for (const variant of [char, encodeURIComponent(char)]) {
+        for (const base of [
+          `https://127.0.0.1${variant}.push.apple.com/x`,
+          `https://127.0.0.1${variant}fcm.googleapis.com/x`,
+          `https://fcm.googleapis.com${variant}127.0.0.1/x`,
+        ]) {
+          const parsed = createPushSubscriptionRequestSchema.safeParse({
+            endpoint: base,
+            keys: KEYS,
+            label: 'x',
+          });
+          if (!parsed.success) continue;
+          const host = parseLegacy(parsed.data.endpoint).hostname ?? '';
+          if (!/(^fcm\.googleapis\.com|\.push\.apple\.com)$/.test(host)) {
+            disagreements.push(`${JSON.stringify(base)} -> ${host}`);
+          }
+        }
+      }
+    }
+    expect(disagreements).toEqual([]);
   });
 
   it('stores the normalised form, so a second parser sees the checked host', () => {

@@ -2992,6 +2992,9 @@ function parsePushEndpoint(value: string): URL | null {
     return null;
   }
   const host = url.hostname;
+  // The send library's legacy parser ends the host at characters such as `;`
+  // or `{`, so `127.0.0.1;.push.apple.com` would connect to 127.0.0.1.
+  if (!/^[a-z0-9.-]+$/.test(host)) return null;
   return PUSH_HOSTS.includes(host) || PUSH_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))
     ? url
     : null;
