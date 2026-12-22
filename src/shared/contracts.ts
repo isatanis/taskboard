@@ -2965,3 +2965,75 @@ export type WorkProposalResponse = z.infer<typeof workProposalResponseSchema>;
 export type WorkProposalPreviewResponse = z.infer<typeof workProposalPreviewResponseSchema>;
 export type ApplyWorkProposalResponse = z.infer<typeof applyWorkProposalResponseSchema>;
 export type RejectWorkProposalResponse = z.infer<typeof rejectWorkProposalResponseSchema>;
+
+// ---------------------------------------------------------------------------
+// Web push notifications
+// ---------------------------------------------------------------------------
+
+export const PUSH_DEVICE_LIMIT = 10;
+
+// The server POSTs to whatever endpoint a subscription names, so only the
+// browser vendors' push services are accepted (SSRF).
+const PUSH_HOSTS = ['fcm.googleapis.com'];
+const PUSH_HOST_SUFFIXES = [
+  '.push.services.mozilla.com',
+  '.push.apple.com',
+  '.notify.windows.com',
+];
+
+function parsePushEndpoint(value: string): URL | null {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' || url.port !== '' || url.username !== '' || url.password !== '') {
+    return null;
+  }
+  const host = url.hostname;
+  // The send library's legacy parser ends the host at characters such as `;`
+  // or `{`, so `127.0.0.1;.push.apple.com` would connect to 127.0.0.1.
+  if (!/^[a-z0-9.-]+$/.test(host)) return null;
+  return PUSH_HOSTS.includes(host) || PUSH_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))
+    ? url
+    : null;
+}
+
+const base64Url = (length: number) =>
+  z.string().regex(new RegExp(`^[A-Za-z0-9_-]{${String(length)}}={0,2}$`), 'Invalid key');
+
+export const createPushSubscriptionRequestSchema = z.object({
+  endpoint: z
+    .string()
+    .max(2048)
+    .refine((value) => parsePushEndpoint(value) !== null, 'Unsupported push service endpoint')
+    // The send library parses URLs with a different parser; hand it the
+    // normalised form the host check was made against.
+    .transform((value) => parsePushEndpoint(value)!.href),
+  keys: z.object({
+    p256dh: base64Url(87),
+    auth: base64Url(22),
+  }),
+  label: z.string().trim().min(1, 'Label is required').max(80),
+});
+
+export type CreatePushSubscriptionRequest = z.input<typeof createPushSubscriptionRequestSchema>;
+
+export interface PushPublicKeyResponse {
+  publicKey: string;
+}
+
+export interface PushDeviceResponse {
+  id: number;
+  label: string;
+  /** SHA-256 (hex) of the endpoint, so a browser can recognise itself. */
+  endpointHash: string;
+  createdAt: string;
+  lastSuccessAt: string | null;
+}
+
+export interface PushTestResponse {
+  sent: number;
+  failed: number;
+}

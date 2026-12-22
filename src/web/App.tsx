@@ -24,6 +24,7 @@ import SettingsPage from './pages/SettingsPage.js';
 import SetupPage from './pages/SetupPage.js';
 import WorkPage from './pages/WorkPage.js';
 import { INBOX_CHANGED_EVENT } from './lib/inboxEvents.js';
+import { disableThisDevice } from './lib/push.js';
 import type {
   InboxUnreadCountResponse,
   MeResponse,
@@ -427,6 +428,12 @@ function Layout({ email, children }: { email: string; children: ReactNode }) {
   async function logout() {
     if (loggingOut.current) return;
     loggingOut.current = true;
+    // A signed-out browser should stop receiving issue titles. Needs the
+    // session, so it runs first; it must never keep the owner signed in.
+    await Promise.race([
+      disableThisDevice().catch(() => undefined),
+      new Promise((resolve) => setTimeout(resolve, 3_000)),
+    ]);
     try {
       await api('/api/v1/auth/logout', { method: 'POST' });
     } catch {

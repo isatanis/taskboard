@@ -47,6 +47,8 @@ import {
   type WaitForWorkResponse,
   type Work,
   type WorkContextResult,
+  type WorkOrderKind,
+  type WorkOrderSnapshot,
 } from '../../shared/contracts.js';
 import type { AutomationsService } from './automations.js';
 import { isUniqueViolation } from '../db/client.js';
@@ -228,6 +230,27 @@ interface CandidateHint {
 }
 
 /**
+ * The per-agent half of candidacy: repository allowlist, capabilities,
+ * strict model profile and factory role.
+ */
+export function agentMatchesOrder(
+  agent: AgentRow,
+  snapshot: WorkOrderSnapshot,
+  kind: WorkOrderKind,
+): boolean {
+  const allowedRepos = new Set(agent.allowedRepositoryIds);
+  const capabilities = new Set(agent.capabilityLabels);
+  return (
+    (snapshot.allowedRepositoryIds ?? []).every((id) => allowedRepos.has(id)) &&
+    (snapshot.requiredCapabilities ?? []).every((c) => capabilities.has(c)) &&
+    // Strict model profile (7A): filtered before ranking, exactly like
+    // repositories/capabilities.
+    agentMatchesModelPolicy(snapshot.modelPolicy, agent.modelProfile, kind) &&
+    factoryRoleAllowsKind(agent.factoryRole, kind)
+  );
+}
+
+/**
  * Unlocked candidate scan (a hint only — every condition is rechecked
  * under locks): managed projects in the agent allowlist, due orders at
  * the current scope version on backlog/todo+agent issues with no open question
@@ -299,26 +322,13 @@ async function peekCandidates(
       .where(inArray(repositories.id, neededRepoIds));
     for (const r of repoRows) existingRepoIds.add(r.id);
   }
-  const allowedRepos = new Set(agent.allowedRepositoryIds);
-  const capabilities = new Set(agent.capabilityLabels);
   return rows
     .filter((r) => {
       const snapshot = r.order.snapshot;
-      const reposOk = (snapshot.allowedRepositoryIds ?? []).every(
-        (id) => allowedRepos.has(id) && existingRepoIds.has(id),
+      const reposExist = (snapshot.allowedRepositoryIds ?? []).every((id) =>
+        existingRepoIds.has(id),
       );
-      const capsOk = (snapshot.requiredCapabilities ?? []).every((c) => capabilities.has(c));
-      // Strict model profile (7A): filtered before ranking, exactly
-      // like repositories/capabilities — an agent whose registered
-      // profile does not match the snapshot policy (or whose profile
-      // excludes this order kind) is never even a candidate.
-      const profileOk = agentMatchesModelPolicy(
-        snapshot.modelPolicy,
-        agent.modelProfile,
-        r.order.kind,
-      );
-      const roleOk = factoryRoleAllowsKind(agent.factoryRole, r.order.kind);
-      return reposOk && capsOk && profileOk && roleOk;
+      return reposExist && agentMatchesOrder(agent, snapshot, r.order.kind);
     })
     .map((r) => ({
       issueId: r.issue.id,

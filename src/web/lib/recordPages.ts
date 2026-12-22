@@ -28,6 +28,7 @@ export const SETTINGS_SUBJECTS = [
   { id: 'agents', label: 'Managed agents' },
   { id: 'automations', label: 'Automations' },
   { id: 'github', label: 'GitHub' },
+  { id: 'notifications', label: 'Notifications' },
   { id: 'password', label: 'Password' },
 ] as const;
 

@@ -76,6 +76,8 @@ export interface WorkOverviewServiceDeps {
 export interface WorkOverviewService {
   getOverview(input?: WorkOverviewInput): Promise<WorkOverviewResponse>;
   getAttentionCount(): Promise<number>;
+  /** Every classified issue, unpaged. */
+  listItems(): Promise<WorkOverviewItem[]>;
 }
 
 /** Minimal snapshot facts the classifier needs (criteria/roles/repos). */
@@ -1001,5 +1003,5 @@ export function createWorkOverviewService(
     return all.filter((item) => item.section === 'needsAttention').length;
   }
 
-  return { getOverview, getAttentionCount };
+  return { getOverview, getAttentionCount, listItems: classifyAll };
 }

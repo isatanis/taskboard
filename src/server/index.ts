@@ -5,6 +5,7 @@ import { createDb, runMigrations } from './db/client.js';
 import { parseEnv } from './env.js';
 import { createGitHubAppClient } from './github/client.js';
 import { runLegacyBackfill } from './services/legacyBackfill.js';
+import { startPushWatcher } from './services/pushWatcher.js';
 
 const env = parseEnv();
 const { db, pool } = createDb(env.DATABASE_URL);
@@ -41,3 +42,5 @@ const app = createApp({
 serve({ fetch: app.fetch, port: env.PORT }, (info) => {
   console.log(`taskboard listening on http://localhost:${info.port}`);
 });
+
+startPushWatcher(db);

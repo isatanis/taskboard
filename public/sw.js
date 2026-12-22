@@ -154,3 +154,56 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(networkFirst(request, url.pathname));
   }
 });
+
+// A browser that receives a push must show something, so a payload this
+// version cannot read still produces a generic notification.
+function readPush(data) {
+  let payload = null;
+  try {
+    payload = data ? data.json() : null;
+  } catch {
+    payload = null;
+  }
+  const text = (value) => (typeof value === 'string' && value !== '' ? value : null);
+  return {
+    title: text(payload?.title) || 'Taskboard',
+    body: text(payload?.body) || 'Something needs your attention',
+    path: text(payload?.path) || '/work',
+    tag: text(payload?.tag) || 'taskboard',
+  };
+}
+
+function sameOriginUrl(path) {
+  const home = new URL('/work', self.location.origin);
+  if (typeof path !== 'string' || !path.startsWith('/')) return home.href;
+  const url = new URL(path, self.location.origin);
+  return url.origin === self.location.origin ? url.href : home.href;
+}
+
+// Only a tab already on the target is reused: navigating another one away
+// could discard what the owner is typing there.
+async function openPath(url) {
+  const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  const existing = windows.find((client) => client.url === url);
+  if (existing) return existing.focus();
+  return self.clients.openWindow(url);
+}
+
+self.addEventListener('push', (event) => {
+  const { title, body, path, tag } = readPush(event.data);
+  event.waitUntil(
+    self.registration.showNotification(title, {
+      body,
+      tag,
+      renotify: true,
+      icon: '/icons/icon-192.png',
+      badge: '/icons/icon-192.png',
+      data: { path },
+    }),
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  event.waitUntil(openPath(sameOriginUrl(event.notification.data?.path)));
+});
