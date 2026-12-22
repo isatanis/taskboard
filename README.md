@@ -130,7 +130,7 @@ On each cycle the runner first verifies the server's capabilities (`tools/list` 
 
 ### Safety limits
 
-- **No sandboxing (v1):** the runner and every agent it spawns run with your ordinary user permissions — same files, network, and credentials as your shell. Only queue work you would hand to an agent session yourself.
+- **Isolation:** run directly, the runner and every agent it spawns have your ordinary user permissions: the same files, network, and credentials as your shell. The optional [Docker sandbox](docs/runner.md#docker-sandbox) limits files and privileges, not network access or the credentials you give it. Either way, only queue work you would hand to an agent session yourself.
 - Per-run timeout, bounded concurrency, and a retry cap with backoff bound each run and stop poison issues from looping ([managed supervisor](docs/runner.md#managed-supervisor-and-child-outcome-protocol)).
 - The runner token is removed from agent child environments, prompts are passed as argv/stdin data (never through a shell), and logs never print the token.
 - Retry backoff lives on the work order. After a runner restart, an expired lease is recovered by the server; the owner can also retry held work from the issue page.

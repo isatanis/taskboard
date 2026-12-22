@@ -1,0 +1,50 @@
+# One sandboxed runner per project. Use runner/sandbox.sh, which sets TB_NAME,
+# TB_ENV_FILE, TB_UID and TB_GID. See docs/runner.md, "Docker sandbox".
+name: ${TB_PROJECT_PREFIX:-tb-runner}-${TB_NAME:?use runner/sandbox.sh}
+
+services:
+  runner:
+    image: ${TB_IMAGE:-taskboard-runner:local}
+    build:
+      context: ..
+      dockerfile: runner/Dockerfile
+      args:
+        TB_UID: ${TB_UID:-1000}
+        TB_GID: ${TB_GID:-1000}
+    init: true
+    restart: unless-stopped
+    # Longer than one run (RUNNER_RUN_TIMEOUT_MS, 30 min) plus its submit.
+    stop_grace_period: ${TB_STOP_GRACE:-35m}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: ${TB_MEMORY:-4g}
+    memswap_limit: ${TB_MEMORY:-4g}
+    cpus: ${TB_CPUS:-2}
+    pids_limit: ${TB_PIDS:-1024}
+    tmpfs:
+      - /tmp:rw,exec,nosuid,nodev,mode=1777,size=${TB_TMP_SIZE:-1g}
+    environment:
+      # Process values win over the env file, so host paths left in a copied
+      # runner.env do not apply inside the container.
+      RUNNER_ENV_FILE: /etc/taskboard/runner.env
+      RUNNER_MANAGED_WORKSPACE_ROOT: /data/workspaces
+      RUNNER_OUTCOME_ROOT: /data/workspaces/.outcomes
+    volumes:
+      - data:/data
+      - home:/home/runner
+      - type: bind
+        source: ${TB_ENV_FILE:?use runner/sandbox.sh}
+        target: /etc/taskboard/runner.env
+        read_only: true
+        bind:
+          create_host_path: false
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+volumes:
+  data:
+  home:

@@ -6,3 +6,8 @@ dist
 *.log
 .env
 .DS_Store
+# Runner secrets must never reach any build context.
+runner.env
+runner.env.local
+runner.*.env
+dist-runner
