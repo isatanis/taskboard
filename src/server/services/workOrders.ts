@@ -9,9 +9,12 @@ import {
   issueRepositories,
   issues,
   issueQuestions,
+  issuePullRequests,
   projectFactoryProfiles,
   projectRepositories,
   projects,
+  pullRequests,
+  qaRequests,
   repositories,
   reviewRequests,
   workOrders,
@@ -101,6 +104,17 @@ export interface WorkOrdersService {
     requestId: string,
     input: AcknowledgeChildrenInput,
   ): Promise<AcknowledgeChildrenResult>;
+  /**
+   * Owner exception to the evidence rule: move an issue with a merged pull
+   * request to `done` without accepting a delivery. Records no acceptance,
+   * verdict or merge observation.
+   */
+  markShipped(issueId: number, ownerKey: string, requestId: string): Promise<MarkShippedResult>;
+}
+
+export interface MarkShippedResult {
+  issueId: number;
+  issueStatus: 'done';
 }
 
 export interface ReviseWorkOrderInput {
@@ -463,6 +477,61 @@ export async function disposeReviewsForSourceOrderTx(
       });
     }
   }
+}
+
+type Shippability =
+  | { refusal: string }
+  | { refusal: null; liveOrder: WorkOrder | null; pullRequests: string[] };
+
+/**
+ * Whether the owner may mark this issue shipped. One rule for the action and
+ * for the issue view that offers it; the caller holds the project→issue locks.
+ */
+export async function loadShippability(
+  tx: Executor,
+  issue: Pick<typeof issues.$inferSelect, 'id' | 'key' | 'status'>,
+): Promise<Shippability> {
+  const refuse = (reason: string): Shippability => ({
+    refusal: `Issue ${issue.key} cannot be marked as shipped: ${reason}`,
+  });
+  if (issue.status === 'done') return refuse('it is already done');
+  const [child] = await tx.select({ id: issues.id }).from(issues).where(eq(issues.parentId, issue.id)).limit(1);
+  if (child) return refuse('it has sub-issues; acknowledge them instead');
+  const [review] = await tx.select({ id: reviewRequests.id }).from(reviewRequests).where(eq(reviewRequests.reviewIssueId, issue.id)).limit(1);
+  const [qa] = await tx.select({ id: qaRequests.id }).from(qaRequests).where(eq(qaRequests.qaIssueId, issue.id)).limit(1);
+  if (review || qa) return refuse('review and QA issues are finished by their own run');
+
+  const [latest] = await tx
+    .select()
+    .from(workOrders)
+    .where(eq(workOrders.issueId, issue.id))
+    .orderBy(desc(workOrders.id))
+    .limit(1)
+    .for('update');
+  const liveOrder = latest && !ENDED_STATES.includes(latest.state) ? latest : null;
+  const [running] = await tx
+    .select({ id: agentRuns.id })
+    .from(agentRuns)
+    .where(and(eq(agentRuns.issueId, issue.id), eq(agentRuns.state, 'running')))
+    .limit(1);
+  if (running || liveOrder?.state === 'running') return refuse('an agent run is in progress; stop it first');
+  if (liveOrder === null && !(issue.status === 'cancelled' && latest?.state === 'cancelled')) {
+    return refuse('it has no open work order and was not cancelled from one');
+  }
+
+  const merged = await tx
+    .select({ slug: repositories.slug, number: pullRequests.number, url: pullRequests.url })
+    .from(issuePullRequests)
+    .innerJoin(pullRequests, eq(pullRequests.id, issuePullRequests.pullRequestId))
+    .innerJoin(repositories, eq(repositories.id, pullRequests.repositoryId))
+    .where(and(eq(issuePullRequests.issueId, issue.id), eq(pullRequests.state, 'merged')))
+    .orderBy(asc(pullRequests.id));
+  if (merged.length === 0) return refuse('no linked pull request is known to be merged');
+  return {
+    refusal: null,
+    liveOrder,
+    pullRequests: merged.map((pr) => (pr.number === null ? pr.url : `${pr.slug}#${pr.number}`)),
+  };
 }
 
 /**
@@ -1767,7 +1836,77 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
     };
   }
 
-  return { approve, stop, cancel, retry, supersede, revise, acknowledgeChildren };
+  async function markShipped(
+    issueId: number,
+    ownerKey: string,
+    requestId: string,
+  ): Promise<MarkShippedResult> {
+    assertHumanOwner(ownerKey);
+    await withReceipt(
+      db,
+      { ownerKey, operation: 'mark_shipped', requestId, input: { issueId } },
+      async (tx) => {
+        const [peek] = await tx.select({ projectId: issues.projectId }).from(issues).where(eq(issues.id, issueId)).limit(1);
+        if (!peek) throw new ApiError(404, `Issue ${issueId} not found`);
+        await lockProjectRow(tx, peek.projectId);
+        const issue = await lockIssueRow(tx, issueId);
+        const [project] = await tx.select().from(projects).where(eq(projects.id, peek.projectId)).limit(1);
+        if (!project) throw new ApiError(404, `Project ${peek.projectId} not found`);
+        if (project.executionMode === 'legacy') {
+          throw new ApiError(409, `Project ${project.keyPrefix} uses legacy execution; set the status directly`);
+        }
+        const shippable = await loadShippability(tx, issue);
+        if (shippable.refusal !== null) throw new ApiError(409, shippable.refusal);
+        const { liveOrder } = shippable;
+
+        const at = now();
+        // `superseded`, not `cancelled` or `accepted`: the work was neither
+        // abandoned nor verified, so metrics count it as neither.
+        if (liveOrder) {
+          await endLiveWork(tx, liveOrder, at);
+          await tx
+            .update(workOrders)
+            .set({ state: 'superseded', endedAt: at, retryAt: null, holdReason: null })
+            .where(eq(workOrders.id, liveOrder.id));
+        }
+        await bumpContext(tx, issueId);
+        await transitionIssue(tx, issue, {
+          actor: { kind: 'user' },
+          cause: 'work_order',
+          toStatus: 'done',
+          at,
+          statusPayloadExtra: {
+            markedShipped: true,
+            pullRequests: shippable.pullRequests,
+            ...(liveOrder ? { workOrderId: liveOrder.id } : {}),
+          },
+        });
+        if (liveOrder) {
+          await disposeReviewsForSourceOrderTx(tx, {
+            sourceOrderId: liveOrder.id,
+            at,
+            actorKind: 'user',
+            reason: 'source_superseded',
+          });
+          await insertWorkEvent(tx, {
+            issueId,
+            orderId: liveOrder.id,
+            kind: 'order_superseded',
+            at,
+            actorKind: 'user',
+            reason: 'marked_shipped',
+            fromState: liveOrder.state,
+            toState: 'superseded',
+          });
+        }
+        return { resultRef: `issue:${issueId}`, value: null };
+      },
+      async () => null,
+    );
+    return { issueId, issueStatus: 'done' };
+  }
+
+  return { approve, stop, cancel, retry, supersede, revise, acknowledgeChildren, markShipped };
 }
 
 /**

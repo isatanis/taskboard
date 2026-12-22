@@ -85,6 +85,8 @@ On managed projects, `pr_merged` automations apply through a unique (issue, pull
 
 `complete_issue` refuses every project. Finish managed work with `submit_work`. The webhook records the merge; it does not accept the delivery.
 
+When merged work cannot pass the evidence gates (the merged head differs from the delivered one, or the merge came after a held or cancelled order), the owner can complete the issue with **Mark as shipped** on the issue page. It needs a linked merged pull request and records no acceptance; see [Mark as shipped](architecture.md#mark-as-shipped).
+
 ## Independent review on GitHub
 
 After an independent review verdict is recorded, the server posts it once per review request to each open pull request in the reviewed delivery, as the App (so GitHub accepts `APPROVE` and `REQUEST_CHANGES`, which it refuses from the PR author's own account). The review is anchored to the artifact's claimed head SHA, and its body starts with the Taskboard issue key and the verdict:

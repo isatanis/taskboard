@@ -27,6 +27,7 @@ import {
 } from './automations.js';
 import {
   disposeReviewsForSourceOrderTx,
+  loadShippability,
   lockWorkOrderContext,
   type LockedOrderContext,
 } from './workOrders.js';
@@ -141,6 +142,8 @@ export interface WorkIssueView {
   independentReview: ReviewRecord | null;
   /** Gate unmet and no eligible independent reviewer registered (7C). */
   independentReviewManualRequired: boolean;
+  mergedPullRequests: string[];
+  markedShipped: boolean;
 }
 
 export interface ReconcileDeliveryService {
@@ -971,7 +974,8 @@ export function createReconcileDeliveryService(
             reviewKey: reviewIssueRow?.key ?? '',
           };
         }
-        if (reviewGate.blockedReason !== null) {
+        // Ended orders have no gate left to satisfy.
+        if (liveOrder && reviewGate.blockedReason !== null) {
           let eligible = false;
           const record = reviewGate.record;
           if (record !== null && record.reviewOrderId !== null) {
@@ -1007,9 +1011,6 @@ export function createReconcileDeliveryService(
         const evaluation = await evaluate(tx, ctx);
         blockedReasons = evaluation.outcome.blockedReasons;
         acceptBlockedReasons = manualAcceptBlockedReasons(blockedReasons);
-      } else if (currentOrder && !liveOrder && currentOrder.state !== 'accepted') {
-        blockedReasons = ['order_not_submitted'];
-        acceptBlockedReasons = ['order_not_submitted'];
       }
 
       const actions: WorkAction[] = [];
@@ -1084,6 +1085,32 @@ export function createReconcileDeliveryService(
           actions.push('acknowledge_children');
         }
       }
+      let mergedPullRequests: string[] = [];
+      if (managedFamily) {
+        const shippable = await loadShippability(tx, issue);
+        if (shippable.refusal === null) {
+          actions.push('mark_shipped');
+          mergedPullRequests = shippable.pullRequests;
+        }
+      }
+      let markedShipped = false;
+      if (issue.status === 'done') {
+        // The latest move into done decides: a later acceptance after a
+        // reopen must not keep reading as marked by hand.
+        const [completion] = await tx
+          .select({ payload: activities.payload })
+          .from(activities)
+          .where(
+            and(
+              eq(activities.issueId, issueId),
+              eq(activities.kind, 'status_changed'),
+              sql`${activities.payload}->>'to' = 'done'`,
+            ),
+          )
+          .orderBy(desc(activities.id))
+          .limit(1);
+        markedShipped = (completion?.payload as { markedShipped?: unknown } | undefined)?.markedShipped === true;
+      }
 
       return {
         issue: { ...issue, executionMode },
@@ -1104,6 +1131,8 @@ export function createReconcileDeliveryService(
         subIssueCounts,
         independentReview,
         independentReviewManualRequired,
+        mergedPullRequests,
+        markedShipped,
       };
     });
   }
