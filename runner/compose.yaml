@@ -4,7 +4,7 @@ name: ${TB_PROJECT_PREFIX:-tb-runner}-${TB_NAME:?use runner/sandbox.sh}
 
 services:
   runner:
-    image: ${TB_IMAGE:-taskboard-runner:local}
+    image: ${TB_IMAGE:-taskboard-runner:${TB_NAME:-}}
     build:
       context: ..
       dockerfile: runner/Dockerfile
