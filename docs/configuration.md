@@ -83,7 +83,7 @@ Setup, safety limits, and examples: [Agent runner](runner.md) and the README [Ag
 
 ### Docker sandbox keys
 
-Read only by the [Docker sandbox](runner.md#docker-sandbox), from the same per-instance env file. The runner itself ignores them. Write `KEY=value` with no `export`.
+Read only by the [Docker sandbox](runner.md#docker-sandbox), from the same per-instance env file. The runner itself ignores them. Quoting, `export` and ` #` comments work as they do for `RUNNER_*` keys. For the `TB_*` keys, a non-blank variable in the shell that runs `runner/sandbox.sh` overrides the file.
 
 | Key | Required? | Default | Notes |
 |---|---|---|---|
@@ -95,7 +95,7 @@ Read only by the [Docker sandbox](runner.md#docker-sandbox), from the same per-i
 | `TB_TMP_SIZE` | No | `1g` | Size of the `/tmp` tmpfs. |
 | `TB_STOP_GRACE` | No | `35m` | Time `stop` allows for draining before the container is killed. Keep it above `RUNNER_RUN_TIMEOUT_MS`. |
 
-`TB_ENV_FILE`, set in the shell, points `runner/sandbox.sh` at a different env file.
+Set `TB_ENV_DIR` in the shell to keep the per-instance files (`runner.<name>.env`) outside the repository root.
 
 ## What not to set where
 

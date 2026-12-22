@@ -17,8 +17,6 @@ RUN npm run build:runner
 
 FROM ${NODE_IMAGE}
 ARG TARGETARCH
-ARG CLAUDE_CODE_VERSION=2.1.355
-ARG GROK_VERSION=1.0.116
 ARG GH_VERSION=2.108.0
 ARG GH_SHA256_AMD64=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e
 ARG GH_SHA256_ARM64=46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02
@@ -44,10 +42,10 @@ RUN set -eu; \
 
 # A local (not -g) install keeps both binaries under /opt. A global Grok
 # install would put its binary in $HOME, which is a volume here and would
-# keep the old version across image upgrades.
-RUN npm install --prefix /opt/cli --no-audit --no-fund \
-    "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
-    "@xai-official/grok@${GROK_VERSION}" \
+# keep the old version across image upgrades. Versions and integrity hashes
+# come from runner/cli/package-lock.json.
+COPY runner/cli/package.json runner/cli/package-lock.json /opt/cli/
+RUN cd /opt/cli && npm ci --no-audit --no-fund \
   && ln -s /opt/cli/node_modules/.bin/claude /usr/local/bin/claude \
   && ln -s /opt/cli/node_modules/.bin/grok /usr/local/bin/grok \
   && rm -rf /opt/cli/node_modules/@xai-official/grok-linux-* /root/.npm
@@ -67,12 +65,7 @@ COPY <<'EOF' /etc/gitconfig
 [credential "https://github.com"]
 	helper = !/usr/local/bin/tb-git-credential
 EOF
-COPY --chmod=755 <<'EOF' /usr/local/bin/tb-env
-#!/bin/sh
-# Print one KEY's value from the mounted env file (tb-env KEY).
-sed -n "s/^[[:space:]]*$1=//p" /etc/taskboard/runner.env 2>/dev/null | tail -n 1 |
-  tr -d '\r' | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/"
-EOF
+COPY --chmod=755 runner/env-value.sh /usr/local/bin/tb-env
 COPY --chmod=755 <<'EOF' /usr/local/bin/tb-git-credential
 #!/bin/sh
 [ "$1" = get ] || exit 0
@@ -95,13 +88,22 @@ if [ ! -r /etc/taskboard/runner.env ]; then
   echo "[sandbox] cannot read the env file as uid $(id -u); check its owner and mode" >&2
   exit 1
 fi
+if [ ! -w /data ] || [ ! -w "$HOME" ]; then
+  echo "[sandbox] uid $(id -u) cannot write the volumes; they were created for another user" >&2
+  exit 1
+fi
 for pair in user.name=GIT_USER_NAME user.email=GIT_USER_EMAIL; do
   value=$(tb-env "${pair#*=}")
   [ -n "$value" ] && git config --global "${pair%%=*}" "$value"
 done
 mkdir -p "$RUNNER_MANAGED_WORKSPACE_ROOT" || exit 1
 
-node /opt/runner/dist-runner/index.js "$@" &
+# Agents can write ~/.gitconfig and hooks in the clones. The runner's own git
+# reads neither; agent children do not inherit these variables.
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_COUNT=2 \
+  GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null \
+  GIT_CONFIG_KEY_1=core.fsmonitor GIT_CONFIG_VALUE_1=false \
+  node /opt/runner/dist-runner/index.js "$@" &
 pid=$!
 sent=
 forward() {
