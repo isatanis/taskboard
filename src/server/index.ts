@@ -2,7 +2,6 @@ import { serve } from '@hono/node-server';
 import { fileURLToPath } from 'node:url';
 import { createApp } from './app.js';
 import { createDb, runMigrations } from './db/client.js';
-import { backupBeforeMigrations } from './db/preMigrationBackup.js';
 import { parseEnv } from './env.js';
 import { createGitHubAppClient } from './github/client.js';
 import { runLegacyBackfill } from './services/legacyBackfill.js';
@@ -12,15 +11,6 @@ const env = parseEnv();
 const { db, pool } = createDb(env.DATABASE_URL);
 
 try {
-  // Unset BACKUP_DIR (local development, tests) skips the backup.
-  if (env.BACKUP_DIR !== undefined) {
-    await backupBeforeMigrations({
-      pool,
-      databaseUrl: env.DATABASE_URL,
-      backupDir: env.BACKUP_DIR,
-      allowUnbacked: env.BACKUP_ALLOW_UNBACKED_MIGRATION === 'true',
-    });
-  }
   await runMigrations(db);
   await runLegacyBackfill(db);
 } catch (err) {
