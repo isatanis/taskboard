@@ -83,11 +83,20 @@ describe('SPA static serving', () => {
   );
 
   it('leaves hashed assets and non-page responses without the shell cache header', async () => {
-    for (const path of ['/assets/app.js', '/healthz', '/api/v1/unknown']) {
+    for (const path of ['/assets/app.js', '/healthz']) {
       const res = await appWithWebRoot().request(path);
       expect(res.headers.get('cache-control')).toBeNull();
     }
   });
+
+  it.each(['/assets/missing.js', '/api/v1/unknown', '/webhooks/unknown'])(
+    'GET %s returns a 404 that no cache may store',
+    async (path) => {
+      const res = await appWithWebRoot().request(path);
+      expect(res.status).toBe(404);
+      expect(res.headers.get('cache-control')).toBe('no-store');
+    },
+  );
 
   it('HEAD / returns headers without a body', async () => {
     const res = await appWithWebRoot().request('/', { method: 'HEAD' });

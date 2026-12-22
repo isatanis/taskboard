@@ -152,7 +152,10 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
     });
   }
 
-  app.notFound((c) => c.json({ error: 'Not found' }, 404));
+  // During a rolling deploy the old container answers for bundles only the new
+  // one has. A CDN caches a 404 without Cache-Control by file extension, which
+  // would keep the page blank after the rollout ends.
+  app.notFound((c) => c.json({ error: 'Not found' }, 404, { 'Cache-Control': 'no-store' }));
 
   return app;
 }
