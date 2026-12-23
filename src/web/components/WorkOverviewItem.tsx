@@ -4,7 +4,13 @@ import {
   workItemActionLabel,
   workItemKindLabel,
 } from '../lib/workOverview.js';
-import { WORK_KIND_LABELS, WORK_STATE_LABELS } from '../lib/workLabels.js';
+import {
+  criterionMarkdown,
+  evidenceSummary,
+  holdSentence,
+  WORK_KIND_LABELS,
+  WORK_STATE_LABELS,
+} from '../lib/workLabels.js';
 import Markdown from './Markdown.js';
 import StatusPill from './StatusPill.js';
 
@@ -26,6 +32,18 @@ function isUrl(value: string): boolean {
  */
 export default function WorkOverviewItem({ item }: { item: WorkOverviewItemData }) {
   const detailPath = `/issues/${encodeURIComponent(item.issueKey)}`;
+  // A held row's summary and blocker carry the raw hold code.
+  const hold =
+    item.attentionKind === 'held' && item.order?.state === 'held' && item.blocker !== null
+      ? holdSentence(item.blocker)
+      : null;
+  // For these the kind label and summary already say what the blocker would.
+  const blockerRepeats =
+    hold !== null ||
+    item.blocker === item.summary ||
+    item.attentionKind === 'open_question' ||
+    item.attentionKind === 'owner_review' ||
+    item.attentionKind === 'failed_evidence';
   return (
     <li className="work-overview-item">
       <div className="work-overview-main">
@@ -36,8 +54,10 @@ export default function WorkOverviewItem({ item }: { item: WorkOverviewItemData 
         <Link className="inbox-issue-link" to={detailPath}>
           {item.issueKey} · {item.title}
         </Link>
-        {item.question === null && <p className="work-overview-summary">{item.summary}</p>}
-        {item.blocker !== null && item.blocker !== item.summary && (
+        {item.question === null && (
+          <p className="work-overview-summary">{hold ?? item.summary}</p>
+        )}
+        {item.blocker !== null && !blockerRepeats && (
           <p className="work-overview-blocker">Blocker: {item.blocker}</p>
         )}
 
@@ -55,7 +75,7 @@ export default function WorkOverviewItem({ item }: { item: WorkOverviewItemData 
                 {item.run.actor} · {item.run.state}
               </li>
             )}
-            {item.run !== null && (
+            {item.run?.state === 'running' && (
               <li>
                 Last heartbeat {formatInstant(item.run.heartbeatAt)} · active until{' '}
                 {formatInstant(item.run.expiresAt)}
@@ -72,20 +92,23 @@ export default function WorkOverviewItem({ item }: { item: WorkOverviewItemData 
         )}
 
         {item.criteria.length > 0 && (
-          <ul className="work-check-list" aria-label="Criteria and evidence">
-            {item.criteria.map((criterion) => (
-              <li key={criterion.id}>
-                <span
-                  className={`chip work-check${
-                    criterion.result !== null ? ` work-check--${criterion.result}` : ''
-                  }`}
-                >
-                  {criterion.id}: {criterion.result ?? 'no evidence yet'}
-                </span>{' '}
-                {criterion.text}
-              </li>
-            ))}
-          </ul>
+          <details className="work-overview-criteria">
+            <summary>{evidenceSummary(item.criteria)}</summary>
+            <ul className="work-check-list" aria-label="Criteria and evidence">
+              {item.criteria.map((criterion) => (
+                <li key={criterion.id}>
+                  <span
+                    className={`chip work-check${
+                      criterion.result !== null ? ` work-check--${criterion.result}` : ''
+                    }`}
+                  >
+                    {criterion.id}: {criterion.result ?? 'no evidence yet'}
+                  </span>
+                  <Markdown>{criterionMarkdown(criterion.text)}</Markdown>
+                </li>
+              ))}
+            </ul>
+          </details>
         )}
 
         {item.delivery !== null && (
@@ -96,7 +119,9 @@ export default function WorkOverviewItem({ item }: { item: WorkOverviewItemData 
                 {item.delivery.artifacts.map((artifact) => (
                   <li key={artifact.role}>
                     <strong>{artifact.role}</strong> ({artifact.kind}):{' '}
-                    {isUrl(artifact.value) ? (
+                    {artifact.role === 'proposal' && artifact.kind === 'report' ? (
+                      'open the issue to read it'
+                    ) : isUrl(artifact.value) ? (
                       <a href={artifact.value} target="_blank" rel="noopener noreferrer">
                         {artifact.value}
                       </a>

@@ -35,9 +35,12 @@ function csvToIds(text: string): number[] {
  */
 export default function ProposalReview({
   issueId,
+  workState,
   onChanged,
 }: {
   issueId: number;
+  /** A change means an agent may have submitted a new proposal. */
+  workState: string;
   onChanged?: () => void;
 }) {
   const [proposals, setProposals] = useState<WorkProposalResponse[]>([]);
@@ -89,7 +92,7 @@ export default function ProposalReview({
     return () => {
       cancelled = true;
     };
-  }, [issueId, loadList, loadPreview]);
+  }, [issueId, workState, loadList, loadPreview]);
 
   async function refresh(): Promise<void> {
     const rows = await loadList();

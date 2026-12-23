@@ -124,6 +124,7 @@ export default function IssueDetailPage() {
   const [assigneeDraft, setAssigneeDraft] = useState<AssigneeKind | null>(null);
   const subFormIssueRef = useRef<number | null>(null);
   const statusMenuRef = useRef<HTMLDetailsElement>(null);
+  const [workState, setWorkState] = useState('');
 
   const refetch = useCallback(async () => {
     if (keyParam === undefined) return;
@@ -962,10 +963,12 @@ export default function IssueDetailPage() {
         issueStatus={issue.status}
         issueDescription={issue.descriptionMd}
         onChanged={() => void refetch().catch(() => undefined)}
+        onWorkState={setWorkState}
       />
 
       <ProposalReview
         issueId={issue.id}
+        workState={workState}
         onChanged={() => void refetch().catch(() => undefined)}
       />
 

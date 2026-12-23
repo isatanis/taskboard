@@ -11,9 +11,10 @@ import { ISSUE_STATUSES, statusLabel } from '../components/StatusPill.js';
 /**
  * Orders subs directly beneath their parent when both survive the active
  * filters; a sub whose parent is filtered out keeps its own place so status
- * filters keep working on both levels.
+ * filters keep working on both levels. Top-level issues run newest first (the
+ * API, shared with MCP, returns oldest first); subs keep their plan order.
  */
-function groupedIssues(issues: IssueListItemResponse[]): IssueListItemResponse[] {
+export function groupedIssues(issues: IssueListItemResponse[]): IssueListItemResponse[] {
   const presentIds = new Set(issues.map((i) => i.id));
   const childrenByParentId = new Map<number, IssueListItemResponse[]>();
   for (const issue of issues) {
@@ -24,7 +25,7 @@ function groupedIssues(issues: IssueListItemResponse[]): IssueListItemResponse[]
     }
   }
   const ordered: IssueListItemResponse[] = [];
-  for (const issue of issues) {
+  for (const issue of [...issues].sort((a, b) => b.id - a.id)) {
     if (issue.parentId !== null && presentIds.has(issue.parentId)) continue;
     ordered.push(issue);
     for (const child of childrenByParentId.get(issue.id) ?? []) {

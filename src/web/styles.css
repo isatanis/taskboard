@@ -2274,6 +2274,7 @@ a.entity-title:hover {
 }
 
 .factory-advanced {
+  margin-top: 24px;
   border-top: 1px solid var(--ink);
   padding-block: 16px 24px;
 }
@@ -2321,6 +2322,24 @@ a.entity-title:hover {
   font-weight: 700;
 }
 
+.work-disclosure > summary > h3 {
+  display: inline;
+  margin: 0;
+  font: inherit;
+}
+
+.work-plan-differs {
+  margin-left: 8px;
+  color: var(--status-blocked);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.proposal-content h3 {
+  margin: 16px 0 6px;
+  font-size: 15px;
+}
+
 .work-criteria-list {
   margin: 8px 0 12px;
   padding: 0;
@@ -2344,6 +2363,23 @@ a.entity-title:hover {
 .work-check-list li {
   margin: 4px 0;
   overflow-wrap: anywhere;
+}
+
+.work-check-list li > .markdown {
+  margin-top: 4px;
+}
+
+.work-hold-note {
+  margin: 8px 0 12px;
+  padding-left: 12px;
+  border-left: 3px solid var(--status-blocked);
+}
+
+.work-overview-criteria > summary {
+  min-height: 44px;
+  padding-block: 10px;
+  cursor: pointer;
+  font-size: 14px;
 }
 
 .chip.work-check--pass:not(.key-prefix-chip) {

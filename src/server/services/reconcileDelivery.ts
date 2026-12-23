@@ -997,9 +997,14 @@ export function createReconcileDeliveryService(
               });
             }
           }
-          independentReviewManualRequired = !(
-            record !== null && record.state === 'pending' && eligible
-          );
+          // A non-pass verdict on this revision is the owner's to answer;
+          // it does not mean nobody could review.
+          const answered =
+            record?.state === 'decided' &&
+            record.verdict !== 'pass' &&
+            reviewGate.blockedReason !== INDEPENDENT_REVIEW_STALE;
+          independentReviewManualRequired =
+            !answered && !(record !== null && record.state === 'pending' && eligible);
         }
       }
 
@@ -1045,7 +1050,9 @@ export function createReconcileDeliveryService(
           if (
             (liveOrder.state === 'held' || liveOrder.state === 'retry_wait') &&
             !hasOpenQuestion &&
-            !factoryHold
+            !factoryHold &&
+            // `retry` refuses this hold, so it must not be offered.
+            liveOrder.holdReason !== 'prerequisite_reopened'
           ) {
             actions.push('retry');
           }
