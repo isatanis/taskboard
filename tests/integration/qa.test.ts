@@ -209,6 +209,8 @@ describe.skipIf(!url)('post-deploy QA', () => {
     const [qaIssue] = await testDb.select().from(issues).where(eq(issues.id, rows[0]!.qaIssueId));
     expect(qaIssue!.title).toBe('QA: IS-1 Managed task');
     expect(qaIssue!.parentId).toBeNull();
+    expect(qaIssue!.descriptionMd).toContain('\n\n## Deployed app\n\n- App URL: ');
+    expect(qaIssue!.descriptionMd).toContain('\n\n## Objective of the change\n\n> ');
     const [qaOrder] = await testDb
       .select()
       .from(workOrdersTable)

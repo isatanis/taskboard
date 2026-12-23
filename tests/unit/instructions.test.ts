@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import {
   buildInstructionBlock,
+  buildRefineRunnerWorkInstructions,
+  buildRunnerWorkInstructions,
   buildQaInteractiveWorkInstructions,
   buildQaRunnerWorkInstructions,
   buildReviewInteractiveWorkInstructions,
@@ -48,6 +50,51 @@ describe('post-deploy QA instructions', () => {
       expect(text).toContain('(`deployed` or `local copy`)');
       expect(text).toContain('record its check as `unknown`');
       expect(text).toContain('file no follow-up for it');
+    },
+  );
+});
+
+describe('runner obstacle rule', () => {
+  const runnerBuilders = [
+    buildRunnerWorkInstructions,
+    buildRefineRunnerWorkInstructions,
+    buildReviewRunnerWorkInstructions,
+    buildQaRunnerWorkInstructions,
+  ];
+
+  it.each(runnerBuilders)('tells every runner child to work through obstacles within its limits', (build) => {
+    const text = build('TB-1');
+    expect(text).toContain('Work through obstacles yourself');
+    expect(text).toContain('never for an environment problem, a missing permission, credentials or a test setup');
+    expect(text).toContain('never allows signing in to production');
+    expect(text).toContain('never look for another way to do a forbidden action');
+    expect(text).toContain('record it as `unknown`');
+  });
+
+  it('lets only an implementing child ask when a required artifact cannot exist', () => {
+    const clause = 'If a required artifact cannot be produced at all';
+    expect(buildRunnerWorkInstructions('TB-1')).toContain(clause);
+    for (const build of runnerBuilders.slice(1)) {
+      expect(build('TB-1')).not.toContain(clause);
+    }
+  });
+
+  it.each([
+    buildReviewRunnerWorkInstructions,
+    buildReviewInteractiveWorkInstructions,
+    buildQaRunnerWorkInstructions,
+    buildQaInteractiveWorkInstructions,
+  ])('keeps reused checkouts clean', (build) => {
+    expect(build('TB-1')).toContain('leave `git status` clean');
+  });
+
+  it.each([buildReviewRunnerWorkInstructions, buildReviewInteractiveWorkInstructions])(
+    'has the reviewer run the tests and a local browser check',
+    (build) => {
+      const text = build('TB-1');
+      expect(text).toContain('a browser on a local copy of the reviewed revision');
+      expect(text).toContain('Check the changed behaviour, not the whole app');
+      expect(text).toContain('may have no permission to run commands');
     },
   );
 });

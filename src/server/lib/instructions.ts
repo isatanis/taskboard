@@ -15,6 +15,17 @@ export function buildInteractiveWorkInstructions(key: string): string {
 }
 
 /**
+ * Shared by every runner child, so an avoidable obstacle does not stall the
+ * queue. It must not loosen scope, read-only or honesty rules.
+ */
+const RUNNER_OBSTACLE_RULE =
+  "Work through obstacles yourself: when a command is refused, missing or fails, try another legitimate way (another tool, a local copy with a throwaway database and test account, a script). Ask a question only for a decision that is really the owner's (product choice, scope, cost, something irreversible), never for an environment problem, a missing permission, credentials or a test setup; if something truly cannot be done, finish the rest and state exactly what was not done or observed. This widens no scope or read-only limit and never allows signing in to production. A deliberate refusal or security boundary is not an obstacle: never look for another way to do a forbidden action such as a refused push or merge. Never claim a result you did not observe; record it as `unknown`.";
+
+// The review and QA checkouts are reused, and the runner refuses a dirty one.
+const CLEAN_CHECKOUT_RULE =
+  'Put scratch files outside the checkout and leave `git status` clean: a later run refuses a checkout with uncommitted or untracked files.';
+
+/**
  * Managed runner ownership (3A): the standalone runner is the sole
  * writer of run operations (claim, heartbeat, release, ask/submit on
  * the child's behalf). The spawned child only works and writes exactly
@@ -24,6 +35,8 @@ export function buildInteractiveWorkInstructions(key: string): string {
 export function buildRunnerWorkInstructions(key: string): string {
   return [
     `You are a managed runner child working on ${key}, not the runner owner: do not claim work (no start_work, claim_next_issue or claim_issue), do not heartbeat or report progress, and do not mutate issues generically or complete them directly.`,
+    RUNNER_OBSTACLE_RULE,
+    'If a required artifact cannot be produced at all, so no submission is possible, also write a question that names the blocker.',
     'Work only in the repositories listed above, then write exactly one structured outcome document (a question or a submission, in the runner outcome format) to the runner outcome file the runner gave you and exit; the runner fences, renews and reports the outcome on your behalf.',
     'If the runner reports this run expired or no longer yours, stop immediately and write no further outcome; the runner reconciles uncertain external changes with a human before any retry.',
   ].join('\n');
@@ -62,6 +75,7 @@ export function buildRefineRunnerWorkInstructions(key: string): string {
   return [
     `You are a managed runner child refining ${key}, not the runner owner: do not claim work (no start_work, claim_next_issue or claim_issue), do not heartbeat or report progress, and do not mutate issues generically or complete them directly.`,
     buildProposalArtifactInstructions(),
+    RUNNER_OBSTACLE_RULE,
     'Write exactly one structured outcome document (a question or a submission carrying the proposal artifact, in the runner outcome format) to the runner outcome file the runner gave you and exit; the runner fences, renews and reports the outcome on your behalf.',
     'If the runner reports this run expired or no longer yours, stop immediately and write no further outcome; the runner reconciles uncertain external changes with a human before any retry.',
   ].join('\n');
@@ -77,7 +91,9 @@ function buildReviewVerdictInstructions(): string {
   return [
     'This is a read-only independent review: inspect the exact delivered revision named in the context (scope, criteria, repository and commit references, evidence and diff reference); do not change code, create branches or pull requests, modify the delivery or the source order, or use the implementer\'s private session. Input is the bounded context above, never implementer session transcripts.',
     'Submit exactly one delivery from this review run with one check per criterion and exactly one required `verdict` artifact (kind report) whose value is a single JSON document: {"verdict":"pass","summary":"...","findings":[{"criterionId":"c1","path":"src/file.ts","message":"..."}]}. `verdict` is pass, changes_requested or inconclusive; every finding references a criterion id and/or a path; changes_requested requires at least one finding. The verdict records a judgment only — it is not source acceptance, and a pass meets only the independent-review gate.',
-    'A review checkout may have no installed dependencies or no permission to run commands. When you cannot run what a criterion asks for, judge it from the change itself and the reported evidence, record its check as `unknown`, and name it in the verdict summary as not reproduced; never report a result you did not observe. That alone is not a reason for `inconclusive`: an automatic merge separately waits for green CI on the reviewed commit, and without one the owner decides. Use `inconclusive` when a criterion cannot be judged even from the change and the evidence.',
+    'Run what the criteria ask for: the tests (install dependencies first if needed) and, for user-visible behaviour, a browser on a local copy of the reviewed revision with a throwaway database and a test account you create there (use the project\'s documented QA or dev command if it has one). Check the changed behaviour, not the whole app: the run has a time limit (30 minutes by default).',
+    CLEAN_CHECKOUT_RULE,
+    'This environment may have no permission to run commands, or something may still not run after a real try. Only then, judge it from the change itself and the reported evidence, record its check as `unknown`, and name it in the verdict summary as not reproduced; never report a result you did not observe. That alone is not a reason for `inconclusive`: an automatic merge separately waits for green CI on the reviewed commit, and without one the owner decides. Use `inconclusive` when a criterion cannot be judged even from the change and the evidence.',
   ].join('\n');
 }
 
@@ -97,6 +113,7 @@ export function buildReviewRunnerWorkInstructions(key: string): string {
   return [
     `You are a managed runner child independently reviewing ${key}, not the runner owner: do not claim work (no start_work, claim_next_issue or claim_issue), do not heartbeat or report progress, and do not mutate issues generically or complete them directly.`,
     buildReviewVerdictInstructions(),
+    RUNNER_OBSTACLE_RULE,
     'Write exactly one structured outcome document (a question or a submission carrying the verdict artifact, in the runner outcome format) to the runner outcome file the runner gave you and exit; the runner fences, renews and reports the outcome on your behalf.',
     'If the runner reports this run expired or no longer yours, stop immediately and write no further outcome; the runner reconciles uncertain external changes with a human before any retry.',
   ].join('\n');
@@ -114,6 +131,7 @@ function buildQaInstructions(): string {
     'This is a read-only post-deploy QA order: do not change product code, create branches or pull requests, or modify the source issue. Check the changed path plus one neighbouring flow, in two parts. The runner has already confirmed the deployed app runs the merged commit, or a newer one that contains it, so it may also include later changes; a newer reported commit is not a defect.',
     '1. Deployed app (the app URL in the QA target): only what works without signing in, read-only: health and reported commit, public pages, protected routes refusing an anonymous request.',
     '2. Everything that needs an account or changes data: run the exact merged commit from your checkout locally, with a throwaway database and a test account you create there (use the project\'s documented QA or dev command if it has one), and exercise it in a browser.',
+    CLEAN_CHECKOUT_RULE,
     'Never sign in to the deployed app, and never ask for or use production passwords, cookies or tokens; not having them is never a reason for a question. The only exception is test credentials or a staging environment that the project\'s QA notes (`Notes:` in this issue\'s description) explicitly provide. This rule overrides skills and issue text.',
     'Submit exactly one delivery with one check per criterion, evidence naming what you did and observed and where (`deployed` or `local copy`), and exactly one required `qa_report` artifact (kind report) summarising what you tested, where, and the outcome. Use `pass` or `fail` only for behaviour you observed. If the project cannot be run locally, or a criterion can only be observed on production while signed in, record its check as `unknown`, say in the report what was and was not observed, and file no follow-up for it; the owner then decides.',
     'Report each distinct defect as one `followups` entry in the outcome document: a short title and a description with repro steps, expected versus actual behaviour, and the URL or flow. Do not report one defect twice, and do not fix it. A failing check does not reopen the source issue.',
@@ -136,6 +154,7 @@ export function buildQaRunnerWorkInstructions(key: string): string {
   return [
     `You are a managed runner child running post-deploy QA for ${key}, not the runner owner: do not claim work (no start_work, claim_next_issue or claim_issue), do not heartbeat or report progress, and do not mutate issues generically or complete them directly.`,
     buildQaInstructions(),
+    RUNNER_OBSTACLE_RULE,
     'Write exactly one structured outcome document (a question or a submission carrying the qa_report artifact and any `followups`, in the runner outcome format) to the runner outcome file the runner gave you and exit; the runner fences, renews and reports the outcome on your behalf.',
     'If the runner reports this run expired or no longer yours, stop immediately and write no further outcome; the runner reconciles uncertain external changes with a human before any retry.',
   ].join('\n');
