@@ -131,4 +131,19 @@ describe.skipIf(!url)('/mcp per-token rate limit', () => {
     await seedToken('after-401', live);
     expect((await probeMcp(live)).status).toBe(200);
   });
+
+  it('counts GET /mcp/attachments/:id against the same per-token limit', async () => {
+    const token = 'tb_rate-limit-download-token';
+    await seedToken('download-token', token);
+
+    await exhaust(token);
+
+    const blocked = await app.request('/mcp/attachments/1', {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(blocked.status).toBe(429);
+    expect(await blocked.json()).toEqual({
+      error: 'Too many MCP requests. Try again later.',
+    });
+  });
 });

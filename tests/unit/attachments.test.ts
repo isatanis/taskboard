@@ -9,6 +9,7 @@ import {
   contentDispositionHeader,
   downloadContentType,
   downloadDisposition,
+  sliceUtf8Page,
 } from '../../src/server/lib/attachments.js';
 
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
@@ -78,6 +79,20 @@ describe('download headers', () => {
     expect(header).toContain("filename*=UTF-8''");
     expect(header).toContain(encodeURIComponent('re"port\n/tmp/файл.txt'));
     expect(() => new Headers({ 'Content-Disposition': header })).not.toThrow();
+  });
+});
+
+describe('sliceUtf8Page', () => {
+  it('pages a text file without splitting a multi-byte character', () => {
+    const bytes = Buffer.from('ab€c', 'utf8');
+    const first = sliceUtf8Page(bytes, 0, 3);
+    expect(first.text).toBe('ab');
+    expect(first.done).toBe(false);
+    expect(first.nextOffset).toBe(2);
+    const second = sliceUtf8Page(bytes, first.nextOffset!, 8);
+    expect(second.text).toBe('€c');
+    expect(second.done).toBe(true);
+    expect(second.nextOffset).toBeNull();
   });
 });
 
