@@ -254,6 +254,7 @@ function issueViewOut(view: WorkIssueView) {
     mergedPullRequests: view.mergedPullRequests,
     markedShipped: view.markedShipped,
     queueBlockedReason: view.queueBlockedReason,
+    waiting: view.waiting,
   };
 }
 

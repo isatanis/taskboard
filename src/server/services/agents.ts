@@ -4,8 +4,10 @@ import { agents, apiTokens, projects, repositories } from '../db/schema.js';
 import { ApiError, firstIssueMessage } from '../lib/errors.js';
 import { modelProfileCapabilityLabel } from '../lib/modelPolicy.js';
 import {
+  mcpReportRunnerPauseInputSchema,
   registerAgentRequestSchema,
   updateAgentRequestSchema,
+  type ReportRunnerPauseRequest,
   type RegisterAgentRequest,
   type UpdateAgentRequest,
 } from '../../shared/contracts.js';
@@ -26,7 +28,12 @@ export interface AgentsService {
   updateAgent(agentId: number, input: UpdateAgentRequest): Promise<Agent>;
   /** Registered profiles with paired-token metadata, in id order (4C). */
   listAgents(): Promise<AgentWithToken[]>;
+  /** The agent is the one registered to `tokenId`; it cannot name another. */
+  reportRunnerPause(tokenId: number, input: ReportRunnerPauseRequest): Promise<{ pausedUntil: Date }>;
 }
+
+/** A runner's own limits are far shorter; this bounds a wrong clock or a bug. */
+export const MAX_RUNNER_PAUSE_MS = 7 * 24 * 60 * 60_000;
 
 /** Minimal executor surface shared by the Db and a transaction handle. */
 type Executor = Pick<Db, 'select' | 'insert' | 'update' | 'delete'>;
@@ -48,7 +55,35 @@ function dedupe<T>(values: readonly T[]): T[] {
  * recompute the derived `model-profile:<id>` label; live order snapshots
  * are not rewritten here.
  */
-export function createAgentsService(db: Db): AgentsService {
+export function createAgentsService(
+  db: Db,
+  deps: { now?: () => Date } = {},
+): AgentsService {
+  const now = deps.now ?? (() => new Date());
+
+  async function reportRunnerPause(
+    tokenId: number,
+    input: ReportRunnerPauseRequest,
+  ): Promise<{ pausedUntil: Date }> {
+    const parsed = mcpReportRunnerPauseInputSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new ApiError(400, firstIssueMessage(parsed.error), 'INVALID_RESULT');
+    }
+    const at = now().getTime();
+    const until = Date.parse(parsed.data.until);
+    if (until <= at) throw new ApiError(400, 'until must be in the future', 'INVALID_RESULT');
+    const pausedUntil = new Date(Math.min(until, at + MAX_RUNNER_PAUSE_MS));
+    const [updated] = await db
+      .update(agents)
+      .set({ pauseReason: parsed.data.reason, pausedUntil })
+      .where(eq(agents.tokenId, tokenId))
+      .returning({ id: agents.id });
+    if (!updated) {
+      throw new ApiError(404, 'No agent is registered to this token', 'NOT_ELIGIBLE');
+    }
+    return { pausedUntil };
+  }
+
   async function registerAgent(input: RegisterAgentInput): Promise<Agent> {
     const parsed = registerAgentRequestSchema.safeParse(input);
     if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error));
@@ -184,7 +219,7 @@ export function createAgentsService(db: Db): AgentsService {
     });
   }
 
-  return { registerAgent, updateAgent, listAgents };
+  return { registerAgent, updateAgent, listAgents, reportRunnerPause };
 }
 
 /** Canonical identity so jsonb key order cannot bump the revision. */

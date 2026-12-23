@@ -252,6 +252,17 @@ export function agentMatchesOrder(
 }
 
 /**
+ * Independent review (7C): the delivering agent or token may not review
+ * its own delivery. `peekCandidates` states the same rule in SQL.
+ */
+export function isReviewImplementer(
+  review: { implementerAgentId: number | null; implementerTokenId: number | null },
+  agent: { id: number; tokenId: number | undefined },
+): boolean {
+  return review.implementerAgentId === agent.id || review.implementerTokenId === agent.tokenId;
+}
+
+/**
  * Unlocked candidate scan (a hint only — every condition is rechecked
  * under locks): managed projects in the agent allowlist, due orders at
  * the current scope version on backlog/todo+agent issues with no open question
@@ -477,6 +488,13 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
     // answer on an empty queue); the transaction revalidates under the
     // agent lock before any slot is consumed.
     const prelimAgent = await loadAgentUsable(db, input.agentId, normalized);
+    // An agent asking for work is no longer paused.
+    if (prelimAgent.pausedUntil !== null) {
+      await db
+        .update(agents)
+        .set({ pauseReason: null, pausedUntil: null })
+        .where(eq(agents.id, prelimAgent.id));
+    }
 
     let resolvedProjectId: number | undefined;
     if (input.projectKey !== undefined) {
@@ -646,8 +664,10 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
                     .limit(1);
                   if (
                     namedReview &&
-                    (namedReview.implementerAgentId === input.agentId ||
-                      namedReview.implementerTokenId === namedAgentRow[0]?.tokenId)
+                    isReviewImplementer(namedReview, {
+                      id: input.agentId,
+                      tokenId: namedAgentRow[0]?.tokenId,
+                    })
                   ) {
                     throw new ApiError(
                       409,
@@ -920,8 +940,7 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
               if (
                 !reviewBinding ||
                 !sourceReviewable ||
-                reviewBinding.implementerAgentId === agent.id ||
-                reviewBinding.implementerTokenId === agent.tokenId
+                isReviewImplementer(reviewBinding, agent)
               ) {
                 failCandidate(
                   `Agent ${agent.id} is the implementer of the delivery under review in ${issue.key} (or the order has no independent review binding, or its source is no longer awaiting review); self-review is forbidden and stale reviews are never acquired — a different registered agent must review a still-submitted source`,

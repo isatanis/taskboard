@@ -118,6 +118,10 @@ class FakeClock {
     await drainMicrotasks();
   }
 
+  get armed(): number {
+    return this.#timers.size;
+  }
+
   /** Whether a timer is armed to fire exactly `ms` from now. */
   dueIn(ms: number): boolean {
     return [...this.#timers.values()].some((t) => t.at === this.nowMs + ms);
@@ -158,6 +162,12 @@ class FakeManagedClient implements ManagedTaskboardClient {
   waitImpl: ((input: { agentId: number; projectKey?: string; afterRevision: Record<string, number>; timeoutMs: number }) => Promise<{ revision: Record<string, number>; changed: boolean }>) | null = null;
   readonly waits: Array<{ agentId: number; projectKey?: string; afterRevision: Record<string, number>; timeoutMs: number }> = [];
 
+  readonly pauses: Array<{ reason: string; until: string }> = [];
+  pauseImpl: (() => Promise<void>) | null = null;
+  async reportRunnerPause(input: { reason: string; until: string }): Promise<void> {
+    this.pauses.push(input);
+    if (this.pauseImpl) await this.pauseImpl();
+  }
   readonly claims: Array<{ agentId: number; projectKey?: string; requestId: string }> = [];
   readonly heartbeats: Array<{ runId: number; requestId: string }> = [];
   readonly releases: Array<{ runId: number; requestId: string; reason: string; retryable: boolean }> = [];
@@ -392,6 +402,8 @@ function makeHarness(opts: {
   materializeSkills?: ManagedRunnerDeps['materializeSkills'];
   cleanupResult?: (runId: number, cwd: string) => CleanupResult;
   sleep?: (ms: number) => Promise<void>;
+  /** Leave `sleep` to the runner, which then arms it on the fake timers. */
+  timerSleep?: boolean;
   fetchImpl?: ManagedRunnerDeps['fetchFn'];
   cleanupIssueImpl?: ManagedRunnerDeps['cleanupIssueWorkspace'];
 } = {}): Harness {
@@ -474,7 +486,7 @@ function makeHarness(opts: {
     config: baseConfig(opts.config),
     logger,
     now: () => clock.nowMs,
-    sleep: opts.sleep ?? clock.sleep,
+    ...(opts.timerSleep ? {} : { sleep: opts.sleep ?? clock.sleep }),
     setTimeoutFn: clock.setTimeout,
     clearTimeoutFn: (handle) => clock.clearTimeout(handle as number),
     random: () => 0,
@@ -2995,5 +3007,109 @@ describe('usage cap', () => {
     h.runner.stop();
     for (const w of wakers) w();
     await runPromise;
+  });
+
+  it('stop() cancels the pause timer, so the process can exit', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tb-usage-root-'));
+    dirsToClean.push(dir);
+    const config = { maxRunsPerWindow: 1, usageWindowMs: HOUR, managedWorkspaceRoot: dir };
+    await runOne(harness({ config }), 1);
+    const h = harness({ config, timerSleep: true });
+    const runPromise = h.runner.run();
+    await waitUntil('the usage pause', () => h.clock.dueIn(5 * 60_000));
+    h.runner.stop();
+    await runPromise;
+    expect(h.clock.armed).toBe(0);
+  });
+
+  it('stop() cancels the idle poll timer', async () => {
+    const h = harness({ timerSleep: true });
+    const runPromise = h.runner.run();
+    await waitUntil('the idle wait', () => h.clock.dueIn(60_000));
+    h.runner.stop();
+    await runPromise;
+    expect(h.clock.armed).toBe(0);
+  });
+
+  function reporting(config: Partial<RunnerConfig>, extra: { sleep?: (ms: number) => Promise<void> } = {}) {
+    const h = harness({ config, ...extra });
+    h.client.capabilities.features.push('report_runner_pause');
+    return h;
+  }
+
+  function cappedConfig() {
+    const dir = mkdtempSync(join(tmpdir(), 'tb-usage-root-'));
+    dirsToClean.push(dir);
+    return { maxRunsPerWindow: 1, usageWindowMs: HOUR, managedWorkspaceRoot: dir };
+  }
+
+  /** run() through one full run into the pause, then `wakes` paused wake-ups. */
+  async function runIntoPause(h: Harness, wakers: Array<() => void>, wakes: number) {
+    h.client.claimQueue = [work(42, h.clock)];
+    const runPromise = h.runner.run();
+    await untilSpawnPending(h.spawner, 42);
+    h.spawner.resolveFor(42, { exitCode: 1 });
+    await waitUntil('the pause', () => wakers.length >= 1);
+    for (let i = 0; i < wakes; i++) {
+      wakers.shift()!();
+      await waitUntil('the next pause', () => wakers.length >= 1);
+    }
+    h.runner.stop();
+    for (const w of wakers) w();
+    await runPromise;
+  }
+
+  const heldSleep = () => {
+    const wakers: Array<() => void> = [];
+    return { wakers, sleep: () => new Promise<void>((res) => wakers.push(res)) };
+  };
+
+  it('reports a pause once, not on each wake-up, and again after a restart', async () => {
+    const config = cappedConfig();
+    const first = heldSleep();
+    const h = reporting(config, { sleep: first.sleep });
+    await runIntoPause(h, first.wakers, 3);
+    const pause = { reason: 'usage_cap', until: new Date(BASE + HOUR).toISOString() };
+    expect(h.client.pauses).toEqual([pause]);
+
+    const restarted = reporting(config);
+    await restarted.runner.pollOnce();
+    expect(restarted.client.pauses).toEqual([pause]);
+    expect(restarted.client.claims).toHaveLength(0);
+  });
+
+  it('keeps going when the report fails, and retries it at the next check', async () => {
+    const held = heldSleep();
+    const h = reporting(cappedConfig(), { sleep: held.sleep });
+    h.client.pauseImpl = async () => {
+      if (h.client.pauses.length === 1) throw coded('NOT_ELIGIBLE', 'Tool report_runner_pause not found');
+    };
+    await runIntoPause(h, held.wakers, 2);
+    expect(h.client.pauses).toHaveLength(2);
+    expect(h.logs.join('\n')).toContain('could not report the pause');
+  });
+
+  it('does not wait for a report that never answers', async () => {
+    const held = heldSleep();
+    const h = reporting(cappedConfig(), { sleep: held.sleep });
+    h.client.pauseImpl = () => new Promise<void>(() => {});
+    await runIntoPause(h, held.wakers, 1);
+    expect(h.client.pauses).toHaveLength(1);
+  });
+
+  it('sends nothing to a server without the feature', async () => {
+    const h = harness({ config: cappedConfig() });
+    await runOne(h, 1);
+    expect(h.client.pauses).toHaveLength(0);
+  });
+
+  it('reports the next pause after claiming again', async () => {
+    const h = reporting(cappedConfig());
+    await runOne(h, 1);
+    h.clock.nowMs += HOUR;
+    await runOne(h, 2);
+    expect(h.client.pauses.map((p) => p.until)).toEqual(
+      [BASE + HOUR, BASE + 2 * HOUR].map((t) => new Date(t).toISOString()),
+    );
   });
 });

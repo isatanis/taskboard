@@ -235,6 +235,7 @@ When the agent command exits nonzero and one of the last 20 lines of its stderr 
 - After 12 `usage_limit` releases in a row on one order (counted since any human retry) the server holds it as `usage_limit_repeated`, so a permanently limited account or a misread message reaches you. Any other run outcome in between restarts the count.
 - The runner stops claiming (`--once` reports `usagePaused`). It waits until the reset time when the message gives one (`|<unix time>`, `resets 3pm (Europe/London)`, `try again in 2h 30m`), at most 24 hours. Otherwise it waits 30 minutes, doubling on each further limit up to 4 hours, until a run exits cleanly again.
 - While paused (here or by the [usage cap](#usage-cap)) the polling runner calls `get_capabilities` at least every 5 minutes, so it is not reported offline.
+- Each new pause is also reported once with `report_runner_pause` (the cause and the resume time, never the CLI's output), so the queued issue says why it waits. A failed report is logged and retried at the next check; it never delays the runner, and a server without the `report_runner_pause` feature is not called.
 - The pause survives a restart only when `RUNNER_MANAGED_WORKSPACE_ROOT` is set: it is then persisted to `<RUNNER_MANAGED_WORKSPACE_ROOT>/.usage/<agentId>.limit.json`. Without it the pause is kept in memory. Delete that file and restart only if you know the limit is gone, for example after switching accounts.
 
 A CLI can exit nonzero after the task is finished, for example when it gives up waiting for a background task it was left with. The runner therefore reads the outcome file whenever the command exited by itself, and keeps a valid one. It does not read it after a timeout, a lost lease, a signal or a spawn error.
@@ -302,7 +303,7 @@ For Grok Build, set `RUNNER_AGENT_COMMAND='grok --no-auto-update --always-approv
 
 ### Stop, restart, and upgrades
 
-`stop` sends one SIGTERM; the entrypoint ignores repeats, so a second `stop`, or interrupting the first one, does not cut the run short. Compose kills the container after `TB_STOP_GRACE` (default `35m`), which must stay above `RUNNER_RUN_TIMEOUT_MS`. An idle runner can take up to its poll or retry wait to exit. `start` after a code change recreates the container and drains the old one first. A changed env file needs `stop` and then `start`.
+`stop` sends one SIGTERM; the entrypoint ignores repeats, so a second `stop`, or interrupting the first one, does not cut the run short. Compose kills the container after `TB_STOP_GRACE` (default `35m`), which must stay above `RUNNER_RUN_TIMEOUT_MS`. An idle or paused runner exits at once, or within 15 s when a `wait_for_work` call is still open. `start` after a code change recreates the container and drains the old one first. A changed env file needs `stop` and then `start`.
 
 A crashed runner is restarted automatically (`restart: unless-stopped`) and its workspaces are still in the data volume. The interrupted run is retried once the server expires its lease.
 

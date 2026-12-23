@@ -1,6 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/server';
 import type { AppDeps } from '../app.js';
 import type { McpToken } from '../auth/middleware.js';
+import { createAgentsService } from '../services/agents.js';
 import { createAutomationsService } from '../services/automations.js';
 import { createIssuesService } from '../services/issues.js';
 import { createProjectsService } from '../services/projects.js';
@@ -25,6 +26,7 @@ import { registerTools, registerWorkOnIssuePrompt, type McpServices } from './to
 export function createMcpServer(deps: AppDeps, tokenRecord: McpToken): McpServer {
   const automations = createAutomationsService(deps.db);
   const services: McpServices = {
+    agents: createAgentsService(deps.db),
     projects: createProjectsService(deps.db),
     repositories: createRepositoriesService(deps.db),
     issues: createIssuesService(deps.db, { githubClient: deps.githubClient }),

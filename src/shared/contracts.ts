@@ -2587,6 +2587,40 @@ export type ReviewVerdict = z.infer<typeof reviewVerdictSchema>;
 export type ReviewFinding = z.infer<typeof reviewFindingSchema>;
 export type ReviewVerdictDocument = z.infer<typeof reviewVerdictDocumentSchema>;
 
+// ---------------------------------------------------------------------------
+// Why queued work has not started
+// ---------------------------------------------------------------------------
+
+/** Why a runner is not claiming. A closed set: no CLI output reaches the server. */
+export const runnerPauseReasonSchema = z.enum(['usage_cap', 'account_limit']);
+export type RunnerPauseReason = z.infer<typeof runnerPauseReasonSchema>;
+
+export const mcpReportRunnerPauseInputSchema = z.object({
+  reason: runnerPauseReasonSchema,
+  until: z.string().datetime({ message: 'until must be an ISO 8601 UTC time' }),
+});
+export type ReportRunnerPauseRequest = z.infer<typeof mcpReportRunnerPauseInputSchema>;
+
+export const reportRunnerPauseResponseSchema = z.object({ pausedUntil: z.string() });
+
+export const waitingReasonSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('project_paused') }),
+  z.object({
+    kind: z.literal('prerequisites'),
+    issues: z.array(z.object({ key: z.string(), status: z.string() })).min(1),
+  }),
+  z.object({ kind: z.literal('duplicate'), key: z.string() }),
+  z.object({ kind: z.literal('scope_changed') }),
+  z.object({ kind: z.literal('missing_repository') }),
+  z.object({ kind: z.literal('retry_wait'), until: z.string() }),
+  z.object({ kind: z.literal('no_agent') }),
+  z.object({ kind: z.literal('no_reviewer') }),
+  z.object({ kind: z.literal('busy') }),
+  z.object({ kind: z.literal('paused'), cause: runnerPauseReasonSchema, until: z.string() }),
+  z.object({ kind: z.literal('offline') }),
+]);
+export type WaitingReason = z.infer<typeof waitingReasonSchema>;
+
 // The owner issue view behind GET /work/issues/:id: current order and
 // its immutable scope, last run, the delivery under review, the gate
 // verdicts (automatic vs manual acceptance), and the actions the
@@ -2640,6 +2674,8 @@ export const workIssueViewResponseSchema = z.object({
   // and the issue is not done. Null when the button is offered, a live
   // order exists, or the issue is done.
   queueBlockedReason: z.string().nullable(),
+  // Why the queued order has not started, when the server knows.
+  waiting: waitingReasonSchema.nullable(),
 });
 
 export type WorkAction = z.infer<typeof workActionSchema>;
@@ -2795,6 +2831,7 @@ export const workOverviewItemSchema = z.object({
   criteria: z.array(workOverviewCriterionSchema),
   dependencies: z.array(workOverviewDependencySchema),
   duplicateOf: workOverviewDependencySchema.nullable(),
+  waiting: waitingReasonSchema.nullable(),
 });
 
 const workOverviewPageSchema = z.object({

@@ -112,6 +112,7 @@ const EXPECTED_TOOLS = [
   'register_repository',
   'release_work',
   'report_progress',
+  'report_runner_pause',
   'start_work',
   'submit_work',
   'update_automation',
@@ -524,6 +525,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
       'structured_questions',
       'managed_v2',
       'release_usage_limit',
+      'report_runner_pause',
       'issue_attachments',
     ]);
     // Same registry as tools/list: identical name sets, no second catalog.

@@ -41,6 +41,8 @@ import {
   mcpCreateAutomationInputSchema,
   mcpDeleteAutomationInputSchema,
   mcpGetCapabilitiesInputSchema,
+  mcpReportRunnerPauseInputSchema,
+  reportRunnerPauseResponseSchema,
   mcpListAutomationsInputSchema,
   mcpUpdateAutomationInputSchema,
   followupResponseSchema,
@@ -94,8 +96,10 @@ import {
   type PullRequestResponse,
   type RepositoryResponse,
 } from '../../shared/contracts.js';
+import type { AgentsService } from '../services/agents.js';
 
 export interface McpServices {
+  agents: AgentsService;
   projects: ProjectsService;
   repositories: RepositoriesService;
   issues: IssuesService;
@@ -526,6 +530,8 @@ export function registerTools(
             'managed_v2',
             // `release_work` accepts `usage_limit`; runners send `crash` without it.
             'release_usage_limit',
+            // Runners say why they are not claiming.
+            'report_runner_pause',
             // Wake hints (7D) are opt-in and default off: advertised
             // only when this server enabled wait_for_work, so an
             // upgraded runner falls back to polling against a server
@@ -538,6 +544,25 @@ export function registerTools(
           tools: [...toolNames],
         };
         return toolSuccess(output);
+      } catch (err) {
+        return toolFailure(err);
+      }
+    },
+  );
+
+  registerTool(
+    'report_runner_pause',
+    {
+      title: 'Report a runner pause',
+      description:
+        'For runners: record that the agent registered to this token is not claiming work until `until` (usage cap or account limit), so the owner can see why queued work waits. Cleared by the next claim.',
+      inputSchema: mcpReportRunnerPauseInputSchema,
+      outputSchema: reportRunnerPauseResponseSchema,
+    },
+    async (args) => {
+      try {
+        const { pausedUntil } = await services.agents.reportRunnerPause(token.id, args);
+        return toolSuccess({ pausedUntil: pausedUntil.toISOString() });
       } catch (err) {
         return toolFailure(err);
       }

@@ -4,6 +4,7 @@ import {
   workItemActionLabel,
   workItemKindLabel,
 } from '../lib/workOverview.js';
+import { waitingSentence } from '../lib/waitingSentence.js';
 import {
   criterionMarkdown,
   evidenceSummary,
@@ -12,7 +13,7 @@ import {
   WORK_STATE_LABELS,
 } from '../lib/workLabels.js';
 import Markdown from './Markdown.js';
-import StatusPill from './StatusPill.js';
+import StatusPill, { statusLabel } from './StatusPill.js';
 
 function formatInstant(iso: string | null): string {
   if (iso === null) return '—';
@@ -37,8 +38,10 @@ export default function WorkOverviewItem({ item }: { item: WorkOverviewItemData 
     item.attentionKind === 'held' && item.order?.state === 'held' && item.blocker !== null
       ? holdSentence(item.blocker)
       : null;
+  const waiting = item.waiting ? waitingSentence(item.waiting) : null;
   // For these the kind label and summary already say what the blocker would.
   const blockerRepeats =
+    waiting !== null ||
     hold !== null ||
     item.blocker === item.summary ||
     item.attentionKind === 'open_question' ||
@@ -55,7 +58,7 @@ export default function WorkOverviewItem({ item }: { item: WorkOverviewItemData 
           {item.issueKey} · {item.title}
         </Link>
         {item.question === null && (
-          <p className="work-overview-summary">{hold ?? item.summary}</p>
+          <p className="work-overview-summary">{hold ?? waiting ?? item.summary}</p>
         )}
         {item.blocker !== null && !blockerRepeats && (
           <p className="work-overview-blocker">Blocker: {item.blocker}</p>
@@ -149,7 +152,7 @@ export default function WorkOverviewItem({ item }: { item: WorkOverviewItemData 
                 <Link to={`/issues/${encodeURIComponent(dependency.key)}`}>
                   {dependency.key}
                 </Link>{' '}
-                ({dependency.status}){' '}
+                ({statusLabel(dependency.status)}){' '}
               </span>
             ))}
           </p>
@@ -160,7 +163,7 @@ export default function WorkOverviewItem({ item }: { item: WorkOverviewItemData 
             <Link to={`/issues/${encodeURIComponent(item.duplicateOf.key)}`}>
               {item.duplicateOf.key}
             </Link>{' '}
-            ({item.duplicateOf.status})
+            ({statusLabel(item.duplicateOf.status)})
           </p>
         )}
       </div>

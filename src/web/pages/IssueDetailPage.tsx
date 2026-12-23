@@ -1133,7 +1133,7 @@ export default function IssueDetailPage() {
             {links.map((link) => {
               const isSource = link.sourceId === issue.id;
               const otherKey = isSource ? link.targetKey : link.sourceKey;
-              const otherStatus = isSource ? link.targetStatus : link.sourceStatus;
+              const otherStatus = statusLabel(isSource ? link.targetStatus : link.sourceStatus);
               const unmet =
                 link.kind === 'blocks' && !isSource && link.sourceStatus !== 'done';
               return (

@@ -213,6 +213,7 @@ const EXPECTED_MANAGED_TOOLS = [
   'register_repository',
   'release_work',
   'report_progress',
+  'report_runner_pause',
   'start_work',
   'submit_work',
   'update_automation',
