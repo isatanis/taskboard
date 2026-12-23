@@ -77,6 +77,10 @@ auto_update = false
 # own, separate allowance.
 [grok_com_config]
 force_cursor_sign_in = true
+
+# A daemon shared between runs could outlive the run that started it.
+[features]
+shared_daemon = false
 EOF
 
 # Agents get a minimal environment from the runner (no GH_TOKEN), so git and
