@@ -7,6 +7,7 @@ import type {
   IssueLinkRelation,
   IssueLinkResponse,
   IssueQuestionResponse,
+  IssueAttachmentResponse,
   IssueListItemResponse,
   IssueStatus,
   Priority,
@@ -19,9 +20,11 @@ import type {
 import { api, errorMessage, jsonInit } from '../api/client.js';
 import { dispatchInboxChanged } from '../lib/inboxEvents.js';
 import { orderToCancelFor } from '../lib/workLabels.js';
+import IssueAttachments from '../components/IssueAttachments.js';
 import IssueForm from '../components/IssueForm.js';
-import Markdown from '../components/Markdown.js';
+import Markdown, { AttachmentIndexProvider } from '../components/Markdown.js';
 import MarkdownEditor from '../components/MarkdownEditor.js';
+import { ISSUE_ATTACHMENTS_CHANGED_EVENT } from '../lib/attachments.js';
 import PrChips from '../components/PrChips.js';
 import RepoChips from '../components/RepoChips.js';
 import { PRIORITIES, priorityLabel } from '../components/PriorityPill.js';
@@ -60,6 +63,8 @@ export default function IssueDetailPage() {
   const [commentBusy, setCommentBusy] = useState(false);
   const commentPosting = useRef(false);
   const [commentError, setCommentError] = useState<string | null>(null);
+  const [attachments, setAttachments] = useState<IssueAttachmentResponse[] | null>(null);
+  const [attachmentsError, setAttachmentsError] = useState<string | null>(null);
 
   const [questions, setQuestions] = useState<IssueQuestionResponse[]>([]);
   const [questionsError, setQuestionsError] = useState<string | null>(null);
@@ -137,6 +142,16 @@ export default function IssueDetailPage() {
     setIssue(fresh);
   }, [keyParam]);
 
+  const attachmentIssueIdRef = useRef<number | null>(null);
+  const loadAttachments = useCallback(async (issueId: number) => {
+    const rows = await api<IssueAttachmentResponse[]>(
+      `/api/v1/issues/${String(issueId)}/attachments`,
+    );
+    if (attachmentIssueIdRef.current !== issueId) return;
+    setAttachments(rows);
+    setAttachmentsError(null);
+  }, []);
+
   // The write already landed. A failed reload must stay visible after the
   // slip closes, and the form must clear so the same submit is not sent twice.
   async function closeSlipAfterSave(refresh: () => Promise<void>, clear: () => void) {
@@ -180,6 +195,34 @@ export default function IssueDetailPage() {
   // mark only leaves the badge stale until the next navigation refetch.
   const markedReadForKey = useRef<string | null>(null);
   const issueKey = issue?.key ?? null;
+  const attachmentIssueId = issue?.id ?? null;
+  attachmentIssueIdRef.current = attachmentIssueId;
+  useEffect(() => {
+    if (attachmentIssueId === null) return;
+    let cancelled = false;
+    setAttachments(null);
+    loadAttachments(attachmentIssueId).catch((err: unknown) => {
+      if (!cancelled && attachmentIssueIdRef.current === attachmentIssueId) {
+        setAttachmentsError(errorMessage(err));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [attachmentIssueId, loadAttachments]);
+
+  useEffect(() => {
+    if (attachmentIssueId === null) return;
+    const onChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ issueId?: number }>).detail;
+      if (detail?.issueId !== attachmentIssueId) return;
+      void loadAttachments(attachmentIssueId).catch((err: unknown) => {
+        setAttachmentsError(errorMessage(err));
+      });
+    };
+    window.addEventListener(ISSUE_ATTACHMENTS_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(ISSUE_ATTACHMENTS_CHANGED_EVENT, onChanged);
+  }, [attachmentIssueId, loadAttachments]);
   useEffect(() => {
     if (issueKey === null || markedReadForKey.current === issueKey) return;
     markedReadForKey.current = issueKey;
@@ -696,6 +739,7 @@ export default function IssueDetailPage() {
     (repository) =>
       projectDefaultRepositoryIds.includes(repository.id) || linkedRepositoryIds.has(repository.id),
   );
+  const knownAttachmentIds = attachments === null ? null : attachments.map((file) => file.id);
   return (
     <main className="page">
       <Link className="back-link" to="/issues">
@@ -935,11 +979,13 @@ export default function IssueDetailPage() {
         </section>
       )}
 
+      <AttachmentIndexProvider ids={knownAttachmentIds}>
       {editing ? (
         <div className="issue-document-form">
           <IssueForm
             key={issue.id}
             issue={issue}
+            attachmentIds={knownAttachmentIds}
             onSave={async (patch) => {
               await saveIssue(patch);
               setEditing(false);
@@ -966,6 +1012,14 @@ export default function IssueDetailPage() {
           )}
         </>
       )}
+
+      <IssueAttachments
+        files={attachments}
+        error={attachmentsError}
+        onRemoved={async () => {
+          await loadAttachments(issue.id);
+        }}
+      />
 
       <WorkControls
         issueId={issue.id}
@@ -1001,6 +1055,8 @@ export default function IssueDetailPage() {
               value={commentBody}
               onChange={setCommentBody}
               required
+              upload={{ kind: 'issue', issueId: issue.id }}
+              attachmentIds={knownAttachmentIds}
             />
           </div>
           <button type="submit" className="primary-button" disabled={commentBusy}>
@@ -1008,6 +1064,7 @@ export default function IssueDetailPage() {
           </button>
         </form>
       </section>
+      </AttachmentIndexProvider>
 
       {issue.parentId === null && (
         <section className="detail-section" aria-labelledby="issue-subs-title">

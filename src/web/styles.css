@@ -553,10 +553,29 @@ h2 .insights-tag {
   gap: 4px;
 }
 
-.md-editor-attach-slot {
-  display: inline-block;
-  min-width: 32px;
-  min-height: 32px;
+.field .md-editor input.md-editor-file-input,
+.md-editor-file-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.md-editor-uploads {
+  margin: 0;
+  padding: 8px 12px;
+  list-style: none;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font: 600 12px/1.4 var(--mono);
+}
+
+.md-editor-upload-error {
+  margin: 8px 12px;
 }
 
 .md-editor-action,
@@ -1485,6 +1504,64 @@ time, .picker-repo-meta, .token-meta, .entity-slug {
 .markdown img {
   max-width: 100%;
   height: auto;
+}
+
+.markdown-image-link {
+  display: inline-block;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: zoom-in;
+}
+
+.markdown-image-link img {
+  display: block;
+}
+
+.markdown-image-full {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgb(23 43 38 / 0.88);
+  cursor: zoom-out;
+}
+
+.markdown-image-full img {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+}
+
+.markdown-file-gone {
+  color: var(--muted);
+  font-style: italic;
+}
+
+.issue-file-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.issue-file-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.issue-file-row a {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .markdown-table-wrap,

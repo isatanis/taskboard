@@ -5,10 +5,12 @@ import MarkdownEditor from './MarkdownEditor.js';
 
 export default function IssueForm({
   issue,
+  attachmentIds = null,
   onSave,
   onCancel,
 }: {
   issue: IssueDetailResponse;
+  attachmentIds?: readonly number[] | null;
   onSave: (patch: UpdateIssueRequest) => Promise<void>;
   onCancel: () => void;
 }) {
@@ -91,6 +93,8 @@ export default function IssueForm({
           id="issue-form-description"
           rows={6}
           value={descriptionMd}
+          upload={{ kind: 'issue', issueId: issue.id }}
+          attachmentIds={attachmentIds}
           onChange={(next) => {
             setDirty(true);
             setDescriptionMd(next);

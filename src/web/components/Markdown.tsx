@@ -1,15 +1,24 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+} from 'react';
 import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import { Link, useInRouterContext, useLocation } from 'react-router-dom';
 import remarkGfm from 'remark-gfm';
 import type { ProjectResponse } from '../../shared/contracts.js';
-import { api } from '../api/client.js';
+import { api, apiBlob, ApiError } from '../api/client.js';
+import { attachmentIdFromUrl } from '../lib/attachments.js';
 import { highlightCode } from '../lib/highlightCode.js';
 import { remarkIssueKeys, type MdNode } from '../lib/issueKeys.js';
 
 const COMMENT_ONLY = /^\s*(?:<!--(?:(?!-->)[\s\S])*-->\s*)+$/;
 
 export const IssueKeyPrefixContext = createContext<readonly string[]>([]);
+export const AttachmentIndexContext = createContext<ReadonlySet<number> | null>(null);
 
 export function IssueKeyPrefixProvider({ children }: { children: ReactNode }) {
   const location = useLocation();
@@ -30,6 +39,17 @@ export function IssueKeyPrefixProvider({ children }: { children: ReactNode }) {
   return (
     <IssueKeyPrefixContext.Provider value={prefixes}>{children}</IssueKeyPrefixContext.Provider>
   );
+}
+
+export function AttachmentIndexProvider({
+  ids,
+  children,
+}: {
+  ids: readonly number[] | null;
+  children: ReactNode;
+}) {
+  const value = ids === null ? null : new Set(ids);
+  return <AttachmentIndexContext.Provider value={value}>{children}</AttachmentIndexContext.Provider>;
 }
 
 // Without raw HTML, comments (the refine block markers) would print as text.
@@ -55,6 +75,45 @@ function isAppPath(href: string): boolean {
   return href.startsWith('/') && !href.startsWith('//');
 }
 
+function goneLabel(children: ReactNode, fallback: string): string {
+  const text = textFromNode(children).trim();
+  return text === '' ? fallback : `${text} is gone`;
+}
+
+function filenameFromDisposition(disposition: string): string {
+  const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
+  if (encoded?.[1]) {
+    try {
+      return decodeURIComponent(encoded[1]);
+    } catch {
+      return encoded[1];
+    }
+  }
+  const quoted = /filename="([^"]+)"/i.exec(disposition);
+  return quoted?.[1] ?? 'download';
+}
+
+async function openAttachment(
+  href: string,
+  onGone: () => void,
+): Promise<void> {
+  try {
+    const file = await apiBlob(href);
+    const objectUrl = URL.createObjectURL(file.blob);
+    if (file.disposition.startsWith('inline')) {
+      window.open(objectUrl, '_blank', 'noopener,noreferrer');
+    } else {
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = filenameFromDisposition(file.disposition);
+      link.click();
+    }
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) onGone();
+  }
+}
+
 function MarkdownLink({
   href,
   title,
@@ -65,8 +124,28 @@ function MarkdownLink({
   children?: ReactNode;
 }) {
   const inRouter = useInRouterContext();
+  const known = useContext(AttachmentIndexContext);
+  const [gone, setGone] = useState(false);
   const safe = safeUrl(href);
   if (safe === undefined) return <span>{children}</span>;
+  const attachmentId = attachmentIdFromUrl(safe);
+  if (attachmentId !== null && (gone || (known !== null && !known.has(attachmentId)))) {
+    return <span className="markdown-file-gone">{goneLabel(children, 'This file is gone')}</span>;
+  }
+  if (attachmentId !== null) {
+    return (
+      <a
+        href={safe}
+        title={title}
+        onClick={(event: MouseEvent<HTMLAnchorElement>) => {
+          event.preventDefault();
+          void openAttachment(safe, () => setGone(true));
+        }}
+      >
+        {children}
+      </a>
+    );
+  }
   if (inRouter && isAppPath(safe)) {
     return (
       <Link to={safe} title={title}>
@@ -83,6 +162,63 @@ function MarkdownLink({
     <a href={safe} title={title}>
       {children}
     </a>
+  );
+}
+
+function MarkdownImage({
+  src,
+  alt,
+  title,
+}: {
+  src?: string;
+  alt?: string;
+  title?: string;
+}) {
+  const known = useContext(AttachmentIndexContext);
+  const [gone, setGone] = useState(false);
+  const [fullSize, setFullSize] = useState(false);
+  const safe = safeUrl(typeof src === 'string' ? src : undefined);
+  if (safe === undefined) return null;
+  const attachmentId = attachmentIdFromUrl(safe);
+  if (attachmentId !== null && (gone || (known !== null && !known.has(attachmentId)))) {
+    return (
+      <span className="markdown-file-gone">
+        {alt !== undefined && alt !== '' ? `${alt} is gone` : 'This file is gone'}
+      </span>
+    );
+  }
+  const image = (
+    <img
+      src={safe}
+      alt={alt ?? ''}
+      title={title}
+      onError={() => {
+        if (attachmentId !== null) setGone(true);
+      }}
+    />
+  );
+  if (attachmentId === null) return image;
+  return (
+    <>
+      <button
+        type="button"
+        className="markdown-image-link"
+        onClick={() => setFullSize(true)}
+      >
+        {image}
+      </button>
+      {fullSize && (
+        <div
+          className="markdown-image-full"
+          role="dialog"
+          aria-modal="true"
+          aria-label={alt !== undefined && alt !== '' ? alt : 'Full size image'}
+          onClick={() => setFullSize(false)}
+        >
+          <img src={safe} alt={alt ?? ''} />
+        </div>
+      )}
+    </>
   );
 }
 
@@ -139,11 +275,13 @@ const markdownComponents: Components = {
       {linkChildren}
     </MarkdownLink>
   ),
-  img: ({ src, alt, title }) => {
-    const safe = safeUrl(typeof src === 'string' ? src : undefined);
-    if (safe === undefined) return null;
-    return <img src={safe} alt={alt ?? ''} title={title} />;
-  },
+  img: ({ src, alt, title }) => (
+    <MarkdownImage
+      src={typeof src === 'string' ? src : undefined}
+      alt={alt}
+      title={title}
+    />
+  ),
   table: ({ children: tableChildren }) => (
     <div className="markdown-table-wrap">
       <table>{tableChildren}</table>

@@ -207,5 +207,20 @@ describe('MarkdownEditor', () => {
     expect(html).toContain('aria-label="Task list"');
     expect(html).toContain('data-markdown-editor');
     expect(html).toContain('**Ship it**');
+    expect(html).not.toContain('aria-label="Attach files"');
+  });
+
+  it('shows the attach button only when upload is opted in', () => {
+    const html = renderToStaticMarkup(
+      createElement(MarkdownEditor, {
+        id: 'issue-comment-body',
+        value: '',
+        onChange: () => undefined,
+        upload: { kind: 'issue', issueId: 3 },
+      }),
+    );
+    expect(html).toContain('aria-label="Attach files"');
+    expect(html).toContain('accept="image/png,image/jpeg,image/gif,image/webp');
+    expect(html).not.toContain('image/*');
   });
 });
