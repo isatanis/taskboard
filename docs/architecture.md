@@ -19,7 +19,7 @@ Contributor rules for changing this layout live in [AGENTS.md](../AGENTS.md). Th
 
 ## Repository layout
 
-- `src/server/` — Hono app. `index.ts` loads env, opens the database, runs migrations, and listens. `app.ts` is the `createApp` factory.
+- `src/server/` — Hono app. `index.ts` loads env, opens the database, runs migrations, listens, and shuts down cleanly on `SIGTERM` or `SIGINT`. `app.ts` is the `createApp` factory.
   - `routes/` — thin HTTP handlers.
   - `services/` — business logic used by REST, MCP, and the webhook.
   - `auth/` — passwords, sessions, API tokens, CSRF, login rate limit.
@@ -199,7 +199,7 @@ Reported separately so waste stays visible: cancelled cycles (by end time in win
 
 ## Push notifications
 
-`index.ts` starts a watcher (never `createApp`) that runs about every 60 seconds and does nothing until a device is subscribed. It reads the same work overview derivation as `/work`, unpaged, plus runner check-ins (`api_tokens.lastUsedAt`, which every MCP request refreshes; `agents.lastSeenAt` only moves on acquisition). A transaction-scoped advisory lock lets one container at a time update `push_events`, and a send is claimed there before it is attempted: an episode is announced at most once, and a delivery that fails is not retried. What is announced and when: [Getting started](getting-started.md#notifications).
+`index.ts` starts a watcher (never `createApp`) that runs about every 60 seconds and does nothing until a device is subscribed. Shutdown stops further ticks and lets a tick already running finish before the database pool closes. It reads the same work overview derivation as `/work`, unpaged, plus runner check-ins (`api_tokens.lastUsedAt`, which every MCP request refreshes; `agents.lastSeenAt` only moves on acquisition). A transaction-scoped advisory lock lets one container at a time update `push_events`, and a send is claimed there before it is attempted: an episode is announced at most once, and a delivery that fails is not retried. What is announced and when: [Getting started](getting-started.md#notifications).
 
 ## Security model
 

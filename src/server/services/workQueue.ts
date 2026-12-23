@@ -344,6 +344,38 @@ async function peekCandidates(
  */
 const pendingWaits = new Map<string, number>();
 
+const waitSleepers = new Set<() => void>();
+let waitForWorkReleased = false;
+
+/**
+ * Unblock pending `wait_for_work` polls so each returns `{ changed: false }`
+ * instead of holding shutdown until the 15s cap.
+ */
+export function releaseWaitForWorkWaits(): void {
+  waitForWorkReleased = true;
+  for (const wake of [...waitSleepers]) wake();
+}
+
+export function resetWaitForWorkWaits(): void {
+  waitForWorkReleased = false;
+}
+
+function sleepForWait(ms: number): Promise<void> {
+  if (waitForWorkReleased) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      waitSleepers.delete(wake);
+      resolve();
+    }, ms);
+    const wake = () => {
+      clearTimeout(timer);
+      waitSleepers.delete(wake);
+      resolve();
+    };
+    waitSleepers.add(wake);
+  });
+}
+
 export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): WorkQueueService {
   const now = deps?.now ?? (() => new Date());
   const waitEnabled = deps?.waitEnabled ?? false;
@@ -1437,8 +1469,10 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
         }
         if (retryDue) return { revision, changed: true };
         const remainingMs = deadlineMs - at.getTime();
-        if (remainingMs <= 0) return { revision, changed: false };
-        await new Promise((resolve) => setTimeout(resolve, Math.min(waitPollIntervalMs, remainingMs)));
+        // Shutdown returns the same unchanged hint a timeout would, so the
+        // runner re-enters acquisition instead of seeing a dropped call.
+        if (waitForWorkReleased || remainingMs <= 0) return { revision, changed: false };
+        await sleepForWait(Math.min(waitPollIntervalMs, remainingMs));
       }
     } finally {
       pendingWaits.delete(pendingKey);

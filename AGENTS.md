@@ -41,8 +41,8 @@ explicitly calls for one.
 ## Repo layout
 
 - `src/server/` — Hono app. `index.ts` entrypoint (env → DB → migrations →
-  legacy backfill → serve), `app.ts` `createApp(deps)` factory and route
-  mounting.
+  legacy backfill → serve → graceful shutdown on SIGTERM/SIGINT), `app.ts`
+  `createApp(deps)` factory and route mounting.
   - `routes/` thin HTTP handlers (`createXRoutes`), `services/` business
     logic (`createXService(db, deps?)`), `auth/`, `db/` (schema + client),
     `github/`, `mcp/` (MCP server + tools), `lib/` (errors, PR-key

@@ -51,13 +51,37 @@ export function createPushWatcher(db: Db, deps: PushServiceDeps = {}) {
   return { tick };
 }
 
-export function startPushWatcher(db: Db, deps: PushServiceDeps = {}): NodeJS.Timeout {
+export interface PushWatcherHandle {
+  stop: () => Promise<void>;
+}
+
+export function startPushWatcher(
+  db: Db,
+  deps: PushServiceDeps = {},
+  intervalMs = PUSH_TICK_MS,
+): PushWatcherHandle {
   const watcher = createPushWatcher(db, deps);
+  let stopped = false;
+  let current: Promise<void> | undefined;
+
   const timer = setInterval(() => {
-    watcher.tick().catch((err: unknown) => {
-      console.error(`push watcher: tick failed: ${safeErrorText(err)}`);
-    });
-  }, PUSH_TICK_MS);
+    if (stopped || current !== undefined) return;
+    current = watcher
+      .tick()
+      .catch((err: unknown) => {
+        console.error(`push watcher: tick failed: ${safeErrorText(err)}`);
+      })
+      .finally(() => {
+        current = undefined;
+      });
+  }, intervalMs);
   timer.unref();
-  return timer;
+
+  return {
+    async stop() {
+      stopped = true;
+      clearInterval(timer);
+      if (current !== undefined) await current;
+    },
+  };
 }

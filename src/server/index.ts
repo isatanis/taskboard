@@ -5,7 +5,13 @@ import { createDb, runMigrations } from './db/client.js';
 import { parseEnv } from './env.js';
 import { createGitHubAppClient } from './github/client.js';
 import { runLegacyBackfill } from './services/legacyBackfill.js';
+import {
+  stopFactoryMergeBackground,
+  waitForFactoryMergeIdle,
+} from './services/factoryMerge.js';
 import { startPushWatcher } from './services/pushWatcher.js';
+import { releaseWaitForWorkWaits } from './services/workQueue.js';
+import { installGracefulShutdown } from './shutdown.js';
 
 const env = parseEnv();
 const { db, pool } = createDb(env.DATABASE_URL);
@@ -39,8 +45,23 @@ const app = createApp({
   webRoot,
 });
 
-serve({ fetch: app.fetch, port: env.PORT }, (info) => {
+const server = serve({ fetch: app.fetch, port: env.PORT }, (info) => {
   console.log(`taskboard listening on http://localhost:${info.port}`);
 });
 
-startPushWatcher(db);
+const pushWatcher = startPushWatcher(db);
+
+let pushWatcherStopped: Promise<void> | undefined;
+
+installGracefulShutdown({
+  server,
+  onStopAccepting: () => {
+    releaseWaitForWorkWaits();
+    stopFactoryMergeBackground();
+    pushWatcherStopped = pushWatcher.stop();
+  },
+  waitForBackground: async () => {
+    await Promise.all([pushWatcherStopped ?? Promise.resolve(), waitForFactoryMergeIdle()]);
+  },
+  closePool: () => pool.end(),
+});
