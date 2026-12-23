@@ -2306,6 +2306,34 @@ a.entity-title:hover {
   margin: 0 0 8px;
 }
 
+.work-disclosure > summary {
+  min-height: 44px;
+  padding-block: 10px;
+  cursor: pointer;
+}
+
+.work-subsection.work-disclosure {
+  padding-top: 0;
+}
+
+.work-subsection.work-disclosure > summary {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.work-criteria-list {
+  margin: 8px 0 12px;
+  padding: 0;
+  list-style: none;
+}
+
+.work-criteria-list li {
+  display: grid;
+  grid-template-columns: minmax(28px, auto) minmax(0, 1fr);
+  gap: 8px;
+  margin: 4px 0;
+}
+
 .work-scope-list,
 .work-check-list {
   margin: 8px 0;

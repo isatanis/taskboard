@@ -15,6 +15,7 @@ import {
   WORK_KIND_LABELS,
   WORK_STATE_LABELS,
 } from '../lib/workLabels.js';
+import ApprovedPlan from './ApprovedPlan.js';
 import Markdown from './Markdown.js';
 import MarkdownEditor from './MarkdownEditor.js';
 
@@ -38,6 +39,7 @@ interface WorkControlsProps {
   issueId: number;
   /** A status change made elsewhere on the page reloads the work view. */
   issueStatus: string;
+  issueDescription: string;
   /** Called after any successful work mutation so the page can refetch. */
   onChanged?: () => void;
 }
@@ -49,7 +51,12 @@ interface WorkControlsProps {
  * conflict refreshes the authoritative view and shows the server's
  * reason — the action is never silently resubmitted.
  */
-export default function WorkControls({ issueId, issueStatus, onChanged }: WorkControlsProps) {
+export default function WorkControls({
+  issueId,
+  issueStatus,
+  issueDescription,
+  onChanged,
+}: WorkControlsProps) {
   const [view, setView] = useState<WorkIssueViewResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -359,19 +366,7 @@ export default function WorkControls({ issueId, issueStatus, onChanged }: WorkCo
       )}
 
       {order !== null && (
-        <div className="work-subsection">
-          <h3>Approved plan</h3>
-          <Markdown>{order.snapshot.objective}</Markdown>
-          {order.snapshot.description.trim() !== '' && (
-            <Markdown>{order.snapshot.description}</Markdown>
-          )}
-          <ul className="work-scope-list">
-            {order.snapshot.criteria.map((c) => (
-              <li key={c.id}>
-                <strong>{c.id}</strong>: {c.text}
-              </li>
-            ))}
-          </ul>
+        <ApprovedPlan snapshot={order.snapshot} currentDescription={issueDescription}>
           <details className="detail-help">
             <summary>Plan details</summary>
             <p className="state-message">
@@ -410,7 +405,7 @@ export default function WorkControls({ issueId, issueStatus, onChanged }: WorkCo
               )}
             </p>
           </details>
-        </div>
+        </ApprovedPlan>
       )}
 
       {view.lastRun !== null && (
@@ -445,7 +440,10 @@ export default function WorkControls({ issueId, issueStatus, onChanged }: WorkCo
           <ul className="work-scope-list">
             {view.delivery.artifacts.map((artifact) => (
               <li key={artifact.role}>
-                <strong>{artifact.role}</strong> ({artifact.kind}): {artifact.value}
+                <strong>{artifact.role}</strong> ({artifact.kind}):{' '}
+                {artifact.role === 'proposal' && artifact.kind === 'report'
+                  ? 'shown under Suggested rewrite below'
+                  : artifact.value}
                 {artifact.headSha !== null && (
                   <>
                     {' '}

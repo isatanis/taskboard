@@ -802,23 +802,17 @@ export function createProposalsService(
       })
       .where(eq(issues.id, source.id));
 
+    // The scope block in the description already carries the rest; unresolved
+    // decisions are recorded nowhere else on the issue.
     const summaryLines = [
       `Refinement proposal #${proposal.id} applied ${args.actor === 'user' ? 'by the owner' : 'automatically'}.`,
-      '',
-      `Objective: ${content.objective}`,
     ];
-    if (content.nonGoals.length > 0) {
-      summaryLines.push('', 'Non-goals:', ...content.nonGoals.map((line) => `- ${line}`));
-    }
     if (content.unresolvedDecisions.length > 0) {
       summaryLines.push(
         '',
         'Unresolved decisions:',
         ...content.unresolvedDecisions.map((line) => `- ${line}`),
       );
-    }
-    if (content.testPlan.trim() !== '') {
-      summaryLines.push('', `Test plan: ${content.testPlan}`);
     }
     await tx.insert(comments).values({
       issueId: source.id,
