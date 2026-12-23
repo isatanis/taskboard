@@ -21,6 +21,7 @@ import {
   type WorkIssueView,
 } from '../services/reconcileDelivery.js';
 import { createWorkOrdersService, type WorkOrder } from '../services/workOrders.js';
+import { queueIssueForOwner } from '../services/autoQueue.js';
 import {
   createWorkOverviewService,
   WORK_OVERVIEW_SECTIONS,
@@ -252,6 +253,7 @@ function issueViewOut(view: WorkIssueView) {
     independentReviewManualRequired: view.independentReviewManualRequired,
     mergedPullRequests: view.mergedPullRequests,
     markedShipped: view.markedShipped,
+    queueBlockedReason: view.queueBlockedReason,
   };
 }
 
@@ -763,6 +765,23 @@ export function createWorkRoutes(
         parsed.data.requestId,
         parsed.data.kind,
       );
+      return c.json(orderOut(order), 201);
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.post('/issues/:id/queue', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = workOrderActionRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const order = await queueIssueForOwner(db, id, ownerKeyOf(c), parsed.data.requestId);
       return c.json(orderOut(order), 201);
     } catch (err) {
       const response = apiErrorResponse(c, err);

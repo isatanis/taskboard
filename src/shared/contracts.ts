@@ -2369,6 +2369,8 @@ export const workActionSchema = z.enum([
   'cancel_review',
   // Owner exception: complete merged work without accepting a delivery.
   'mark_shipped',
+  // Owner re-queue of one issue that has no live order.
+  'queue',
 ]);
 
 export const setProjectExecutionModeRequestSchema = z.object({
@@ -2614,6 +2616,10 @@ export const workIssueViewResponseSchema = z.object({
   mergedPullRequests: z.array(z.string()),
   // The issue is done because the owner marked it as shipped.
   markedShipped: z.boolean(),
+  // Why Queue for an agent is unavailable when there is no live order
+  // and the issue is not done. Null when the button is offered, a live
+  // order exists, or the issue is done.
+  queueBlockedReason: z.string().nullable(),
 });
 
 export type WorkAction = z.infer<typeof workActionSchema>;

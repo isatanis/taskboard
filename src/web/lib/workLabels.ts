@@ -107,7 +107,7 @@ const HOLD_SENTENCES: Record<string, string> = {
   timeout: 'The agent run ran out of time. Retry it or cancel it.',
   expired: 'The agent stopped responding. Retry the work or cancel it.',
   context_budget_exceeded:
-    'The text an agent must read is over the 24 KiB limit. Supersede this work, shorten the issue, then pause and resume agent work on the project to queue it again.',
+    'The text an agent must read is over the 24 KiB limit. Supersede this work, shorten the issue, then use Queue for an agent. The held order blocks edits until it is superseded.',
   prerequisite_reopened:
     'A prerequisite issue was reopened. Finish it again, then supersede this work; it cannot be retried.',
   factory_cycle_cap:

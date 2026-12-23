@@ -60,7 +60,9 @@ describe('hold and acceptance wording', () => {
 
   it('does not suggest a retry that would hold an oversized plan again', () => {
     expect(holdSentence('context_budget_exceeded')).toContain('Supersede');
+    expect(holdSentence('context_budget_exceeded')).toContain('Queue for an agent');
     expect(holdSentence('context_budget_exceeded')).not.toContain('retry');
+    expect(holdSentence('context_budget_exceeded')).not.toContain('pause and resume');
   });
 
   it('names a non-pass verdict and only the actions offered', () => {

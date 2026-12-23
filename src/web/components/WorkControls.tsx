@@ -155,6 +155,15 @@ export default function WorkControls({
     );
   }
 
+  function queueForAgent() {
+    if (view === null) return;
+    void act(() =>
+      api(`/api/v1/work/issues/${String(issueId)}/queue`, jsonInit('POST', {
+        requestId: newRequestId(),
+      })),
+    );
+  }
+
   function markShipped() {
     if (view === null) return;
     if (!window.confirm(markShippedMessage(view.issue.key, view.mergedPullRequests))) return;
@@ -365,10 +374,14 @@ export default function WorkControls({
         <p className="state-message">An agent will take this issue.</p>
       )}
 
-      {view.project.executionMode === 'paused' && order === null && (
+      {view.project.executionMode === 'paused' && order === null && view.queueBlockedReason === null && (
         <p className="state-message">
           This project is paused, so agents will not take new work until you resume it.
         </p>
+      )}
+
+      {view.queueBlockedReason !== null && (
+        <p className="state-message">{view.queueBlockedReason}</p>
       )}
 
       {view.openQuestion !== null && (
@@ -633,6 +646,11 @@ export default function WorkControls({
 
       {actions.size > 0 && (
         <div className="work-actions">
+          {actions.has('queue') && (
+            <button type="button" className="primary-button" disabled={busy} onClick={queueForAgent}>
+              Queue for an agent
+            </button>
+          )}
           {actions.has('mark_shipped') && (
             <button type="button" className="secondary-button" disabled={busy} onClick={markShipped}>
               Mark as shipped
