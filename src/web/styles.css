@@ -1425,6 +1425,15 @@ time, .picker-repo-meta, .token-meta, .entity-slug {
   padding-left: 1.5em;
 }
 
+/* Saved comments sit in ol.timeline, whose nested-list defaults would
+   otherwise change markers compared with Preview. */
+.markdown ul:not(.contains-task-list) { list-style-type: disc; }
+.markdown ul ul:not(.contains-task-list) { list-style-type: circle; }
+.markdown ul ul ul:not(.contains-task-list) { list-style-type: square; }
+.markdown ol { list-style-type: decimal; }
+.markdown ol ol { list-style-type: lower-alpha; }
+.markdown ol ol ol { list-style-type: lower-roman; }
+
 .markdown li + li { margin-top: 0.25em; }
 .markdown li > ul,
 .markdown li > ol { margin: 0.25em 0; }
@@ -1598,9 +1607,10 @@ a.entity-title:hover {
   border-top: 1px dashed var(--line);
 }
 
-.entity-guidance h3, .entity-factory h3 {
+.entity-guidance > h3, .entity-factory > h3 {
   margin: 0 0 12px;
-  font-size: 16px;
+  font-size: 24px;
+  font-weight: 700;
 }
 
 .entity-actions, .entity-description, .token-actions, .token-reveal-actions, .copy-status {
@@ -2477,8 +2487,10 @@ a.entity-title:hover {
   padding-top: 12px;
 }
 
-.work-subsection h3 {
-  font-size: 15px;
+/* Direct child only: Markdown inside the panel keeps its own heading scale. */
+.work-subsection > h3 {
+  font-size: 24px;
+  font-weight: 700;
   margin: 0 0 8px;
 }
 
@@ -2493,7 +2505,7 @@ a.entity-title:hover {
 }
 
 .work-subsection.work-disclosure > summary {
-  font-size: 15px;
+  font-size: 24px;
   font-weight: 700;
 }
 
@@ -2514,9 +2526,10 @@ a.entity-title:hover {
   font-weight: 400;
 }
 
-.proposal-content h3 {
+.proposal-content > h3 {
   margin: 16px 0 6px;
-  font-size: 15px;
+  font-size: 24px;
+  font-weight: 700;
 }
 
 .work-criteria-list {
@@ -2589,8 +2602,9 @@ a.entity-title:hover {
   padding-top: 12px;
 }
 
-.work-form h3 {
-  font-size: 15px;
+.work-form > h3 {
+  font-size: 24px;
+  font-weight: 700;
   margin: 0 0 4px;
 }
 
