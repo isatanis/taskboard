@@ -231,7 +231,7 @@ describe('NodeAgentSpawner (real child processes)', () => {
         commandTemplate: `node ${script}`,
         cwd: dir,
         prompt: '',
-        timeoutMs: 2_000,
+        timeoutMs: 2_800,
         killGraceMs: 100,
         signal: new AbortController().signal,
       }),

@@ -141,7 +141,7 @@ export interface LimitCooldown {
   until(now: number): number | null;
   /** Records a limit and returns the time claiming resumes. */
   hit(now: number, resetAt: number | null): number;
-  /** A child ran to a clean exit: the next limit starts from the default backoff. */
+  /** A child finished its work: the next limit starts from the default backoff. */
   clear(now: number): void;
 }
 
