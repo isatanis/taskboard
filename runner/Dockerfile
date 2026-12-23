@@ -35,6 +35,14 @@ RUN apt-get update \
     build-essential ca-certificates curl git jq pkg-config procps python3 ripgrep unzip \
   && rm -rf /var/lib/apt/lists/*
 
+# What agents need to verify work in any project: a headless browser with fonts,
+# and Postgres server binaries for tb-with-db. The cluster the Debian package
+# creates on install is unused.
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends \
+    chromium fonts-liberation fonts-noto-color-emoji postgresql \
+  && rm -rf /var/lib/apt/lists/* /var/lib/postgresql/*/main /etc/postgresql/*/main
+
 RUN set -eu; \
   case "$TARGETARCH" in \
     amd64) sum="$GH_SHA256_AMD64" ;; \
@@ -82,6 +90,22 @@ force_cursor_sign_in = true
 [features]
 shared_daemon = false
 EOF
+
+# Chromium's own sandbox needs user namespaces or a setuid helper, and the
+# container's seccomp profile, cap_drop and no-new-privileges refuse both. The
+# container is the boundary instead. Debian's /usr/bin/chromium wrapper reads
+# this directory, so every launcher gets the flags. /dev/shm is only 64 MB here.
+COPY <<'EOF' /etc/chromium.d/taskboard-sandbox
+export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-sandbox --disable-dev-shm-usage"
+EOF
+COPY --chmod=755 runner/tb-with-db.sh /usr/local/bin/tb-with-db
+# Point browser tooling at the installed Chromium instead of downloading one.
+# TASKBOARD_SANDBOX_TOOLS makes the runner tell agents about these tools.
+ENV CHROME_BIN=/usr/bin/chromium \
+  PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium \
+  PUPPETEER_SKIP_DOWNLOAD=true \
+  PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
+  TASKBOARD_SANDBOX_TOOLS=1
 
 # Agents get a minimal environment from the runner (no GH_TOKEN), so git and
 # gh read the token from the env file each time they need it.

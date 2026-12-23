@@ -307,6 +307,11 @@ const CHILD_ENV_ALLOWLIST = [
   'LOGNAME',
   'SHELL',
   'TZ',
+  // Set by the sandbox image (runner/Dockerfile): where its browser is.
+  'CHROME_BIN',
+  'PUPPETEER_EXECUTABLE_PATH',
+  'PUPPETEER_SKIP_DOWNLOAD',
+  'PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD',
 ] as const;
 
 /**
@@ -1290,6 +1295,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       const workspacePrompt = withWorkspaceAppendix(freshWork.prompt, appendixEntries, {
         workBranch,
         notes: workspace.notes,
+        sandboxTools: childEnvSource.TASKBOARD_SANDBOX_TOOLS === '1',
       });
       const prompt = `${
         skillAppendixIndex
