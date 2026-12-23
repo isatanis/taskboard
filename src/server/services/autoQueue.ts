@@ -29,7 +29,9 @@ import {
 import { bumpQueueRevision, lockIssueRow, lockProjectRow, transitionIssue } from './issueTransitions.js';
 import { insertWorkEvent } from './workEvents.js';
 import { loadLatestGuidance } from './projects.js';
+import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import {
+  ownerKeySchema,
   workOrderSnapshotSchema,
   type WorkOrderKind,
   type WorkOrderSnapshot,
@@ -46,6 +48,173 @@ const RELEASABLE_PARENT_STATES = ['queued', 'retry_wait'] as const;
 export interface AutoQueueResult {
   queued: boolean;
   orderId: number | null;
+}
+
+export type AutoQueueBlock =
+  | { kind: 'live_order' }
+  | { kind: 'project_paused' }
+  | { kind: 'project_not_managed' }
+  | { kind: 'wrong_status'; status: string }
+  | { kind: 'has_sub_issues' }
+  | { kind: 'review_or_qa' }
+  | { kind: 'open_question' }
+  | { kind: 'unfinished_prerequisites'; keys: string[] }
+  | { kind: 'duplicate'; key: string };
+
+export type AutoQueueEligibility =
+  | { status: 'already_queued'; orderId: number }
+  | { status: 'eligible' }
+  | { status: 'ineligible'; block: AutoQueueBlock };
+
+type IssueRow = typeof issues.$inferSelect;
+type ProjectRow = typeof projects.$inferSelect;
+type WorkOrderRow = typeof workOrders.$inferSelect;
+
+export function autoQueueBlockedReasonText(block: AutoQueueBlock): string {
+  switch (block.kind) {
+    case 'live_order':
+      return 'This issue already has a current work order.';
+    case 'project_paused':
+      return 'This project is paused, so this issue cannot be queued until you resume agent work.';
+    case 'project_not_managed':
+      return 'This project is not managed, so this issue cannot be queued for an agent.';
+    case 'wrong_status':
+      return block.status === 'cancelled'
+        ? 'Move this issue to Backlog first.'
+        : `Cannot queue: this issue is ${block.status}.`;
+    case 'has_sub_issues':
+      return 'Cannot queue: this issue has sub-issues.';
+    case 'review_or_qa':
+      return 'Cannot queue: review and QA issues are not queued this way.';
+    case 'open_question':
+      return 'Cannot queue while a question is waiting for your answer.';
+    case 'unfinished_prerequisites':
+      return `Cannot queue until these prerequisites are done: ${block.keys.join(', ')}.`;
+    case 'duplicate':
+      return `Cannot queue: this issue is a duplicate of ${block.key}.`;
+  }
+}
+
+/**
+ * The same eligibility rules `autoQueueIssueTx` uses. Callers that already
+ * hold the project and issue locks pass those rows so the check and the
+ * later queue share one snapshot.
+ */
+export async function evaluateAutoQueueEligibilityTx(
+  tx: Executor,
+  issue: IssueRow,
+  project: ProjectRow,
+): Promise<AutoQueueEligibility> {
+  const live = await findLiveWorkOrderForIssue(tx, issue.id);
+  if (live) return { status: 'already_queued', orderId: live.id };
+
+  if (project.executionMode === 'paused') {
+    return { status: 'ineligible', block: { kind: 'project_paused' } };
+  }
+  if (project.executionMode !== 'managed') {
+    return { status: 'ineligible', block: { kind: 'project_not_managed' } };
+  }
+  const leftoverTodo = issue.status === 'todo' && issue.assigneeKind === 'agent';
+  if (issue.status !== 'backlog' && !leftoverTodo) {
+    return { status: 'ineligible', block: { kind: 'wrong_status', status: issue.status } };
+  }
+  if (await hasChild(tx, issue.id)) {
+    return { status: 'ineligible', block: { kind: 'has_sub_issues' } };
+  }
+  if (await isReviewIssue(tx, issue.id)) {
+    return { status: 'ineligible', block: { kind: 'review_or_qa' } };
+  }
+
+  const [openQuestion] = await tx
+    .select({ id: issueQuestions.id })
+    .from(issueQuestions)
+    .where(and(eq(issueQuestions.issueId, issue.id), eq(issueQuestions.status, 'open')))
+    .limit(1);
+  if (openQuestion) return { status: 'ineligible', block: { kind: 'open_question' } };
+
+  const unmet = await loadUnmetPredecessors(tx, issue.id);
+  if (unmet.length > 0) {
+    return {
+      status: 'ineligible',
+      block: { kind: 'unfinished_prerequisites', keys: unmet.map((row) => row.key) },
+    };
+  }
+  const duplicate = await loadDuplicateCanonical(tx, issue.id);
+  if (duplicate !== null) {
+    return { status: 'ineligible', block: { kind: 'duplicate', key: duplicate.key } };
+  }
+  return { status: 'eligible' };
+}
+
+function assertHumanOwner(ownerKey: string): void {
+  const parsed = ownerKeySchema.safeParse(ownerKey);
+  if (!parsed.success) throw new ApiError(400, 'Owner key must be user:<id> or token:<id>');
+  if (!parsed.data.startsWith('user:')) {
+    throw new ApiError(403, 'Queueing an issue for an agent requires a human user');
+  }
+}
+
+async function loadOrderByRef(executor: ReceiptExecutor, resultRef: string): Promise<WorkOrderRow> {
+  const match = /^work_order:([1-9][0-9]*)$/.exec(resultRef);
+  if (!match) throw new ApiError(409, `Recorded result "${resultRef}" is not a work order reference`);
+  const [row] = await executor
+    .select()
+    .from(workOrders)
+    .where(eq(workOrders.id, Number(match[1])))
+    .limit(1);
+  if (!row) throw new ApiError(409, 'Recorded work order no longer exists');
+  return row;
+}
+
+/**
+ * Owner re-queue of one issue. Rechecks eligibility under the project
+ * and issue locks, then creates at most one live order through
+ * `autoQueueIssueTx`. Derivation failures surface to the owner.
+ */
+export async function queueIssueForOwner(
+  db: Db,
+  issueId: number,
+  ownerKey: string,
+  requestId: string,
+): Promise<WorkOrderRow> {
+  assertHumanOwner(ownerKey);
+  const outcome = await withReceipt(
+    db,
+    { ownerKey, operation: 'queue_issue', requestId, input: { issueId } },
+    async (tx) => {
+      const [peek] = await tx
+        .select({ projectId: issues.projectId })
+        .from(issues)
+        .where(eq(issues.id, issueId))
+        .limit(1);
+      if (!peek) throw new ApiError(404, `Issue ${issueId} not found`);
+      await lockProjectRow(tx, peek.projectId);
+      const issue = await lockIssueRow(tx, issueId);
+      const [project] = await tx.select().from(projects).where(eq(projects.id, peek.projectId)).limit(1);
+      if (!project) throw new ApiError(404, `Project ${peek.projectId} not found`);
+
+      const eligibility = await evaluateAutoQueueEligibilityTx(tx, issue, project);
+      if (eligibility.status === 'already_queued') {
+        throw new ApiError(
+          409,
+          `Issue ${issue.key} already has current work order ${eligibility.orderId}`,
+        );
+      }
+      if (eligibility.status === 'ineligible') {
+        throw new ApiError(409, autoQueueBlockedReasonText(eligibility.block));
+      }
+
+      const result = await autoQueueIssueTx(tx, issueId, { onDerivationFailure: 'throw' });
+      if (result.orderId === null) {
+        throw new ApiError(409, `Issue ${issue.key} could not be queued`);
+      }
+      const [order] = await tx.select().from(workOrders).where(eq(workOrders.id, result.orderId)).limit(1);
+      if (!order) throw new ApiError(409, 'Queued work order no longer exists');
+      return { resultRef: `work_order:${order.id}`, value: order };
+    },
+    loadOrderByRef,
+  );
+  return outcome.value;
 }
 
 async function isReviewIssue(tx: Executor, issueId: number): Promise<boolean> {
@@ -101,9 +270,14 @@ async function recordQueueFailure(tx: Executor, issueId: number, message: string
 /**
  * Queue one eligible backlog leaf. Idempotent when a live order already
  * exists. Ineligible issues are left unchanged. Derivation failures are
- * caught so the issue row can still commit.
+ * caught so the issue row can still commit, unless the owner asked to
+ * see them.
  */
-export async function autoQueueIssueTx(tx: Executor, issueId: number): Promise<AutoQueueResult> {
+export async function autoQueueIssueTx(
+  tx: Executor,
+  issueId: number,
+  opts?: { onDerivationFailure?: 'comment' | 'throw' },
+): Promise<AutoQueueResult> {
   const [peek] = await tx
     .select({ projectId: issues.projectId })
     .from(issues)
@@ -116,27 +290,13 @@ export async function autoQueueIssueTx(tx: Executor, issueId: number): Promise<A
   const [project] = await tx.select().from(projects).where(eq(projects.id, peek.projectId)).limit(1);
   if (!project) return { queued: false, orderId: null };
 
-  const live = await findLiveWorkOrderForIssue(tx, issueId);
-  if (live) return { queued: true, orderId: live.id };
+  const eligibility = await evaluateAutoQueueEligibilityTx(tx, issue, project);
+  if (eligibility.status === 'already_queued') {
+    return { queued: true, orderId: eligibility.orderId };
+  }
+  if (eligibility.status === 'ineligible') return { queued: false, orderId: null };
 
-  if (project.executionMode !== 'managed') return { queued: false, orderId: null };
   const leftoverTodo = issue.status === 'todo' && issue.assigneeKind === 'agent';
-  if (issue.status !== 'backlog' && !leftoverTodo) return { queued: false, orderId: null };
-  if (await hasChild(tx, issueId)) return { queued: false, orderId: null };
-  if (await isReviewIssue(tx, issueId)) return { queued: false, orderId: null };
-
-  const [openQuestion] = await tx
-    .select({ id: issueQuestions.id })
-    .from(issueQuestions)
-    .where(and(eq(issueQuestions.issueId, issueId), eq(issueQuestions.status, 'open')))
-    .limit(1);
-  if (openQuestion) return { queued: false, orderId: null };
-  if ((await loadUnmetPredecessors(tx, issueId)).length > 0) {
-    return { queued: false, orderId: null };
-  }
-  if ((await loadDuplicateCanonical(tx, issueId)) !== null) {
-    return { queued: false, orderId: null };
-  }
 
   await execSql(tx, sql`savepoint auto_queue`);
   try {
@@ -251,6 +411,9 @@ export async function autoQueueIssueTx(tx: Executor, issueId: number): Promise<A
   } catch (err) {
     await execSql(tx, sql`rollback to savepoint auto_queue`);
     const message = err instanceof Error ? err.message : 'snapshot derivation failed';
+    if (opts?.onDerivationFailure === 'throw') {
+      throw err instanceof ApiError ? err : new ApiError(409, message);
+    }
     await recordQueueFailure(tx, issueId, message);
     return { queued: false, orderId: null };
   }

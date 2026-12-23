@@ -182,7 +182,7 @@ These are load-bearing; relaxing any of them is a behavior change, not a refacto
   order. Later `/api/v1` routes require a session (`requireSession`);
   mutations also require the double-submit CSRF token (`tb_csrf` cookie →
   `x-csrf-token` header). `/api/v1/work` stays after `csrfProtection` and
-  is session-only — API tokens cannot approve, accept, mark shipped,
+  is session-only — API tokens cannot approve, queue, accept, mark shipped,
   register agents, or write factory settings.
 - `/mcp` requires a Bearer API token (`requireMcpToken`) and does not use
   the session cookie. Only token, password, and session hashes are stored
@@ -371,7 +371,7 @@ suffix of `none` without a reason is not acceptable.
 - Don't spawn agent processes from `src/server/`, and don't let the runner
   import `src/`.
 - Don't revive `claim_issue` / `complete_issue` as the work path, and don't
-  let API tokens approve, accept or mark shipped managed work.
+  let API tokens approve, queue, accept or mark shipped managed work.
 - Don't open a PR with a user-visible change and stale docs (see
   Documentation pre-PR gate).
 - Don't duplicate the same runbook in `README.md` and `docs/` — one canonical

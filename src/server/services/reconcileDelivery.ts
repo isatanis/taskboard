@@ -40,6 +40,10 @@ import {
 } from './reviews.js';
 import { loadNoChecksDeliveryIds } from './mergeWait.js';
 import { dependencyBlockedReasons } from './issueLinks.js';
+import {
+  autoQueueBlockedReasonText,
+  evaluateAutoQueueEligibilityTx,
+} from './autoQueue.js';
 import { bumpContext } from './workContext.js';
 import { createQaService } from './qa.js';
 import {
@@ -147,6 +151,7 @@ export interface WorkIssueView {
   independentReviewManualRequired: boolean;
   mergedPullRequests: string[];
   markedShipped: boolean;
+  queueBlockedReason: string | null;
 }
 
 export interface ReconcileDeliveryService {
@@ -1111,6 +1116,19 @@ export function createReconcileDeliveryService(
           mergedPullRequests = shippable.pullRequests;
         }
       }
+      let queueBlockedReason: string | null = null;
+      if (managedFamily && !liveOrder) {
+        const eligibility = await evaluateAutoQueueEligibilityTx(tx, issue, projectRow);
+        if (eligibility.status === 'eligible') {
+          actions.push('queue');
+        } else if (
+          issue.status !== 'done' &&
+          eligibility.status === 'ineligible' &&
+          eligibility.block.kind !== 'live_order'
+        ) {
+          queueBlockedReason = autoQueueBlockedReasonText(eligibility.block);
+        }
+      }
       let markedShipped = false;
       if (issue.status === 'done') {
         // The latest move into done decides: a later acceptance after a
@@ -1152,6 +1170,7 @@ export function createReconcileDeliveryService(
         independentReviewManualRequired,
         mergedPullRequests,
         markedShipped,
+        queueBlockedReason,
       };
     });
   }
