@@ -45,6 +45,15 @@ function joinIds(ids: readonly number[]): string {
   return ids.join(', ');
 }
 
+function keepListIfUnchanged<T>(
+  currentText: string,
+  loadedText: string,
+  original: readonly T[],
+  parse: (text: string) => T[],
+): T[] {
+  return currentText === loadedText ? [...original] : parse(currentText);
+}
+
 export function proposalDraftFromContent(content: WorkProposalContent): ProposalEditDraft {
   return {
     ...content,
@@ -62,19 +71,69 @@ export function proposalDraftFromContent(content: WorkProposalContent): Proposal
   };
 }
 
-export function proposalContentFromDraft(draft: ProposalEditDraft): WorkProposalContent {
+export function proposalContentFromDraft(
+  draft: ProposalEditDraft,
+  original: WorkProposalContent,
+): WorkProposalContent {
+  const loaded = proposalDraftFromContent(original);
   return {
     ...draft,
-    nonGoals: linesToList(draft.nonGoals),
-    repositorySuggestions: csvToIds(draft.repositorySuggestions),
-    candidateDuplicateKeys: parseCommaList(draft.candidateDuplicateKeys),
-    criteria: linesToList(draft.criteria),
-    unresolvedDecisions: linesToList(draft.unresolvedDecisions),
-    children: draft.children.map((child) => ({
-      ...child,
-      repositoryIds: csvToIds(child.repositoryIds),
-      criteria: linesToList(child.criteria),
-      dependsOnLocalIds: parseCommaList(child.dependsOnLocalIds),
-    })),
+    // Re-parsing a list the owner did not edit rewrites stored entries that
+    // start with * or - or contain a new line.
+    nonGoals: keepListIfUnchanged(draft.nonGoals, loaded.nonGoals, original.nonGoals, linesToList),
+    repositorySuggestions: keepListIfUnchanged(
+      draft.repositorySuggestions,
+      loaded.repositorySuggestions,
+      original.repositorySuggestions,
+      csvToIds,
+    ),
+    candidateDuplicateKeys: keepListIfUnchanged(
+      draft.candidateDuplicateKeys,
+      loaded.candidateDuplicateKeys,
+      original.candidateDuplicateKeys,
+      parseCommaList,
+    ),
+    criteria: keepListIfUnchanged(draft.criteria, loaded.criteria, original.criteria, linesToList),
+    unresolvedDecisions: keepListIfUnchanged(
+      draft.unresolvedDecisions,
+      loaded.unresolvedDecisions,
+      original.unresolvedDecisions,
+      linesToList,
+    ),
+    children: draft.children.map((child, index) => {
+      const originalChild = original.children[index];
+      const loadedChild = loaded.children[index];
+      const sameChild =
+        originalChild !== undefined &&
+        loadedChild !== undefined &&
+        originalChild.localId === child.localId;
+      return {
+        ...child,
+        repositoryIds: sameChild
+          ? keepListIfUnchanged(
+              child.repositoryIds,
+              loadedChild.repositoryIds,
+              originalChild.repositoryIds,
+              csvToIds,
+            )
+          : csvToIds(child.repositoryIds),
+        criteria: sameChild
+          ? keepListIfUnchanged(
+              child.criteria,
+              loadedChild.criteria,
+              originalChild.criteria,
+              linesToList,
+            )
+          : linesToList(child.criteria),
+        dependsOnLocalIds: sameChild
+          ? keepListIfUnchanged(
+              child.dependsOnLocalIds,
+              loadedChild.dependsOnLocalIds,
+              originalChild.dependsOnLocalIds,
+              parseCommaList,
+            )
+          : parseCommaList(child.dependsOnLocalIds),
+      };
+    }),
   };
 }

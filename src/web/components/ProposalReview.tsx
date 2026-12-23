@@ -135,7 +135,7 @@ export default function ProposalReview({
         jsonInit('POST', {
           requestId: crypto.randomUUID(),
           expectedRevision: preview.proposal.revision,
-          content: proposalContentFromDraft(draft),
+          content: proposalContentFromDraft(draft, preview.proposal.content),
         }),
       );
       setNotice('Proposal edits saved.');

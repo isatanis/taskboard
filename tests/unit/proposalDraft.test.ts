@@ -54,18 +54,21 @@ describe('proposalDraftFromContent', () => {
 describe('proposalContentFromDraft', () => {
   it('round-trips already cleaned proposal content', () => {
     const original = content();
-    expect(proposalContentFromDraft(proposalDraftFromContent(original))).toEqual(original);
+    expect(proposalContentFromDraft(proposalDraftFromContent(original), original)).toEqual(
+      original,
+    );
   });
 
   it('keeps raw one-per-line text on the draft and cleans it only when converting', () => {
-    const draft = proposalDraftFromContent(content());
+    const original = content();
+    const draft = proposalDraftFromContent(original);
     draft.criteria = 'First item \n\n- second item\n* third item\n  ';
     draft.nonGoals = 'Skip docs\n';
     draft.unresolvedDecisions = '\nNeed a decision \n\n';
     draft.children[0]!.criteria = 'Child one\n\n- child two ';
 
     expect(draft.criteria).toBe('First item \n\n- second item\n* third item\n  ');
-    expect(proposalContentFromDraft(draft)).toMatchObject({
+    expect(proposalContentFromDraft(draft, original)).toMatchObject({
       criteria: ['First item', 'second item', 'third item'],
       nonGoals: ['Skip docs'],
       unresolvedDecisions: ['Need a decision'],
@@ -77,7 +80,8 @@ describe('proposalContentFromDraft', () => {
   });
 
   it('keeps raw comma text on the draft and cleans it only when converting', () => {
-    const draft = proposalDraftFromContent(content());
+    const original = content();
+    const draft = proposalDraftFromContent(original);
     draft.candidateDuplicateKeys = 'TB-51, TB-57, ';
     draft.repositorySuggestions = '1, abc, 0, -2, 2, ';
     draft.children[0]!.repositoryIds = '1, nope, 3';
@@ -85,13 +89,61 @@ describe('proposalContentFromDraft', () => {
 
     expect(draft.candidateDuplicateKeys).toBe('TB-51, TB-57, ');
     expect(draft.repositorySuggestions).toBe('1, abc, 0, -2, 2, ');
-    expect(proposalContentFromDraft(draft)).toMatchObject({
+    expect(proposalContentFromDraft(draft, original)).toMatchObject({
       candidateDuplicateKeys: ['TB-51', 'TB-57'],
       repositorySuggestions: [1, 2],
       children: [
         { localId: 'edit-form', repositoryIds: [1, 3] },
         { localId: 'save-parse', dependsOnLocalIds: ['edit-form'] },
       ],
+    });
+  });
+
+  it('keeps unedited lists when only the objective changes', () => {
+    const original = content({
+      nonGoals: ['**Keep** docs', '--once exits after one cycle'],
+      criteria: ['**Save** keeps text', '*.md files', 'first line\nsecond line'],
+      unresolvedDecisions: ['--wait for owner'],
+      children: [
+        {
+          localId: 'edit-form',
+          title: 'Keep raw draft text',
+          descriptionMd: 'Parse lists on save.',
+          acceptanceCriteriaMd: '- raw text stays until save',
+          repositoryIds: [1],
+          criteria: ['*.md files', 'child line\ncontinued'],
+          dependsOnLocalIds: [],
+        },
+        {
+          localId: 'save-parse',
+          title: 'Parse on save',
+          descriptionMd: 'Send cleaned lists.',
+          repositoryIds: [1, 2],
+          criteria: ['Save stores trimmed lists'],
+          dependsOnLocalIds: ['edit-form'],
+        },
+      ],
+    });
+    const draft = proposalDraftFromContent(original);
+    draft.objective = 'Only the objective changed';
+
+    expect(proposalContentFromDraft(draft, original)).toEqual({
+      ...original,
+      objective: 'Only the objective changed',
+    });
+  });
+
+  it('parses a list field the owner edited and keeps the other lists', () => {
+    const original = content({
+      criteria: ['**Save** keeps text', '*.md files'],
+      nonGoals: ['--once exits after one cycle'],
+    });
+    const draft = proposalDraftFromContent(original);
+    draft.criteria = `${draft.criteria}\n- typed second item`;
+
+    expect(proposalContentFromDraft(draft, original)).toMatchObject({
+      criteria: ['*Save** keeps text', '.md files', 'typed second item'],
+      nonGoals: ['--once exits after one cycle'],
     });
   });
 });
