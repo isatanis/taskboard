@@ -6,6 +6,8 @@ export const LIVE_CHANGE_EVENT = 'taskboard:live-change';
 export const LIVE_CATCH_UP_EVENT = 'taskboard:live-catch-up';
 
 const COALESCE_MS = 200;
+const RECONNECT_MIN_MS = 500;
+const RECONNECT_MAX_MS = 8_000;
 
 type Listener = () => void | Promise<void>;
 
@@ -13,16 +15,36 @@ let source: EventSource | null = null;
 let openedOnce = false;
 let started = false;
 let catchUpOnOpen = false;
+let reconnectTimer: number | undefined;
+let reconnectDelay = RECONNECT_MIN_MS;
 
 function emit(name: string): void {
   window.dispatchEvent(new Event(name));
 }
 
+function cancelReconnect(): void {
+  if (reconnectTimer !== undefined) {
+    window.clearTimeout(reconnectTimer);
+    reconnectTimer = undefined;
+  }
+}
+
 function closeStream(): void {
+  cancelReconnect();
   if (source) {
     source.close();
     source = null;
   }
+}
+
+function scheduleReconnect(): void {
+  if (!started || document.hidden || reconnectTimer !== undefined) return;
+  const delay = reconnectDelay;
+  reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX_MS);
+  reconnectTimer = window.setTimeout(() => {
+    reconnectTimer = undefined;
+    openStream();
+  }, delay);
 }
 
 async function sessionGone(): Promise<boolean> {
@@ -35,10 +57,12 @@ async function sessionGone(): Promise<boolean> {
 }
 
 function openStream(): void {
-  if (source || document.hidden) return;
+  if (source || document.hidden || !started) return;
+  cancelReconnect();
   const next = new EventSource('/api/v1/events');
   source = next;
   next.onopen = () => {
+    reconnectDelay = RECONNECT_MIN_MS;
     if (catchUpOnOpen || openedOnce) emit(LIVE_CATCH_UP_EVENT);
     openedOnce = true;
     catchUpOnOpen = false;
@@ -49,9 +73,17 @@ function openStream(): void {
   next.onerror = () => {
     catchUpOnOpen = true;
     void sessionGone().then((gone) => {
+      if (!started || source !== next) return;
       if (gone) {
         closeStream();
         window.location.assign('/login');
+        return;
+      }
+      // EventSource retries a dropped connection itself. An HTTP error
+      // such as a proxy 502 leaves it CLOSED, so the page must reopen.
+      if (next.readyState === EventSource.CLOSED) {
+        source = null;
+        scheduleReconnect();
       }
     });
   };
@@ -75,6 +107,7 @@ export function startLiveUpdates(): () => void {
   if (started) return () => undefined;
   started = true;
   openedOnce = false;
+  reconnectDelay = RECONNECT_MIN_MS;
   // The page fetched before the stream was ready; catch anything that
   // committed in that gap once the first connection opens.
   catchUpOnOpen = true;

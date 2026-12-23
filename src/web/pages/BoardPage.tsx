@@ -52,7 +52,7 @@ export default function BoardPage() {
   projectIdRef.current = projectId;
   const draggingIdRef = useRef(draggingId);
   draggingIdRef.current = draggingId;
-  const moveInFlight = useRef(false);
+  const movesInFlight = useRef(0);
   const pendingLive = useRef(false);
 
   useEffect(() => {
@@ -71,7 +71,7 @@ export default function BoardPage() {
   }, [wide]);
 
   const loadBoard = useCallback(async (mode: 'initial' | 'live') => {
-    if (mode === 'live' && (draggingIdRef.current !== null || moveInFlight.current)) {
+    if (mode === 'live' && (draggingIdRef.current !== null || movesInFlight.current > 0)) {
       pendingLive.current = true;
       return;
     }
@@ -89,7 +89,7 @@ export default function BoardPage() {
         `/api/v1/issues${query !== '' ? `?${query}` : ''}`,
       );
       if (requestSeq.current !== seq) return;
-      if (draggingIdRef.current !== null || moveInFlight.current) {
+      if (draggingIdRef.current !== null || movesInFlight.current > 0) {
         pendingLive.current = true;
         return;
       }
@@ -105,7 +105,7 @@ export default function BoardPage() {
 
   const flushPendingLive = useCallback(() => {
     if (!pendingLive.current) return;
-    if (draggingIdRef.current !== null || moveInFlight.current) return;
+    if (draggingIdRef.current !== null || movesInFlight.current > 0) return;
     pendingLive.current = false;
     void loadBoard('live');
   }, [loadBoard]);
@@ -160,7 +160,6 @@ export default function BoardPage() {
     setDraggingId(null);
     if (issueId === null) return;
 
-    const previous = issues;
     const moving = issues.find((issue) => issue.id === issueId);
     if (!moving || moving.status === status) {
       flushPendingLive();
@@ -168,7 +167,7 @@ export default function BoardPage() {
     }
 
     justDraggedAt.current = Date.now();
-    moveInFlight.current = true;
+    movesInFlight.current += 1;
     setIssues((current) =>
       current.map((issue) =>
         issue.id === issueId ? { ...issue, status } : issue,
@@ -187,10 +186,14 @@ export default function BoardPage() {
         ),
       );
     } catch (err) {
-      setIssues(previous);
+      setIssues((current) =>
+        current.map((issue) =>
+          issue.id === issueId ? { ...issue, status: moving.status } : issue,
+        ),
+      );
       setMoveError(errorMessage(err));
     } finally {
-      moveInFlight.current = false;
+      movesInFlight.current -= 1;
       flushPendingLive();
     }
   }
