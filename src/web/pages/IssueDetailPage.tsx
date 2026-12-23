@@ -960,6 +960,7 @@ export default function IssueDetailPage() {
       <WorkControls
         issueId={issue.id}
         issueStatus={issue.status}
+        issueDescription={issue.descriptionMd}
         onChanged={() => void refetch().catch(() => undefined)}
       />
 

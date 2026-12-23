@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, readFile, writeFile, symlink, rm, readdir, realpath, ls
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   WorkspaceSetupError,
   cleanupIssueWorkspace,
@@ -12,6 +12,9 @@ import {
   type ManagedWork,
   type PrepareWorkspaceOptions,
 } from '../../runner/src/workspace.js';
+
+// Real git processes in this file outlast the local 5s default on slower machines.
+vi.setConfig({ testTimeout: 30_000 });
 
 const exec = promisify(execFile);
 

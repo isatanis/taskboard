@@ -295,6 +295,7 @@ describe.skipIf(!url)('refine-first auto-queue', () => {
       (c) => c.bodyMd.includes('applied automatically'),
     );
     expect(applied).toHaveLength(1);
+    expect(applied[0]!.bodyMd).toBe(`Refinement proposal #${row!.id} applied automatically.`);
     expect((await ordersOf(issue.id)).filter((o) => o.kind === 'implement')).toHaveLength(1);
   });
 

@@ -1,7 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Link } from 'react-router-dom';
 import { api, errorMessage, jsonInit } from '../api/client.js';
-import Markdown from './Markdown.js';
 import MarkdownEditor from './MarkdownEditor.js';
 import type {
   ApplyWorkProposalResponse,
@@ -10,6 +8,7 @@ import type {
   WorkProposalPreviewResponse,
   WorkProposalResponse,
 } from '../../../src/shared/contracts.js';
+import { DecidedProposal, ProposalContent } from './ProposalContent.js';
 import { parseCommaList } from '../lib/factorySettings.js';
 
 function linesToList(text: string): string[] {
@@ -144,7 +143,9 @@ export default function ProposalReview({
         }),
       );
       setNotice(
-        `Proposal applied. Created ${result.childKeys.length} draft(s): ${result.childKeys.join(', ') || 'none'}. Each child still needs its own approval before any agent can run it.`,
+        result.childKeys.length === 0
+          ? 'Proposal applied.'
+          : `Proposal applied. Created ${result.childKeys.length} draft(s): ${result.childKeys.join(', ')}. Each child still needs its own approval before any agent can run it.`,
       );
     });
   }
@@ -187,11 +188,13 @@ export default function ProposalReview({
   return (
     <section className="detail-section" aria-labelledby="proposal-review-title">
       <h2 id="proposal-review-title">Suggested rewrite</h2>
-      <p className="state-message">
-        An agent suggested a clearer objective, criteria, and child drafts. A pending suggestion
-        changes nothing until it is applied or rejected; projects with factory settings can apply a
-        clear one automatically. Applying creates the child drafts and queues the eligible ones.
-      </p>
+      {pending && (
+        <p className="state-message">
+          An agent suggested a clearer scope for this issue. Nothing changes until you apply or
+          reject it. Applying adds the objective, non-goals and test plan to the description, appends
+          new criteria to the acceptance criteria, and creates any child drafts.
+        </p>
+      )}
       {loadError !== null && (
         <p className="inline-error" role="alert">
           {loadError}
@@ -222,11 +225,13 @@ export default function ProposalReview({
 
       {preview !== null && proposal !== null && (
         <div>
-          <p className="state-message">
-            Proposal #{String(proposal.id)} is <strong>{proposal.state}</strong> (decision
-            revision {String(proposal.revision)}, submitted against scope v
-            {String(proposal.sourceScopeVersion)}).
-          </p>
+          {pending && (
+            <p className="state-message">
+              Proposal #{String(proposal.id)} is <strong>{proposal.state}</strong> (decision
+              revision {String(proposal.revision)}, submitted against scope v
+              {String(proposal.sourceScopeVersion)}).
+            </p>
+          )}
           {notice !== null && (
             <p className="state-message" role="status">
               {notice}
@@ -248,99 +253,10 @@ export default function ProposalReview({
             </div>
           )}
 
-          <h3>Original issue</h3>
-          <p>
-            <span className="issue-key">{preview.sourceIssue.key}</span>{' '}
-            {preview.sourceIssue.title} (scope v{String(preview.sourceIssue.scopeVersion)})
-          </p>
-          {preview.sourceIssue.descriptionMd.trim() !== '' && (
-            <Markdown>{preview.sourceIssue.descriptionMd}</Markdown>
-          )}
-          {preview.sourceIssue.acceptanceCriteriaMd !== null &&
-            preview.sourceIssue.acceptanceCriteriaMd.trim() !== '' && (
-              <>
-                <h4>Current acceptance criteria</h4>
-                <Markdown>{preview.sourceIssue.acceptanceCriteriaMd}</Markdown>
-              </>
-            )}
-
-          <h3>Proposed refinement</h3>
-          <h4>Objective (becomes the description)</h4>
-          <Markdown>{preview.diff.descriptionMd.to ?? ''}</Markdown>
-          {proposal.content.nonGoals.length > 0 && (
-            <>
-              <h4>Non-goals</h4>
-              <ul>
-                {proposal.content.nonGoals.map((line) => (
-                  <li key={line}>{line}</li>
-                ))}
-              </ul>
-            </>
-          )}
-          {proposal.content.criteria.length > 0 && (
-            <>
-              <h4>Proposed criteria (become the acceptance criteria)</h4>
-              <ul>
-                {proposal.content.criteria.map((line) => (
-                  <li key={line}>{line}</li>
-                ))}
-              </ul>
-            </>
-          )}
-          {proposal.content.unresolvedDecisions.length > 0 && (
-            <>
-              <h4>Unresolved decisions</h4>
-              <ul>
-                {proposal.content.unresolvedDecisions.map((line) => (
-                  <li key={line}>{line}</li>
-                ))}
-              </ul>
-            </>
-          )}
-          {proposal.content.testPlan.trim() !== '' && (
-            <>
-              <h4>Test plan</h4>
-              <Markdown>{proposal.content.testPlan}</Markdown>
-            </>
-          )}
-          {proposal.content.candidateDuplicateKeys.length > 0 && (
-            <p className="state-message">
-              Candidate duplicates suggested by the agent:{' '}
-              {proposal.content.candidateDuplicateKeys.join(', ')} (suggestions only — no links
-              are created).
-            </p>
-          )}
-
-          <h4>Proposed child drafts</h4>
-          {preview.diff.children.length === 0 ? (
-            <p className="state-message">No child drafts proposed.</p>
+          {pending ? (
+            <ProposalContent content={proposal.content} />
           ) : (
-            <ul className="sub-issue-list">
-              {preview.diff.children.map((child) => (
-                <li key={child.localId} className="sub-issue-row">
-                  <span>
-                    <code>{child.localId}</code> — {child.title}
-                    {child.dependsOnLocalIds.length > 0 &&
-                      ` (depends on ${child.dependsOnLocalIds.join(', ')})`}
-                    {child.repositoryIds.length > 0 &&
-                      ` · repositories ${child.repositoryIds.map((id) => `#${String(id)}`).join(', ')}`}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-
-          {!pending && proposal.childKeys.length > 0 && (
-            <p className="state-message">
-              Applied drafts:{' '}
-              {proposal.childKeys.map((key) => (
-                <span key={key}>
-                  <Link to={`/issues/${encodeURIComponent(key)}`}>
-                    <span className="issue-key">{key}</span>
-                  </Link>{' '}
-                </span>
-              ))}
-            </p>
+            <DecidedProposal key={proposal.id} proposal={proposal} />
           )}
 
           {pending && !editing && (
