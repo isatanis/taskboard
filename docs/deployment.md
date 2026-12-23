@@ -82,6 +82,16 @@ Use this after a deploy. Nothing here is pre-checked.
 - [ ] Image build succeeds and both containers become healthy. The app waits until `db` is healthy, then applies migrations on boot.
 - [ ] `GET /healthz` returns `200` and `{"status":"ok","commit":…}`. The SPA is served at `/`.
 - [ ] `GET /manifest.webmanifest` returns the Taskboard install manifest, and `GET /sw.js` returns the service worker with `Cache-Control: no-cache`. The HTML page is served with the same header, so browsers revalidate it after a deploy. Missing files and unknown API paths return 404 with `Cache-Control: no-store`, so a CDN cannot keep a bundle's 404 from the moment the old and new containers overlap. Install prompts need HTTPS, except on `localhost`.
+
+  If the public site is proxied through Cloudflare, Cloudflare can replace that origin `Cache-Control` on `/sw.js`. The default Browser Cache TTL is 4 hours, and Cloudflare rewrites a shorter origin lifetime to `max-age=14400`. To keep the app's `no-cache`, set **Browser Cache TTL** to **Respect Existing Headers** (Caching → Configuration). That setting tells Cloudflare to honor the origin `Cache-Control` and not override or insert its own. Alternatively, add a Cache Rule for `/sw.js` with **Browser TTL** set to **Respect origin**. Confirm the public header after either change:
+
+  ```bash
+  curl -sSI https://<domain>/sw.js
+  curl -sSI "https://<domain>/sw.js?qa=$(date +%s)"
+  ```
+
+  Both responses should include `Cache-Control: no-cache`. The origin already sends that header for `/sw.js`. If the public URL still returns `max-age=14400`, check the Cloudflare Browser Cache TTL setting.
+
 - [ ] With an empty database, opening the app leads to `/setup`. Creating the account and logging in works.
 - [ ] A token created under **Settings → MCP tokens** authenticates `POST /mcp`. The client lists the tools. The plaintext token was copied at creation; the config that holds it is not committed. See [MCP](mcp.md).
 - [ ] If GitHub is enabled: a signed `pull_request` delivery returns `200` and `{"ok":true}`, and a pull request that mentions an issue key is linked on that issue. An unsigned or wrong-secret delivery returns `401`. See [GitHub integration](github-integration.md).
