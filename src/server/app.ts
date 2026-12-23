@@ -138,7 +138,11 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
       sessionIdGenerator: undefined,
     });
     await server.connect(transport);
-    return transport.handleRequest(c.req.raw);
+    const response = await transport.handleRequest(c.req.raw);
+    // The SDK's `keep-alive` on event streams would override the
+    // `Connection: close` that shutdown sets; HTTP/1.1 keeps alive anyway.
+    response.headers.delete('connection');
+    return response;
   });
 
   if (deps.webRoot) {

@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { createApp } from './app.js';
 import { createDb, runMigrations } from './db/client.js';
 import { parseEnv } from './env.js';
+import { trackPendingWork, waitForPendingWork } from './lib/pendingWork.js';
 import { createGitHubAppClient } from './github/client.js';
 import { runLegacyBackfill } from './services/legacyBackfill.js';
 import {
@@ -45,9 +46,16 @@ const app = createApp({
   webRoot,
 });
 
-const server = serve({ fetch: app.fetch, port: env.PORT }, (info) => {
-  console.log(`taskboard listening on http://localhost:${info.port}`);
-});
+const server = serve(
+  {
+    // Tracked so shutdown outlasts a handler whose client has hung up.
+    fetch: (request, bindings) => trackPendingWork(app.fetch(request, bindings)),
+    port: env.PORT,
+  },
+  (info) => {
+    console.log(`taskboard listening on http://localhost:${info.port}`);
+  },
+);
 
 const pushWatcher = startPushWatcher(db);
 
@@ -61,7 +69,11 @@ installGracefulShutdown({
     pushWatcherStopped = pushWatcher.stop();
   },
   waitForBackground: async () => {
-    await Promise.all([pushWatcherStopped ?? Promise.resolve(), waitForFactoryMergeIdle()]);
+    await Promise.all([
+      pushWatcherStopped ?? Promise.resolve(),
+      waitForFactoryMergeIdle(),
+      waitForPendingWork(),
+    ]);
   },
   closePool: () => pool.end(),
 });

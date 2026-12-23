@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { McpToken } from '../auth/middleware.js';
 import type { AgentTokenActor } from '../lib/attribution.js';
 import { ApiError } from '../lib/errors.js';
+import { trackPendingWork } from '../lib/pendingWork.js';
 import type { ProjectsService, Project } from '../services/projects.js';
 import type { RepositoriesService, Repository } from '../services/repositories.js';
 import type {
@@ -483,7 +484,10 @@ export function registerTools(
   const toolNames: string[] = [];
   const registerTool = ((name: string, config: unknown, handler: unknown) => {
     toolNames.push(name);
-    return server.registerTool(name, config as never, handler as never);
+    // A tool can outlive its response stream; shutdown waits for it.
+    const run = handler as (...args: unknown[]) => unknown;
+    const tracked = (...args: unknown[]) => trackPendingWork(run(...args));
+    return server.registerTool(name, config as never, tracked as never);
   }) as unknown as typeof server.registerTool;
 
   registerTool(

@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Socket } from 'node:net';
 
 /** Stay under Docker's default 10s stop timeout so the process exits before SIGKILL. */
 export const SHUTDOWN_TIMEOUT_MS = 8_000;
@@ -20,7 +21,10 @@ export interface GracefulShutdownOptions {
   timeoutMs?: number;
   /** Wake long-polls and stop background timers when the drain starts. */
   onDrainStart?: () => void | Promise<void>;
-  /** Resolves when background work that still needs the pool has finished. */
+  /**
+   * Resolves when background work that still needs the pool has finished.
+   * Asked again before every exit: a late request can start new work.
+   */
   waitForBackground?: () => Promise<void>;
   closePool: () => Promise<void>;
   exit?: (code: number) => void;
@@ -61,11 +65,14 @@ export function installGracefulShutdown(options: GracefulShutdownOptions): Grace
 
   let draining = false;
   let exited = false;
-  let backgroundDone = false;
+  let drainStarted = false;
+  let checking = false;
+  let requestCount = 0;
   let closing = false;
   let timeout: NodeJS.Timeout | undefined;
   let streamSweep: NodeJS.Timeout | undefined;
   const inFlight = new Map<ServerResponse, IncomingMessage>();
+  const bySocket = new WeakMap<Socket, Set<ServerResponse>>();
 
   const clearTimers = () => {
     if (timeout !== undefined) clearTimeout(timeout);
@@ -96,24 +103,59 @@ export function installGracefulShutdown(options: GracefulShutdownOptions): Grace
     }
   };
 
-  const exitIfIdle = () => {
-    if (exited || closing || !backgroundDone || inFlight.size > 0) return;
-    void closeAndExit();
+  const exitIfIdle = async () => {
+    if (exited || closing || checking || !drainStarted || inFlight.size > 0) return;
+    checking = true;
+    const seen = requestCount;
+    try {
+      await options.waitForBackground?.();
+    } catch {
+      forceStop();
+      return;
+    }
+    checking = false;
+    if (exited) return;
+    // A request that came in while waiting may have started more work.
+    if (inFlight.size > 0 || requestCount !== seen) checkIdleSoon();
+    else await closeAndExit();
   };
 
   // Two turns of the event loop, so a request that has already reached the
   // socket is read and counted before the listener closes.
   const checkIdleSoon = () => {
-    setImmediate(() => setImmediate(exitIfIdle));
+    setImmediate(() => setImmediate(() => void exitIfIdle()));
+  };
+
+  const settle = (res: ServerResponse) => {
+    if (inFlight.delete(res) && draining) checkIdleSoon();
+  };
+
+  // A pipelined response that is still queued never emits `close` when its
+  // connection drops, so the socket has to release it.
+  const responsesOn = (socket: Socket): Set<ServerResponse> => {
+    let responses = bySocket.get(socket);
+    if (responses === undefined) {
+      const created = new Set<ServerResponse>();
+      socket.once('close', () => {
+        for (const res of created) settle(res);
+        created.clear();
+      });
+      bySocket.set(socket, created);
+      responses = created;
+    }
+    return responses;
   };
 
   const track: RequestListener = (req, res) => {
+    requestCount += 1;
     inFlight.set(res, req);
+    const responses = responsesOn(req.socket);
+    responses.add(res);
     // The proxy must not pool a connection to a server that is about to exit.
     if (draining) res.shouldKeepAlive = false;
     res.once('close', () => {
-      inFlight.delete(res);
-      if (draining) checkIdleSoon();
+      responses.delete(res);
+      settle(res);
     });
   };
   // Prepended: the app's own listener may write the headers synchronously.
@@ -134,8 +176,7 @@ export function installGracefulShutdown(options: GracefulShutdownOptions): Grace
     }
     try {
       await options.onDrainStart?.();
-      await options.waitForBackground?.();
-      backgroundDone = true;
+      drainStarted = true;
       endEventStreams();
       checkIdleSoon();
     } catch {
