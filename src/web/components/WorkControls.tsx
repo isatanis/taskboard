@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import type {
   ModelPolicy,
   WorkAgentResponse,
@@ -204,6 +204,7 @@ export default function WorkControls({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const acting = useRef(false);
   // Registered exact profiles (7A), shown as the choices a review request can name.
   const [agents, setAgents] = useState<WorkAgentResponse[]>([]);
 
@@ -238,6 +239,8 @@ export default function WorkControls({
   }, [workState, onWorkState]);
 
   async function act(fn: () => Promise<unknown>): Promise<boolean> {
+    if (acting.current) return false;
+    acting.current = true;
     setBusy(true);
     setActionError(null);
     try {
@@ -255,13 +258,14 @@ export default function WorkControls({
       await load();
       return false;
     } finally {
+      acting.current = false;
       setBusy(false);
     }
   }
 
   async function onRevise(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (view === null || view.currentOrder === null) return;
+    if (view === null || view.currentOrder === null || acting.current) return;
     if (feedback.trim() === '') {
       setActionError('Written feedback is required to revise a delivery.');
       return;
@@ -658,7 +662,7 @@ export default function WorkControls({
                         <strong>{finding.criterionId}</strong>
                       )}{' '}
                       {finding.path !== undefined && <code className="mono-input">{finding.path}</code>}{' '}
-                      {finding.message}
+                      <Markdown>{finding.message}</Markdown>
                     </li>
                   ))}
                 </ul>

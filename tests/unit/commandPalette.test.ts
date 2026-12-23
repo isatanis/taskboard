@@ -17,7 +17,13 @@ import {
 
 function classify(
   event: ShortcutEventLike,
-  state: { editable?: boolean; paletteOpen?: boolean; helpOpen?: boolean; modalOpen?: boolean } = {},
+  state: {
+    editable?: boolean;
+    paletteOpen?: boolean;
+    helpOpen?: boolean;
+    modalOpen?: boolean;
+    markdownEditor?: boolean;
+  } = {},
 ) {
   return classifyGlobalShortcut({
     event,
@@ -25,6 +31,7 @@ function classify(
     paletteOpen: state.paletteOpen ?? false,
     helpOpen: state.helpOpen ?? false,
     modalOpen: state.modalOpen ?? false,
+    markdownEditor: state.markdownEditor ?? false,
   });
 }
 
@@ -50,6 +57,16 @@ describe('classifyGlobalShortcut', () => {
     expect(classify({ key: 'k', metaKey: true }, { editable: true })).toBe('toggle-palette');
     expect(classify({ key: 'k', ctrlKey: true }, { paletteOpen: true })).toBe('toggle-palette');
     expect(classify({ key: 'k', metaKey: true }, { helpOpen: true })).toBe('toggle-palette');
+  });
+
+  it('leaves ⌘K/Ctrl+K to the Markdown editor while its text box has focus', () => {
+    expect(classify({ key: 'k', metaKey: true }, { editable: true, markdownEditor: true })).toBe(
+      'none',
+    );
+    expect(classify({ key: 'K', ctrlKey: true }, { editable: true, markdownEditor: true })).toBe(
+      'none',
+    );
+    expect(classify({ key: 'k', metaKey: true }, { editable: true })).toBe('toggle-palette');
   });
 
   it('never stacks the palette over another modal, but still closes its own', () => {

@@ -354,6 +354,9 @@ export default function CommandPalette() {
         paletteOpen: viewRef.current !== 'closed',
         helpOpen: helpOpenRef.current,
         modalOpen,
+        markdownEditor:
+          event.target instanceof Element &&
+          event.target.closest('[data-markdown-editor]') !== null,
       });
 
       if (action === 'toggle-palette') {

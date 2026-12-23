@@ -4,7 +4,10 @@ import { describe, expect, it } from 'vitest';
 import MarkdownEditor from '../../src/web/components/MarkdownEditor.js';
 import {
   applyMarkdownAction,
+  continueMarkdownBlock,
+  indentMarkdownList,
   insertLink,
+  pasteUrlOverSelection,
   prefixLines,
   wrapCodeBlock,
   wrapSelection,
@@ -75,8 +78,119 @@ describe('wrapCodeBlock', () => {
   });
 });
 
+describe('continueMarkdownBlock', () => {
+  it('continues a bulleted, numbered, task or quote line', () => {
+    expect(continueMarkdownBlock('- one', { start: 5, end: 5 })).toEqual({
+      value: '- one\n- ',
+      selection: { start: 8, end: 8 },
+    });
+    expect(continueMarkdownBlock('1. one', { start: 6, end: 6 })?.value).toBe('1. one\n2. ');
+    expect(continueMarkdownBlock('- [ ] one', { start: 9, end: 9 })?.value).toBe('- [ ] one\n- [ ] ');
+    expect(continueMarkdownBlock('> quoted', { start: 8, end: 8 })?.value).toBe('> quoted\n> ');
+  });
+
+  it('ends an empty list, task or quote item', () => {
+    expect(continueMarkdownBlock('- one\n- ', { start: 8, end: 8 })).toEqual({
+      value: '- one\n',
+      selection: { start: 6, end: 6 },
+    });
+    expect(continueMarkdownBlock('> ', { start: 2, end: 2 })?.value).toBe('');
+    expect(continueMarkdownBlock('- [ ] ', { start: 6, end: 6 })?.value).toBe('');
+  });
+
+  it('leaves ordinary lines alone', () => {
+    expect(continueMarkdownBlock('plain', { start: 5, end: 5 })).toBeNull();
+  });
+
+  it('leaves Enter alone when the caret is still inside the marker', () => {
+    expect(continueMarkdownBlock('- one', { start: 0, end: 0 })).toBeNull();
+    expect(continueMarkdownBlock('- one', { start: 1, end: 1 })).toBeNull();
+    expect(continueMarkdownBlock('- [ ] one', { start: 2, end: 2 })).toBeNull();
+    expect(continueMarkdownBlock('1. one', { start: 0, end: 0 })).toBeNull();
+    expect(continueMarkdownBlock('> quoted', { start: 1, end: 1 })).toBeNull();
+  });
+
+  it('does not continue or indent list-like lines inside a fence', () => {
+    const fenced = '```\n- item\n```';
+    const caret = fenced.indexOf('- item') + '- item'.length;
+    expect(continueMarkdownBlock(fenced, { start: caret, end: caret })).toBeNull();
+    expect(indentMarkdownList(fenced, { start: caret, end: caret }, false)).toBeNull();
+  });
+});
+
+describe('indentMarkdownList', () => {
+  it('indents and outdents a list item', () => {
+    expect(indentMarkdownList('- one', { start: 5, end: 5 }, false)).toEqual({
+      value: '  - one',
+      selection: { start: 7, end: 7 },
+    });
+    expect(indentMarkdownList('  - one', { start: 7, end: 7 }, true)?.value).toBe('- one');
+  });
+
+  it('does not trap Tab when the line is not a list item, or Shift+Tab at the margin', () => {
+    expect(indentMarkdownList('plain', { start: 5, end: 5 }, false)).toBeNull();
+    expect(indentMarkdownList('- one', { start: 5, end: 5 }, true)).toBeNull();
+  });
+
+  it('indents a numbered item by the parent marker width', () => {
+    const indented = indentMarkdownList('1. a\n2. b', { start: 8, end: 8 }, false);
+    expect(indented).toEqual({
+      value: '1. a\n   1. b',
+      selection: { start: 11, end: 11 },
+    });
+    expect(indentMarkdownList(indented!.value, indented!.selection, true)).toEqual({
+      value: '1. a\n2. b',
+      selection: { start: 8, end: 8 },
+    });
+    expect(indentMarkdownList('10. a\n11. b', { start: 11, end: 11 }, false)?.value).toBe(
+      '10. a\n    1. b',
+    );
+    expect(indentMarkdownList('10. a\n    1. b', { start: 14, end: 14 }, true)?.value).toBe(
+      '10. a\n11. b',
+    );
+  });
+
+  it('does not turn a top-level 10. item into an indented code block', () => {
+    const indented = indentMarkdownList('10. only', { start: 8, end: 8 }, false);
+    expect(indented?.value).toBe('   10. only');
+    expect(indentMarkdownList(indented!.value, indented!.selection, true)?.value).toBe('10. only');
+  });
+
+  it('returns null when a second Tab cannot nest the item any deeper', () => {
+    const bullet = indentMarkdownList('- only', { start: 6, end: 6 }, false);
+    expect(bullet?.value).toBe('  - only');
+    expect(indentMarkdownList(bullet!.value, bullet!.selection, false)).toBeNull();
+
+    const ordered = indentMarkdownList('10. only', { start: 8, end: 8 }, false);
+    expect(ordered?.value).toBe('   10. only');
+    expect(indentMarkdownList(ordered!.value, ordered!.selection, false)).toBeNull();
+
+    const nested = indentMarkdownList('- parent\n- child', { start: 16, end: 16 }, false);
+    expect(nested?.value).toBe('- parent\n  - child');
+    expect(indentMarkdownList(nested!.value, nested!.selection, false)).toBeNull();
+
+    const numbered = indentMarkdownList('1. a\n2. b', { start: 8, end: 8 }, false);
+    expect(numbered?.value).toBe('1. a\n   1. b');
+    expect(indentMarkdownList(numbered!.value, numbered!.selection, false)).toBeNull();
+  });
+});
+
+describe('pasteUrlOverSelection', () => {
+  it('turns a pasted URL over selected text into a link', () => {
+    expect(pasteUrlOverSelection('see docs', { start: 4, end: 8 }, 'https://example.com')).toEqual({
+      value: 'see [docs](https://example.com)',
+      selection: { start: 31, end: 31 },
+    });
+  });
+
+  it('ignores a paste when nothing is selected or the text is not a URL', () => {
+    expect(pasteUrlOverSelection('see docs', { start: 8, end: 8 }, 'https://example.com')).toBeNull();
+    expect(pasteUrlOverSelection('see docs', { start: 4, end: 8 }, 'not a url')).toBeNull();
+  });
+});
+
 describe('MarkdownEditor', () => {
-  it('renders a labelled write surface with formatting controls', () => {
+  it('renders Write and Preview tabs with icon formatting controls', () => {
     const html = renderToStaticMarkup(
       createElement(MarkdownEditor, {
         id: 'issue-form-description',
@@ -86,8 +200,12 @@ describe('MarkdownEditor', () => {
       }),
     );
     expect(html).toContain('id="issue-form-description"');
+    expect(html).toContain('Write');
     expect(html).toContain('Preview');
     expect(html).toContain('aria-label="Bold"');
+    expect(html).toContain('aria-label="Strikethrough"');
+    expect(html).toContain('aria-label="Task list"');
+    expect(html).toContain('data-markdown-editor');
     expect(html).toContain('**Ship it**');
   });
 });

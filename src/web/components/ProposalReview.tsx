@@ -38,6 +38,7 @@ export default function ProposalReview({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const acting = useRef(false);
   const [editing, setEditing] = useState(false);
   const editingRef = useRef(false);
   const loadedIssueRef = useRef<number | null>(null);
@@ -105,6 +106,8 @@ export default function ProposalReview({
   }
 
   async function act(fn: () => Promise<void>): Promise<boolean> {
+    if (acting.current) return false;
+    acting.current = true;
     setBusy(true);
     setActionError(null);
     setNotice(null);
@@ -122,13 +125,14 @@ export default function ProposalReview({
       await refresh({ keepUnsavedDraft: !saved && editingRef.current }).catch(() => undefined);
       return false;
     } finally {
+      acting.current = false;
       setBusy(false);
     }
   }
 
   async function onSaveEdit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (preview === null || draft === null) return;
+    if (preview === null || draft === null || acting.current) return;
     await act(async () => {
       await api<WorkProposalResponse>(
         `/api/v1/work/proposals/${String(preview.proposal.id)}/edit`,

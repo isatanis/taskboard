@@ -58,12 +58,14 @@ export default function IssueDetailPage() {
 
   const [commentBody, setCommentBody] = useState('');
   const [commentBusy, setCommentBusy] = useState(false);
+  const commentPosting = useRef(false);
   const [commentError, setCommentError] = useState<string | null>(null);
 
   const [questions, setQuestions] = useState<IssueQuestionResponse[]>([]);
   const [questionsError, setQuestionsError] = useState<string | null>(null);
   const [answerBody, setAnswerBody] = useState('');
   const [answerBusy, setAnswerBusy] = useState(false);
+  const answerPosting = useRef(false);
   const [answerError, setAnswerError] = useState<string | null>(null);
 
   const loadQuestions = useCallback(async (issueId: number) => {
@@ -427,7 +429,8 @@ export default function IssueDetailPage() {
 
   async function onPostComment(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (issue === null) return;
+    if (issue === null || commentPosting.current) return;
+    commentPosting.current = true;
     setCommentBusy(true);
     setCommentError(null);
     try {
@@ -439,15 +442,17 @@ export default function IssueDetailPage() {
     } catch (err) {
       setCommentError(errorMessage(err));
     } finally {
+      commentPosting.current = false;
       setCommentBusy(false);
     }
   }
 
   async function onAnswerQuestion(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (issue === null) return;
+    if (issue === null || answerPosting.current) return;
     const pending = questions.find((q) => q.status === 'open');
     if (!pending) return;
+    answerPosting.current = true;
     setAnswerBusy(true);
     setAnswerError(null);
     try {
@@ -464,6 +469,7 @@ export default function IssueDetailPage() {
     } catch (err) {
       setAnswerError(errorMessage(err));
     } finally {
+      answerPosting.current = false;
       setAnswerBusy(false);
     }
   }
@@ -872,9 +878,10 @@ export default function IssueDetailPage() {
                 </div>
               )}
               {pendingQuestion.recommendedDefaultMd !== null && (
-                <p className="question-recommended">
-                  Agent's recommended default: {pendingQuestion.recommendedDefaultMd}
-                </p>
+                <div className="question-recommended">
+                  <p>Agent's recommended default:</p>
+                  <Markdown>{pendingQuestion.recommendedDefaultMd}</Markdown>
+                </div>
               )}
               <p className="question-recommended">
                 {pendingQuestion.runId !== null

@@ -907,12 +907,12 @@ function FactoryWorkspacePanel({
         </div>
         <div className="field">
           <label htmlFor={`${idPrefix}-qa-notes`}>QA notes</label>
-          <textarea
+          <MarkdownEditor
             id={`${idPrefix}-qa-notes`}
             rows={2}
             value={form.qaNotes}
             disabled={fieldsDisabled}
-            onChange={(event) => patch('qaNotes', event.target.value)}
+            onChange={(qaNotes) => patch('qaNotes', qaNotes)}
           />
           <span className="field-hint">
             Optional hints for the QA agent. Never put secrets here.
