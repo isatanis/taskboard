@@ -1,6 +1,7 @@
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type ClipboardEvent,
@@ -20,7 +21,7 @@ import {
   issueAttachmentUploadPath,
   pastePrefersText,
   replaceEditorSnippet,
-  replacementCaret,
+  shiftSelectionAfterReplace,
 } from '../lib/attachments.js';
 import {
   applyMarkdownAction,
@@ -212,6 +213,9 @@ export default function MarkdownEditor({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pendingSelection = useRef<MarkdownSelection | null>(null);
+  const pendingSelectionFocus = useRef(true);
+  const mountedRef = useRef(true);
+  const uploadErrorsRef = useRef<string[]>([]);
   const [mode, setMode] = useState<'write' | 'preview'>('write');
   const pendingValidate = useRef(false);
   const previewId = useId();
@@ -236,18 +240,20 @@ export default function MarkdownEditor({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadedIds, setUploadedIds] = useState<number[]>([]);
   const uploading = pendingUploads > 0;
+  const pendingUploadsRef = useRef(0);
   const uploadChain = useRef(Promise.resolve());
   const uploadCaretRef = useRef<number | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const pending = pendingSelection.current;
     const textarea = textareaRef.current;
     if (textarea === null) return;
     growTextarea(textarea);
     if (pending !== null) {
-      textarea.focus();
+      if (pendingSelectionFocus.current) textarea.focus();
       textarea.setSelectionRange(pending.start, pending.end);
       pendingSelection.current = null;
+      pendingSelectionFocus.current = true;
     }
     if (mode === 'write' && pendingValidate.current) {
       pendingValidate.current = false;
@@ -283,10 +289,18 @@ export default function MarkdownEditor({
     return () => onUploadingChangeRef.current?.(false);
   }, []);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   function applyEdit(edit: MarkdownEdit) {
     const textarea = textareaRef.current;
     if (textarea === null || disabled) return;
     pendingSelection.current = edit.selection;
+    pendingSelectionFocus.current = true;
     applyUndoableEdit(textarea, valueRef.current, edit, (next) => {
       pendingLocalRef.current = true;
       valueRef.current = next;
@@ -367,6 +381,7 @@ export default function MarkdownEditor({
     valueRef.current = next;
     if (caret !== undefined) {
       pendingSelection.current = { start: caret, end: caret };
+      pendingSelectionFocus.current = true;
       uploadCaretRef.current = caret;
       const textarea = textareaRef.current;
       if (textarea !== null) {
@@ -381,21 +396,46 @@ export default function MarkdownEditor({
   }
 
   function replaceInValue(from: string, to: string): void {
+    if (!mountedRef.current) return;
     const current = valueRef.current;
-    emitValue(replaceEditorSnippet(current, from, to), replacementCaret(current, from, to));
+    const next = replaceEditorSnippet(current, from, to);
+    const textarea = textareaRef.current;
+    const index = current.indexOf(from);
+    const selection =
+      textarea === null
+        ? { start: next.length, end: next.length }
+        : { start: textarea.selectionStart, end: textarea.selectionEnd };
+    const shifted =
+      index === -1
+        ? selection
+        : shiftSelectionAfterReplace(selection, index, from.length, to.length);
+    pendingLocalRef.current = true;
+    valueRef.current = next;
+    pendingSelection.current = shifted;
+    pendingSelectionFocus.current = false;
+    if (uploadCaretRef.current !== null && index !== -1) {
+      uploadCaretRef.current = shiftSelectionAfterReplace(
+        { start: uploadCaretRef.current, end: uploadCaretRef.current },
+        index,
+        from.length,
+        to.length,
+      ).start;
+    }
+    onChangeRef.current(next);
   }
 
   async function uploadOne(file: File): Promise<void> {
-    if (upload === undefined) return;
+    if (upload === undefined || !mountedRef.current) return;
     const key = `${String(Date.now())}-${Math.random().toString(16).slice(2)}`;
     const placeholder = `![Uploading ${escapeMarkdownLabel(file.name)}…](upload:${key})`;
     const textarea = textareaRef.current;
     const current = valueRef.current;
     const insertAt =
-      uploadCaretRef.current ?? (textarea !== null ? textarea.selectionEnd : current.length);
+      uploadCaretRef.current ??
+      pendingSelection.current?.end ??
+      (textarea !== null ? textarea.selectionEnd : current.length);
     const next = insertAtIndex(current, insertAt, placeholder);
     emitValue(next, insertAt + placeholder.length);
-    setUploadError(null);
     setUploads((currentUploads) => [
       ...currentUploads,
       { key, name: file.name, loaded: 0, total: file.size },
@@ -414,6 +454,7 @@ export default function MarkdownEditor({
         },
         {
           onProgress: (progress) => {
+            if (!mountedRef.current) return;
             setUploads((currentUploads) =>
               currentUploads.map((item) =>
                 item.key === key
@@ -424,25 +465,40 @@ export default function MarkdownEditor({
           },
         },
       );
+      if (upload.kind === 'issue') dispatchIssueAttachmentsChanged(upload.issueId);
+      if (!mountedRef.current) return;
       replaceInValue(placeholder, attachmentMarkdown(stored));
       setUploadedIds((ids) => (ids.includes(stored.id) ? ids : [...ids, stored.id]));
       if (upload.kind === 'draft') upload.onUploaded?.(stored);
-      if (upload.kind === 'issue') dispatchIssueAttachmentsChanged(upload.issueId);
     } catch (err) {
+      if (!mountedRef.current) return;
       replaceInValue(placeholder, '');
-      setUploadError(errorMessage(err));
+      uploadErrorsRef.current = [
+        ...uploadErrorsRef.current,
+        `${file.name}: ${errorMessage(err)}`,
+      ];
+      setUploadError(uploadErrorsRef.current.join(' '));
     } finally {
-      setUploads((currentUploads) => currentUploads.filter((item) => item.key !== key));
+      if (mountedRef.current) {
+        setUploads((currentUploads) => currentUploads.filter((item) => item.key !== key));
+      }
     }
   }
 
   function uploadFiles(files: readonly File[]): void {
     if (upload === undefined || disabled || files.length === 0) return;
+    if (pendingUploadsRef.current === 0) {
+      uploadErrorsRef.current = [];
+      setUploadError(null);
+    }
+    pendingUploadsRef.current += files.length;
     setPendingUploads((count) => count + files.length);
     for (const file of files) {
       uploadChain.current = uploadChain.current
         .then(() => uploadOne(file))
         .finally(() => {
+          pendingUploadsRef.current = Math.max(0, pendingUploadsRef.current - 1);
+          if (!mountedRef.current) return;
           setPendingUploads((count) => {
             const next = Math.max(0, count - 1);
             if (next === 0) uploadCaretRef.current = null;

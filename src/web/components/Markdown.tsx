@@ -253,9 +253,20 @@ function MarkdownImage({
   title?: string;
 }) {
   const [fullSize, setFullSize] = useState(false);
+  const mountedRef = useRef(true);
   const safe = safeUrl(typeof src === 'string' ? src : undefined);
+  const hrefRef = useRef(safe);
+  hrefRef.current = safe;
   const attachmentId = safe === undefined ? null : attachmentIdFromUrl(safe);
   const [gone, markGone] = useAttachmentGone(attachmentId, safe);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   if (safe === undefined) return null;
   if (attachmentId !== null && gone) {
     return (
@@ -270,7 +281,10 @@ function MarkdownImage({
       alt={alt ?? ''}
       title={title}
       onError={() => {
-        if (attachmentId !== null) markGone();
+        if (attachmentId === null) return;
+        void attachmentMissing(safe).then((missing) => {
+          if (mountedRef.current && missing && hrefRef.current === safe) markGone();
+        });
       }}
     />
   );

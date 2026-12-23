@@ -113,3 +113,21 @@ export function replacementCaret(current: string, from: string, to: string): num
   }
   return index + to.length;
 }
+
+export function shiftSelectionAfterReplace(
+  selection: { start: number; end: number },
+  index: number,
+  fromLength: number,
+  toLength: number,
+): { start: number; end: number } {
+  const delta = toLength - fromLength;
+  const fromEnd = index + fromLength;
+  const shift = (position: number): number => {
+    if (position <= index) return position;
+    if (position >= fromEnd) return position + delta;
+    return index + toLength;
+  };
+  const start = shift(selection.start);
+  const end = shift(selection.end);
+  return start <= end ? { start, end } : { start: end, end: start };
+}

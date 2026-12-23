@@ -9,6 +9,7 @@ import {
   pastePrefersText,
   replaceEditorSnippet,
   replacementCaret,
+  shiftSelectionAfterReplace,
 } from '../../src/web/lib/attachments.js';
 
 describe('attachment markdown', () => {
@@ -88,5 +89,17 @@ describe('multi-file editor text', () => {
     expect(inserted).toBe(`${original}${placeholder}`);
     expect(replaceEditorSnippet(inserted, placeholder, '')).toBe(original);
     expect(replacementCaret(inserted, placeholder, '')).toBe(original.length);
+  });
+
+  it('keeps the caret after text typed past a placeholder when the upload finishes', () => {
+    const placeholder = '![Uploading slow.txt…](upload:k)';
+    const inserted = '[slow.txt (5 B)](/api/v1/attachments/1)';
+    const typed = ' the quick brown fox jumps over the lazy dog';
+    const current = `${placeholder}${typed}`;
+    const caret = current.length;
+    expect(shiftSelectionAfterReplace({ start: caret, end: caret }, 0, placeholder.length, inserted.length)).toEqual({
+      start: inserted.length + typed.length,
+      end: inserted.length + typed.length,
+    });
   });
 });
