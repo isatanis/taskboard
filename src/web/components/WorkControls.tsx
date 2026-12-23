@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import type {
   ModelPolicy,
   WorkAgentResponse,
   WorkIssueViewResponse,
+  WorkOrderKind,
 } from '../../shared/contracts.js';
 import { api, errorMessage, jsonInit } from '../api/client.js';
 import { dispatchInboxChanged } from '../lib/inboxEvents.js';
@@ -36,6 +37,134 @@ function modelPolicyLabel(policy: ModelPolicy | undefined): string {
     case 'allowed':
       return `one of ${policy.profileIds.join(', ')}`;
   }
+}
+
+type DeliveryView = NonNullable<WorkIssueViewResponse['delivery']>;
+
+/** Accepted work is finished: fold the long evidence. Every other state stays open. */
+export function collapseAcceptedEvidence(orderState: string | null | undefined): boolean {
+  return orderState === 'accepted';
+}
+
+function checkResultsLabel(count: number): string {
+  return `${String(count)} check result${count === 1 ? '' : 's'}`;
+}
+
+function DeliveryChecks({ checks }: { checks: DeliveryView['checks'] }) {
+  return (
+    <ul className="work-check-list">
+      {checks.map((check) => (
+        <li key={check.criterionId}>
+          <span className={`chip work-check work-check--${check.result}`}>
+            {check.criterionId}: {check.result}
+          </span>
+          <Markdown>{check.evidence}</Markdown>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function DeliveryArtifacts({
+  artifacts,
+  orderKind,
+}: {
+  artifacts: DeliveryView['artifacts'];
+  orderKind: WorkOrderKind | undefined;
+}) {
+  return (
+    <ul className="work-scope-list">
+      {artifacts.map((artifact) => (
+        <li key={artifact.role}>
+          <strong>{artifact.role}</strong> ({artifact.kind}):{' '}
+          {orderKind === 'refine' && artifact.role === 'proposal'
+            ? 'shown under Suggested rewrite below'
+            : artifact.value}
+          {artifact.headSha !== null && (
+            <>
+              {' '}
+              head <code className="mono-input">{artifact.headSha}</code>
+            </>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+export function DeliveryEvidence({
+  delivery,
+  heading,
+  collapsed,
+  orderKind,
+  children,
+}: {
+  delivery: DeliveryView;
+  heading: string;
+  collapsed: boolean;
+  orderKind: WorkOrderKind | undefined;
+  children?: ReactNode;
+}) {
+  const summary = <Markdown>{delivery.summary}</Markdown>;
+  const artifacts = <DeliveryArtifacts artifacts={delivery.artifacts} orderKind={orderKind} />;
+  if (collapsed) {
+    return (
+      <>
+        <details className="work-subsection work-disclosure">
+          <summary>
+            <h3>{heading}</h3>
+          </summary>
+          {summary}
+          {artifacts}
+          {children}
+        </details>
+        <details className="work-subsection work-disclosure">
+          <summary>
+            <h3>Checks</h3>
+            <span className="work-evidence-count"> · {checkResultsLabel(delivery.checks.length)}</span>
+          </summary>
+          <DeliveryChecks checks={delivery.checks} />
+        </details>
+      </>
+    );
+  }
+  return (
+    <div className="work-subsection">
+      <h3>{heading}</h3>
+      {summary}
+      <DeliveryChecks checks={delivery.checks} />
+      {artifacts}
+      {children}
+    </div>
+  );
+}
+
+export function IndependentReviewSection({
+  collapsed,
+  verdict,
+  children,
+}: {
+  collapsed: boolean;
+  verdict: string | null;
+  children: ReactNode;
+}) {
+  if (collapsed) {
+    return (
+      <details className="work-subsection work-disclosure">
+        <summary>
+          <h3>Independent review</h3>
+          {verdict !== null && <span className="work-evidence-count"> · verdict {verdict}</span>}
+        </summary>
+        {children}
+      </details>
+    );
+  }
+  return (
+    <div className="work-subsection">
+      <h3>Independent review</h3>
+      {children}
+    </div>
+  );
 }
 
 interface WorkControlsProps {
@@ -319,6 +448,7 @@ export default function WorkControls({
     (order.state === 'queued' || order.state === 'retry_wait') &&
     (view.issue.status === 'backlog' || view.issue.status === 'todo');
   const orderEnded = order !== null && isEndedOrderState(order.state);
+  const evidenceCollapsed = collapseAcceptedEvidence(order?.state);
   const statusLine = view.markedShipped
     ? 'Marked as shipped by the owner. No delivery was accepted.'
     : order === null
@@ -450,35 +580,12 @@ export default function WorkControls({
       )}
 
       {view.delivery !== null && (
-        <div className="work-subsection">
-          <h3>{orderEnded ? 'Delivery' : 'Delivery under review'}</h3>
-          <Markdown>{view.delivery.summary}</Markdown>
-          <ul className="work-check-list">
-            {view.delivery.checks.map((check) => (
-              <li key={check.criterionId}>
-                <span className={`chip work-check work-check--${check.result}`}>
-                  {check.criterionId}: {check.result}
-                </span>
-                <Markdown>{check.evidence}</Markdown>
-              </li>
-            ))}
-          </ul>
-          <ul className="work-scope-list">
-            {view.delivery.artifacts.map((artifact) => (
-              <li key={artifact.role}>
-                <strong>{artifact.role}</strong> ({artifact.kind}):{' '}
-                {order?.kind === 'refine' && artifact.role === 'proposal'
-                  ? 'shown under Suggested rewrite below'
-                  : artifact.value}
-                {artifact.headSha !== null && (
-                  <>
-                    {' '}
-                    head <code className="mono-input">{artifact.headSha}</code>
-                  </>
-                )}
-              </li>
-            ))}
-          </ul>
+        <DeliveryEvidence
+          delivery={view.delivery}
+          heading={orderEnded ? 'Delivery' : 'Delivery under review'}
+          collapsed={evidenceCollapsed}
+          orderKind={order?.kind}
+        >
           {order?.state !== 'submitted' ? null : order.kind === 'refine' ||
             order.kind === 'review' ? (
             <p className="state-message">
@@ -500,14 +607,16 @@ export default function WorkControls({
               verified merge facts).
             </p>
           )}
-        </div>
+        </DeliveryEvidence>
       )}
 
       {(view.independentReview !== null ||
         actions.has('request_review') ||
         view.independentReviewManualRequired) && (
-        <div className="work-subsection">
-          <h3>Independent review</h3>
+        <IndependentReviewSection
+          collapsed={evidenceCollapsed}
+          verdict={view.independentReview?.verdict ?? null}
+        >
           {view.independentReview !== null ? (
             <>
               <p className="state-message">
@@ -622,7 +731,7 @@ export default function WorkControls({
               </button>
             )}
           </div>
-        </div>
+        </IndependentReviewSection>
       )}
 
       {view.children.length > 0 && (

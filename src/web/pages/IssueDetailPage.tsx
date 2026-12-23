@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import type {
   IssueDecisionResponse,
   AssigneeKind,
@@ -34,6 +34,7 @@ import ProposalReview from '../components/ProposalReview.js';
 export default function IssueDetailPage() {
   const { key: keyParam } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
   const [issue, setIssue] = useState<IssueDetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -974,7 +975,7 @@ export default function IssueDetailPage() {
 
       <section className="detail-section" aria-labelledby="issue-timeline-title">
         <h2 id="issue-timeline-title">Timeline</h2>
-        <Timeline items={issue.timeline} />
+        <Timeline key={issue.id} items={issue.timeline} hash={location.hash} />
 
         {commentError !== null && (
           <p className="inline-error" role="alert">
