@@ -22,11 +22,20 @@ import type {
 import { applyFactoryRepairTx } from './factoryCycles.js';
 import { clearNoChecksWait, NO_CHECKS_OUTCOME, recordNoChecksWait } from './mergeWait.js';
 import { createReconcileDeliveryService } from './reconcileDelivery.js';
-import { loadReviewGateState } from './reviews.js';
+import {
+  INDEPENDENT_REVIEW_REQUIRED,
+  INDEPENDENT_REVIEW_STALE,
+  loadReviewGateState,
+} from './reviews.js';
 import { bumpContext } from './workContext.js';
 
 const HEAD_SHA_PATTERN = /^[0-9a-f]{40}$/i;
 const MERGE_ONLY_BLOCKED_REASONS: ReadonlySet<string> = new Set(['required_pr_unverified']);
+const PRE_REVIEW_BLOCKED_REASONS: ReadonlySet<string> = new Set([
+  ...MERGE_ONLY_BLOCKED_REASONS,
+  INDEPENDENT_REVIEW_REQUIRED,
+  INDEPENDENT_REVIEW_STALE,
+]);
 const REPAIRABLE_CONCLUSIONS: ReadonlySet<string> = new Set(['failure', 'timed_out']);
 const PASSING_CONCLUSIONS: ReadonlySet<string> = new Set(['success', 'neutral', 'skipped']);
 
@@ -165,6 +174,13 @@ export interface FactoryMergeService {
   mergeForReviewRequest(reviewRequestId: number): Promise<FactoryMergeOutcome>;
   /** A check suite or commit status finished for a head SHA of a registered repository. */
   handleHeadChecksReported(args: { githubRepoId: number; headSha: string }): Promise<number>;
+  /**
+   * Queue the conflict repair for a submitted delivery whose pull request is
+   * already `dirty`, without waiting for its review. Never throws.
+   */
+  repairKnownConflict(orderId: number): Promise<FactoryMergeOutcome>;
+  /** A merge can make the repository's other submitted pull requests conflict. */
+  handleRepositoryMerged(repositoryId: number): Promise<number>;
   /** Bounded reconcile sweep of one project's submitted implement orders. */
   sweepProject(projectId: number, limit?: number): Promise<{ scanned: number; merged: number }>;
 }
@@ -275,6 +291,7 @@ export function createFactoryMergeService(
     issueId: number;
     target: PrTarget;
     workBranch: string;
+    unlessReviewRunning?: boolean;
   }): Promise<FactoryMergeOutcome> {
     const branch = args.target.branch ?? args.workBranch;
     const outcome = await db.transaction((tx) =>
@@ -283,6 +300,7 @@ export function createFactoryMergeService(
         deliveryId: args.deliveryId,
         kind: 'conflict',
         headSha: args.target.headSha,
+        unlessReviewRunning: args.unlessReviewRunning,
         findings: [
           `Rebase \`${branch}\` on \`${args.target.defaultBranch}\` and resolve conflicts; push to the same branch.`,
         ],
@@ -425,12 +443,8 @@ export function createFactoryMergeService(
     }
   }
 
-  async function evaluateOrderUnsafe(
-    github: FactoryMergeGitHubClient,
-    orderId: number,
-    retryErrors: boolean,
-    recheck: number,
-  ): Promise<FactoryMergeOutcome> {
+  /** A submitted implement order of a factory project with its open delivered pull requests. */
+  async function loadSubmitted(orderId: number) {
     const [row] = await db
       .select({ order: workOrders, issue: issues })
       .from(workOrders)
@@ -438,7 +452,7 @@ export function createFactoryMergeService(
       .where(eq(workOrders.id, orderId))
       .limit(1);
     if (!row || row.order.state !== 'submitted' || row.order.kind !== 'implement') {
-      return 'skipped';
+      return null;
     }
     const { order, issue } = row;
     const [profile] = await db
@@ -446,7 +460,7 @@ export function createFactoryMergeService(
       .from(projectFactoryProfiles)
       .where(eq(projectFactoryProfiles.projectId, issue.projectId))
       .limit(1);
-    if (!profile) return 'skipped';
+    if (!profile) return null;
 
     const [delivery] = await db
       .select()
@@ -454,7 +468,7 @@ export function createFactoryMergeService(
       .where(eq(deliveries.orderId, order.id))
       .orderBy(desc(deliveries.id))
       .limit(1);
-    if (!delivery) return 'skipped';
+    if (!delivery) return null;
     const artifacts = await db
       .select()
       .from(deliveryArtifacts)
@@ -490,7 +504,19 @@ export function createFactoryMergeService(
         headSha: headSha.toLowerCase(),
       });
     }
-    if (targets.length === 0) return 'skipped';
+    if (targets.length === 0) return null;
+    return { order, issue, profile, delivery, artifacts, targets };
+  }
+
+  async function evaluateOrderUnsafe(
+    github: FactoryMergeGitHubClient,
+    orderId: number,
+    retryErrors: boolean,
+    recheck: number,
+  ): Promise<FactoryMergeOutcome> {
+    const submitted = await loadSubmitted(orderId);
+    if (submitted === null) return 'skipped';
+    const { order, issue, profile, delivery, artifacts, targets } = submitted;
 
     const summaries: ChecksSummary[] = [];
     for (const target of targets) {
@@ -577,6 +603,98 @@ export function createFactoryMergeService(
     }
   }
 
+  async function repairKnownConflictUnsafe(
+    github: FactoryMergeGitHubClient,
+    orderId: number,
+    recheck: number,
+  ): Promise<FactoryMergeOutcome> {
+    const submitted = await loadSubmitted(orderId);
+    if (submitted === null) return 'skipped';
+    const { order, issue, profile, delivery, targets } = submitted;
+    // Only where a passed review would lead here anyway: an order that needs no
+    // independent review is never merged or conflict-repaired by Taskboard.
+    if (!profile.autoMerge || order.snapshot.requiresIndependentReview !== true) return 'skipped';
+    const verdict = await reconcile.evaluateDelivery(order.id);
+    if (!verdict.blockedReasons.every((reason) => PRE_REVIEW_BLOCKED_REASONS.has(reason))) {
+      return 'skipped';
+    }
+
+    let unresolved = false;
+    for (const target of targets) {
+      const info = await readMergeability(github, target);
+      if (isSuperseded(info, target)) continue;
+      // No merge-request claim: if a review is running and this skips, the
+      // path after its verdict must still be able to claim the head.
+      if (info.mergeableState === 'dirty') {
+        return repairFromConflict({
+          orderId: order.id,
+          deliveryId: delivery.id,
+          issueId: issue.id,
+          workBranch: issue.workBranch ?? deriveWorkBranch(issue.key, issue.title),
+          target,
+          unlessReviewRunning: true,
+        });
+      }
+      if (mergeabilityUnknown(info)) unresolved = true;
+    }
+    const delay = MERGEABILITY_RECHECK_MS[recheck];
+    if (unresolved && delay !== undefined) {
+      schedule(() => repairKnownConflict(orderId, recheck + 1), delay);
+    }
+    return 'skipped';
+  }
+
+  async function repairKnownConflict(orderId: number, recheck = 0): Promise<FactoryMergeOutcome> {
+    if (client === null) return 'skipped';
+    try {
+      return await repairKnownConflictUnsafe(client, orderId, recheck);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 503) return 'skipped';
+      console.error(`Conflict check failed for order ${String(orderId)}: ${describeError(err)}`);
+      return 'error';
+    }
+  }
+
+  async function handleRepositoryMerged(repositoryId: number): Promise<number> {
+    if (client === null) return 0;
+    try {
+      const rows = await db
+        .selectDistinct({ orderId: workOrders.id })
+        .from(deliveryArtifacts)
+        .innerJoin(deliveries, eq(deliveries.id, deliveryArtifacts.deliveryId))
+        .innerJoin(workOrders, eq(workOrders.id, deliveries.orderId))
+        .innerJoin(issues, eq(issues.id, workOrders.issueId))
+        .innerJoin(projectFactoryProfiles, eq(projectFactoryProfiles.projectId, issues.projectId))
+        .innerJoin(pullRequests, eq(pullRequests.id, deliveryArtifacts.pullRequestId))
+        .where(
+          and(
+            eq(deliveryArtifacts.repositoryId, repositoryId),
+            eq(deliveryArtifacts.kind, 'pr'),
+            eq(pullRequests.state, 'open'),
+            eq(projectFactoryProfiles.autoMerge, true),
+            eq(workOrders.state, 'submitted'),
+            eq(workOrders.kind, 'implement'),
+          ),
+        )
+        // The newest submissions are the ones still waiting for their review.
+        .orderBy(desc(workOrders.id))
+        .limit(MERGE_SWEEP_LIMIT);
+      for (const { orderId } of rows) await repairKnownConflict(orderId);
+      // Right after a merge GitHub can still report the state from before it.
+      if (rows.length > 0) {
+        schedule(async () => {
+          for (const { orderId } of rows) {
+            await repairKnownConflict(orderId, MERGEABILITY_RECHECK_MS.length);
+          }
+        }, MERGEABILITY_RECHECK_MS[0]!);
+      }
+      return rows.length;
+    } catch (err) {
+      console.error(`Conflict check after a merge failed: ${describeError(err)}`);
+      return 0;
+    }
+  }
+
   async function mergeForReviewRequest(reviewRequestId: number): Promise<FactoryMergeOutcome> {
     if (client === null) return 'skipped';
     try {
@@ -655,5 +773,12 @@ export function createFactoryMergeService(
     return { scanned: rows.length, merged };
   }
 
-  return { evaluateOrder, mergeForReviewRequest, handleHeadChecksReported, sweepProject };
+  return {
+    evaluateOrder,
+    mergeForReviewRequest,
+    handleHeadChecksReported,
+    repairKnownConflict,
+    handleRepositoryMerged,
+    sweepProject,
+  };
 }

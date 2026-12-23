@@ -836,6 +836,12 @@ export function createDeliveriesService(
         console.error('Independent review creation failed', err);
       }
     }
+
+    // After the review is queued, so a conflict repair disposes it like any
+    // other factory repair. Never throws; non-implement orders are skipped.
+    if (!outcome.replayed && submittedOrderId !== undefined) {
+      await factoryMerge.repairKnownConflict(submittedOrderId);
+    }
     return outcome.value;
   }
 

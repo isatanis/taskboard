@@ -1,6 +1,6 @@
-import { and, desc, eq, or } from 'drizzle-orm';
+import { and, desc, eq, inArray, or } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
-import { comments, deliveries, factoryCycles, workOrders } from '../db/schema.js';
+import { comments, deliveries, factoryCycles, reviewRequests, workOrders } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
 import { bumpContext } from './workContext.js';
 import {
@@ -131,6 +131,8 @@ export async function applyFactoryRepairTx(
     headSha: string;
     findings: string[];
     comment: string;
+    /** Skip while a reviewer holds this delivery, so the run is not thrown away. */
+    unlessReviewRunning?: boolean;
   },
 ): Promise<FactoryRepairOutcome> {
   const { issue, order } = await lockWorkOrderContext(tx, args.sourceOrderId);
@@ -148,6 +150,21 @@ export async function applyFactoryRepairTx(
     .where(eq(factoryCycles.deliveryId, args.deliveryId))
     .limit(1);
   if (existing) return 'skipped';
+  if (args.unlessReviewRunning) {
+    // Review acquisition takes the project lock held here, so none can start in between.
+    const [running] = await tx
+      .select({ id: reviewRequests.id })
+      .from(reviewRequests)
+      .innerJoin(workOrders, eq(workOrders.id, reviewRequests.reviewOrderId))
+      .where(
+        and(
+          eq(reviewRequests.deliveryId, args.deliveryId),
+          inArray(workOrders.state, ['running', 'waiting_answer']),
+        ),
+      )
+      .limit(1);
+    if (running) return 'skipped';
+  }
 
   const state = await openCycleTx(tx, order, {
     deliveryId: args.deliveryId,

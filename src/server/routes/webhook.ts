@@ -283,6 +283,9 @@ export function createWebhookRoutes(
       } catch (err) {
         console.error('Delivery reconciliation failed for PR', pr.id, err);
       }
+      // Not awaited: it waits on GitHub per order and never throws, and the
+      // webhook response must not depend on it.
+      void createFactoryMergeService(db, { githubClient }).handleRepositoryMerged(repository.id);
     }
 
     return c.json({ ok: true });
