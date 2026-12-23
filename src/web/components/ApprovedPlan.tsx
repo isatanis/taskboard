@@ -1,9 +1,7 @@
 import type { ReactNode } from 'react';
 import type { WorkOrderSnapshot } from '../../shared/contracts.js';
+import { criterionMarkdown } from '../lib/workLabels.js';
 import Markdown from './Markdown.js';
-
-// A snapshot criterion is one raw line of the acceptance criteria, list marker included.
-const LIST_MARKER = /^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?/;
 
 /** The immutable approved snapshot, collapsed: it mostly repeats the issue above. */
 export default function ApprovedPlan({
@@ -17,7 +15,12 @@ export default function ApprovedPlan({
 }) {
   return (
     <details className="work-subsection work-disclosure">
-      <summary>Approved plan</summary>
+      <summary>
+        <h3>Approved plan</h3>
+        {snapshot.description !== currentDescription && (
+          <span className="work-plan-differs">Description differs from the current one</span>
+        )}
+      </summary>
       <Markdown>{snapshot.objective}</Markdown>
       {snapshot.description === currentDescription ? (
         <p className="state-message">Description: the same as on this issue.</p>
@@ -28,7 +31,7 @@ export default function ApprovedPlan({
         {snapshot.criteria.map((c) => (
           <li key={c.id}>
             <code>{c.id}</code>
-            <Markdown>{c.text.replace(LIST_MARKER, '')}</Markdown>
+            <Markdown>{criterionMarkdown(c.text)}</Markdown>
           </li>
         ))}
       </ul>

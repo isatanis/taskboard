@@ -43,6 +43,7 @@ export function workSectionEmptyText(section: WorkOverviewSection): string {
 /** The one action label per item; the issue detail owns the surface. */
 export function workItemActionLabel(item: WorkOverviewItem): string {
   if (item.attentionKind === 'open_question') return 'Answer question';
+  if (isProposalDecision(item)) return 'Review proposal';
   if (
     item.attentionKind === 'failed_evidence' ||
     item.attentionKind === 'owner_review'
@@ -55,7 +56,13 @@ export function workItemActionLabel(item: WorkOverviewItem): string {
   return 'Open issue';
 }
 
+/** A refinement is applied or rejected, never accepted like a delivery. */
+function isProposalDecision(item: WorkOverviewItem): boolean {
+  return item.attentionKind === 'owner_review' && item.order?.kind === 'refine';
+}
+
 export function workItemKindLabel(item: WorkOverviewItem): string {
+  if (isProposalDecision(item)) return 'Proposal awaiting your decision';
   switch (item.attentionKind) {
     case 'open_question':
       return 'Waiting for your answer';

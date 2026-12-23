@@ -1500,6 +1500,13 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
       409,
     );
 
+    // The reviewer answered; the page must not claim none is registered.
+    const view = await reconcile.getIssueWork(s.issue.id);
+    expect(view.independentReview?.verdict).toBe('inconclusive');
+    expect(view.independentReviewManualRequired).toBe(false);
+    expect(view.availableActions).toEqual(expect.arrayContaining(['revise', 'cancel']));
+    expect(view.availableActions).not.toContain('retry');
+
     const overview = await createWorkOverviewService(testDb).getOverview();
     const item = overview.sections.needsAttention.items.find((row) => row.issueId === s.issue.id);
     expect(item?.attentionKind).toBe('held');

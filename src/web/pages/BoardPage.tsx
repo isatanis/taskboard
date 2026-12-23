@@ -169,7 +169,10 @@ export default function BoardPage() {
     );
   }
 
-  const visibleIssues = issues.filter((issue) => issue.status !== 'cancelled');
+  // Newest first, like the issues list; the API returns oldest first.
+  const visibleIssues = issues
+    .filter((issue) => issue.status !== 'cancelled')
+    .sort((a, b) => b.id - a.id);
   const hasActiveFilter = projectId !== '';
 
   return (

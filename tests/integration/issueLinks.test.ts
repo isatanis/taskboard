@@ -1006,6 +1006,11 @@ describe.skipIf(!url)('issue dependency links and readiness (5A)', () => {
     expect(runs[0].finishedAt).not.toBeNull();
     expect((await issueRow(c.id)).status).toBe('blocked');
 
+    // The owner surface must not offer the retry that is refused below.
+    const view = await createReconcileDeliveryService(testDb, { now }).getIssueWork(c.id);
+    expect(view.availableActions).toContain('supersede');
+    expect(view.availableActions).not.toContain('retry');
+
     // Retry before resolution is refused: this hold needs supersession.
     const retry = await expectApiError(
       createWorkOrdersService(testDb, { now }).retry(cOrder.id, `user:${owner.id}`, randomUUID()),

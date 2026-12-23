@@ -7,7 +7,7 @@ function LineList({ title, lines }: { title: string; lines: readonly string[] })
   if (lines.length === 0) return null;
   return (
     <>
-      <h4>{title}</h4>
+      <h3>{title}</h3>
       <ul>
         {lines.map((line) => (
           <li key={line}>
@@ -22,15 +22,15 @@ function LineList({ title, lines }: { title: string; lines: readonly string[] })
 /** What an agent proposed, each part once. The issue's own text is not repeated here. */
 export function ProposalContent({ content }: { content: WorkProposalContent }) {
   return (
-    <>
-      <h4>Objective</h4>
+    <div className="proposal-content">
+      <h3>Objective</h3>
       <Markdown>{content.objective}</Markdown>
       <LineList title="Non-goals" lines={content.nonGoals} />
       <LineList title="Proposed criteria" lines={content.criteria} />
       <LineList title="Unresolved decisions" lines={content.unresolvedDecisions} />
       {content.testPlan.trim() !== '' && (
         <>
-          <h4>Test plan</h4>
+          <h3>Test plan</h3>
           <Markdown>{content.testPlan}</Markdown>
         </>
       )}
@@ -42,7 +42,7 @@ export function ProposalContent({ content }: { content: WorkProposalContent }) {
       )}
       {content.children.length > 0 && (
         <>
-          <h4>Proposed child drafts</h4>
+          <h3>Proposed child drafts</h3>
           <ul className="sub-issue-list">
             {content.children.map((child) => (
               <li key={child.localId} className="sub-issue-row">
@@ -58,7 +58,7 @@ export function ProposalContent({ content }: { content: WorkProposalContent }) {
           </ul>
         </>
       )}
-    </>
+    </div>
   );
 }
 

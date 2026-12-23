@@ -350,7 +350,7 @@ export default function InboxPage() {
 
           {needsReview.length > 0 && (
             <section className="detail-section" aria-labelledby="inbox-needs-review-title">
-              <h2 id="inbox-needs-review-title">Needs review</h2>
+              <h2 id="inbox-needs-review-title">Delivery updates</h2>
               <ol className="inbox-list">
                 {needsReview.map((item) => (
                   <InboxItemRow

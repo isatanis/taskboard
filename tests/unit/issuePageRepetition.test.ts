@@ -61,7 +61,7 @@ describe('ApprovedPlan', () => {
       createElement(ApprovedPlan, { snapshot, currentDescription: 'Long owner description' }),
     );
     expect(html).toMatch(/^<details(?![^>]*\sopen)/);
-    expect(html).toContain('<summary>Approved plan</summary>');
+    expect(html).toContain('<summary><h3>Approved plan</h3></summary>');
     expect(html).toContain('<code>c1</code>');
     expect(html).toContain('<p>Every test in <code>x</code> passes</p>');
     expect(html).not.toContain('Long owner description');

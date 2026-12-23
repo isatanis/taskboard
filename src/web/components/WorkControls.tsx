@@ -8,7 +8,10 @@ import { api, errorMessage, jsonInit } from '../api/client.js';
 import { dispatchInboxChanged } from '../lib/inboxEvents.js';
 import { registeredReviewProfiles, reviewRequestSelection } from '../lib/reviewRequest.js';
 import {
+  acceptBlockedNote,
+  holdSentence,
   isEndedOrderState,
+  reviewVerdictNote,
   markShippedMessage,
   mergeWaitNote,
   submittedChipLabel,
@@ -42,6 +45,8 @@ interface WorkControlsProps {
   issueDescription: string;
   /** Called after any successful work mutation so the page can refetch. */
   onChanged?: () => void;
+  /** Reports each loaded order/delivery state, so sibling panels can reload. */
+  onWorkState?: (state: string) => void;
 }
 
 /**
@@ -56,6 +61,7 @@ export default function WorkControls({
   issueStatus,
   issueDescription,
   onChanged,
+  onWorkState,
 }: WorkControlsProps) {
   const [view, setView] = useState<WorkIssueViewResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -85,6 +91,14 @@ export default function WorkControls({
       .then(setAgents)
       .catch(() => setAgents([]));
   }, [load, issueStatus]);
+
+  const workState =
+    view === null
+      ? null
+      : `${String(view.currentOrder?.id)}:${String(view.currentOrder?.state)}:${String(view.delivery?.id)}`;
+  useEffect(() => {
+    if (workState !== null) onWorkState?.(workState);
+  }, [workState, onWorkState]);
 
   async function act(fn: () => Promise<unknown>): Promise<boolean> {
     setBusy(true);
@@ -278,6 +292,8 @@ export default function WorkControls({
           mergeWaitReason: view.mergeWaitReason,
         })
       : null;
+  const holdNote =
+    order?.state === 'held' && order.holdReason !== null ? holdSentence(order.holdReason) : null;
   const mergeNote = mergeWaitNote(view.acceptBlockedReasons, view.mergeWaitReason);
   const reviewProfiles = registeredReviewProfiles(agents);
   const reviewSelection = reviewRequestSelection({
@@ -305,10 +321,10 @@ export default function WorkControls({
       <h2 id="work-controls-title">Agent work</h2>
 
       <p className="state-message">{statusLine}</p>
+      {holdNote !== null && <p className="work-hold-note">{holdNote}</p>}
       {(view.project.executionMode === 'paused' ||
         view.openQuestion !== null ||
         submittedChip !== null ||
-        (order?.state === 'held' && order.holdReason !== null) ||
         view.independentReview !== null) && (
         <div className="chip-row work-chip-row" aria-label="Work facts">
           {view.project.executionMode === 'paused' && (
@@ -316,9 +332,6 @@ export default function WorkControls({
           )}
           {view.openQuestion !== null && <span className="chip">Waiting on an answer</span>}
           {submittedChip !== null && <span className="chip">{submittedChip}</span>}
-          {order?.state === 'held' && order.holdReason !== null && (
-            <span className="chip">On hold: {order.holdReason}</span>
-          )}
           {view.independentReview !== null && (
             <span className="chip">
               Independent review: {view.independentReview.state}
@@ -412,7 +425,7 @@ export default function WorkControls({
         <p className="state-message">
           Last run: attempt {String(view.lastRun.attempt)} by {view.lastRun.agentDisplayName} —{' '}
           {view.lastRun.state}
-          {view.lastRun.expiresAt !== null
+          {view.lastRun.state === 'running' && view.lastRun.expiresAt !== null
             ? `, active until ${new Date(view.lastRun.expiresAt).toLocaleString()}`
             : ''}
           {view.lastRun.requestedModelProfileId !== null &&
@@ -432,8 +445,8 @@ export default function WorkControls({
               <li key={check.criterionId}>
                 <span className={`chip work-check work-check--${check.result}`}>
                   {check.criterionId}: {check.result}
-                </span>{' '}
-                {check.evidence}
+                </span>
+                <Markdown>{check.evidence}</Markdown>
               </li>
             ))}
           </ul>
@@ -441,7 +454,7 @@ export default function WorkControls({
             {view.delivery.artifacts.map((artifact) => (
               <li key={artifact.role}>
                 <strong>{artifact.role}</strong> ({artifact.kind}):{' '}
-                {artifact.role === 'proposal' && artifact.kind === 'report'
+                {order?.kind === 'refine' && artifact.role === 'proposal'
                   ? 'shown under Suggested rewrite below'
                   : artifact.value}
                 {artifact.headSha !== null && (
@@ -453,12 +466,20 @@ export default function WorkControls({
               </li>
             ))}
           </ul>
-          {orderEnded ? null : mergeNote !== null ? (
+          {order?.state !== 'submitted' ? null : order.kind === 'refine' ||
+            order.kind === 'review' ? (
+            <p className="state-message">
+              {acceptBlockedNote({ kind: order.kind, acceptBlockedReasons: [], canRevise: false })}
+            </p>
+          ) : mergeNote !== null ? (
             <p className="state-message">{mergeNote}</p>
           ) : view.acceptBlockedReasons.length > 0 ? (
             <p className="inline-error" role="alert">
-              Acceptance is blocked by missing or mismatched evidence ({view.acceptBlockedReasons.join(', ')}).
-              Revise with feedback instead of overriding.
+              {acceptBlockedNote({
+                kind: order.kind,
+                acceptBlockedReasons: view.acceptBlockedReasons,
+                canRevise: actions.has('revise'),
+              })}
             </p>
           ) : (
             <p className="state-message">
@@ -514,6 +535,17 @@ export default function WorkControls({
               No independent review has been requested for this delivery yet.
             </p>
           )}
+          {!orderEnded &&
+            // The hold sentence above already says this one.
+            order?.holdReason !== 'factory_review_inconclusive' &&
+            !view.independentReviewManualRequired &&
+            view.independentReview !== null &&
+            view.independentReview.verdict !== null &&
+            view.independentReview.verdict !== 'pass' && (
+              <p className="work-hold-note">
+                {reviewVerdictNote(view.independentReview.verdict, actions)}
+              </p>
+            )}
           {view.independentReviewManualRequired && (
             <p className="inline-error" role="alert">
               Manual review required: the independent-review gate is unmet and no eligible
@@ -616,7 +648,8 @@ export default function WorkControls({
               Revise with feedback
             </button>
           )}
-          {actions.has('stop') && (
+          {/* Stopping a held order changes nothing. */}
+          {actions.has('stop') && order?.state !== 'held' && (
             <button type="button" className="secondary-button" disabled={busy} onClick={() => orderAction('stop')}>
               Stop (hold)
             </button>
