@@ -459,6 +459,8 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     expect(row.revisionDigest).toMatch(/^[0-9a-f]{64}$/);
 
     const reviewIssue = await issueRow(row.reviewIssueId);
+    expect(reviewIssue.descriptionMd).toContain('\n\n## Criteria\n\n- [');
+    expect(reviewIssue.descriptionMd).toContain('\n\n## Delivery summary\n\n> ');
     expect(reviewIssue.key).not.toBe(s.issue.key);
     expect(reviewIssue.parentId).toBeNull();
     expect(reviewIssue.projectId).toBe(s.project.id);

@@ -898,10 +898,10 @@ describe.skipIf(!url)('versioned bounded work context (5B)', () => {
       randomUUID(),
     );
 
-    // An interactive agent: its instruction variant is the longer one
+    // A runner agent: its instruction variant is the longer one
     // the probe budgets for, so probe bytes and acquisition bytes
     // differ only by the status word.
-    const { agent, owner } = await seedAgent([project.id], [], undefined, 'interactive');
+    const { agent, owner } = await seedAgent([project.id], [], undefined, 'runner');
     await testDb.update(agents).set({ capacity: 4 }).where(eq(agents.id, agent.id));
     const queue = createWorkQueueService(testDb, { now });
 
