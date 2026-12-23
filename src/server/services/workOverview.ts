@@ -362,6 +362,20 @@ export function classifyWorkOverviewItem(
       };
     }
     if (manual.length === 0) {
+      const unobserved =
+        order.kind === 'qa'
+          ? (facts.delivery?.checks ?? [])
+              .filter((check) => check.result === 'unknown')
+              .map((check) => check.criterionId)
+          : [];
+      if (unobserved.length > 0) {
+        return {
+          section: 'needsAttention',
+          attentionKind: 'owner_review',
+          summary: `QA could not observe criterion ${unobserved.join(', ')}; read its report, then accept it`,
+          blocker: 'Owner acceptance',
+        };
+      }
       return {
         section: 'needsAttention',
         attentionKind: 'owner_review',

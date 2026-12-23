@@ -66,6 +66,8 @@ explicitly calls for one.
   `src/shared`, or `src/web`. Config lives in `runner.env` /
   `runner.env.example`, never in the server `.env`. `sandbox.sh`,
   `Dockerfile`, `compose.yaml`, and `cli/` run it in Docker.
+- `scripts/` — developer tools that never ship in the build or image
+  (`qa-local.ts`, the disposable QA copy).
 - `tests/unit/` — infrastructure-free tests; `tests/integration/` — HTTP /
   service tests against a real Postgres (`tests/setup/testDb.ts`).
 - `migrations/` — Drizzle-generated SQL + meta snapshots. Committed.
@@ -93,6 +95,7 @@ and the runner never reads `.env`.
 | Build runner (`dist-runner/`) | `npm run build:runner` |
 | Start built server | `npm start` |
 | Agent runner (reads `runner.env`; `-- --once` for one cycle) | `npm run runner` |
+| Disposable QA copy (empty local database; see `docs/development.md`) | `npm run qa:local -- <command>` |
 | Typecheck (server, web, and runner tsconfigs) | `npm run typecheck` |
 | Tests | `npm test` |
 | One test file | `npx vitest run tests/unit/prLink.test.ts` |

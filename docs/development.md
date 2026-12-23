@@ -15,6 +15,7 @@ Prerequisite: Node.js 22 or newer. For a local server outside Compose, copy `.en
 | Build runner (`dist-runner/`) | `npm run build:runner` |
 | Start built server | `npm start` |
 | Agent runner (reads `runner.env`; `-- --once` for one cycle) | `npm run runner` |
+| Disposable [QA copy](#local-qa-copy) on an empty local database | `npm run qa:local -- <command>` |
 | Typecheck (server, web, and runner tsconfigs) | `npm run typecheck` |
 | Tests | `npm test` |
 | One test file | `npx vitest run tests/unit/prLink.test.ts` |
@@ -39,6 +40,21 @@ TEST_DATABASE_URL=postgres://test:test@localhost:5433/taskboard_test npm test
 `docker-compose.test.yml` publishes Postgres on `127.0.0.1:5433` with user `test`, password `test`, and database `taskboard_test`. It is the test database only.
 
 Integration files share that database, truncate it between tests, and run serially. Run `npm run typecheck` and `npm test` before considering a change done, and use the command above whenever the change touches routes, services, auth, MCP, or webhooks.
+
+## Local QA copy
+
+`npm run qa:local` starts a throwaway copy of this checkout for QA or manual testing. It is how [post-deploy QA](architecture.md#post-deploy-qa) tests anything behind sign-in without touching production.
+
+It builds the web app, applies the migrations to `DATABASE_URL`, creates the owner `qa@example.com` with a random password through the normal setup route, seeds a `Demo` project (`DEMO-…` issues in review, in progress, blocked, done and backlog, a dependency, sub-issues, Markdown comments, and one delivered and reviewed work item), and serves on a free port on `127.0.0.1`.
+
+```bash
+tb-with-db npm run qa:local -- <command>   # sandbox image: throwaway Postgres included
+DATABASE_URL=postgres://user:password@localhost:5432/qa_empty npm run qa:local
+```
+
+With a command, it runs it with `QA_APP_URL`, `QA_EMAIL` and `QA_PASSWORD` set, then stops the app and exits with the command's exit code. Without one, it prints the URL and sign-in details and serves until Ctrl-C.
+
+It reads `DATABASE_URL` from the environment only, never `.env`, and refuses unless the URL names `localhost`, `127.0.0.1` or `[::1]` without query parameters and the database has no tables or views at all. Each run therefore needs a new database. The copy has no GitHub App, webhook secret or push delivery, so it calls nobody. `scripts/` is not part of `npm run build` or the image.
 
 ## Continuous integration
 

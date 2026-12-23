@@ -172,8 +172,8 @@ export function createQaService(db: Db, deps?: { now?: () => Date }): QaService 
 
       const pinnedGuidance = await loadLatestGuidance(tx, project.id);
       const qaSnapshot: WorkOrderSnapshot = {
-        objective: `Verify ${issue.key} on the deployed app`,
-        description: `Read-only post-deploy QA of ${issue.key}. Test the changed path and one neighbouring flow against ${qaTarget.appUrl}, record one check per criterion and a qa_report, and report each distinct defect as a follow-up. Do not change code.`,
+        objective: `Verify ${issue.key} after deploy`,
+        description: `Read-only post-deploy QA of ${issue.key}, deployed at ${qaTarget.appUrl}. Test the changed path and one neighbouring flow as the instructions describe, record one check per criterion and a qa_report, and report each distinct defect as a follow-up. Do not change code.`,
         criteria: source.criteria.map((c) => ({ ...c })),
         allowedRepositoryIds: [...source.allowedRepositoryIds],
         requiredCapabilities: [],
