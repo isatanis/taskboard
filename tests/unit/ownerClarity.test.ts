@@ -58,10 +58,19 @@ describe('hold and acceptance wording', () => {
     expect(note).not.toContain('refinement_proposal');
   });
 
+  it('does not suggest a retry that would hold an oversized plan again', () => {
+    expect(holdSentence('context_budget_exceeded')).toContain('Supersede');
+    expect(holdSentence('context_budget_exceeded')).not.toContain('retry');
+  });
+
   it('names a non-pass verdict and only the actions offered', () => {
     const note = reviewVerdictNote('inconclusive', new Set(['revise', 'cancel']));
     expect(note).toContain('inconclusive');
-    expect(note).toContain('Revise with feedback or cancel');
+    expect(note).toContain('Revise with feedback, or cancel the work');
+    expect(note).not.toContain('Cancel review request');
+    expect(reviewVerdictNote('inconclusive', new Set(['cancel_review']))).toContain(
+      'Cancel review request',
+    );
     expect(reviewVerdictNote('changes_requested', new Set(['cancel']))).not.toContain('Revise');
   });
 });

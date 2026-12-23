@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, errorMessage, jsonInit } from '../api/client.js';
 import MarkdownEditor from './MarkdownEditor.js';
 import type {
@@ -50,6 +50,9 @@ export default function ProposalReview({
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState(false);
+  const editingRef = useRef(false);
+  const loadedIssueRef = useRef<number | null>(null);
+  editingRef.current = editing;
   const [draft, setDraft] = useState<WorkProposalContent | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -72,6 +75,9 @@ export default function ProposalReview({
   }, []);
 
   useEffect(() => {
+    // A reload replaces the draft, so it must not run over an unsaved edit.
+    if (editingRef.current && loadedIssueRef.current === issueId) return;
+    loadedIssueRef.current = issueId;
     let cancelled = false;
     (async () => {
       try {

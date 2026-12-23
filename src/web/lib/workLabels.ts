@@ -107,7 +107,7 @@ const HOLD_SENTENCES: Record<string, string> = {
   timeout: 'The agent run ran out of time. Retry it or cancel it.',
   expired: 'The agent stopped responding. Retry the work or cancel it.',
   context_budget_exceeded:
-    'The text an agent must read is over the 24 KiB limit. Shorten the issue or its decisions, then retry.',
+    'The text an agent must read is over the 24 KiB limit. Supersede this work, shorten the issue, then pause and resume agent work on the project to queue it again.',
   prerequisite_reopened:
     'A prerequisite issue was reopened. Finish it again, then supersede this work; it cannot be retried.',
   factory_cycle_cap:
@@ -137,7 +137,7 @@ const BLOCKED_PHRASES: Record<string, string> = {
   independent_review_stale: 'the independent review covers an older revision',
   checks_not_passing: 'some criteria do not pass',
   missing_artifact: 'a required result is missing',
-  required_pr_unverified: 'the pull request is not merged yet',
+  required_pr_unverified: 'the pull request has no verified merge',
 };
 
 /** Why a submitted delivery cannot be accepted, phrased for the owner. */
@@ -181,7 +181,10 @@ export function reviewVerdictNote(
   const result = verdict === 'changes_requested' ? 'asked for changes' : `came back ${verdict}`;
   const options = [
     ...(actions.has('revise') ? ['send it back with Revise with feedback'] : []),
+    ...(actions.has('cancel_review')
+      ? ['use Cancel review request to be able to ask for a new review']
+      : []),
     ...(actions.has('cancel') ? ['cancel the work'] : []),
-  ].join(' or ');
+  ].join(', or ');
   return `The independent review ${result}.${options === '' ? '' : ` You can ${options}.`}`;
 }
