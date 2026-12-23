@@ -144,7 +144,7 @@ When an independent review records `changes_requested`, `applyFactoryReviewOutco
 
 - Cycle number below the cap: a system factory revision copies the snapshot, supersedes the submitted source, queues a replacement at the **same** `scopeVersion`, does not accept the delivery, and leaves the findings in the review request: the source issue gets one short system summary comment from the verdict record, and the replacement order's prompt carries the findings and GitHub review URL (optional, budget-bounded section, so it never causes `CONTEXT_BUDGET_EXCEEDED`). The issue returns to `todo` + agent.
 - Cycle number at or above the cap: the source order is held with `holdReason: factory_cycle_cap`; the issue stays in `review`. `/work` names the hold.
-- `inconclusive` holds with `factory_review_inconclusive` (no auto-revision).
+- `inconclusive` holds with `factory_review_inconclusive` (no auto-revision). Reviewers are told that being unable to run a command is not by itself a reason for it: they record that check as `unknown` and judge the change, because the automatic merge waits for green CI on the same commit.
 - `pass` never accepts the source — it only meets the independent-review gate.
 
 A human `revise` of a submitted delivery or of those factory holds bumps issue `scopeVersion`, so the replacement starts a fresh cycle count. Factory holds refuse `retry`; the owner revises or cancels. Factory auto-revision does not bump scope.

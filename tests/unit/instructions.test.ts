@@ -1,5 +1,9 @@
 import { describe, it, expect } from 'vitest';
-import { buildInstructionBlock } from '../../src/server/lib/instructions.js';
+import {
+  buildInstructionBlock,
+  buildReviewInteractiveWorkInstructions,
+  buildReviewRunnerWorkInstructions,
+} from '../../src/server/lib/instructions.js';
 
 describe('buildInstructionBlock', () => {
   it('returns the exact instruction string with the key substituted', () => {
@@ -14,4 +18,16 @@ describe('buildInstructionBlock', () => {
     expect(block).not.toContain('{KEY}');
     expect(block).not.toContain('IS-15');
   });
+});
+
+describe('independent review instructions', () => {
+  it.each([buildReviewRunnerWorkInstructions, buildReviewInteractiveWorkInstructions])(
+    'keep a check that could not be run apart from an inconclusive verdict',
+    (build) => {
+      const text = build('TB-1');
+      expect(text).toContain('record its check as `unknown`');
+      expect(text).toContain('never report a result you did not observe');
+      expect(text).toContain('That alone is not a reason for `inconclusive`');
+    },
+  );
 });
