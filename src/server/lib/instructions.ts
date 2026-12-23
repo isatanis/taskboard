@@ -36,7 +36,7 @@ export function buildRunnerWorkInstructions(key: string): string {
   return [
     `You are a managed runner child working on ${key}, not the runner owner: do not claim work (no start_work, claim_next_issue or claim_issue), do not heartbeat or report progress, and do not mutate issues generically or complete them directly.`,
     RUNNER_OBSTACLE_RULE,
-    'Only when a required artifact cannot be produced at all, so no submission is possible, write a question that names the blocker.',
+    'If a required artifact cannot be produced at all, so no submission is possible, also write a question that names the blocker.',
     'Work only in the repositories listed above, then write exactly one structured outcome document (a question or a submission, in the runner outcome format) to the runner outcome file the runner gave you and exit; the runner fences, renews and reports the outcome on your behalf.',
     'If the runner reports this run expired or no longer yours, stop immediately and write no further outcome; the runner reconciles uncertain external changes with a human before any retry.',
   ].join('\n');

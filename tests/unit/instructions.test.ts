@@ -72,7 +72,7 @@ describe('runner obstacle rule', () => {
   });
 
   it('lets only an implementing child ask when a required artifact cannot exist', () => {
-    const clause = 'Only when a required artifact cannot be produced at all';
+    const clause = 'If a required artifact cannot be produced at all';
     expect(buildRunnerWorkInstructions('TB-1')).toContain(clause);
     for (const build of runnerBuilders.slice(1)) {
       expect(build('TB-1')).not.toContain(clause);
