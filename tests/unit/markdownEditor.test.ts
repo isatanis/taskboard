@@ -4,7 +4,10 @@ import { describe, expect, it } from 'vitest';
 import MarkdownEditor from '../../src/web/components/MarkdownEditor.js';
 import {
   applyMarkdownAction,
+  continueMarkdownBlock,
+  indentMarkdownList,
   insertLink,
+  pasteUrlOverSelection,
   prefixLines,
   wrapCodeBlock,
   wrapSelection,
@@ -75,8 +78,69 @@ describe('wrapCodeBlock', () => {
   });
 });
 
+describe('continueMarkdownBlock', () => {
+  it('continues a bulleted, numbered, task or quote line', () => {
+    expect(continueMarkdownBlock('- one', { start: 5, end: 5 })).toEqual({
+      value: '- one\n- ',
+      selection: { start: 8, end: 8 },
+    });
+    expect(continueMarkdownBlock('1. one', { start: 6, end: 6 })?.value).toBe('1. one\n2. ');
+    expect(continueMarkdownBlock('- [ ] one', { start: 9, end: 9 })?.value).toBe('- [ ] one\n- [ ] ');
+    expect(continueMarkdownBlock('> quoted', { start: 8, end: 8 })?.value).toBe('> quoted\n> ');
+  });
+
+  it('ends an empty list, task or quote item', () => {
+    expect(continueMarkdownBlock('- one\n- ', { start: 8, end: 8 })).toEqual({
+      value: '- one\n',
+      selection: { start: 6, end: 6 },
+    });
+    expect(continueMarkdownBlock('> ', { start: 2, end: 2 })?.value).toBe('');
+    expect(continueMarkdownBlock('- [ ] ', { start: 6, end: 6 })?.value).toBe('');
+  });
+
+  it('leaves ordinary lines alone', () => {
+    expect(continueMarkdownBlock('plain', { start: 5, end: 5 })).toBeNull();
+  });
+
+  it('does not continue or indent list-like lines inside a fence', () => {
+    const fenced = '```\n- item\n```';
+    const caret = fenced.indexOf('- item') + '- item'.length;
+    expect(continueMarkdownBlock(fenced, { start: caret, end: caret })).toBeNull();
+    expect(indentMarkdownList(fenced, { start: caret, end: caret }, false)).toBeNull();
+  });
+});
+
+describe('indentMarkdownList', () => {
+  it('indents and outdents a list item', () => {
+    expect(indentMarkdownList('- one', { start: 5, end: 5 }, false)).toEqual({
+      value: '  - one',
+      selection: { start: 7, end: 7 },
+    });
+    expect(indentMarkdownList('  - one', { start: 7, end: 7 }, true)?.value).toBe('- one');
+  });
+
+  it('does not trap Tab when the line is not a list item, or Shift+Tab at the margin', () => {
+    expect(indentMarkdownList('plain', { start: 5, end: 5 }, false)).toBeNull();
+    expect(indentMarkdownList('- one', { start: 5, end: 5 }, true)).toBeNull();
+  });
+});
+
+describe('pasteUrlOverSelection', () => {
+  it('turns a pasted URL over selected text into a link', () => {
+    expect(pasteUrlOverSelection('see docs', { start: 4, end: 8 }, 'https://example.com')).toEqual({
+      value: 'see [docs](https://example.com)',
+      selection: { start: 31, end: 31 },
+    });
+  });
+
+  it('ignores a paste when nothing is selected or the text is not a URL', () => {
+    expect(pasteUrlOverSelection('see docs', { start: 8, end: 8 }, 'https://example.com')).toBeNull();
+    expect(pasteUrlOverSelection('see docs', { start: 4, end: 8 }, 'not a url')).toBeNull();
+  });
+});
+
 describe('MarkdownEditor', () => {
-  it('renders a labelled write surface with formatting controls', () => {
+  it('renders Write and Preview tabs with icon formatting controls', () => {
     const html = renderToStaticMarkup(
       createElement(MarkdownEditor, {
         id: 'issue-form-description',
@@ -86,8 +150,12 @@ describe('MarkdownEditor', () => {
       }),
     );
     expect(html).toContain('id="issue-form-description"');
+    expect(html).toContain('Write');
     expect(html).toContain('Preview');
     expect(html).toContain('aria-label="Bold"');
+    expect(html).toContain('aria-label="Strikethrough"');
+    expect(html).toContain('aria-label="Task list"');
+    expect(html).toContain('data-markdown-editor');
     expect(html).toContain('**Ship it**');
   });
 });

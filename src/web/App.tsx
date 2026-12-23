@@ -10,6 +10,7 @@ import {
 } from 'react-router-dom';
 import { api } from './api/client.js';
 import CommandPalette from './components/CommandPalette.js';
+import { IssueKeyPrefixProvider } from './components/Markdown.js';
 import { COMMAND_PALETTE_EVENT } from './components/commandPaletteModel.js';
 import QuickCreate, { QUICK_CREATE_EVENT } from './components/QuickCreate.js';
 import BoardPage from './pages/BoardPage.js';
@@ -385,9 +386,11 @@ function AuthGuard() {
   if (state.kind === 'setup') return <Navigate to="/setup" replace />;
   if (state.kind === 'login') return <Navigate to="/login" replace />;
   return (
-    <Layout email={state.user.email}>
-      <Outlet />
-    </Layout>
+    <IssueKeyPrefixProvider>
+      <Layout email={state.user.email}>
+        <Outlet />
+      </Layout>
+    </IssueKeyPrefixProvider>
   );
 }
 

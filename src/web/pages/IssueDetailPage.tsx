@@ -872,9 +872,10 @@ export default function IssueDetailPage() {
                 </div>
               )}
               {pendingQuestion.recommendedDefaultMd !== null && (
-                <p className="question-recommended">
-                  Agent's recommended default: {pendingQuestion.recommendedDefaultMd}
-                </p>
+                <div className="question-recommended">
+                  <p>Agent's recommended default:</p>
+                  <Markdown>{pendingQuestion.recommendedDefaultMd}</Markdown>
+                </div>
               )}
               <p className="question-recommended">
                 {pendingQuestion.runId !== null

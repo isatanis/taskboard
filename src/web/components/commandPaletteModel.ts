@@ -46,7 +46,8 @@ export type GlobalShortcutAction =
  * Classify a keydown for the palette's global shortcuts. Rules:
  * - ⌘K/Ctrl+K toggles the palette from anywhere, including form fields
  *   (it is a chord, not a single-key shortcut) — except that it never
- *   stacks the palette over another modal dialog.
+ *   stacks the palette over another modal dialog, and a focused Markdown
+ *   editor uses the chord to insert a link instead.
  * - Single keys (`C`, `?`) only fire outside form fields, with no
  *   modifiers, never on key-repeat, and never while the palette/help or
  *   another modal is open.
@@ -58,13 +59,15 @@ export function classifyGlobalShortcut(input: {
   paletteOpen: boolean;
   helpOpen: boolean;
   modalOpen: boolean;
+  markdownEditor?: boolean;
 }): GlobalShortcutAction {
-  const { event, editable, paletteOpen, helpOpen, modalOpen } = input;
+  const { event, editable, paletteOpen, helpOpen, modalOpen, markdownEditor } = input;
   if (event.repeat === true) return 'none';
 
   const chord = (event.metaKey === true || event.ctrlKey === true) && event.altKey !== true;
   if (chord) {
     if (event.key.toLowerCase() !== 'k') return 'none';
+    if (markdownEditor === true && !paletteOpen && !helpOpen) return 'none';
     if (modalOpen && !paletteOpen && !helpOpen) return 'none';
     return 'toggle-palette';
   }

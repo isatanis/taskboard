@@ -649,7 +649,7 @@ export default function WorkControls({
                         <strong>{finding.criterionId}</strong>
                       )}{' '}
                       {finding.path !== undefined && <code className="mono-input">{finding.path}</code>}{' '}
-                      {finding.message}
+                      <Markdown>{finding.message}</Markdown>
                     </li>
                   ))}
                 </ul>
