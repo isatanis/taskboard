@@ -932,6 +932,12 @@ describe('cleanupIssueWorkspace', () => {
       reviewOpts(root, { sourceIssueKey: 'IS-12', checkoutKind: 'qa' }),
     );
     await mkdir(join(qa.dir, '.skills', 'qa'), { recursive: true });
+    await mkdir(join(impl.dir, '.attachments'), { recursive: true });
+    await writeFile(join(impl.dir, '.attachments', '1-notes.txt'), 'notes\n');
+    await mkdir(join(review.dir, '.attachments'), { recursive: true });
+    await writeFile(join(review.dir, '.attachments', '2-review.txt'), 'review\n');
+    await mkdir(join(qa.dir, '.attachments'), { recursive: true });
+    await writeFile(join(qa.dir, '.attachments', '3-qa.txt'), 'qa\n');
     return { root, impl, review, qa };
   }
 

@@ -108,6 +108,7 @@ const EXPECTED_TOOLS = [
   'list_issues',
   'list_projects',
   'list_repositories',
+  'read_attachment',
   'register_repository',
   'release_work',
   'report_progress',
@@ -128,7 +129,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
     await seedToken();
   });
 
-  it('tools/list returns exactly the 30 tool names', async () => {
+  it('tools/list returns exactly the 31 tool names', async () => {
     const { res, body } = await rpc('tools/list');
     expect(res.status).toBe(200);
     expect(body.error).toBeUndefined();
@@ -523,6 +524,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
       'structured_questions',
       'managed_v2',
       'release_usage_limit',
+      'issue_attachments',
     ]);
     // Same registry as tools/list: identical name sets, no second catalog.
     expect([...(caps.structured.tools as string[])].sort()).toEqual([...listedNames].sort());

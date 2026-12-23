@@ -1369,6 +1369,7 @@ export function createWorkQueueService(db: Db, deps?: WorkQueueServiceDeps): Wor
         pullRequests: built.pullRequests,
         issueDecisions: built.issueDecisions,
         omittedHistory: built.omittedHistory,
+        attachments: built.attachments,
       };
     });
   }

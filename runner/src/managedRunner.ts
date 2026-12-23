@@ -17,6 +17,12 @@ import {
   type MaterializeSkillsInput,
   type MaterializeSkillsResult,
 } from './skills.js';
+import {
+  AttachmentDownloadError,
+  buildAttachmentAppendix,
+  materializeAttachments,
+  type DownloadedAttachment,
+} from './attachments.js';
 import { consoleLogger, type RunnerLogger } from './runner.js';
 import type { AgentSpawner, SpawnOutcome } from './spawner.js';
 import {
@@ -487,6 +493,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
   // responses never rewind it); a hint itself grants nothing — the
   // claim that follows decides authoritatively.
   let waitFeatureAdvertised = false;
+  let attachmentsFeatureAdvertised = false;
   const waitRevision: Record<string, number> = {};
   let stopped = false;
   let polling = false;
@@ -558,6 +565,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       advertised.includes('wait_for_work') &&
       typeof client.waitForWork === 'function';
     usageLimitReleaseAdvertised = capabilities.features.includes('release_usage_limit');
+    attachmentsFeatureAdvertised = capabilities.features.includes('issue_attachments');
     capabilityVerified = true;
     return null;
   }
@@ -1309,17 +1317,83 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         }
       }
 
+      let downloadedAttachments: DownloadedAttachment[] = [];
+      if (attachmentsFeatureAdvertised) {
+        if (!workspace) {
+          entry.errors++;
+          logger.error(`run ${control.runId}: attachment download requires a provisioned workspace; not spawning`);
+          await dispatchRelease('workspace_uncertain', false);
+          return entry;
+        }
+        if (typeof client.downloadAttachment !== 'function') {
+          entry.errors++;
+          logger.error(
+            `run ${control.runId}: server advertises issue_attachments but this client cannot download; not spawning`,
+          );
+          await dispatchRelease('crash', true);
+          return entry;
+        }
+        try {
+          const homeDir = deps.homeDir ?? homedir();
+          const rootInput = config.managedWorkspaceRoot?.trim();
+          let containmentRoot: string | undefined;
+          if (rootInput) {
+            const rootRaw = expandHome(rootInput, homeDir);
+            const rootAbs = isAbsolute(rootRaw) ? rootRaw : resolve(deps.cwd ?? process.cwd(), rootRaw);
+            containmentRoot = (await realpath(rootAbs).catch(() => null)) ?? undefined;
+          }
+          const files = freshWork.attachments ?? [];
+          downloadedAttachments = await materializeAttachments({
+            workspaceDir: workspace.dir,
+            worktreePaths: Object.values(workspace.pathsByRepositoryId),
+            files,
+            containmentRoot,
+            download: async (id) => {
+              let lastError: unknown = new Error('unknown');
+              for (let attempt = 1; attempt <= MAX_TRANSPORT_ATTEMPTS; attempt++) {
+                try {
+                  return await withRequestTimeout('download_attachment', () =>
+                    client.downloadAttachment!(id),
+                  );
+                } catch (err) {
+                  lastError = err;
+                  if (attempt >= MAX_TRANSPORT_ATTEMPTS) break;
+                }
+              }
+              throw lastError;
+            },
+          });
+        } catch (err) {
+          if (control.leaseLost) {
+            entry.lostLease = 1;
+            logger.error(`run ${control.runId}: lease lost during attachment download; not spawning`);
+            return entry;
+          }
+          const detail = err instanceof Error ? err.message : String(err);
+          logger.error(
+            `run ${control.runId}: attachment download failed after retries (${detail}); not spawning`,
+          );
+          await dispatchRelease(
+            err instanceof AttachmentDownloadError ? 'workspace_uncertain' : 'crash',
+            err instanceof AttachmentDownloadError ? false : true,
+          );
+          return entry;
+        }
+      }
+
       const workspacePrompt = withWorkspaceAppendix(freshWork.prompt, appendixEntries, {
         workBranch,
         notes: workspace.notes,
         sandboxTools: childEnvSource.TASKBOARD_SANDBOX_TOOLS === '1',
         deployedCommit,
       });
-      const prompt = `${
-        skillAppendixIndex
-          ? withSkillAppendix(workspacePrompt, skillAppendixIndex, skillPaths)
-          : workspacePrompt
-      }\n${buildOutcomeInstructions({ runId: freshWork.runId, resultPath })}\n`;
+      const skilledPrompt = skillAppendixIndex
+        ? withSkillAppendix(workspacePrompt, skillAppendixIndex, skillPaths)
+        : workspacePrompt;
+      const attachedPrompt = attachmentsFeatureAdvertised
+        ? `${skilledPrompt.endsWith('\n') ? skilledPrompt : `${skilledPrompt}\n`}\n${buildAttachmentAppendix(downloadedAttachments)}\n`
+        : skilledPrompt;
+      const prompt = `${attachedPrompt}\n${buildOutcomeInstructions({ runId: freshWork.runId, resultPath })}\n`;
       const childEnv = buildManagedChildEnv(childEnvSource, {
         TASKBOARD_ISSUE_KEY: freshWork.issueKey,
         TASKBOARD_RUN_ID: String(freshWork.runId),
@@ -1518,13 +1592,16 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
             logger.warn(
               `run ${control.runId}: retained workspace path(s) for recovery: ${cleanup.retainedPaths.join(', ')}`,
             );
-          } else if (skillDestDir && !workspace.persistent) {
-            // Clean worktrees are gone; leftover skill copies would keep
-            // the run directory from being removed.
-            await rm(skillDestDir, { recursive: true, force: true }).catch(() => undefined);
-            if (skillRunDir) {
-              await rmdir(skillRunDir).catch(() => undefined);
+          } else if (!workspace.persistent) {
+            // Clean worktrees are gone; leftover skill copies or attachments
+            // would keep the run directory from being removed.
+            if (skillDestDir) {
+              await rm(skillDestDir, { recursive: true, force: true }).catch(() => undefined);
             }
+            await rm(join(workspace.dir, '.attachments'), { recursive: true, force: true }).catch(
+              () => undefined,
+            );
+            await rmdir(skillRunDir ?? workspace.dir).catch(() => undefined);
           }
         } catch {
           entry.retainedWorkspacePaths.push(workspace.cwd);
@@ -1826,6 +1903,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       if (raced.kind === 'error') {
         if (managedErrorCodeOf(raced.err) === 'UNSUPPORTED_PROTOCOL') {
           waitFeatureAdvertised = false;
+          attachmentsFeatureAdvertised = false;
           logger.warn(
             'wait_for_work refused as unsupported by this server; falling back to periodic polling',
           );

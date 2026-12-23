@@ -18,6 +18,7 @@ import { createGithubRoutes } from './routes/github.js';
 import { createInsightsRoutes } from './routes/insights.js';
 import { createInboxRoutes } from './routes/inbox.js';
 import { createAttachmentRoutes, createIssueAttachmentRoutes } from './routes/attachments.js';
+import { createMcpAttachmentRoutes } from './routes/mcpAttachments.js';
 import { createIssuesRoutes } from './routes/issues.js';
 import { createProjectsRoutes } from './routes/projects.js';
 import { createPushRoutes } from './routes/push.js';
@@ -141,6 +142,11 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
   // CSRF — only the bearer token. Stateless Streamable HTTP: a fresh
   // server + transport per request, no session ids.
   const mcpRateLimiter = createMcpRateLimiter({ now: deps.now });
+  // Raw attachment bytes for agents. Same bearer token and per-token
+  // limit as `/mcp`; a session cookie is not accepted. Mounted on the
+  // download path only so `/mcp` itself is not counted twice.
+  app.use('/mcp/attachments/*', requireMcpToken, limitMcpRequests(mcpRateLimiter));
+  app.route('/mcp', createMcpAttachmentRoutes());
   app.all('/mcp', requireMcpToken, limitMcpRequests(mcpRateLimiter), async (c) => {
     const server = createMcpServer({ ...deps, githubClient }, c.get('mcpToken'));
     const transport = new WebStandardStreamableHTTPServerTransport({

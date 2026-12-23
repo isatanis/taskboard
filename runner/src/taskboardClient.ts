@@ -196,6 +196,14 @@ export interface ManagedWorkPayload {
     commitSha: string;
     source: string;
   }>;
+  /** Issue and parent file metadata when the server advertises issue_attachments. */
+  attachments?: Array<{
+    id: number;
+    name: string;
+    type: string;
+    size: number;
+    issueKey: string;
+  }>;
 }
 
 export interface ManagedFollowupPayload {
@@ -288,6 +296,12 @@ export interface ManagedTaskboardClient {
     descriptionMd?: string;
     repositoryIds?: number[];
   }): Promise<ManagedFollowupPayload>;
+  /**
+   * Raw attachment bytes from `GET /mcp/attachments/:id`. Optional so
+   * older test fakes keep compiling; the supervisor skips download when
+   * the method or the `issue_attachments` feature is absent.
+   */
+  downloadAttachment?(id: number): Promise<Buffer | 'missing'>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -474,6 +488,25 @@ function validWorkPayload(value: unknown, tool: string): ManagedWorkPayload {
       throw bad('skillIndex fields are malformed');
     }
   }
+  if (value.attachments !== undefined) {
+    if (!Array.isArray(value.attachments)) throw bad('attachments must be an array');
+    for (const file of value.attachments) {
+      if (
+        !isRecord(file) ||
+        typeof file.id !== 'number' ||
+        !Number.isInteger(file.id) ||
+        file.id < 1 ||
+        typeof file.name !== 'string' ||
+        typeof file.type !== 'string' ||
+        typeof file.size !== 'number' ||
+        !Number.isInteger(file.size) ||
+        file.size < 0 ||
+        typeof file.issueKey !== 'string'
+      ) {
+        throw bad('attachments entries are malformed');
+      }
+    }
+  }
   return value as unknown as ManagedWorkPayload;
 }
 
@@ -521,6 +554,7 @@ export interface HttpMcpClientOptions {
 }
 
 export class HttpMcpClient implements ManagedTaskboardClient {
+  readonly #baseUrl: string;
   readonly #endpoint: string;
   readonly #token: string;
   readonly #fetchFn: typeof fetch;
@@ -528,10 +562,23 @@ export class HttpMcpClient implements ManagedTaskboardClient {
   #nextId = 1;
 
   constructor(options: HttpMcpClientOptions) {
-    this.#endpoint = `${options.baseUrl.replace(/\/+$/, '')}/mcp`;
+    this.#baseUrl = options.baseUrl.replace(/\/+$/, '');
+    this.#endpoint = `${this.#baseUrl}/mcp`;
     this.#token = options.token;
     this.#fetchFn = options.fetchFn ?? fetch;
     this.#requestTimeoutMs = options.requestTimeoutMs ?? 0;
+  }
+
+  async downloadAttachment(id: number): Promise<Buffer | 'missing'> {
+    const res = await this.#fetchFn(`${this.#baseUrl}/mcp/attachments/${id}`, {
+      method: 'GET',
+      headers: { authorization: `Bearer ${this.#token}` },
+    });
+    if (res.status === 404) return 'missing';
+    if (!res.ok) {
+      throw new TaskboardHttpError(res.status, `attachment download failed (${res.status})`);
+    }
+    return Buffer.from(await res.arrayBuffer());
   }
 
   async listTools(): Promise<string[]> {

@@ -165,3 +165,38 @@ export function contentDispositionHeader(
 }
 
 export const ATTACHMENT_DOWNLOAD_CSP = "default-src 'none'; frame-ancestors 'none'; sandbox";
+
+export const ATTACHMENT_NOT_TEXT_MESSAGE =
+  'This file is not text. Images and PDFs are not returned as bytes; download the file instead.';
+
+export function isTextAttachmentType(contentType: string): boolean {
+  return contentType === 'text/plain';
+}
+
+/**
+ * UTF-8 page of a text attachment. `offset` is a byte index and must land
+ * on a character boundary; `limit` is a maximum byte count. The returned
+ * slice never splits a multi-byte sequence.
+ */
+export function sliceUtf8Page(
+  bytes: Buffer,
+  offset: number,
+  limit: number,
+): { text: string; nextOffset: number | null; done: boolean } {
+  if (offset > bytes.length) {
+    throw new ApiError(400, 'Offset is past the end of the file');
+  }
+  if (offset > 0 && offset < bytes.length && (bytes[offset]! & 0xc0) === 0x80) {
+    throw new ApiError(400, 'Offset is not a UTF-8 character boundary');
+  }
+  let end = Math.min(bytes.length, offset + limit);
+  while (end > offset && end < bytes.length && (bytes[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  if (end === offset && offset < bytes.length) {
+    throw new ApiError(400, 'Page size is too small for the next character');
+  }
+  const text = bytes.subarray(offset, end).toString('utf8');
+  const done = end >= bytes.length;
+  return { text, nextOffset: done ? null : end, done };
+}
