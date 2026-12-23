@@ -2672,6 +2672,8 @@ describe('usage cap', () => {
     expect(h.client.claims).toHaveLength(1);
     expect(h.logs.filter((l) => l.includes('usage cap reached'))).toHaveLength(1);
     expect(h.logs.join('\n')).toContain(new Date(BASE + HOUR).toISOString());
+    // Once for the capability gate, then a check-in on each paused wake-up.
+    expect(h.client.getCapabilitiesCalls).toBe(3);
 
     h.clock.nowMs = BASE + HOUR;
     wakers.shift()!();

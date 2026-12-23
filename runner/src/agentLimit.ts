@@ -20,13 +20,18 @@ const HINT_LIMIT = 300;
 // Every pattern is anchored to the start of the line: an agent that merely
 // writes about rate limits and then fails must not pause the runner.
 const ERROR_PREFIX = /^[\s>!×✗✖⚠●•⎿]*((?:(?:api )?[a-z]*error:\s*)*)/i;
+// Only limits that belong to the account. A context, turn, token or file-size
+// limit is about the work, and must count as a failed attempt.
 const ACCOUNT_LIMIT_PATTERNS = [
-  /^you(?:'ve| have) (?:hit|reached) your (?:[\w.-]+ ){0,6}?limits?\b/i,
-  /^(?:(?:claude(?: ai)?|5-hour|weekly|session) )?(?:(?:usage|rate) )?limit reached(?=$|\s*[|·∙.:;,(])/i,
+  /^you(?:'ve| have) (?:hit|reached) your limits?(?=$|\s*[|·∙.:;,(—-])/i,
+  /^you(?:'ve| have) (?:hit|reached) your (?:[\w.-]+ ){0,6}?(?:usage|rate|session|weekly|monthly|daily|\d+-hour|spend|spending) limits?\b/i,
+  /^you(?:'re| are) out of (?:extra )?usage\b/i,
+  /^(?:(?:claude(?: ai)?|5-hour|weekly|session) (?:(?:usage|rate) )?|(?:usage|rate) )limit reached(?=$|\s*[|·∙.:;,(])/i,
 ];
 /** Too generic on their own; only count when the CLI printed them as an error. */
 const ERROR_ONLY_PATTERNS = [
   /^429\b.*(?:rate.?limit|too many requests|quota)/i,
+  /^request rejected \(429\)/i,
   /^rate[ _-]?limit(?:_error| (?:exceeded|reached))/i,
   /^you exceeded your current quota/i,
   /^insufficient_quota\b/i,
@@ -223,6 +228,8 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[redacted]'],
   [/\b(Bearer|Basic)\s+[^\s"']+/gi, '$1 [redacted]'],
   [/\b(?:tb_|github_pat_|gh[pousr]_|sk-|xai-|xox[a-z]-)[\w-]+/g, '[redacted]'],
+  [/\b(?:crsr_|key_|glpat-)[\w-]{8,}/g, '[redacted]'],
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[redacted]'],
   [/\beyJ[\w-]*\.[\w-]*(?:\.[\w-]*)?/g, '[redacted]'],
   [/(:\/\/)[^/\s@]+@/g, '$1[redacted]@'],
   [/((?:token|secret|passw(?:or)?d|api[_-]?key)["']?\s*[=:]\s*["']?)[^\s"',&]+/gi, '$1[redacted]'],

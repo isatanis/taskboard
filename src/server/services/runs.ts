@@ -1,6 +1,6 @@
-import { and, asc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
-import { agentRuns, apiTokens, issueLinks, issueQuestions, issueRepositories, issues, reviewRequests, workOrders } from '../db/schema.js';
+import { agentRuns, apiTokens, issueLinks, issueQuestions, issueRepositories, issues, reviewRequests, workEvents, workOrders } from '../db/schema.js';
 import { ApiError, firstIssueMessage } from '../lib/errors.js';
 import type { AgentTokenActor } from '../lib/attribution.js';
 import { insertIssueQuestionRow, type IssueQuestionRow } from '../lib/questions.js';
@@ -290,6 +290,36 @@ interface TerminalOutcomeOptions {
 }
 
 const USAGE_LIMIT_REQUEUE_MS = 60_000;
+/**
+ * This many `usage_limit` releases in a row hold the order: with the runner's
+ * backoff that is over a day, or the output was misread as a limit.
+ */
+export const MAX_CONSECUTIVE_USAGE_LIMITS = 12;
+
+/** True when the order's last runs since any human retry were all `usage_limit`. */
+async function usageLimitExhausted(executor: Executor, orderId: number): Promise<boolean> {
+  const [retried] = await executor
+    .select({ at: workEvents.at })
+    .from(workEvents)
+    .where(and(eq(workEvents.orderId, orderId), eq(workEvents.kind, 'order_retried')))
+    .orderBy(desc(workEvents.id))
+    .limit(1);
+  const recent = await executor
+    .select({ failureCode: agentRuns.failureCode })
+    .from(agentRuns)
+    .where(
+      and(
+        eq(agentRuns.orderId, orderId),
+        retried ? gt(agentRuns.startedAt, retried.at) : undefined,
+      ),
+    )
+    .orderBy(desc(agentRuns.attempt))
+    .limit(MAX_CONSECUTIVE_USAGE_LIMITS);
+  return (
+    recent.length === MAX_CONSECUTIVE_USAGE_LIMITS &&
+    recent.every((run) => run.failureCode === 'usage_limit')
+  );
+}
 
 /**
  * Move a finished attempt's order to retry_wait (backoff from the new
@@ -641,17 +671,18 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
             .update(agentRuns)
             .set({ ...runUsageColumns(parsedUsage), state: 'released', finishedAt: at, failureCode: parsed.data.reason })
             .where(eq(agentRuns.id, ctx.run.id));
+          const exhausted = await usageLimitExhausted(tx, ctx.order.id);
           const updated = await applyTerminalOutcome(tx, ctx, at, {
             failureCount: ctx.order.consecutiveFailures,
-            retryable: true,
-            requeueAfterMs: USAGE_LIMIT_REQUEUE_MS,
-            holdReason: parsed.data.reason,
+            retryable: !exhausted,
+            ...(exhausted ? {} : { requeueAfterMs: USAGE_LIMIT_REQUEUE_MS }),
+            holdReason: 'usage_limit_repeated',
             actor,
             payloadExtra: {
               managedRelease: true,
               runId: ctx.run.id,
               reason: parsed.data.reason,
-              retryable: true,
+              retryable: !exhausted,
             },
           });
           await insertWorkEvent(tx, {

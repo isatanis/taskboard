@@ -990,7 +990,7 @@ export function registerTools(
     {
       title: 'Release a managed run',
       description:
-        'End your live managed run without submitting: `voluntary` hands the work back held for a human; `invalid_result`/`workspace_uncertain`/`deploy_not_observed` are nonretryable failures; `crash`/`timeout` follow the order retry policy; `usage_limit` (the agent account is rate or usage limited) re-queues the work after a minute without counting a failure. Only the owning token may release. Replaying the same `request_id` returns the recorded outcome without repeating effects.',
+        'End your live managed run without submitting: `voluntary` hands the work back held for a human; `invalid_result`/`workspace_uncertain`/`deploy_not_observed` are nonretryable failures; `crash`/`timeout` follow the order retry policy; `usage_limit` (the agent account is rate or usage limited) re-queues the work after a minute without counting a failure, and holds it after 12 such releases in a row. Only the owning token may release. Replaying the same `request_id` returns the recorded outcome without repeating effects.',
       inputSchema: mcpReleaseWorkInputSchema,
       outputSchema: releaseRunResponseSchema,
     },

@@ -1880,6 +1880,12 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         }
         if (stopped) break;
         if (usageWaitMs !== null) {
+          // A paused runner claims nothing, and the server reports a silent
+          // one as offline. Any authenticated call counts as a check-in.
+          await withRequestTimeout('get_capabilities', () => client.getCapabilities()).catch(
+            () => undefined,
+          );
+          if (stopped) break;
           const waits: Array<Promise<unknown>> = [waitOrStop(usageWaitMs)];
           if (inFlight.size > 0) waits.push(Promise.race([...inFlight.values()]));
           await Promise.race(waits);

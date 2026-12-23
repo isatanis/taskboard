@@ -33,6 +33,10 @@ describe('detectAgentLimit', () => {
     "\u001b[31mError: You've hit your usage limit\u001b[0m",
     'API Error: 429 {"type":"error","error":{"type":"rate_limit_error"}}',
     'Error: Rate limit exceeded',
+    "You're out of extra usage · resets 3pm (Europe/London)",
+    'API Error: Request rejected (429)',
+    "You've reached your weekly limit",
+    "You've hit your monthly spend limit.",
     'ConnectError: [resource_exhausted] Error',
     '{"type":"result","is_error":true,"result":"Claude AI usage limit reached|1798034400"}',
   ])('recognises %s', (line) => {
@@ -46,6 +50,12 @@ describe('detectAgentLimit', () => {
     'Rate limit exceeded is now returned by the login route.',
     'Usage limit reached handling was added.',
     '{"type":"result","is_error":false,"result":"Claude AI usage limit reached|1798034400"}',
+    "You've reached your context window limit",
+    'You have hit your max turns limit',
+    "You've hit your token limit",
+    "You've reached your output limit.",
+    'Error: You have reached your file size limit',
+    'Error: limit reached',
     'TypeError: cannot read properties of undefined',
   ])('ignores %s', (line) => {
     expect(detect(line)).toBeNull();
@@ -127,8 +137,12 @@ describe('failure hint', () => {
       'opaque-bearer-value',
       'hunter2pass',
       'known-exact-value',
+      'crsr_abc123def456',
+      'key_abc123def456',
+      'glpat-abc123def456',
+      'AKIAABCDEFGHIJKLMNOP',
     ];
-    const text = `a ${secrets.slice(0, 5).join(' ')} Authorization: Bearer ${secrets[5]} password=${secrets[6]} ${secrets[7]}`;
+    const text = `a ${secrets.slice(0, 5).join(' ')} Authorization: Bearer ${secrets[5]} password=${secrets[6]} ${secrets.slice(7).join(' ')}`;
     const hint = sanitizeHint(`${text}\u0007\u009b\u202e`, ['known-exact-value']);
     for (const secret of secrets) expect(hint).not.toContain(secret);
     expect(hint).not.toMatch(/[\p{Cc}\p{Cf}]/u);
