@@ -1346,7 +1346,11 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       let childOutcome;
       try {
         childOutcome = await readOutcomeFile(resultPath, freshWork.runId);
-      } catch {
+      } catch (err) {
+        // Local log only: the release carries no detail, and the file is removed.
+        logger.error(
+          `run ${control.runId}: outcome file rejected: ${JSON.stringify((err instanceof Error ? err.message : String(err)).slice(0, 300))}`,
+        );
         await dispatchRelease('invalid_result', false, () => {
           entry.invalidResult++;
         });

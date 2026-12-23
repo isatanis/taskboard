@@ -367,7 +367,7 @@ journalctl -u taskboard-runner@claude -f
 - **QA run held as `deploy_not_observed`** — the health URL never reported the merged commit within `deployTimeoutMs`. Check that the deploy finished and that the app exposes its commit on the health URL (Coolify: `SOURCE_COMMIT` must reach the running app; Taskboard itself reports it on `/healthz` when `SOURCE_COMMIT` is set), that `healthUrl` in the project's factory settings is reachable from the runner machine, and that the merged commit is the one deployed. Then retry the held QA order from the work controls.
 - **Managed provisioning refuses `projectSlug`** — the work's project slug is not a safe directory component. No child was started; the control plane must send a slug that is a single path segment.
 - **Runner logs `usage cap reached ... not claiming work until <time>`** — `RUNNER_MAX_RUNS_PER_WINDOW` starts have been used in the window. This is intended; the runner resumes by itself. Delete `<root>/.usage/<agentId>.json` only if you deliberately want to reset the count.
-- **Agent exits cleanly but the issue never completes** — the child must write a valid outcome file. The supervisor submits that outcome with `submit_work`. A missing or malformed file is released as `invalid_result` and held for a human.
+- **Agent exits cleanly but the issue never completes** — the child must write a valid outcome file. The supervisor submits that outcome with `submit_work`. A missing or malformed file is released as `invalid_result` and held for a human. The runner log names the reason (`outcome file rejected: …`).
 
 ## See also
 

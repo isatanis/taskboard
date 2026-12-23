@@ -408,6 +408,25 @@ describe('parseOutcomeText usage (6B)', () => {
 });
 
 describe('buildOutcomeInstructions', () => {
+  it('shows a pr artifact the parser accepts', () => {
+    const text = buildOutcomeInstructions({ runId: 42, resultPath: '/x/result.json' });
+    const example = /\{"role":"pr".*?\}/.exec(text)?.[0] ?? '';
+    const artifact = JSON.parse(example);
+    const parse = (value: unknown) =>
+      parseOutcomeText(
+        JSON.stringify({
+          run_id: 42,
+          type: 'submission',
+          submission: { summary: 's', checks: [], artifacts: [value] },
+        }),
+        42,
+      );
+    expect(parse(artifact)).toMatchObject({
+      submission: { artifacts: [{ kind: 'pr', repositoryId: 1, headSha: expect.any(String) }] },
+    });
+    expect(() => parse({ ...artifact, head_sha: undefined })).toThrow(/head_sha/);
+  });
+
   it('describes the file protocol with the run id and no credentials', () => {
     const text = buildOutcomeInstructions({
       runId: 42,
