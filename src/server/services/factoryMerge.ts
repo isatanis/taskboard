@@ -680,6 +680,14 @@ export function createFactoryMergeService(
         .orderBy(desc(workOrders.id))
         .limit(MERGE_SWEEP_LIMIT);
       for (const { orderId } of rows) await repairKnownConflict(orderId);
+      // Right after a merge GitHub can still report the state from before it.
+      if (rows.length > 0) {
+        schedule(async () => {
+          for (const { orderId } of rows) {
+            await repairKnownConflict(orderId, MERGEABILITY_RECHECK_MS.length);
+          }
+        }, MERGEABILITY_RECHECK_MS[0]!);
+      }
       return rows.length;
     } catch (err) {
       console.error(`Conflict check after a merge failed: ${describeError(err)}`);

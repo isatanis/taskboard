@@ -764,6 +764,19 @@ describe.skipIf(!url)('factory merge and CI repair', () => {
       expect(await reviewRows()).toEqual([expect.objectContaining({ state: 'cancelled' })]);
     });
 
+    it('looks once more after a merge, when GitHub still reported the old state', async () => {
+      const s = await submitted();
+      const { service, scheduled } = deferredService();
+      expect(await service.handleRepositoryMerged(s.repo.id)).toBe(1);
+      expect(await states(s.issue.id)).toEqual(['submitted']);
+      expect(scheduled.map((entry) => entry.ms)).toEqual([30_000]);
+
+      dirty();
+      await scheduled[0]!.task();
+      expect(await states(s.issue.id)).toEqual(['superseded', 'queued']);
+      expect(scheduled).toHaveLength(1);
+    });
+
     it('lets a running review finish and repairs on its verdict', async () => {
       const s = await submitted();
       const review = await s.acquireReview();
