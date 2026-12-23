@@ -508,6 +508,8 @@ export function registerTools(
             'server_prompt',
             'structured_questions',
             'managed_v2',
+            // `release_work` accepts `usage_limit`; runners send `crash` without it.
+            'release_usage_limit',
             // Wake hints (7D) are opt-in and default off: advertised
             // only when this server enabled wait_for_work, so an
             // upgraded runner falls back to polling against a server
@@ -988,7 +990,7 @@ export function registerTools(
     {
       title: 'Release a managed run',
       description:
-        'End your live managed run without submitting: `voluntary` hands the work back held for a human; `invalid_result`/`workspace_uncertain`/`deploy_not_observed` are nonretryable failures; `crash`/`timeout` follow the order retry policy. Only the owning token may release. Replaying the same `request_id` returns the recorded outcome without repeating effects.',
+        'End your live managed run without submitting: `voluntary` hands the work back held for a human; `invalid_result`/`workspace_uncertain`/`deploy_not_observed` are nonretryable failures; `crash`/`timeout` follow the order retry policy; `usage_limit` (the agent account is rate or usage limited) re-queues the work after a minute without counting a failure. Only the owning token may release. Replaying the same `request_id` returns the recorded outcome without repeating effects.',
       inputSchema: mcpReleaseWorkInputSchema,
       outputSchema: releaseRunResponseSchema,
     },

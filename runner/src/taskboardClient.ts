@@ -220,6 +220,7 @@ export type ManagedReleaseReason =
   | 'invalid_result'
   | 'workspace_uncertain'
   | 'deploy_not_observed'
+  | 'usage_limit'
   | 'crash'
   | 'timeout';
 

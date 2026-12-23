@@ -328,6 +328,26 @@ describe.skipIf(!url)('agent runs: leases, fencing, release and expiry (2C)', ()
     expect((await orderRow(first.order.id)).consecutiveFailures).toBe(1);
   });
 
+  it('usage_limit release re-queues without counting a failure, even past the attempt cap', async () => {
+    const { owner, work, order, issue } = await acquiredRun();
+    const runsSvc = createRunsService(testDb, { now });
+    // One more failure would hold the order.
+    await testDb.update(workOrders).set({ consecutiveFailures: 2 }).where(eq(workOrders.id, order.id));
+
+    const out = await runsSvc.release(owner, { runId: work.runId, requestId: randomUUID() }, 'usage_limit', true);
+    expect(out.orderState).toBe('retry_wait');
+    const run = await runRow(work.runId);
+    expect(run.state).toBe('released');
+    expect(run.failureCode).toBe('usage_limit');
+    const orderAfter = await orderRow(order.id);
+    expect(orderAfter.consecutiveFailures).toBe(2);
+    expect(orderAfter.holdReason).toBeNull();
+    expect(orderAfter.retryAt!.getTime() - now().getTime()).toBe(60_000);
+    const issueAfter = await issueRow(issue.id);
+    expect(issueAfter.status).toBe('todo');
+    expect(issueAfter.assigneeKind).toBe('agent');
+  });
+
   it('voluntary release holds work without counting a failure; same-UUID replay is free, new-UUID duplicate conflicts', async () => {
     const { owner, work, order, issue } = await acquiredRun();
     const runsSvc = createRunsService(testDb, { now });

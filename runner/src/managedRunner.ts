@@ -28,6 +28,13 @@ import {
 import { waitForDeploy, type DeployWaitOptions } from './deployWait.js';
 import { createUsageWindow, usageFilePath, type UsageWindow } from './usageWindow.js';
 import {
+  createLimitCooldown,
+  detectAgentLimit,
+  failureHint,
+  limitFilePath,
+  sanitizeHint,
+} from './agentLimit.js';
+import {
   cleanupIssueWorkspace as defaultCleanupIssueWorkspace,
   prepareWorkspace as defaultPrepareWorkspace,
   isInside,
@@ -131,7 +138,7 @@ export interface ManagedPollSummary {
    * discarded with the terminal outcome.
    */
   unsubmittedFollowups: string[];
-  /** True when the usage cap stopped claiming at the end of this cycle. */
+  /** True when the usage cap or an account limit cool-down stopped claiming at the end of this cycle. */
   usagePaused: boolean;
   /** Run starts inside the usage window, or null when no cap is configured. */
   usageStarts: number | null;
@@ -428,25 +435,39 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
     config.managedOutcomeRoot ??
     join(config.managedWorkspaceRoot ?? join(tmpdir(), 'taskboard-managed'), '.outcomes');
   const capacity = Math.max(1, config.maxConcurrent || 1);
+  const stateRoot = ((): string => {
+    const rootRaw = expandHome(
+      config.managedWorkspaceRoot ?? join(tmpdir(), 'taskboard-managed'),
+      deps.homeDir ?? homedir(),
+    );
+    return isAbsolute(rootRaw) ? rootRaw : resolve(cwdBase, rootRaw);
+  })();
   const usage: UsageWindow | null =
     config.maxRunsPerWindow !== undefined && agentId !== undefined
       ? createUsageWindow({
-          file: usageFilePath(
-            ((): string => {
-              const rootRaw = expandHome(
-                config.managedWorkspaceRoot ?? join(tmpdir(), 'taskboard-managed'),
-                deps.homeDir ?? homedir(),
-              );
-              return isAbsolute(rootRaw) ? rootRaw : resolve(cwdBase, rootRaw);
-            })(),
-            agentId,
-          ),
+          file: usageFilePath(stateRoot, agentId),
           maxRuns: config.maxRunsPerWindow,
           windowMs: config.usageWindowMs ?? RUNNER_DEFAULTS.usageWindowMs,
           now: now(),
           logger,
         })
       : null;
+  const cooldown = createLimitCooldown({
+    file:
+      agentId !== undefined && config.managedWorkspaceRoot !== undefined
+        ? limitFilePath(stateRoot, agentId)
+        : null,
+    now: now(),
+    logger,
+  });
+  // Exact values to strip from anything logged about a child's output.
+  const knownSecrets = [
+    config.apiToken,
+    ...Object.entries(childEnvSource)
+      .filter(([name]) => /TOKEN|SECRET|PASSWORD|KEY/i.test(name))
+      .map(([, value]) => value ?? ''),
+  ].filter((value): value is string => typeof value === 'string' && value !== '');
+  let usageLimitReleaseAdvertised = false;
   const usageRecorded = new Set<number>();
   let usagePauseLoggedFor: number | null = null;
 
@@ -529,6 +550,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       capabilities.tools.includes('wait_for_work') &&
       advertised.includes('wait_for_work') &&
       typeof client.waitForWork === 'function';
+    usageLimitReleaseAdvertised = capabilities.features.includes('release_usage_limit');
     capabilityVerified = true;
     return null;
   }
@@ -1336,11 +1358,34 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         return entry;
       }
       if (outcome.error !== undefined || outcome.exitCode !== 0) {
+        const exit = `exit ${outcome.exitCode ?? outcome.signal ?? 'none'}`;
+        const limit =
+          outcome.error === undefined && outcome.exitCode !== null
+            ? detectAgentLimit(outcome, now())
+            : null;
+        if (limit !== null) {
+          // Set before the release, so no other slot claims in between.
+          const until = cooldown.hit(now(), limit.resetAt);
+          logger.warn(
+            `run ${control.runId}: agent account limit (${exit}): ${JSON.stringify(sanitizeHint(limit.line, knownSecrets))}; not claiming new work until ${new Date(until).toISOString()} (${limit.resetAt === null ? 'default backoff' : 'reset reported by the CLI'})`,
+          );
+          // A server without the feature only knows `crash`, which counts an attempt.
+          await dispatchRelease(usageLimitReleaseAdvertised ? 'usage_limit' : 'crash', true);
+          return entry;
+        }
+        const hint =
+          outcome.error !== undefined
+            ? sanitizeHint(outcome.error, knownSecrets)
+            : failureHint(outcome, knownSecrets);
+        logger.error(
+          `run ${control.runId}: agent command failed (${exit}): ${hint === '' ? 'no output' : JSON.stringify(hint)}`,
+        );
         await dispatchRelease('crash', true, () => {
           entry.failed++;
         });
         return entry;
       }
+      cooldown.clear(now());
 
       // Clean exit: completion is the outcome document, never stdout.
       let childOutcome;
@@ -1564,8 +1609,10 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
    * only when recorded starts alone fill the window.
    */
   function usageGate(): { paused: boolean; resumeAt: number | null } {
-    if (usage === null) return { paused: false, resumeAt: null };
     const at = now();
+    const cooling = cooldown.until(at);
+    if (cooling !== null) return { paused: true, resumeAt: cooling };
+    if (usage === null) return { paused: false, resumeAt: null };
     const starts = usage.count(at);
     const unrecorded = [...inFlight.keys()].filter((id) => !usageRecorded.has(id)).length;
     if (starts + unrecorded < usage.maxRuns) return { paused: false, resumeAt: null };
@@ -1579,6 +1626,12 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
     if (resumeAt === null) return;
     if (usagePauseLoggedFor === resumeAt) return;
     usagePauseLoggedFor = resumeAt;
+    if (cooldown.until(now()) !== null) {
+      logger.warn(
+        `agent account limit cool-down: not claiming work until ${new Date(resumeAt).toISOString()}`,
+      );
+      return;
+    }
     logger.warn(
       `usage cap reached (${usage!.maxRuns} runs per ${usage!.windowMs} ms); not claiming work until ${new Date(resumeAt).toISOString()}`,
     );
@@ -1664,8 +1717,8 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       }
       return summary;
     } finally {
+      summary.usagePaused = usageGate().paused;
       if (usage !== null) {
-        summary.usagePaused = usageGate().paused;
         summary.usageStarts = usage.count(now());
         summary.usageMaxRuns = usage.maxRuns;
       }
