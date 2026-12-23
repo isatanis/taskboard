@@ -9,6 +9,7 @@ import {
   type CamelFollowup,
   type CamelSubmission,
   type CamelUsage,
+  type ChildOutcome,
 } from './outcome.js';
 import { expandHome, withSkillAppendix, withWorkspaceAppendix } from './prompt.js';
 import {
@@ -1357,44 +1358,61 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         });
         return entry;
       }
-      if (outcome.error !== undefined || outcome.exitCode !== 0) {
+      const cleanExit = outcome.error === undefined && outcome.exitCode === 0;
+      // A signal may have cut the child off mid-task, so only its own exit
+      // lets the outcome file speak for the run.
+      const selfExited = outcome.error === undefined && outcome.exitCode !== null;
+      const limit = !cleanExit && selfExited ? detectAgentLimit(outcome, now()) : null;
+      // Set before any await, so no other slot claims in between.
+      const until = limit === null ? null : cooldown.hit(now(), limit.resetAt);
+
+      // Completion is the outcome document, never stdout or the exit code: a
+      // CLI can exit nonzero after the work is done.
+      let childOutcome: ChildOutcome | null = null;
+      let rejection: unknown;
+      if (selfExited) {
+        try {
+          childOutcome = await readOutcomeFile(resultPath, freshWork.runId);
+        } catch (err) {
+          rejection = err;
+        }
+      }
+
+      if (!cleanExit) {
         const exit = `exit ${outcome.exitCode ?? outcome.signal ?? 'none'}`;
-        const limit =
-          outcome.error === undefined && outcome.exitCode !== null
-            ? detectAgentLimit(outcome, now())
-            : null;
+        const kept = childOutcome === null ? '' : '; keeping its valid outcome';
         if (limit !== null) {
-          // Set before the release, so no other slot claims in between.
-          const until = cooldown.hit(now(), limit.resetAt);
           logger.warn(
-            `run ${control.runId}: agent account limit (${exit}): ${JSON.stringify(sanitizeHint(limit.line, knownSecrets))}; not claiming new work until ${new Date(until).toISOString()} (${limit.resetAt === null ? 'default backoff' : 'reset reported by the CLI'})`,
+            `run ${control.runId}: agent account limit (${exit}): ${JSON.stringify(sanitizeHint(limit.line, knownSecrets))}; not claiming new work until ${new Date(until!).toISOString()} (${limit.resetAt === null ? 'default backoff' : 'reset reported by the CLI'})${kept}`,
           );
-          // A server without the feature only knows `crash`, which counts an attempt.
-          await dispatchRelease(usageLimitReleaseAdvertised ? 'usage_limit' : 'crash', true);
+        } else {
+          const hint =
+            outcome.error !== undefined
+              ? sanitizeHint(outcome.error, knownSecrets)
+              : failureHint(outcome, knownSecrets);
+          logger[childOutcome === null ? 'error' : 'warn'](
+            `run ${control.runId}: agent command failed (${exit}): ${hint === '' ? 'no output' : JSON.stringify(hint)}${kept}`,
+          );
+        }
+        if (childOutcome === null) {
+          if (limit !== null) {
+            // A server without the feature only knows `crash`, which counts an attempt.
+            await dispatchRelease(usageLimitReleaseAdvertised ? 'usage_limit' : 'crash', true);
+          } else {
+            await dispatchRelease('crash', true, () => {
+              entry.failed++;
+            });
+          }
           return entry;
         }
-        const hint =
-          outcome.error !== undefined
-            ? sanitizeHint(outcome.error, knownSecrets)
-            : failureHint(outcome, knownSecrets);
-        logger.error(
-          `run ${control.runId}: agent command failed (${exit}): ${hint === '' ? 'no output' : JSON.stringify(hint)}`,
-        );
-        await dispatchRelease('crash', true, () => {
-          entry.failed++;
-        });
-        return entry;
       }
+      // A no-op while a cool-down is still running.
       cooldown.clear(now());
 
-      // Clean exit: completion is the outcome document, never stdout.
-      let childOutcome;
-      try {
-        childOutcome = await readOutcomeFile(resultPath, freshWork.runId);
-      } catch (err) {
+      if (childOutcome === null) {
         // Local log only: the release carries no detail, and the file is removed.
         logger.error(
-          `run ${control.runId}: outcome file rejected: ${JSON.stringify((err instanceof Error ? err.message : String(err)).slice(0, 300))}`,
+          `run ${control.runId}: outcome file rejected: ${JSON.stringify((rejection instanceof Error ? rejection.message : String(rejection)).slice(0, 300))}`,
         );
         await dispatchRelease('invalid_result', false, () => {
           entry.invalidResult++;
