@@ -1849,9 +1849,26 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
     return stopped ? 'stopped' : 'refused';
   }
 
+  // A pending timer keeps the process alive, so the loop's own waits are
+  // cancelled by stop(). Sleeps inside a run are left alone: it has to drain.
+  const idleTimers = new Set<() => void>();
+
+  function idleSleep(ms: number): Promise<void> {
+    if (deps.sleep) return deps.sleep(ms);
+    return new Promise<void>((res) => {
+      const cancel = (): void => {
+        clearTimeoutFn(handle);
+        idleTimers.delete(cancel);
+        res();
+      };
+      const handle = setTimeoutFn(cancel, ms);
+      idleTimers.add(cancel);
+    });
+  }
+
   async function waitOrStop(ms: number): Promise<void> {
-    if (ms <= 0) return;
-    await Promise.race([sleep(ms), stopPromise]);
+    if (ms <= 0 || stopped) return;
+    await Promise.race([idleSleep(ms), stopPromise]);
   }
 
   async function run(): Promise<void> {
@@ -1979,6 +1996,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
     stop: () => {
       stopped = true;
       resolveStop?.();
+      for (const cancel of [...idleTimers]) cancel();
     },
     inFlightRunIds: () => [...inFlight.keys()],
   };

@@ -116,6 +116,10 @@ class FakeClock {
     await drainMicrotasks();
   }
 
+  get armed(): number {
+    return this.#timers.size;
+  }
+
   /** Whether a timer is armed to fire exactly `ms` from now. */
   dueIn(ms: number): boolean {
     return [...this.#timers.values()].some((t) => t.at === this.nowMs + ms);
@@ -383,6 +387,8 @@ function makeHarness(opts: {
   materializeSkills?: ManagedRunnerDeps['materializeSkills'];
   cleanupResult?: (runId: number, cwd: string) => CleanupResult;
   sleep?: (ms: number) => Promise<void>;
+  /** Leave `sleep` to the runner, which then arms it on the fake timers. */
+  timerSleep?: boolean;
   fetchImpl?: ManagedRunnerDeps['fetchFn'];
   cleanupIssueImpl?: ManagedRunnerDeps['cleanupIssueWorkspace'];
 } = {}): Harness {
@@ -465,7 +471,7 @@ function makeHarness(opts: {
     config: baseConfig(opts.config),
     logger,
     now: () => clock.nowMs,
-    sleep: opts.sleep ?? clock.sleep,
+    ...(opts.timerSleep ? {} : { sleep: opts.sleep ?? clock.sleep }),
     setTimeoutFn: clock.setTimeout,
     clearTimeoutFn: (handle) => clock.clearTimeout(handle as number),
     random: () => 0,
@@ -2772,5 +2778,27 @@ describe('usage cap', () => {
     h.runner.stop();
     for (const w of wakers) w();
     await runPromise;
+  });
+
+  it('stop() cancels the pause timer, so the process can exit', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tb-usage-root-'));
+    dirsToClean.push(dir);
+    const config = { maxRunsPerWindow: 1, usageWindowMs: HOUR, managedWorkspaceRoot: dir };
+    await runOne(harness({ config }), 1);
+    const h = harness({ config, timerSleep: true });
+    const runPromise = h.runner.run();
+    await waitUntil('the usage pause', () => h.clock.dueIn(5 * 60_000));
+    h.runner.stop();
+    await runPromise;
+    expect(h.clock.armed).toBe(0);
+  });
+
+  it('stop() cancels the idle poll timer', async () => {
+    const h = harness({ timerSleep: true });
+    const runPromise = h.runner.run();
+    await waitUntil('the idle wait', () => h.clock.dueIn(60_000));
+    h.runner.stop();
+    await runPromise;
+    expect(h.clock.armed).toBe(0);
   });
 });

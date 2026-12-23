@@ -298,7 +298,7 @@ For Grok Build, set `RUNNER_AGENT_COMMAND='grok --no-auto-update --always-approv
 
 ### Stop, restart, and upgrades
 
-`stop` sends one SIGTERM; the entrypoint ignores repeats, so a second `stop`, or interrupting the first one, does not cut the run short. Compose kills the container after `TB_STOP_GRACE` (default `35m`), which must stay above `RUNNER_RUN_TIMEOUT_MS`. An idle runner can take up to its poll or retry wait to exit. `start` after a code change recreates the container and drains the old one first. A changed env file needs `stop` and then `start`.
+`stop` sends one SIGTERM; the entrypoint ignores repeats, so a second `stop`, or interrupting the first one, does not cut the run short. Compose kills the container after `TB_STOP_GRACE` (default `35m`), which must stay above `RUNNER_RUN_TIMEOUT_MS`. An idle or paused runner exits at once, or within 15 s when a `wait_for_work` call is still open. `start` after a code change recreates the container and drains the old one first. A changed env file needs `stop` and then `start`.
 
 A crashed runner is restarted automatically (`restart: unless-stopped`) and its workspaces are still in the data volume. The interrupted run is retried once the server expires its lease.
 
