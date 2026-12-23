@@ -246,6 +246,24 @@ describe('classifyWorkOverviewItem', () => {
     );
     expect(cooling?.attentionKind).toBe('retry_cooldown');
 
+    const limited = classifyWorkOverviewItem(
+      facts({
+        order: { ...order, state: 'retry_wait', retryAt: new Date(NOW.getTime() + 60_000) },
+        run: {
+          id: 3,
+          attempt: 1,
+          state: 'released',
+          failureCode: 'usage_limit',
+          agentDisplayName: 'Runner',
+          startedAt: NOW,
+          heartbeatAt: NOW,
+          expiresAt: null,
+        },
+      }),
+    );
+    expect(limited?.summary).toContain('account limit');
+    expect(limited?.summary).not.toContain('failure');
+
     const due = classifyWorkOverviewItem(
       facts({
         order: { ...order, state: 'retry_wait', retryAt: new Date(NOW.getTime() - 60_000) },

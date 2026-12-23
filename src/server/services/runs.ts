@@ -1,6 +1,6 @@
-import { and, asc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
-import { agentRuns, apiTokens, issueLinks, issueQuestions, issueRepositories, issues, reviewRequests, workOrders } from '../db/schema.js';
+import { agentRuns, apiTokens, issueLinks, issueQuestions, issueRepositories, issues, reviewRequests, workEvents, workOrders } from '../db/schema.js';
 import { ApiError, firstIssueMessage } from '../lib/errors.js';
 import type { AgentTokenActor } from '../lib/attribution.js';
 import { insertIssueQuestionRow, type IssueQuestionRow } from '../lib/questions.js';
@@ -283,8 +283,42 @@ interface TerminalOutcomeOptions {
   failureCount: number;
   retryable: boolean;
   holdReason: string;
+  /** Re-queue after this delay whatever the failure count says. */
+  requeueAfterMs?: number;
   actor: { kind: 'agent' | 'user' | null; token?: { tokenId: number; tokenName: string } };
   payloadExtra: Record<string, unknown>;
+}
+
+const USAGE_LIMIT_REQUEUE_MS = 60_000;
+/**
+ * This many `usage_limit` releases in a row hold the order: with the runner's
+ * backoff that is over a day, or the output was misread as a limit.
+ */
+export const MAX_CONSECUTIVE_USAGE_LIMITS = 12;
+
+/** True when the order's last runs since any human retry were all `usage_limit`. */
+async function usageLimitExhausted(executor: Executor, orderId: number): Promise<boolean> {
+  const [retried] = await executor
+    .select({ at: workEvents.at })
+    .from(workEvents)
+    .where(and(eq(workEvents.orderId, orderId), eq(workEvents.kind, 'order_retried')))
+    .orderBy(desc(workEvents.id))
+    .limit(1);
+  const recent = await executor
+    .select({ failureCode: agentRuns.failureCode })
+    .from(agentRuns)
+    .where(
+      and(
+        eq(agentRuns.orderId, orderId),
+        retried ? gt(agentRuns.startedAt, retried.at) : undefined,
+      ),
+    )
+    .orderBy(desc(agentRuns.attempt))
+    .limit(MAX_CONSECUTIVE_USAGE_LIMITS);
+  return (
+    recent.length === MAX_CONSECUTIVE_USAGE_LIMITS &&
+    recent.every((run) => run.failureCode === 'usage_limit')
+  );
 }
 
 /**
@@ -300,7 +334,9 @@ async function applyTerminalOutcome(
   opts: TerminalOutcomeOptions,
 ): Promise<WorkOrderRow> {
   const maxAttempts = ctx.order.snapshot.maxAttempts ?? 3;
-  const delay = opts.retryable ? retryDelayMs(opts.failureCount, maxAttempts) : null;
+  const delay =
+    opts.requeueAfterMs ??
+    (opts.retryable ? retryDelayMs(opts.failureCount, maxAttempts) : null);
   if (delay !== null) {
     const [updated] = await executor
       .update(workOrders)
@@ -627,6 +663,40 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
           // exactly once and the receipt records that outcome.
           const orderState = await applyExpiry(tx, ctx, at);
           return { resultRef: `agent_run:${ctx.run.id}`, value: { orderState } };
+        }
+        if (parsed.data.reason === 'usage_limit') {
+          // The account is limited, not the work: the attempt is not a
+          // failure, and another agent may take the order.
+          await tx
+            .update(agentRuns)
+            .set({ ...runUsageColumns(parsedUsage), state: 'released', finishedAt: at, failureCode: parsed.data.reason })
+            .where(eq(agentRuns.id, ctx.run.id));
+          const exhausted = await usageLimitExhausted(tx, ctx.order.id);
+          const updated = await applyTerminalOutcome(tx, ctx, at, {
+            failureCount: ctx.order.consecutiveFailures,
+            retryable: !exhausted,
+            ...(exhausted ? {} : { requeueAfterMs: USAGE_LIMIT_REQUEUE_MS }),
+            holdReason: 'usage_limit_repeated',
+            actor,
+            payloadExtra: {
+              managedRelease: true,
+              runId: ctx.run.id,
+              reason: parsed.data.reason,
+              retryable: !exhausted,
+            },
+          });
+          await insertWorkEvent(tx, {
+            issueId: ctx.issue.id,
+            orderId: ctx.order.id,
+            runId: ctx.run.id,
+            kind: 'run_released',
+            at,
+            actorKind: 'agent',
+            reason: parsed.data.reason,
+            fromState: 'running',
+            toState: updated.state,
+          });
+          return { resultRef: `agent_run:${ctx.run.id}`, value: { orderState: updated.state } };
         }
         if (parsed.data.reason === 'voluntary') {
           await tx

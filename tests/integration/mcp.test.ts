@@ -522,6 +522,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
       'server_prompt',
       'structured_questions',
       'managed_v2',
+      'release_usage_limit',
     ]);
     // Same registry as tools/list: identical name sets, no second catalog.
     expect([...(caps.structured.tools as string[])].sort()).toEqual([...listedNames].sort());

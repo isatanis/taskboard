@@ -106,6 +106,7 @@ export interface WorkOverviewRunFacts {
   id: number;
   attempt: number;
   state: AgentRunState;
+  failureCode?: string | null;
   agentDisplayName: string;
   startedAt: Date;
   heartbeatAt: Date | null;
@@ -286,6 +287,8 @@ export function classifyWorkOverviewItem(
         ? 'On hold — required context exceeds the 24 KiB budget; consolidate with the owner'
         : order.holdReason === 'deploy_not_observed'
           ? 'On hold (deploy_not_observed) — the deployed app never reported the merged commit; check the deploy and the health URL, then retry QA'
+        : order.holdReason === 'usage_limit_repeated'
+          ? 'On hold (usage_limit_repeated) — every recent attempt ended on an agent account limit; check the account and the runner log, then retry'
         : order.holdReason === 'factory_cycle_cap'
           ? 'On hold (factory_cycle_cap)'
           : order.holdReason === 'factory_review_inconclusive'
@@ -483,7 +486,10 @@ export function classifyWorkOverviewItem(
     return {
       section: 'needsAttention',
       attentionKind: 'retry_cooldown',
-      summary: `Retry due at ${order.retryAt.toISOString()} after failure`,
+      summary:
+        run?.failureCode === 'usage_limit'
+          ? `Re-queued after an agent account limit; claimable from ${order.retryAt.toISOString()}`
+          : `Retry due at ${order.retryAt.toISOString()} after failure`,
       blocker: `Retry at ${order.retryAt.toISOString()}`,
     };
   }
@@ -802,6 +808,7 @@ export function createWorkOverviewService(
                 id: runRow.id,
                 attempt: runRow.attempt,
                 state: runRow.state,
+                failureCode: runRow.failureCode,
                 agentDisplayName: runRow.agentDisplayName,
                 startedAt: runRow.startedAt,
                 heartbeatAt: runRow.heartbeatAt,
