@@ -437,6 +437,8 @@ describe('buildOutcomeInstructions', () => {
     expect(text).toContain('"run_id":42');
     expect(text).toContain('followups');
     expect(text).toContain('exactly one');
+    expect(text).toContain('stop every background process you started');
+    expect(text).toContain('your last step');
     expect(text).not.toContain('RUNNER_API_TOKEN');
     expect(text).not.toContain('tb_');
   });

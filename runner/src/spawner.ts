@@ -159,6 +159,8 @@ export function parseCommandTemplate(
 }
 
 const TAIL_LIMIT = 8_000;
+/** How long output may keep arriving after the child itself has exited. */
+const EXIT_DRAIN_MS = 1_000;
 
 function appendTail(tail: string, chunk: string): string {
   const next = tail + chunk;
@@ -213,6 +215,7 @@ export class NodeAgentSpawner implements AgentSpawner {
       let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
       let killTimer: ReturnType<typeof setTimeout> | undefined;
       let onAbort: (() => void) | undefined;
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
 
       // Managed spawns (those carrying an abort signal) become their own
       // POSIX process-group leaders so timeout/abort can signal the whole
@@ -255,6 +258,7 @@ export class NodeAgentSpawner implements AgentSpawner {
         if (settled) return;
         settled = true;
         clearTimeout(timeoutTimer);
+        clearTimeout(drainTimer);
         if (onAbort && request.signal) {
           request.signal.removeEventListener('abort', onAbort);
         }
@@ -332,6 +336,20 @@ export class NodeAgentSpawner implements AgentSpawner {
           error: err.message,
           ...(aborted ? { aborted: true } : {}),
         });
+      });
+      // A process the child left behind can hold the output pipes open, which
+      // delays `close` and would turn a finished run into a timeout.
+      child.on('exit', () => {
+        if (!useProcessGroup) return;
+        clearTimeout(timeoutTimer);
+        drainTimer = setTimeout(() => {
+          terminateGroup();
+          // One that left the group survives the signals: stop reading it.
+          drainTimer = setTimeout(() => {
+            child?.stdout?.destroy();
+            child?.stderr?.destroy();
+          }, Math.max(0, request.killGraceMs) + EXIT_DRAIN_MS);
+        }, EXIT_DRAIN_MS);
       });
       child.on('close', (code, signal) => {
         finish({

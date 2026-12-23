@@ -230,6 +230,40 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('managed agent runner (real MCP)
     expect(spawner.calls).toHaveLength(1);
   });
 
+  it('submits the outcome a real child wrote before exiting nonzero', async () => {
+    const { folder, key, agentId, repoId } = await seedManagedWork();
+    const script = join(makeTempDir('tb-fake-agent-'), 'agent.mjs');
+    writeFileSync(
+      script,
+      `#!${process.execPath}
+import { writeFileSync } from 'node:fs';
+writeFileSync(process.env.TASKBOARD_RESULT_PATH, JSON.stringify({
+  run_id: Number(process.env.TASKBOARD_RUN_ID),
+  type: 'submission',
+  submission: {
+    summary: 'Finished before the CLI gave up',
+    checks: [{ criterion_id: 'c1', result: 'pass', evidence: 'ok' }],
+    artifacts: [{ role: 'pr', kind: 'pr', value: 'https://github.com/acme/app/pull/1', repository_id: ${repoId}, head_sha: '${'a'.repeat(40)}' }],
+  },
+}));
+console.error('Error: the wait for background work ran out after 600s');
+process.exit(1);
+`,
+      { mode: 0o755 },
+    );
+    const real = new NodeAgentSpawner();
+    const spawner = new RecordingSpawner();
+    const runner = makeRunner(spawner, agentId, folder, repoId);
+    spawner.spawn = (request) => real.spawn({ ...request, commandTemplate: script });
+
+    const summary = await runner.pollOnce();
+    expect(summary).toMatchObject({ submitted: 1, failed: 0, released: 0 });
+    const [order] = await testDb.select().from(workOrders);
+    expect(order!.consecutiveFailures).toBe(0);
+    const [issue] = await testDb.select().from(issues).where(eq(issues.key, key));
+    expect(['review', 'done']).toContain(issue!.status);
+  });
+
   it('does not spawn while a structured question is open', async () => {
     const { folder, key, agentId, repoId } = await seedManagedWork();
     const issuesSvc = createIssuesService(testDb);

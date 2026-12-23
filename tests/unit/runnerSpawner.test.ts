@@ -213,6 +213,35 @@ describe('NodeAgentSpawner (real child processes)', () => {
   });
 
 
+  it('settles with the child\'s own exit when a leftover process holds the output open', async () => {
+    const dir = makeTempDir();
+    const marker = join(dir, 'leftover.txt');
+    const script = join(dir, 'parent-leftover.mjs');
+    writeFileSync(
+      script,
+      [
+        `import { spawn } from 'node:child_process';`,
+        `spawn(process.execPath, ['-e', "setTimeout(()=>require('fs').writeFileSync(process.argv[1],'ran'),3000)", ${JSON.stringify(marker)}], { stdio: ['ignore', 'inherit', 'inherit'] });`,
+        'setTimeout(() => process.exit(1), 100);',
+        '',
+      ].join('\n'),
+    );
+    const outcome = await new NodeAgentSpawner().spawn(
+      request({
+        commandTemplate: `node ${script}`,
+        cwd: dir,
+        prompt: '',
+        timeoutMs: 2_800,
+        killGraceMs: 100,
+        signal: new AbortController().signal,
+      }),
+    );
+    expect(outcome.timedOut).toBe(false);
+    expect(outcome.exitCode).toBe(1);
+    await new Promise((r) => setTimeout(r, 2_500));
+    expect(existsSync(marker)).toBe(false);
+  }, 10_000);
+
   it('timeout terminates the whole process group (no orphan grandchildren)', async () => {
     const dir = makeTempDir();
     const marker = join(dir, 'grandchild-timeout.txt');

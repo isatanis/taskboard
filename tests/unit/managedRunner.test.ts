@@ -634,21 +634,58 @@ describe('managed runner supervisor', () => {
     ]);
   });
 
-  it('nonzero exit before a confirmed outcome -> release crash (retryable), file ignored', async () => {
+  it('nonzero exit with a valid outcome is submitted like a clean exit and logged once', async () => {
     const h = harness();
     h.client.claimQueue = [work(42, h.clock)];
     h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(42));
     const p = h.runner.pollOnce();
     await untilSpawnPending(h.spawner, 42);
-    h.spawner.resolveFor(42, { exitCode: 3, stderrTail: 'raw secret tail must not be sent' });
+    h.spawner.resolveFor(42, { exitCode: 1, stderrTail: 'Error: the wait for background work ran out' });
     const summary = await p;
-    expect(summary.submitted).toBe(0);
+    expect(summary.submitted).toBe(1);
+    expect(summary.failed).toBe(0);
+    expect(h.client.releases).toHaveLength(0);
+    const lines = h.logs.filter((m) => m.includes('agent command failed'));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('exit 1');
+    expect(lines[0]).toContain('background work ran out');
+    expect(lines[0]).toContain('keeping its valid outcome');
+  });
+
+  it('nonzero exit with a valid question outcome asks the question', async () => {
+    const h = harness();
+    h.spawner.onSpawn = (req) => writeOutcome(req, questionDoc(req.runId!));
+    const summary = await exitWith(h, 42, { exitCode: 1 });
+    expect(summary.questioned).toBe(1);
+    expect(h.client.releases).toHaveLength(0);
+  });
+
+  it.each([
+    ['no outcome file', null],
+    ['a partly written outcome file', JSON.stringify(submissionDoc(42)).slice(0, 40)],
+    ['another run\'s outcome', submissionDoc(41)],
+  ])('nonzero exit with %s -> release crash (retryable), not invalid_result', async (_name, doc) => {
+    const h = harness();
+    if (doc !== null) h.spawner.onSpawn = (req) => writeOutcome(req, doc);
+    const summary = await exitWith(h, 42, { exitCode: 3, stderrTail: 'raw secret tail must not be sent' });
     expect(h.submitCalls).toHaveLength(0);
+    expect(summary.invalidResult).toBe(0);
+    expect(summary.failed).toBe(1);
     expect(h.client.releases).toEqual([
       expect.objectContaining({ runId: 42, reason: 'crash', retryable: true }),
     ]);
     expect(JSON.stringify(h.client.releases)).not.toContain('raw secret tail');
-    expect(summary.released).toBe(1);
+  });
+
+  it.each([
+    ['a signal', { exitCode: null, signal: 'SIGKILL' }],
+    ['a spawn error', { exitCode: null, error: 'spawn ENOENT' }],
+  ])('a child ended by %s is a crash even with a valid outcome file', async (_name, ended) => {
+    const h = harness();
+    h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId!));
+    await exitWith(h, 42, ended);
+    expect(h.submitCalls).toHaveLength(0);
+    expect(h.client.releases).toEqual([expect.objectContaining({ reason: 'crash', retryable: true })]);
   });
 
   const GROK_LIMIT =
@@ -698,6 +735,19 @@ describe('managed runner supervisor', () => {
     const h = harness();
     await exitWith(h, 42, { exitCode: 1, stderrTail: GROK_LIMIT });
     expect(h.client.releases).toEqual([expect.objectContaining({ reason: 'crash', retryable: true })]);
+    const claimed = h.client.claims.length;
+    await h.runner.pollOnce();
+    expect(h.client.claims).toHaveLength(claimed);
+  });
+
+  it('account limit with a valid outcome submits it and still pauses claiming', async () => {
+    const h = harness();
+    h.client.capabilities.features.push('release_usage_limit');
+    h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId!));
+    const summary = await exitWith(h, 42, { exitCode: 1, stderrTail: GROK_LIMIT });
+    expect(summary.submitted).toBe(1);
+    expect(h.client.releases).toHaveLength(0);
+    expect(h.logs.filter((m) => m.includes('agent account limit (exit 1)'))).toHaveLength(1);
     const claimed = h.client.claims.length;
     await h.runner.pollOnce();
     expect(h.client.claims).toHaveLength(claimed);
