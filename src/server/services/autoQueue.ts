@@ -33,6 +33,7 @@ import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import {
   ownerKeySchema,
   workOrderSnapshotSchema,
+  type IssueStatus,
   type WorkOrderKind,
   type WorkOrderSnapshot,
 } from '../../shared/contracts.js';
@@ -70,6 +71,23 @@ type IssueRow = typeof issues.$inferSelect;
 type ProjectRow = typeof projects.$inferSelect;
 type WorkOrderRow = typeof workOrders.$inferSelect;
 
+const QUEUE_STATUS_LABELS: Record<IssueStatus, string> = {
+  backlog: 'backlog',
+  todo: 'to do',
+  in_progress: 'in progress',
+  blocked: 'blocked',
+  review: 'review',
+  done: 'done',
+  cancelled: 'cancelled',
+};
+
+function queueStatusLabel(status: string): string {
+  if (Object.hasOwn(QUEUE_STATUS_LABELS, status)) {
+    return QUEUE_STATUS_LABELS[status as IssueStatus];
+  }
+  return status.replaceAll('_', ' ');
+}
+
 export function autoQueueBlockedReasonText(block: AutoQueueBlock): string {
   switch (block.kind) {
     case 'live_order':
@@ -81,7 +99,7 @@ export function autoQueueBlockedReasonText(block: AutoQueueBlock): string {
     case 'wrong_status':
       return block.status === 'cancelled'
         ? 'Move this issue to Backlog first.'
-        : `Cannot queue: this issue is ${block.status}.`;
+        : `Cannot queue: this issue is ${queueStatusLabel(block.status)}.`;
     case 'has_sub_issues':
       return 'Cannot queue: this issue has sub-issues.';
     case 'review_or_qa':
