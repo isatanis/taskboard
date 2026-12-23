@@ -316,6 +316,7 @@ export default function IssueDetailPage() {
     };
   }, [issue?.id, issue?.parentId, issue?.projectId, issue?.subIssues.length]);
 
+  const workPageRevision = `${issue?.subIssues.map((sub) => sub.id).join(',') ?? ''}|${links.map((link) => link.id).join(',')}`;
   const linkedIdsKey = issue?.repositories.map((repository) => repository.id).join(',') ?? '';
   useEffect(() => {
     if (repoSelectionDirty) return;
@@ -962,6 +963,7 @@ export default function IssueDetailPage() {
       <WorkControls
         issueId={issue.id}
         issueStatus={issue.status}
+        pageRevision={workPageRevision}
         issueDescription={issue.descriptionMd}
         onChanged={() => void refetch().catch(() => undefined)}
         onWorkState={setWorkState}

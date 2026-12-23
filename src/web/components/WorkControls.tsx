@@ -171,6 +171,12 @@ interface WorkControlsProps {
   issueId: number;
   /** A status change made elsewhere on the page reloads the work view. */
   issueStatus: string;
+  /**
+   * Changes when the issue page adds or removes a prerequisite or a
+   * sub-issue. Reloading the view keeps this panel mounted so an open
+   * Revise form is not discarded.
+   */
+  pageRevision: string;
   issueDescription: string;
   /** Called after any successful work mutation so the page can refetch. */
   onChanged?: () => void;
@@ -188,6 +194,7 @@ interface WorkControlsProps {
 export default function WorkControls({
   issueId,
   issueStatus,
+  pageRevision,
   issueDescription,
   onChanged,
   onWorkState,
@@ -219,7 +226,7 @@ export default function WorkControls({
     api<WorkAgentResponse[]>('/api/v1/work/agents')
       .then(setAgents)
       .catch(() => setAgents([]));
-  }, [load, issueStatus]);
+  }, [load, issueStatus, pageRevision]);
 
   const workState =
     view === null
