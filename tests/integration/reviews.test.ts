@@ -2930,4 +2930,43 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
       expect(s.work.sourceIssueKey ?? null).toBeNull();
     });
   });
+
+  it('queues a review of an unprioritised source after urgent work and before new high work', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    async function newWork(title: string, priority: 'urgent' | 'high') {
+      const issue = await insertUnqueuedIssue(testDb, { projectId: s.project.id, title, priority });
+      await createWorkOrdersService(testDb).approve(
+        issue.id,
+        issue.scopeVersion,
+        { ...s.snapshot, requiresIndependentReview: false, modelPolicy: undefined },
+        ownerKey,
+        randomUUID(),
+        'implement',
+      );
+      return issue;
+    }
+    const refine = await newWork('New refine', 'high');
+    // Approving a real refine order needs a refine profile; only the kind matters to the order.
+    await testDb.update(workOrdersTable).set({ kind: 'refine' }).where(eq(workOrdersTable.issueId, refine.id));
+    const urgent = await newWork('New urgent', 'urgent');
+    await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewKey = (await issueRow(row!.reviewIssueId)).key;
+    const readyKeys = async () =>
+      (await createWorkOverviewService(testDb).getOverview()).sections.ready.items.map((item) => item.issueKey);
+
+    expect(await readyKeys()).toEqual([urgent.key, reviewKey, refine.key]);
+
+    // An urgent source makes its review urgent too.
+    await testDb.update(issuesTable).set({ priority: 'urgent' }).where(eq(issuesTable.id, s.issue.id));
+    expect(await readyKeys()).toEqual([reviewKey, urgent.key, refine.key]);
+
+    await testDb.update(issuesTable).set({ priority: 'none' }).where(eq(issuesTable.id, s.issue.id));
+    await testDb.update(issuesTable).set({ priority: 'high' }).where(eq(issuesTable.id, urgent.id));
+    const acquired = await s.queue.acquire(s.reviewer.owner, {
+      agentId: s.reviewer.agent.id,
+      requestId: randomUUID(),
+    });
+    expect(acquired.work?.issueKey).toBe(reviewKey);
+  });
 });

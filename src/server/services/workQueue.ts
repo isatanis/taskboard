@@ -52,6 +52,7 @@ import {
 } from '../../shared/contracts.js';
 import type { AutomationsService } from './automations.js';
 import { isUniqueViolation } from '../db/client.js';
+import { workQueueOrder } from './queueOrder.js';
 
 export type AgentRow = typeof agents.$inferSelect;
 type RunRow = typeof agentRuns.$inferSelect;
@@ -254,7 +255,7 @@ export function agentMatchesOrder(
  * Unlocked candidate scan (a hint only — every condition is rechecked
  * under locks): managed projects in the agent allowlist, due orders at
  * the current scope version on backlog/todo+agent issues with no open question
- * and no live run, ranked urgent→none then earliest approval. Repository
+ * and no live run, ranked by `workQueueOrder`. Repository
  * scope, repository existence and required capabilities are filtered
  * over the ranked rows before any limit is applied, so ineligible
  * urgent work never starves eligible work behind it.
@@ -305,11 +306,7 @@ async function peekCandidates(
     .innerJoin(issues, eq(workOrders.issueId, issues.id))
     .innerJoin(projects, eq(issues.projectId, projects.id))
     .where(and(...conditions))
-    .orderBy(
-      sql`case when ${issues.priority}::text = 'urgent' then 0 when ${issues.priority}::text = 'high' then 1 when ${issues.priority}::text = 'medium' then 2 when ${issues.priority}::text = 'low' then 3 else 4 end asc`,
-      asc(workOrders.approvedAt),
-      asc(workOrders.id),
-    );
+    .orderBy(...workQueueOrder);
 
   const neededRepoIds = [
     ...new Set(rows.flatMap((r) => r.order.snapshot.allowedRepositoryIds ?? [])),

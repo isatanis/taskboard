@@ -429,4 +429,30 @@ describe.skipIf(!url)('post-deploy QA', () => {
       ),
     ).rejects.toThrow(/QA orders are created by the server/);
   });
+
+  it('queues a qa order ahead of earlier new work of a higher priority', async () => {
+    const s = await setup();
+    await testDb.update(issues).set({ priority: 'low' }).where(eq(issues.id, s.issue.id));
+    const fresh = await insertUnqueuedIssue(testDb, { projectId: s.project.id, title: 'New', priority: 'high' });
+    const [user] = await testDb.select().from(users).orderBy(asc(users.id)).limit(1);
+    const [source] = await testDb.select().from(workOrdersTable).where(eq(workOrdersTable.issueId, s.issue.id));
+    await createWorkOrdersService(testDb).approve(
+      fresh.id,
+      fresh.scopeVersion,
+      source!.snapshot,
+      `user:${user!.id}`,
+      randomUUID(),
+      'implement',
+    );
+    await postMerged();
+    const [qa] = await qaRows();
+    const [qaIssue] = await testDb.select().from(issues).where(eq(issues.id, qa!.qaIssueId));
+
+    const tester = await s.seedAgent('Tester', null);
+    const acquired = await createWorkQueueService(testDb).acquire(tester.owner, {
+      agentId: tester.agent.id,
+      requestId: randomUUID(),
+    });
+    expect(acquired.work?.issueKey).toBe(qaIssue!.key);
+  });
 });

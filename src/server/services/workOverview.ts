@@ -40,6 +40,7 @@ import type {
   WorkOverviewResponse,
   WorkOverviewSection,
 } from '../../shared/contracts.js';
+import { workQueueOrder } from './queueOrder.js';
 
 /** Per-section page bound for the operator overview (6A). */
 export const WORK_OVERVIEW_SECTION_LIMIT = 25;
@@ -48,8 +49,8 @@ export const RECENTLY_ACCEPTED_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 /**
  * Bound on side-effect-free budget probes per overview request (6A
  * review fix): only otherwise-ready candidates are probed, in
- * deterministic ready order (priority, approval, order id), so the
- * most urgent candidates are verified first and the cost of the
+ * queue order (`workQueueOrder`), so the
+ * next-claimed candidates are verified first and the cost of the
  * extra per-order mandatory assembly stays capped. Candidates past
  * the cap keep their structural `ready` label unprobed — the seam to
  * raise is this constant (or pushing the probe into the load batch).
@@ -563,7 +564,11 @@ function byPriorityThenId(
   );
 }
 
-function sortSectionItems(section: WorkOverviewSection, items: WorkOverviewItem[]): WorkOverviewItem[] {
+function sortSectionItems(
+  section: WorkOverviewSection,
+  items: WorkOverviewItem[],
+  queuePosition: ReadonlyMap<number, number>,
+): WorkOverviewItem[] {
   const sorted = [...items];
   switch (section) {
     case 'needsAttention':
@@ -585,14 +590,9 @@ function sortSectionItems(section: WorkOverviewSection, items: WorkOverviewItem[
       });
       break;
     case 'ready':
-      sorted.sort((a, b) => {
-        const byPriority = PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority];
-        if (byPriority !== 0) return byPriority;
-        const aa = a.order?.approvedAt ?? '';
-        const ba = b.order?.approvedAt ?? '';
-        if (aa !== ba) return aa < ba ? -1 : 1;
-        return (a.order?.id ?? 0) - (b.order?.id ?? 0) || a.issueId - b.issueId;
-      });
+      sorted.sort(
+        (a, b) => (queuePosition.get(a.order?.id ?? 0) ?? 0) - (queuePosition.get(b.order?.id ?? 0) ?? 0),
+      );
       break;
     case 'delivered':
       sorted.sort((a, b) => {
@@ -633,7 +633,10 @@ export function createWorkOverviewService(
   const now = deps?.now ?? (() => new Date());
   const reconciler = createReconcileDeliveryService(db, { now });
 
-  async function classifyAll(): Promise<WorkOverviewItem[]> {
+  async function classifyAll(): Promise<{
+    items: WorkOverviewItem[];
+    queuePosition: Map<number, number>;
+  }> {
     const at = now();
     const [projectRows, issueRows, orderRows, runRows, questionRows, deliveryRows, linkRows, repoRows, agentRows, factoryProfileRows] =
       await Promise.all([
@@ -651,6 +654,13 @@ export function createWorkOverviewService(
         db.select().from(agents),
         db.select({ projectId: projectFactoryProfiles.projectId }).from(projectFactoryProfiles),
       ]);
+    const queueRows = await db
+      .select({ id: workOrders.id })
+      .from(workOrders)
+      .innerJoin(issues, eq(workOrders.issueId, issues.id))
+      .where(inArray(workOrders.state, ['queued', 'retry_wait']))
+      .orderBy(...workQueueOrder);
+    const queuePosition = new Map(queueRows.map((row, index) => [row.id, index]));
     const factoryProjectIds = new Set(factoryProfileRows.map((row) => row.projectId));
     // Enabled registered profiles (7A): the overview's structural
     // half of the profile gate — an order whose policy no enabled
@@ -957,17 +967,11 @@ export function createWorkOverviewService(
         classification?.section === 'ready' ? index : -1,
       )
       .filter((index) => index >= 0)
-      .sort((a, b) => {
-        const fa = records[a].facts;
-        const fb = records[b].facts;
-        const byPriority =
-          PRIORITY_RANK[fa.issue.priority] - PRIORITY_RANK[fb.issue.priority];
-        if (byPriority !== 0) return byPriority;
-        const approvedA = fa.order?.approvedAt.getTime() ?? 0;
-        const approvedB = fb.order?.approvedAt.getTime() ?? 0;
-        if (approvedA !== approvedB) return approvedA - approvedB;
-        return (fa.order?.id ?? 0) - (fb.order?.id ?? 0) || fa.issue.id - fb.issue.id;
-      });
+      .sort(
+        (a, b) =>
+          (queuePosition.get(records[a].facts.order?.id ?? 0) ?? 0) -
+          (queuePosition.get(records[b].facts.order?.id ?? 0) ?? 0),
+      );
     for (const index of readyIndexes.slice(0, CONTEXT_BUDGET_PROBE_CAP)) {
       const facts = records[index].facts;
       if (!facts.order) continue;
@@ -979,12 +983,13 @@ export function createWorkOverviewService(
       classifications[index] = classifyWorkOverviewItem(facts);
     }
 
-    return records.flatMap((record, index) => {
+    const items = records.flatMap((record, index) => {
       const classification = classifications[index];
       return classification !== null && classification !== undefined
         ? [record.buildItem(classification)]
         : [];
     });
+    return { items, queuePosition };
   }
 
   async function getOverview(input: WorkOverviewInput = {}): Promise<WorkOverviewResponse> {
@@ -992,13 +997,14 @@ export function createWorkOverviewService(
       WORK_OVERVIEW_SECTION_LIMIT,
       Math.max(1, Math.floor(input.limit ?? WORK_OVERVIEW_SECTION_LIMIT)),
     );
-    const all = await classifyAll();
+    const { items: all, queuePosition } = await classifyAll();
     const sections = {} as WorkOverviewResponse['sections'];
     for (const section of WORK_OVERVIEW_SECTIONS) {
       const offset = Math.max(0, Math.floor(input.offsets?.[section] ?? 0));
       const inSection = sortSectionItems(
         section,
         all.filter((item) => item.section === section),
+        queuePosition,
       );
       sections[section] = paginateWorkOverviewSection(inSection, offset, limit);
     }
@@ -1006,9 +1012,9 @@ export function createWorkOverviewService(
   }
 
   async function getAttentionCount(): Promise<number> {
-    const all = await classifyAll();
+    const { items: all } = await classifyAll();
     return all.filter((item) => item.section === 'needsAttention').length;
   }
 
-  return { getOverview, getAttentionCount, listItems: classifyAll };
+  return { getOverview, getAttentionCount, listItems: async () => (await classifyAll()).items };
 }
