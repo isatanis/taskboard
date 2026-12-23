@@ -38,7 +38,9 @@ trap 'exit 143' TERM
   [ -d "$2" ] || exit 0
   "$3/pg_ctl" -D "$2/data" -m immediate -w stop
   # An initdb or a server that is still starting has no pid file to stop by.
-  pkill -KILL -f "$2/data"
+  # Anchored to the server binaries: others, such as an editor or a pager, may
+  # name the directory too. pg_ctl starts the server through a shell.
+  pkill -KILL -f "^(/bin/sh -c exec \")?$3/[a-z_]+\"? .*$2/data"
   until rm -rf "$2"; do sleep 1; done
 ' tb-with-db-watch $$ "$dir" "$bin" </dev/null >/dev/null 2>&1 &)
 
