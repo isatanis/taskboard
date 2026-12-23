@@ -10,6 +10,7 @@ import { createRepositoriesService } from '../services/repositories.js';
 import { createRunsService } from '../services/runs.js';
 import { createWorkQueueService } from '../services/workQueue.js';
 import { createDeliveriesService } from '../services/deliveries.js';
+import { listAgentAttachments, readAgentAttachmentText } from '../services/attachments.js';
 import { registerTools, registerWorkOnIssuePrompt, type McpServices } from './tools.js';
 
 /**
@@ -42,6 +43,9 @@ export function createMcpServer(deps: AppDeps, tokenRecord: McpToken): McpServer
       automations,
       githubClient: deps.githubClient,
     }),
+    listAgentAttachments: (issueId) => listAgentAttachments(deps.db, issueId),
+    readAgentAttachmentText: (attachmentId, offset, limit) =>
+      readAgentAttachmentText(deps.db, attachmentId, offset, limit),
   };
   const server = new McpServer({ name: 'taskboard', version: '0.1.0' });
   registerTools(server, services, tokenRecord, {

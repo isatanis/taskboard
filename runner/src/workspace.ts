@@ -1358,7 +1358,7 @@ export interface CleanupIssueWorkspaceOptions {
 /**
  * Removes a finished issue's whole workspace tree
  * (`issues/<issueKey>/`: the branch worktrees, `.review/` and `.qa/`
- * checkouts, and runner-owned `.skills`). Never forced: a worktree is
+ * checkouts, and runner-owned `.skills` and `.attachments`). Never forced: a worktree is
  * removed only when it is a verified worktree of a durable clone under this
  * managed root, its tree is clean, and its HEAD is contained in a remote
  * ref (pushed or merged). Everything else is retained and reported, and the
@@ -1402,7 +1402,10 @@ export async function cleanupIssueWorkspace(
     if (entries === null) continue;
     for (const entry of entries) {
       const path = join(group, entry.name);
-      const owned = group === issueCanon ? ['.review', '.qa', '.skills', 'research'] : ['.skills'];
+      const owned =
+        group === issueCanon
+          ? ['.review', '.qa', '.skills', '.attachments', 'research']
+          : ['.skills', '.attachments'];
       if (owned.includes(entry.name)) continue;
       const gitFile = await lstat(join(path, '.git')).catch(() => null);
       if (entry.isDirectory() && gitFile?.isFile()) worktreeDirs.push(path);
@@ -1439,7 +1442,14 @@ export async function cleanupIssueWorkspace(
   result.retainedPaths.push(...extras);
 
   if (result.retainedPaths.length === 0) {
-    for (const leftover of [join(issueCanon, '.skills'), join(issueCanon, '.review', '.skills'), join(issueCanon, '.qa', '.skills')]) {
+    for (const leftover of [
+      join(issueCanon, '.skills'),
+      join(issueCanon, '.attachments'),
+      join(issueCanon, '.review', '.skills'),
+      join(issueCanon, '.review', '.attachments'),
+      join(issueCanon, '.qa', '.skills'),
+      join(issueCanon, '.qa', '.attachments'),
+    ]) {
       const lst = await lstat(leftover).catch(() => null);
       if (lst && !lst.isSymbolicLink() && lst.isDirectory()) {
         await rm(leftover, { recursive: true, force: true }).catch(() => undefined);

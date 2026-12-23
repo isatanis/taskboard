@@ -209,6 +209,7 @@ const EXPECTED_MANAGED_TOOLS = [
   'list_issues',
   'list_projects',
   'list_repositories',
+  'read_attachment',
   'register_repository',
   'release_work',
   'report_progress',

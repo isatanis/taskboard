@@ -108,6 +108,7 @@ const EXPECTED_TOOLS = [
   'list_issues',
   'list_projects',
   'list_repositories',
+  'read_attachment',
   'register_repository',
   'release_work',
   'report_progress',
@@ -525,6 +526,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP tools + work_on_issue promp
       'managed_v2',
       'release_usage_limit',
       'report_runner_pause',
+      'issue_attachments',
     ]);
     // Same registry as tools/list: identical name sets, no second catalog.
     expect([...(caps.structured.tools as string[])].sort()).toEqual([...listedNames].sort());
