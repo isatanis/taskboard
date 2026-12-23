@@ -206,7 +206,7 @@ Retryable crash/timeout releases put the order in `retry_wait` with server backo
 All limits are environment variables; the full table is in the [README](../README.md#agent-runner). The ones that bound damage:
 
 - `RUNNER_RUN_TIMEOUT_MS` (default 30 min) — every run is killed (SIGTERM, then SIGKILL after `RUNNER_KILL_GRACE_MS`) when it overruns.
-- `RUNNER_MAX_CONCURRENT` (default 1, max 16) — bounds parallel agent sessions per runner.
+- `RUNNER_MAX_CONCURRENT` (default 1, max 16) — bounds parallel agent sessions per runner. The agent's **Slots (capacity)** under Settings → Managed agents is a second limit enforced by the server; raise both, the lower one wins.
 - Server-side attempt backoff and cap (above) — a crashing issue cannot respawn in a tight loop.
 - [Agent account limit](#agent-account-limit) cool-down — a limited account is not spent on repeated spawns.
 - `RUNNER_POLL_INTERVAL_MS` (default 30 s, min 1 s) — bounds how often the runner talks to the server.
