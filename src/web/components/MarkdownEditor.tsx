@@ -16,8 +16,11 @@ import {
   dispatchIssueAttachmentsChanged,
   draftAttachmentUploadPath,
   escapeMarkdownLabel,
+  insertAtIndex,
   issueAttachmentUploadPath,
   pastePrefersText,
+  replaceEditorSnippet,
+  replacementCaret,
 } from '../lib/attachments.js';
 import {
   applyMarkdownAction,
@@ -192,6 +195,7 @@ export default function MarkdownEditor({
   autoFocus = false,
   upload,
   attachmentIds = null,
+  onUploadingChange,
 }: {
   id: string;
   value: string;
@@ -203,6 +207,7 @@ export default function MarkdownEditor({
   autoFocus?: boolean;
   upload?: MarkdownUploadTarget;
   attachmentIds?: readonly number[] | null;
+  onUploadingChange?: (uploading: boolean) => void;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -213,15 +218,26 @@ export default function MarkdownEditor({
   const writeTabId = useId();
   const previewTabId = useId();
   const valueRef = useRef(value);
-  valueRef.current = value;
+  const propValueRef = useRef(value);
+  const pendingLocalRef = useRef(false);
+  if (value !== propValueRef.current) {
+    propValueRef.current = value;
+    if (!pendingLocalRef.current || value === valueRef.current) {
+      valueRef.current = value;
+      pendingLocalRef.current = false;
+    }
+  }
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
+  const onUploadingChangeRef = useRef(onUploadingChange);
+  onUploadingChangeRef.current = onUploadingChange;
   const [uploads, setUploads] = useState<UploadProgress[]>([]);
   const [pendingUploads, setPendingUploads] = useState(0);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadedIds, setUploadedIds] = useState<number[]>([]);
   const uploading = pendingUploads > 0;
   const uploadChain = useRef(Promise.resolve());
+  const uploadCaretRef = useRef<number | null>(null);
 
   useEffect(() => {
     const pending = pendingSelection.current;
@@ -260,36 +276,22 @@ export default function MarkdownEditor({
   }, [required, value, uploading]);
 
   useEffect(() => {
-    const form = textareaRef.current?.form;
-    if (form === null || form === undefined || !uploading) return;
-    const submitters = [...form.querySelectorAll('button, input')].filter((element) => {
-      if (element instanceof HTMLButtonElement) return element.type === 'submit';
-      return element instanceof HTMLInputElement && element.type === 'submit';
-    });
-    const previous = submitters.map((element) =>
-      element instanceof HTMLButtonElement || element instanceof HTMLInputElement
-        ? element.disabled
-        : false,
-    );
-    for (const element of submitters) {
-      if (element instanceof HTMLButtonElement || element instanceof HTMLInputElement) {
-        element.disabled = true;
-      }
-    }
-    return () => {
-      submitters.forEach((element, index) => {
-        if (element instanceof HTMLButtonElement || element instanceof HTMLInputElement) {
-          element.disabled = previous[index] ?? false;
-        }
-      });
-    };
+    onUploadingChangeRef.current?.(uploading);
   }, [uploading]);
+
+  useEffect(() => {
+    return () => onUploadingChangeRef.current?.(false);
+  }, []);
 
   function applyEdit(edit: MarkdownEdit) {
     const textarea = textareaRef.current;
     if (textarea === null || disabled) return;
     pendingSelection.current = edit.selection;
-    applyUndoableEdit(textarea, value, edit, onChange);
+    applyUndoableEdit(textarea, valueRef.current, edit, (next) => {
+      pendingLocalRef.current = true;
+      valueRef.current = next;
+      onChange(next);
+    });
   }
 
   function apply(action: MarkdownAction) {
@@ -297,7 +299,7 @@ export default function MarkdownEditor({
     if (textarea === null || disabled) return;
     applyEdit(
       applyMarkdownAction(
-        value,
+        valueRef.current,
         { start: textarea.selectionStart, end: textarea.selectionEnd },
         action,
       ),
@@ -343,7 +345,7 @@ export default function MarkdownEditor({
     }
 
     if (event.key === 'Enter' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
-      const continued = continueMarkdownBlock(value, selection);
+      const continued = continueMarkdownBlock(valueRef.current, selection);
       if (continued !== null) {
         event.preventDefault();
         applyEdit(continued);
@@ -352,7 +354,7 @@ export default function MarkdownEditor({
     }
 
     if (event.key === 'Tab' && !event.metaKey && !event.ctrlKey && !event.altKey) {
-      const indented = indentMarkdownList(value, selection, event.shiftKey);
+      const indented = indentMarkdownList(valueRef.current, selection, event.shiftKey);
       if (indented !== null) {
         event.preventDefault();
         applyEdit(indented);
@@ -360,17 +362,27 @@ export default function MarkdownEditor({
     }
   }
 
-  function currentEditorValue(): string {
-    return textareaRef.current?.value ?? valueRef.current;
+  function emitValue(next: string, caret?: number): void {
+    pendingLocalRef.current = true;
+    valueRef.current = next;
+    if (caret !== undefined) {
+      pendingSelection.current = { start: caret, end: caret };
+      uploadCaretRef.current = caret;
+      const textarea = textareaRef.current;
+      if (textarea !== null) {
+        try {
+          textarea.setSelectionRange(caret, caret);
+        } catch {
+          // The controlled value may still be the previous text until React commits.
+        }
+      }
+    }
+    onChangeRef.current(next);
   }
 
   function replaceInValue(from: string, to: string): void {
-    const current = currentEditorValue();
-    if (!current.includes(from)) {
-      if (to !== '') onChangeRef.current(current === '' ? to : `${current}\n${to}`);
-      return;
-    }
-    onChangeRef.current(current.split(from).join(to));
+    const current = valueRef.current;
+    emitValue(replaceEditorSnippet(current, from, to), replacementCaret(current, from, to));
   }
 
   async function uploadOne(file: File): Promise<void> {
@@ -378,18 +390,11 @@ export default function MarkdownEditor({
     const key = `${String(Date.now())}-${Math.random().toString(16).slice(2)}`;
     const placeholder = `![Uploading ${escapeMarkdownLabel(file.name)}…](upload:${key})`;
     const textarea = textareaRef.current;
-    const current = currentEditorValue();
-    if (textarea !== null) {
-      const start = textarea.selectionStart;
-      const end = textarea.selectionEnd;
-      const next = `${current.slice(0, start)}${placeholder}${current.slice(end)}`;
-      onChangeRef.current(next);
-      valueRef.current = next;
-    } else {
-      const next = current === '' ? placeholder : `${current}\n${placeholder}`;
-      onChangeRef.current(next);
-      valueRef.current = next;
-    }
+    const current = valueRef.current;
+    const insertAt =
+      uploadCaretRef.current ?? (textarea !== null ? textarea.selectionEnd : current.length);
+    const next = insertAtIndex(current, insertAt, placeholder);
+    emitValue(next, insertAt + placeholder.length);
     setUploadError(null);
     setUploads((currentUploads) => [
       ...currentUploads,
@@ -438,7 +443,11 @@ export default function MarkdownEditor({
       uploadChain.current = uploadChain.current
         .then(() => uploadOne(file))
         .finally(() => {
-          setPendingUploads((count) => Math.max(0, count - 1));
+          setPendingUploads((count) => {
+            const next = Math.max(0, count - 1);
+            if (next === 0) uploadCaretRef.current = null;
+            return next;
+          });
         });
     }
   }
@@ -456,7 +465,7 @@ export default function MarkdownEditor({
     }
     const pasted = event.clipboardData.getData('text/plain');
     const linked = pasteUrlOverSelection(
-      value,
+      valueRef.current,
       { start: textarea.selectionStart, end: textarea.selectionEnd },
       pasted,
     );
@@ -593,7 +602,9 @@ export default function MarkdownEditor({
         aria-hidden={mode !== 'write'}
         className={mode === 'write' ? undefined : 'md-editor-textarea-previewing'}
         onChange={(event) => {
+          pendingLocalRef.current = true;
           valueRef.current = event.target.value;
+          uploadCaretRef.current = null;
           onChange(event.target.value);
         }}
         onKeyDown={onKeyDown}

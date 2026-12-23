@@ -34,6 +34,7 @@ export default function QuickCreate() {
   const [assigneeKind, setAssigneeKind] = useState<AssigneeKind>('unassigned');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const submitting = useRef(false);
   const titleRef = useRef<HTMLInputElement>(null);
 
@@ -106,7 +107,7 @@ export default function QuickCreate() {
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (submitting.current) return;
+    if (submitting.current || uploading) return;
     if (projectId === '') {
       setError('Choose a project');
       return;
@@ -236,6 +237,7 @@ export default function QuickCreate() {
                   setDraftAttachmentIds((ids) => (ids.includes(file.id) ? ids : [...ids, file.id])),
               }}
               attachmentIds={draftAttachmentIds}
+              onUploadingChange={setUploading}
               onChange={setDescriptionMd}
             />
           </div>
@@ -285,7 +287,7 @@ export default function QuickCreate() {
             <button
               type="submit"
               className="primary-button"
-              disabled={busy || projectsLoading || projectId === ''}
+              disabled={busy || uploading || projectsLoading || projectId === ''}
             >
               {busy ? 'Creating…' : 'Create issue'}
             </button>

@@ -5,7 +5,10 @@ import {
   attachmentMarkdown,
   escapeMarkdownLabel,
   formatByteSize,
+  insertAtIndex,
   pastePrefersText,
+  replaceEditorSnippet,
+  replacementCaret,
 } from '../../src/web/lib/attachments.js';
 
 describe('attachment markdown', () => {
@@ -61,5 +64,29 @@ describe('attachment helpers', () => {
       getData: () => '',
     } as unknown as DataTransfer;
     expect(pastePrefersText(imageOnly)).toBe(false);
+  });
+});
+
+describe('multi-file editor text', () => {
+  it('keeps every completed upload when the next file is inserted from the latest text', () => {
+    const firstPlaceholder = '![Uploading a.txt…](upload:1)';
+    const secondPlaceholder = '![Uploading b.txt…](upload:2)';
+    let value = insertAtIndex('', 0, firstPlaceholder);
+    value = replaceEditorSnippet(value, firstPlaceholder, '[a.txt (5 B)](/api/v1/attachments/1)');
+    value = insertAtIndex(value, value.length, secondPlaceholder);
+    value = replaceEditorSnippet(value, secondPlaceholder, '[b.txt (5 B)](/api/v1/attachments/2)');
+    expect(value).toBe(
+      '[a.txt (5 B)](/api/v1/attachments/1)[b.txt (5 B)](/api/v1/attachments/2)',
+    );
+    expect(value).not.toContain('Uploading');
+  });
+
+  it('inserts at the selection end so a failed upload can restore the typed text', () => {
+    const original = 'keep this selected text';
+    const placeholder = '![Uploading bad.exe…](upload:x)';
+    const inserted = insertAtIndex(original, 'keep this selected text'.length, placeholder);
+    expect(inserted).toBe(`${original}${placeholder}`);
+    expect(replaceEditorSnippet(inserted, placeholder, '')).toBe(original);
+    expect(replacementCaret(inserted, placeholder, '')).toBe(original.length);
   });
 });

@@ -26,7 +26,7 @@ describe('Markdown attachments', () => {
     expect(html).toContain('alt="shot"');
   });
 
-  it('renders a removed attachment as gone when the issue file list is known', () => {
+  it('does not call a file gone from the issue list alone', () => {
     const html = renderToStaticMarkup(
       createElement(
         IssueKeyPrefixContext.Provider,
@@ -41,9 +41,10 @@ describe('Markdown attachments', () => {
         }),
       ),
     );
-    expect(html).toContain('shot is gone');
-    expect(html).toContain('notes.txt (2 KB) is gone');
-    expect(html).not.toContain('src="/api/v1/attachments/4"');
+    expect(html).toContain('src="/api/v1/attachments/4"');
+    expect(html).toContain('href="/api/v1/attachments/4"');
+    expect(html).not.toContain('shot is gone');
+    expect(html).not.toContain('notes.txt (2 KB) is gone');
   });
 });
 

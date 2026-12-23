@@ -2,6 +2,8 @@ import {
   createContext,
   useContext,
   useEffect,
+  useMemo,
+  useRef,
   useState,
   type MouseEvent,
   type ReactNode,
@@ -48,7 +50,8 @@ export function AttachmentIndexProvider({
   ids: readonly number[] | null;
   children: ReactNode;
 }) {
-  const value = ids === null ? null : new Set(ids);
+  const idsKey = ids === null ? null : ids.join(',');
+  const value = useMemo(() => (ids === null ? null : new Set(ids)), [idsKey]);
   return <AttachmentIndexContext.Provider value={value}>{children}</AttachmentIndexContext.Provider>;
 }
 
@@ -78,6 +81,82 @@ function isAppPath(href: string): boolean {
 function goneLabel(children: ReactNode, fallback: string): string {
   const text = textFromNode(children).trim();
   return text === '' ? fallback : `${text} is gone`;
+}
+
+async function attachmentMissing(href: string): Promise<boolean> {
+  try {
+    const response = await fetch(href, { method: 'GET', credentials: 'include' });
+    await response.body?.cancel();
+    return response.status === 404;
+  } catch {
+    return false;
+  }
+}
+
+function useAttachmentGone(attachmentId: number | null, href: string | undefined): [boolean, () => void] {
+  const known = useContext(AttachmentIndexContext);
+  const [gone, setGone] = useState(false);
+
+  useEffect(() => {
+    if (attachmentId === null || href === undefined) {
+      setGone(false);
+      return;
+    }
+    if (known !== null && known.has(attachmentId)) {
+      setGone(false);
+      return;
+    }
+    if (known === null) return;
+    let cancelled = false;
+    void attachmentMissing(href).then((missing) => {
+      if (!cancelled && missing) setGone(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [attachmentId, href, known]);
+
+  return [gone, () => setGone(true)];
+}
+
+function FullSizeImage({
+  src,
+  alt,
+  onClose,
+}: {
+  src: string;
+  alt: string;
+  onClose: () => void;
+}) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    dialogRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [onClose]);
+
+  return (
+    <div
+      ref={dialogRef}
+      className="markdown-image-full"
+      role="dialog"
+      aria-modal="true"
+      aria-label={alt !== '' ? alt : 'Full size image'}
+      tabIndex={-1}
+      onClick={onClose}
+    >
+      <div className="markdown-image-full-stage">
+        <img src={src} alt={alt} />
+      </div>
+    </div>
+  );
 }
 
 function filenameFromDisposition(disposition: string): string {
@@ -124,12 +203,11 @@ function MarkdownLink({
   children?: ReactNode;
 }) {
   const inRouter = useInRouterContext();
-  const known = useContext(AttachmentIndexContext);
-  const [gone, setGone] = useState(false);
   const safe = safeUrl(href);
+  const attachmentId = safe === undefined ? null : attachmentIdFromUrl(safe);
+  const [gone, markGone] = useAttachmentGone(attachmentId, safe);
   if (safe === undefined) return <span>{children}</span>;
-  const attachmentId = attachmentIdFromUrl(safe);
-  if (attachmentId !== null && (gone || (known !== null && !known.has(attachmentId)))) {
+  if (attachmentId !== null && gone) {
     return <span className="markdown-file-gone">{goneLabel(children, 'This file is gone')}</span>;
   }
   if (attachmentId !== null) {
@@ -139,7 +217,7 @@ function MarkdownLink({
         title={title}
         onClick={(event: MouseEvent<HTMLAnchorElement>) => {
           event.preventDefault();
-          void openAttachment(safe, () => setGone(true));
+          void openAttachment(safe, markGone);
         }}
       >
         {children}
@@ -174,13 +252,12 @@ function MarkdownImage({
   alt?: string;
   title?: string;
 }) {
-  const known = useContext(AttachmentIndexContext);
-  const [gone, setGone] = useState(false);
   const [fullSize, setFullSize] = useState(false);
   const safe = safeUrl(typeof src === 'string' ? src : undefined);
+  const attachmentId = safe === undefined ? null : attachmentIdFromUrl(safe);
+  const [gone, markGone] = useAttachmentGone(attachmentId, safe);
   if (safe === undefined) return null;
-  const attachmentId = attachmentIdFromUrl(safe);
-  if (attachmentId !== null && (gone || (known !== null && !known.has(attachmentId)))) {
+  if (attachmentId !== null && gone) {
     return (
       <span className="markdown-file-gone">
         {alt !== undefined && alt !== '' ? `${alt} is gone` : 'This file is gone'}
@@ -193,7 +270,7 @@ function MarkdownImage({
       alt={alt ?? ''}
       title={title}
       onError={() => {
-        if (attachmentId !== null) setGone(true);
+        if (attachmentId !== null) markGone();
       }}
     />
   );
@@ -208,15 +285,7 @@ function MarkdownImage({
         {image}
       </button>
       {fullSize && (
-        <div
-          className="markdown-image-full"
-          role="dialog"
-          aria-modal="true"
-          aria-label={alt !== undefined && alt !== '' ? alt : 'Full size image'}
-          onClick={() => setFullSize(false)}
-        >
-          <img src={safe} alt={alt ?? ''} />
-        </div>
+        <FullSizeImage src={safe} alt={alt ?? ''} onClose={() => setFullSize(false)} />
       )}
     </>
   );

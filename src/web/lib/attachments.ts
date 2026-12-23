@@ -91,3 +91,25 @@ export function issueAttachmentUploadPath(issueId: number, filename: string): st
 export function draftAttachmentUploadPath(filename: string): string {
   return `/api/v1/attachments?filename=${encodeURIComponent(filename)}`;
 }
+
+export function insertAtIndex(value: string, index: number, insertion: string): string {
+  const at = Math.max(0, Math.min(index, value.length));
+  return `${value.slice(0, at)}${insertion}${value.slice(at)}`;
+}
+
+export function replaceEditorSnippet(current: string, from: string, to: string): string {
+  if (!current.includes(from)) {
+    if (to === '') return current;
+    return current === '' ? to : `${current}\n${to}`;
+  }
+  return current.split(from).join(to);
+}
+
+export function replacementCaret(current: string, from: string, to: string): number {
+  const index = current.indexOf(from);
+  if (index === -1) {
+    if (to === '') return current.length;
+    return (current === '' ? to : `${current}\n${to}`).length;
+  }
+  return index + to.length;
+}

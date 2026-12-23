@@ -61,6 +61,7 @@ export default function IssueDetailPage() {
 
   const [commentBody, setCommentBody] = useState('');
   const [commentBusy, setCommentBusy] = useState(false);
+  const [commentUploading, setCommentUploading] = useState(false);
   const commentPosting = useRef(false);
   const [commentError, setCommentError] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<IssueAttachmentResponse[] | null>(null);
@@ -472,7 +473,7 @@ export default function IssueDetailPage() {
 
   async function onPostComment(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (issue === null || commentPosting.current) return;
+    if (issue === null || commentPosting.current || commentUploading) return;
     commentPosting.current = true;
     setCommentBusy(true);
     setCommentError(null);
@@ -1057,9 +1058,10 @@ export default function IssueDetailPage() {
               required
               upload={{ kind: 'issue', issueId: issue.id }}
               attachmentIds={knownAttachmentIds}
+              onUploadingChange={setCommentUploading}
             />
           </div>
-          <button type="submit" className="primary-button" disabled={commentBusy}>
+          <button type="submit" className="primary-button" disabled={commentBusy || commentUploading}>
             {commentBusy ? 'Posting…' : 'Post comment'}
           </button>
         </form>

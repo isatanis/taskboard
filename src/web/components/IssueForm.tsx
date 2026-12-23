@@ -23,6 +23,7 @@ export default function IssueForm({
   const [labelsText, setLabelsText] = useState(issue.labels.join(', '));
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const [dirty, setDirty] = useState(false);
 
   useEffect(() => {
@@ -35,7 +36,7 @@ export default function IssueForm({
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (submitting.current) return;
+    if (submitting.current || uploading) return;
     if (title.trim() === '') {
       setError('Title is required');
       return;
@@ -95,6 +96,7 @@ export default function IssueForm({
           value={descriptionMd}
           upload={{ kind: 'issue', issueId: issue.id }}
           attachmentIds={attachmentIds}
+          onUploadingChange={setUploading}
           onChange={(next) => {
             setDirty(true);
             setDescriptionMd(next);
@@ -135,7 +137,7 @@ export default function IssueForm({
         <button type="button" className="secondary-button" disabled={busy} onClick={onCancel}>
           Cancel
         </button>
-        <button type="submit" className="primary-button" disabled={busy}>
+        <button type="submit" className="primary-button" disabled={busy || uploading}>
           {busy ? 'Saving…' : 'Save changes'}
         </button>
       </div>
