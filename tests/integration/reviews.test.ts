@@ -2930,4 +2930,41 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
       expect(s.work.sourceIssueKey ?? null).toBeNull();
     });
   });
+
+  it('queues a review by its source priority, ahead of equal and lower new work', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    await testDb.update(issuesTable).set({ priority: 'medium' }).where(eq(issuesTable.id, s.issue.id));
+    async function newWork(title: string, priority: 'high' | 'medium' | 'low') {
+      const issue = await insertUnqueuedIssue(testDb, { projectId: s.project.id, title, priority });
+      await createWorkOrdersService(testDb).approve(
+        issue.id,
+        issue.scopeVersion,
+        { ...s.snapshot, requiresIndependentReview: false, modelPolicy: undefined },
+        ownerKey,
+        randomUUID(),
+        'implement',
+      );
+      return issue;
+    }
+    const low = await newWork('New low', 'low');
+    const medium = await newWork('New medium', 'medium');
+    const high = await newWork('New high', 'high');
+    await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewKey = (await issueRow(row!.reviewIssueId)).key;
+
+    const overview = await createWorkOverviewService(testDb).getOverview();
+    expect(overview.sections.ready.items.map((item) => item.issueKey)).toEqual([
+      high.key,
+      reviewKey,
+      medium.key,
+      low.key,
+    ]);
+    await testDb.update(issuesTable).set({ priority: 'low' }).where(eq(issuesTable.id, high.id));
+    const acquired = await s.queue.acquire(s.reviewer.owner, {
+      agentId: s.reviewer.agent.id,
+      requestId: randomUUID(),
+    });
+    expect(acquired.work?.issueKey).toBe(reviewKey);
+  });
 });

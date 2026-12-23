@@ -25,6 +25,8 @@ import { createIssueLinksService } from '../../src/server/services/issueLinks.js
 import { ApiError } from '../../src/server/lib/errors.js';
 import type { WorkOrderSnapshot } from '../../src/shared/contracts.js';
 import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
+import { createDeliveriesService } from '../../src/server/services/deliveries.js';
+import { createWorkOverviewService } from '../../src/server/services/workOverview.js';
 
 const url = process.env.TEST_DATABASE_URL;
 const BASE_MS = Date.parse('2026-01-01T00:00:00.000Z');
@@ -813,5 +815,48 @@ describe.skipIf(!url)('work queue acquisition (2C)', () => {
       { agentId: implementer.agent.id, issueKey: issue.key, requestId: randomUUID() },
     );
     expect(implementerClaim.work?.issueKey).toBe(issue.key);
+  });
+
+  it('hands out the replacement of a delivered order before a first attempt of the same priority', async () => {
+    const project = await seedProject('managed', 'FF');
+    const fresh = await approvedIssue({ title: 'Fresh', project, priority: 'medium' });
+    advance(1000);
+    const urgent = await approvedIssue({ title: 'Urgent fresh', project, priority: 'urgent' });
+    advance(1000);
+    const delivered = await approvedIssue({ title: 'Delivered', project, priority: 'medium' });
+    const { agent, owner } = await seedAgent({ projectIds: [project.id] });
+    const queue = createWorkQueueService(testDb, { now });
+    const first = await queue.acquire(owner, {
+      agentId: agent.id,
+      issueKey: delivered.issue.key,
+      requestId: randomUUID(),
+    });
+    await createDeliveriesService(testDb, { now }).submit(
+      owner,
+      { runId: first.work!.runId, requestId: randomUUID() },
+      {
+        summary: 'Done',
+        checks: [{ criterionId: 'c1', result: 'pass', evidence: 'checked' }],
+        artifacts: [{ role: 'report', kind: 'report', value: 'Report body' }],
+      },
+    );
+    advance(1000);
+    const user = await seedUser('reviser@example.com');
+    await createWorkOrdersService(testDb, { now }).revise(delivered.order.id, `user:${user.id}`, randomUUID(), {
+      feedbackMd: 'Changes requested',
+      expectedScopeVersion: 1,
+    });
+
+    const overview = await createWorkOverviewService(testDb, { now }).getOverview();
+    const expected = [urgent.issue.key, delivered.issue.key, fresh.issue.key];
+    expect(overview.sections.ready.items.map((item) => item.issueKey)).toEqual(expected);
+
+    const claimed: (string | undefined)[] = [];
+    for (let i = 0; i < expected.length; i += 1) {
+      const next = await seedAgent({ projectIds: [project.id] });
+      const acq = await queue.acquire(next.owner, { agentId: next.agent.id, requestId: randomUUID() });
+      claimed.push(acq.work?.issueKey);
+    }
+    expect(claimed).toEqual(expected);
   });
 });
