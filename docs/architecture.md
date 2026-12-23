@@ -44,6 +44,8 @@ The runner sits outside this triangle on purpose. Taskboard (the server) is the 
 
 Routes and MCP tools validate input with the shared Zod schemas, then call services. They do not reimplement issue, project, or pull-request rules.
 
+Committed writes notify Postgres channel `taskboard_changes` through row triggers. Each server process `LISTEN`s on that channel and fans a hint out to session streams at `GET /api/v1/events`. The hint carries no issue content. Heartbeats, session touches, and token last-used stamps do not notify. A rolled-back transaction sends nothing. The Issues, Board, Work, and Inbox pages, plus the navigation badges, refetch in place when a hint arrives.
+
 Services are factories (`createIssuesService` and the others). They signal expected failures with `ApiError(status, message)` from `src/server/lib/errors.ts`. REST turns that into `{ "error": message }` and the matching HTTP status. MCP turns it into a tool result with `isError: true`.
 
 `keyPrefix` is immutable after a project is created. It is omitted from the project update schema so a client cannot change a prefix that is already embedded in issue keys.
@@ -216,7 +218,7 @@ Reported separately so waste stays visible: cancelled cycles (by end time in win
 
 These checks fail closed. The details agents must not relax are in [AGENTS.md](../AGENTS.md).
 
-- **Sessions and CSRF.** Setup and login are mounted before `csrfProtection`, so they do not require a CSRF token. Later `/api/v1` mutations do: the `x-csrf-token` header must match the `tb_csrf` cookie (double-submit). `tb_session` is HTTP-only. Both cookies are `Secure`. Password changes revoke the user's other sessions.
+- **Sessions and CSRF.** Setup and login are mounted before `csrfProtection`, so they do not require a CSRF token. Later `/api/v1` mutations do: the `x-csrf-token` header must match the `tb_csrf` cookie (double-submit). `tb_session` is HTTP-only. Both cookies are `Secure`. Password changes revoke the user's other sessions. `GET /api/v1/events` is the same session surface: a missing session or an API token is `401`. The stream closes after logout, expiry, or revocation, and shutdown ends it.
 - **Tokens.** Passwords use argon2id. Session tokens and API tokens are stored as SHA-256 hashes. Creating an API token returns the plaintext once; listing tokens returns metadata only. `/mcp` and routes below `/mcp/` accept `Authorization: Bearer tb_…` and do not use the session cookie.
 - **Webhook.** `POST /webhooks/github` has no session. The handler counts the raw body up to 5 MiB (`413` over the cap), then checks the HMAC, and only then parses JSON. A missing or bad signature is `401`. An unset webhook secret rejects every delivery.
 - **Login rate limit.** Failed logins are limited to 5 in a 15-minute window for the same client address and email. A successful login clears that key's failures.

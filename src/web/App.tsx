@@ -25,6 +25,7 @@ import SettingsPage from './pages/SettingsPage.js';
 import SetupPage from './pages/SetupPage.js';
 import WorkPage from './pages/WorkPage.js';
 import { INBOX_CHANGED_EVENT } from './lib/inboxEvents.js';
+import { startLiveUpdates, useLiveRefresh } from './lib/liveUpdates.js';
 import { disableThisDevice } from './lib/push.js';
 import type {
   InboxUnreadCountResponse,
@@ -407,15 +408,15 @@ function Layout({ email, children }: { email: string; children: ReactNode }) {
       setUnreadCount(result.unreadCount);
       setAttentionCount(result.attentionCount ?? 0);
     } catch {
-      // A failed badge probe must never break the shell; the count is
-      // refetched on the next navigation/mutation anyway.
-      setUnreadCount(0);
-      setAttentionCount(0);
+      // A failed badge probe must never break the shell or blank the
+      // last counts; the next successful refresh replaces them.
     }
   }, []);
 
-  // Refetch on navigation (v1 has no live updates) and whenever a page
-  // reports an inbox mutation via INBOX_CHANGED_EVENT.
+  useEffect(() => startLiveUpdates(), []);
+
+  // Refetch on navigation and whenever a page reports an inbox mutation
+  // via INBOX_CHANGED_EVENT. Live hints refresh the badges in place.
   useEffect(() => {
     void refreshUnreadCount();
   }, [location.pathname, refreshUnreadCount]);
@@ -427,6 +428,8 @@ function Layout({ email, children }: { email: string; children: ReactNode }) {
     window.addEventListener(INBOX_CHANGED_EVENT, onInboxChanged);
     return () => window.removeEventListener(INBOX_CHANGED_EVENT, onInboxChanged);
   }, [refreshUnreadCount]);
+
+  useLiveRefresh(() => refreshUnreadCount());
 
   async function logout() {
     if (loggingOut.current) return;

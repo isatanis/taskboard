@@ -1,7 +1,17 @@
 import type {
   WorkOverviewItem,
+  WorkOverviewResponse,
   WorkOverviewSection,
 } from '../../shared/contracts.js';
+import { api } from '../api/client.js';
+
+export const WORK_OVERVIEW_SECTIONS: readonly WorkOverviewSection[] = [
+  'needsAttention',
+  'running',
+  'ready',
+  'delivered',
+  'recentlyAccepted',
+];
 
 /**
  * Pure display model for the operator overview (6A), shared by the Work
@@ -103,4 +113,36 @@ export function workItemKindLabel(item: WorkOverviewItem): string {
             ? 'Delivered'
             : 'Accepted';
   }
+}
+
+type OverviewPage = WorkOverviewResponse['sections'][WorkOverviewSection];
+
+/**
+ * Reloads the overview while keeping at least `keep` rows in each named
+ * section, so a live refresh does not drop rows the owner loaded with
+ * Show more. The overview endpoint still pages at 25.
+ */
+export async function loadWorkOverviewKeeping(
+  keep: Partial<Record<WorkOverviewSection, number>>,
+): Promise<WorkOverviewResponse> {
+  const first = await api<WorkOverviewResponse>('/api/v1/work/overview');
+  const sections = { ...first.sections };
+  for (const section of WORK_OVERVIEW_SECTIONS) {
+    const want = keep[section] ?? 0;
+    let page: OverviewPage = sections[section];
+    while (page.items.length < want && page.nextOffset !== null) {
+      const more = await api<WorkOverviewResponse>(
+        `/api/v1/work/overview?${section}Offset=${String(page.nextOffset)}`,
+      );
+      const next = more.sections[section];
+      const seen = new Set(page.items.map((item) => item.issueId));
+      page = {
+        items: [...page.items, ...next.items.filter((item) => !seen.has(item.issueId))],
+        total: next.total,
+        nextOffset: next.nextOffset,
+      };
+    }
+    sections[section] = page;
+  }
+  return { ...first, sections };
 }

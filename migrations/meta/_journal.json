@@ -211,6 +211,13 @@
       "when": 1798044718377,
       "tag": "0029_keen_silvermane",
       "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1798054000000,
+      "tag": "0030_change_hints",
+      "breakpoints": true
     }
   ]
 }
