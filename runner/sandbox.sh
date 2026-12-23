@@ -2,7 +2,7 @@
 # Sandboxed runners in Docker, one per name (docs/runner.md, "Docker sandbox").
 #
 #   runner/sandbox.sh start|stop|status|logs|reset <name>
-#   runner/sandbox.sh login <name> claude|grok
+#   runner/sandbox.sh login <name> claude|cursor
 #   runner/sandbox.sh shell <name>
 #
 # <name> uses runner.<name>.env in the repository root, or in TB_ENV_DIR.
@@ -121,7 +121,8 @@ case $command in
     require_env_file
     case ${3:-} in
       claude) compose run --rm --build --entrypoint claude runner auth login ;;
-      grok) compose run --rm --build --entrypoint grok runner login --device-auth ;;
+      # Grok Build, formerly the Cursor CLI, signed in with a Cursor account.
+      cursor|grok) compose run --rm --build --entrypoint grok runner login --device-auth ;;
       *) usage ;;
     esac
     ;;

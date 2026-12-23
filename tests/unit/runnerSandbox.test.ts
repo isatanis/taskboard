@@ -84,6 +84,17 @@ case "$*" in *" ps -a -q "*) echo cid ;; esac
     expect(run(['start', 'one'], { TB_MEMORY: '1g' }).calls).toContain('mem=1g');
   });
 
+  it.each([
+    ['claude', '--entrypoint claude runner auth login'],
+    ['cursor', '--entrypoint grok runner login --device-auth'],
+    ['grok', '--entrypoint grok runner login --device-auth'],
+  ])('logs in with %s', (cli, command) => {
+    file('runner.one.env', '');
+    const result = run(['login', 'one', cli]);
+    expect(result.status).toBe(0);
+    expect(result.calls).toContain(command);
+  });
+
   it('refuses a TB_ENV_FILE shared by every instance', () => {
     const result = run(['start', 'one'], { TB_ENV_FILE: join(root, 'runner.one.env') });
     expect(result.status).toBe(1);

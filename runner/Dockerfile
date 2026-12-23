@@ -20,6 +20,12 @@ ARG TARGETARCH
 ARG GH_VERSION=2.108.0
 ARG GH_SHA256_AMD64=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e
 ARG GH_SHA256_ARM64=46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02
+# Grok Build, formerly the Cursor CLI: the unified build, which signs in with a
+# Cursor account. The npm package @xai-official/grok only knows xAI accounts.
+# Checksums: https://x.ai/cli/unified/agent-host-<version>-linux-<arch>.sha256
+ARG GROK_VERSION=2.0.25
+ARG GROK_SHA256_AMD64=beab55874d800d0c12946f349f2508e83c64cf4773c03f377611dafcf30e6f6f
+ARG GROK_SHA256_ARM64=c44083e5302bb9eae96ab6d2a8b6509d26e871dec356832dd3e60c4cbf7f4f0e
 # Match the operator so a mode-0600 env file stays readable on Linux.
 ARG TB_UID=1000
 ARG TB_GID=1000
@@ -40,15 +46,24 @@ RUN set -eu; \
   mkdir -p /opt/gh; tar -xzf /tmp/gh.tar.gz -C /opt/gh --strip-components=1; \
   rm /tmp/gh.tar.gz
 
-# A local (not -g) install keeps both binaries under /opt. A global Grok
-# install would put its binary in $HOME, which is a volume here and would
-# keep the old version across image upgrades. Versions and integrity hashes
-# come from runner/cli/package-lock.json.
+# Installed under /usr/local/bin, not with its installer: that one writes to
+# $HOME, which is a volume here and would keep the old version across upgrades.
+RUN set -eu; \
+  case "$TARGETARCH" in \
+    amd64) arch=x86_64 sum="$GROK_SHA256_AMD64" ;; \
+    arm64) arch=aarch64 sum="$GROK_SHA256_ARM64" ;; \
+    *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
+  esac; \
+  curl -fsSL --retry 3 -o /usr/local/bin/agent-host "https://x.ai/cli/unified/agent-host-${GROK_VERSION}-linux-${arch}"; \
+  echo "$sum  /usr/local/bin/agent-host" | sha256sum -c -; \
+  chmod 755 /usr/local/bin/agent-host; \
+  for name in grok agent cursor-agent; do ln -s agent-host "/usr/local/bin/$name"; done
+
+# Claude Code's version and integrity hashes come from runner/cli/package-lock.json.
 COPY runner/cli/package.json runner/cli/package-lock.json /opt/cli/
 RUN cd /opt/cli && npm ci --no-audit --no-fund \
   && ln -s /opt/cli/node_modules/.bin/claude /usr/local/bin/claude \
-  && ln -s /opt/cli/node_modules/.bin/grok /usr/local/bin/grok \
-  && rm -rf /opt/cli/node_modules/@xai-official/grok-linux-* /root/.npm
+  && rm -rf /root/.npm
 
 # The pinned versions are the only ones that run: no self-update.
 COPY <<'EOF' /etc/claude-code/managed-settings.json
@@ -57,6 +72,15 @@ EOF
 COPY <<'EOF' /etc/grok/requirements.toml
 [cli]
 auto_update = false
+
+# Offer only the Cursor sign-in: an xAI sign-in would run on that account's
+# own, separate allowance.
+[grok_com_config]
+force_cursor_sign_in = true
+
+# A daemon shared between runs could outlive the run that started it.
+[features]
+shared_daemon = false
 EOF
 
 # Agents get a minimal environment from the runner (no GH_TOKEN), so git and
