@@ -4,11 +4,17 @@ import { randomUUID } from 'node:crypto';
 import http from 'node:http';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { eq, sql } from 'drizzle-orm';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../../src/server/app.js';
 import { hashToken } from '../../src/server/auth/tokens.js';
 import { createDb } from '../../src/server/db/client.js';
-import { apiTokens, projects } from '../../src/server/db/schema.js';
+import {
+  resetPendingWork,
+  trackPendingWork,
+  waitForPendingWork,
+} from '../../src/server/lib/pendingWork.js';
+import { apiTokens, issues, projects } from '../../src/server/db/schema.js';
 import { createAgentsService } from '../../src/server/services/agents.js';
 import {
   resetFactoryMergeBackground,
@@ -105,6 +111,7 @@ describe.skipIf(!url)('server shutdown', () => {
     await truncateAll(testDb);
     resetWaitForWorkWaits();
     resetFactoryMergeBackground();
+    resetPendingWork();
   });
   afterEach(() => {
     for (const child of children.splice(0)) {
@@ -119,7 +126,7 @@ describe.skipIf(!url)('server shutdown', () => {
     resetFactoryMergeBackground();
   });
 
-  async function listenApp(): Promise<{
+  async function listenApp(hold: Promise<void> = Promise.resolve()): Promise<{
     port: number;
     shutdown: () => void;
     exitCode: Promise<number>;
@@ -129,7 +136,11 @@ describe.skipIf(!url)('server shutdown', () => {
     const app = createApp({ db, waitForWorkEnabled: true });
     const server = await new Promise<Server>((resolve) => {
       const started = serve(
-        { fetch: app.fetch, port: 0, hostname: '127.0.0.1' },
+        {
+          fetch: (request, bindings) => trackPendingWork(app.fetch(request, bindings)),
+          port: 0,
+          hostname: '127.0.0.1',
+        },
         () => resolve(started as Server),
       );
     });
@@ -144,13 +155,18 @@ describe.skipIf(!url)('server shutdown', () => {
     const handle = installGracefulShutdown({
       server,
       listenSignals: false,
-      onStopAccepting: () => {
+      onDrainStart: () => {
         releaseWaitForWorkWaits();
         stopFactoryMergeBackground();
         pushStopped = pushWatcher.stop();
       },
       waitForBackground: async () => {
-        await Promise.all([pushStopped ?? Promise.resolve(), waitForFactoryMergeIdle()]);
+        await Promise.all([
+          hold,
+          pushStopped ?? Promise.resolve(),
+          waitForFactoryMergeIdle(),
+          waitForPendingWork(),
+        ]);
       },
       closePool: async () => {
         ended = true;
@@ -188,6 +204,7 @@ describe.skipIf(!url)('server shutdown', () => {
     });
 
     const srv = await listenApp();
+    const received = new Promise((resolve) => servers[0]!.once('request', resolve));
     const pending = fetch(`http://127.0.0.1:${srv.port}/mcp`, {
       method: 'POST',
       headers: {
@@ -205,7 +222,7 @@ describe.skipIf(!url)('server shutdown', () => {
         },
       }),
     });
-    await delay(200);
+    await received;
     const started = Date.now();
     srv.shutdown();
     const res = await pending;
@@ -215,6 +232,99 @@ describe.skipIf(!url)('server shutdown', () => {
     expect(body.result?.structuredContent).toMatchObject({ changed: false });
     expect(Date.now() - started).toBeLessThan(1_000);
     await expect(srv.exitCode).resolves.toBe(0);
+  });
+
+  it('closes the connection on /mcp replies sent during the drain', async () => {
+    const raw = `tb_shutdown-${randomUUID()}`;
+    await testDb.insert(apiTokens).values({ name: 'shutdown', tokenHash: hashToken(raw) });
+    let release: () => void = () => undefined;
+    const srv = await listenApp(
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    );
+    const call = () =>
+      fetch(`http://127.0.0.1:${srv.port}/mcp`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          authorization: `Bearer ${raw}`,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      });
+    srv.shutdown();
+    const res = await call();
+    expect(res.headers.get('content-type')).toContain('text/event-stream');
+    expect(res.headers.get('connection')).toBe('close');
+    expect((await parseJsonRpc(res)).result.tools.length).toBeGreaterThan(0);
+    release();
+    await expect(srv.exitCode).resolves.toBe(0);
+  });
+
+  // The /mcp response is returned before the tool has run, so the handler
+  // promise alone does not cover it.
+  it('keeps the pool open for a tool whose client hung up', async () => {
+    const [project] = await testDb
+      .insert(projects)
+      .values({ name: 'Shutdown', slug: 'shutdown', keyPrefix: 'SD' })
+      .returning();
+    const raw = `tb_shutdown-${randomUUID()}`;
+    await testDb.insert(apiTokens).values({ name: 'shutdown', tokenHash: hashToken(raw) });
+    let unlock: () => void = () => undefined;
+    let locked: () => void = () => undefined;
+    const isLocked = new Promise<void>((resolve) => {
+      locked = resolve;
+    });
+    const holder = testDb.transaction(async (tx) => {
+      await tx.select().from(projects).where(eq(projects.id, project!.id)).for('update');
+      locked();
+      await new Promise<void>((resolve) => {
+        unlock = resolve;
+      });
+    });
+    await isLocked;
+
+    const srv = await listenApp();
+    const closed = new Promise((resolve) => {
+      servers[0]!.once('request', (_req, res) => res.once('close', resolve));
+    });
+    const client = new AbortController();
+    fetch(`http://127.0.0.1:${srv.port}/mcp`, {
+      method: 'POST',
+      signal: client.signal,
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        authorization: `Bearer ${raw}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'create_issue', arguments: { project_key: 'SD', title: 'Kept' } },
+      }),
+    })
+      .then((res) => res.text())
+      .catch(() => undefined);
+    // Until the tool is blocked on the project row.
+    for (;;) {
+      const { rows } = await testDb.execute(
+        sql`select 1 from pg_stat_activity where wait_event_type = 'Lock'`,
+      );
+      if (rows.length > 0) break;
+      await delay(10);
+    }
+    client.abort();
+    await closed;
+    srv.shutdown();
+    // Long enough for an exit that did not wait for the tool.
+    await delay(100);
+    expect(srv.poolEnded()).toBe(false);
+    unlock();
+    await holder;
+    await expect(srv.exitCode).resolves.toBe(0);
+    await expect(testDb.select().from(issues)).resolves.toHaveLength(1);
   });
 
   it('lets a running push watcher tick finish before closing the pool', async () => {
@@ -259,7 +369,7 @@ describe.skipIf(!url)('server shutdown', () => {
       server,
       listenSignals: false,
       timeoutMs: 2_000,
-      onStopAccepting: () => {
+      onDrainStart: () => {
         watcherStopped = watcher.stop();
       },
       waitForBackground: async () => {
@@ -317,10 +427,13 @@ describe.skipIf(!url)('server shutdown', () => {
     });
     children.push(child);
     await waitForOutput(child, /harness listening/, 10_000);
+    const entered = waitForOutput(child, /hang entered/, 3_000);
     const hanging = fetch(`http://127.0.0.1:${port}/hang`).catch(() => undefined);
-    await delay(50);
+    await entered;
+    // Two signals sent back to back can be delivered as one.
+    const drainStarted = waitForOutput(child, /draining/, 3_000);
     child.kill('SIGTERM');
-    await delay(80);
+    await drainStarted;
     child.kill('SIGTERM');
     const code = await waitForExit(child, 3_000);
     expect(code).not.toBe(0);
@@ -341,8 +454,9 @@ describe.skipIf(!url)('server shutdown', () => {
     });
     children.push(child);
     await waitForOutput(child, /harness listening/, 10_000);
+    const entered = waitForOutput(child, /hang entered/, 3_000);
     const hanging = fetch(`http://127.0.0.1:${port}/hang`).catch(() => undefined);
-    await delay(50);
+    await entered;
     const started = Date.now();
     child.kill('SIGTERM');
     const code = await waitForExit(child, 3_000);

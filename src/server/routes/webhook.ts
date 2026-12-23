@@ -3,6 +3,7 @@ import { Hono, type Context } from 'hono';
 import type { AuthEnv } from '../auth/middleware.js';
 import { issues, repositories } from '../db/schema.js';
 import { verifyGithubSignature, type GitHubAppClient } from '../github/client.js';
+import { trackPendingWork } from '../lib/pendingWork.js';
 import { classifyPrIssueKeys } from '../lib/prLink.js';
 import { clearObsoleteNoChecksWaits } from '../services/mergeWait.js';
 import { createFactoryMergeService } from '../services/factoryMerge.js';
@@ -285,7 +286,9 @@ export function createWebhookRoutes(
       }
       // Not awaited: it waits on GitHub per order and never throws, and the
       // webhook response must not depend on it.
-      void createFactoryMergeService(db, { githubClient }).handleRepositoryMerged(repository.id);
+      void trackPendingWork(
+        createFactoryMergeService(db, { githubClient }).handleRepositoryMerged(repository.id),
+      );
     }
 
     return c.json({ ok: true });
