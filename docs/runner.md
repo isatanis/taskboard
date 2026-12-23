@@ -224,7 +224,10 @@ Started with `npm run runner` (or systemd), the runner and every agent it spawns
 
 ## Docker sandbox
 
-`runner/sandbox.sh` runs one runner, and the agent CLIs it spawns, in one container per instance. It needs Docker with Compose v2 on macOS (Docker Desktop) or Linux (amd64 or arm64). The image (`runner/Dockerfile`) carries Node 22, git, `gh`, a C/C++ toolchain, Python 3, and Claude Code (`@anthropic-ai/claude-code`) and Grok (`@xai-official/grok`) with self-update disabled. Their versions and integrity hashes are locked in `runner/cli/package-lock.json`. To change a version, edit `runner/cli/package.json`, run `npm install --package-lock-only --ignore-scripts` in `runner/cli`, commit both files, and start again.
+`runner/sandbox.sh` runs one runner, and the agent CLIs it spawns, in one container per instance. It needs Docker with Compose v2 on macOS (Docker Desktop) or Linux (amd64 or arm64). The image (`runner/Dockerfile`) carries Node 22, git, `gh`, a C/C++ toolchain, Python 3, Claude Code, and Grok Build (formerly the Cursor CLI), both with self-update disabled. To change a version, commit it and start again:
+
+- **Claude Code:** edit `runner/cli/package.json` and run `npm install --package-lock-only --ignore-scripts` in `runner/cli`. The lockfile holds the integrity hashes.
+- **Grok Build:** set `GROK_VERSION` and both `GROK_SHA256_*` values in `runner/Dockerfile`. This is the unified build, which signs in with a Cursor account; the npm package `@xai-official/grok` only knows xAI accounts, whose allowance is separate.
 
 Rootless Docker and user namespace remapping are not supported: the env file and volume ownership assume container uids are host uids.
 
@@ -253,7 +256,7 @@ Run these from the repository root:
 
 ```bash
 runner/sandbox.sh login claude claude   # instance "claude", Claude Code CLI
-runner/sandbox.sh login grok grok       # instance "grok", Grok device code flow
+runner/sandbox.sh login grok cursor     # instance "grok", Grok Build with a Cursor account
 ```
 
 4. **Run.**
@@ -269,6 +272,8 @@ runner/sandbox.sh shell claude    # a shell with the same mounts and limits
 `start` waits 10 seconds. If the runner exits or restarts in that time, it prints the last log lines, stops the container, and exits non-zero. Success means only that the process is up: check `logs` for a rejected token or an unreachable server.
 
 Do not run a host runner and a sandboxed runner with the same token and agent id at once. The container starts with empty workspaces; push or finish work retained on the host first.
+
+For Grok Build, set `RUNNER_AGENT_COMMAND='grok --no-auto-update --always-approve -m {model} -p "{prompt}"'`. The sandbox offers only the Cursor sign-in.
 
 ### Stop, restart, and upgrades
 
@@ -289,7 +294,7 @@ Use this instead of the unconfined recipe under [Running on a server](#running-o
 1. Install Docker Engine with the Compose plugin. A user who can talk to the Docker daemon is effectively root on the host.
 2. Clone this repository. Node is not needed on the host.
 3. Set up each instance as above, for example `claude` and `grok`, with the agent roles and model policies from step 6 of the server recipe. Map repositories without `path`.
-4. `runner/sandbox.sh login claude claude` and `runner/sandbox.sh login grok grok`.
+4. `runner/sandbox.sh login claude claude` and `runner/sandbox.sh login grok cursor`.
 5. `runner/sandbox.sh start claude` and `runner/sandbox.sh start grok`. Docker restarts them after a reboot if the daemon is enabled (`sudo systemctl enable docker`); no systemd unit is needed.
 
 To update, `git pull`, then run `start` for each instance.
@@ -316,7 +321,7 @@ Two runners on one box: a Claude runner (refine and review) and a Grok runner (i
 2. **Checkout and build,** as that user: `git clone <this repo> ~/taskboard && cd ~/taskboard && npm ci && npm run build:runner`. This produces `dist-runner/index.js`.
 3. **Repositories.** Map each factory repository in `RUNNER_REPOSITORIES` without `path`, for example `[{"id":1,"expectedRemote":"https://github.com/owner/repo.git"}]`; the runner clones from the remote into `RUNNER_MANAGED_WORKSPACE_ROOT` (see Managed workspaces).
 4. **Git push credentials.** Give the user a bot GitHub account or a fine-grained token scoped to the factory repositories only (contents and pull requests: read/write), stored in that user's git credential helper. Never put production deploy keys or application secrets on this machine.
-5. **Agent CLIs.** Install each CLI and log in as `taskboard-runner` so its credentials live under that user's `HOME`: `sudo -iu taskboard-runner`, then authenticate `claude` and the Grok CLI there. A systemd unit started as that user sees the same `HOME`.
+5. **Agent CLIs.** Install each CLI and log in as `taskboard-runner` so its credentials live under that user's `HOME`: `sudo -iu taskboard-runner`, then authenticate `claude` and `grok` (Grok Build, with your Cursor account) there. A systemd unit started as that user sees the same `HOME`.
 6. **Taskboard side.** Register two agents with distinct tokens (Settings → Managed agents), role unset: the Claude profile with `allowedKinds` `refine` and `review`, the Grok profile with `implement`, `research` and `qa`. Then, in each project's factory settings, set both `refineModelPolicy` and `reviewModelPolicy` to that Claude profile (exact profile id, provider and model). Put each in its own env file, `/etc/taskboard-runner/claude.env` and `/etc/taskboard-runner/grok.env` (mode `0600`, owned by `taskboard-runner`), with its own `RUNNER_API_TOKEN`, `RUNNER_AGENT_ID`, `RUNNER_AGENT_COMMAND`, `RUNNER_MODEL_*`, `RUNNER_MANAGED_WORKSPACE_ROOT` (a different directory per runner), `RUNNER_REPOSITORIES` and `RUNNER_SKILL_PACK_GIT_URL`. Recommended for the Claude runner: `RUNNER_MAX_RUNS_PER_WINDOW=8` (per 5 h) and `RUNNER_MAX_CONCURRENT=1`.
 7. **systemd template.** Save as `/etc/systemd/system/taskboard-runner@.service` (the instance name selects `/etc/taskboard-runner/<name>.env`):
 
