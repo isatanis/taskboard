@@ -66,6 +66,8 @@ explicitly calls for one.
   `src/shared`, or `src/web`. Config lives in `runner.env` /
   `runner.env.example`, never in the server `.env`. `sandbox.sh`,
   `Dockerfile`, `compose.yaml`, and `cli/` run it in Docker.
+- `scripts/` — developer tools that never ship in the build or image
+  (`qa-local.ts`, the disposable QA copy).
 - `tests/unit/` — infrastructure-free tests; `tests/integration/` — HTTP /
   service tests against a real Postgres (`tests/setup/testDb.ts`).
 - `migrations/` — Drizzle-generated SQL + meta snapshots. Committed.
@@ -93,6 +95,7 @@ and the runner never reads `.env`.
 | Build runner (`dist-runner/`) | `npm run build:runner` |
 | Start built server | `npm start` |
 | Agent runner (reads `runner.env`; `-- --once` for one cycle) | `npm run runner` |
+| Disposable QA copy (empty local database; see `docs/development.md`) | `npm run qa:local -- <command>` |
 | Typecheck (server, web, and runner tsconfigs) | `npm run typecheck` |
 | Tests | `npm test` |
 | One test file | `npx vitest run tests/unit/prLink.test.ts` |
@@ -183,7 +186,9 @@ These are load-bearing; relaxing any of them is a behavior change, not a refacto
   mutations also require the double-submit CSRF token (`tb_csrf` cookie →
   `x-csrf-token` header). `/api/v1/work` stays after `csrfProtection` and
   is session-only — API tokens cannot approve, queue, accept, mark shipped,
-  register agents, or write factory settings.
+  register agents, or write factory settings. Attachment upload, list,
+  download, and delete are the same session-only surface; agents have no
+  attachment API in this slice.
 - `/mcp` requires a Bearer API token (`requireMcpToken`) and does not use
   the session cookie. Only token, password, and session hashes are stored
   — plaintext API tokens are returned exactly once at creation and must
@@ -205,9 +210,9 @@ These are load-bearing; relaxing any of them is a behavior change, not a refacto
   `runner.env.example`. `TASKBOARD_WAIT_FOR_WORK_ENABLED` is opt-in and
   enables only when the value is exactly `true`.
 - Global `secureHeaders()`, login rate limiting, the per-token `/mcp`
-  request limit, and bounded request bodies on auth/webhook paths stay in
-  place. Password changes revoke other sessions; setup creation is
-  serialized (single-user race).
+  request limit, and bounded request bodies on auth/webhook/attachment
+  paths stay in place. Password changes revoke other sessions; setup
+  creation is serialized (single-user race).
 - Never commit `runner.env` or `runner.env.local`. Never put
   `RUNNER_API_TOKEN` in `.env`, Compose, Coolify, or git. Runner error
   messages name the variable and must not echo secret values.
@@ -238,8 +243,8 @@ Product detail lives in `docs/mcp.md`, `docs/runner.md`, and
   `research` + `qa`). The skill index follows the order's stage whenever
   the snapshot carries skills, with or without a role. `qa` orders are created
   only by the server when an implement order is accepted; the runner waits
-  for the deployed app to report the merge commit before it spawns, and a
-  timeout releases `deploy_not_observed` (non-retryable).
+  for the deployed app to report the merge commit or a descendant of it
+  before it spawns, and a timeout releases `deploy_not_observed` (non-retryable).
 - Independent review is read-only, bound to a revision digest, and must
   come from a different registered agent. A pass meets only that gate.
 - The runner verifies `get_capabilities` (including `managed_v2`) before

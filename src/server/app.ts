@@ -17,6 +17,7 @@ import { createAutomationsRoutes } from './routes/automations.js';
 import { createGithubRoutes } from './routes/github.js';
 import { createInsightsRoutes } from './routes/insights.js';
 import { createInboxRoutes } from './routes/inbox.js';
+import { createAttachmentRoutes, createIssueAttachmentRoutes } from './routes/attachments.js';
 import { createIssuesRoutes } from './routes/issues.js';
 import { createProjectsRoutes } from './routes/projects.js';
 import { createPushRoutes } from './routes/push.js';
@@ -118,7 +119,9 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
   app.route('/api/v1/settings', createSettingsRoutes());
   app.route('/api/v1/projects', createProjectsRoutes());
   app.route('/api/v1/repositories', createRepositoriesRoutes());
+  app.route('/api/v1/issues', createIssueAttachmentRoutes());
   app.route('/api/v1/issues', createIssuesRoutes(githubClient));
+  app.route('/api/v1/attachments', createAttachmentRoutes());
   app.route('/api/v1/insights', createInsightsRoutes());
   app.route('/api/v1/automations', createAutomationsRoutes());
   app.route('/api/v1/inbox', createInboxRoutes());

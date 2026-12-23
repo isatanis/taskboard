@@ -49,6 +49,8 @@ export interface WorkspaceAppendixOptions {
   notes?: string[];
   /** The runner is in the sandbox image, which ships a browser and Postgres. */
   sandboxTools?: boolean;
+  /** QA runs: the hex commit the deployed app reported before the spawn. */
+  deployedCommit?: string | null;
 }
 
 /**
@@ -95,6 +97,12 @@ export function buildWorkspaceAppendix(
       );
     }
     for (const note of options.notes ?? []) lines.push('', `Runner note: ${note}`);
+  }
+  if (options.deployedCommit) {
+    lines.push(
+      '',
+      `The deployed app reported commit ${options.deployedCommit} before this run started: the merged commit, or a newer one that contains it, so it may include later changes. The checkouts above stay at the merged commit.`,
+    );
   }
   if (options.sandboxTools) {
     lines.push(

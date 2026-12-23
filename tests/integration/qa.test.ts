@@ -215,7 +215,7 @@ describe.skipIf(!url)('post-deploy QA', () => {
       .where(eq(workOrdersTable.id, rows[0]!.qaOrderId!));
     expect(qaOrder).toMatchObject({ kind: 'qa', state: 'queued', issueId: qaIssue!.id });
     expect(qaOrder!.snapshot).toMatchObject({
-      objective: 'Verify IS-1 on the deployed app',
+      objective: 'Verify IS-1 after deploy',
       requiredArtifactRoles: [{ role: 'qa_report', kind: 'report' }],
       criteria: [
         { id: 'c1', text: 'Fix landed' },
@@ -380,6 +380,57 @@ describe.skipIf(!url)('post-deploy QA', () => {
     const [sourceAfter] = await testDb.select().from(issues).where(eq(issues.id, s.issue.id));
     expect(sourceAfter!.status).toBe('done');
     expect(await qaRows()).toHaveLength(1);
+  });
+
+  it('keeps a QA report with an unobserved criterion for the owner, who can accept it', async () => {
+    const s = await setup();
+    await postMerged();
+    const [row] = await qaRows();
+    const [qaIssue] = await testDb.select().from(issues).where(eq(issues.id, row!.qaIssueId));
+    const qa = await s.seedAgent('QA', 'qa');
+    const { work } = await createWorkQueueService(testDb).acquire(qa.owner, {
+      agentId: qa.agent.id,
+      issueKey: qaIssue!.key,
+      requestId: randomUUID(),
+    });
+    const { deliveryId } = await createDeliveriesService(testDb).submit(
+      qa.owner,
+      { runId: work!.runId, requestId: randomUUID() },
+      {
+        summary: 'One criterion needs a signed-in production session',
+        checks: [
+          { criterionId: 'c1', result: 'pass', evidence: 'local copy: saved' },
+          { criterionId: 'c2', result: 'unknown', evidence: 'not observed' },
+        ],
+        artifacts: [{ role: 'qa_report', kind: 'report' as const, value: 'c2 not observed.' }],
+      },
+    );
+
+    const orderState = async () =>
+      (
+        await testDb
+          .select()
+          .from(workOrdersTable)
+          .where(eq(workOrdersTable.id, row!.qaOrderId!))
+      )[0]!.state;
+    expect(await orderState()).toBe('submitted');
+    const overview = await createWorkOverviewService(testDb).getOverview();
+    expect(overview.sections.needsAttention.items).toContainEqual(
+      expect.objectContaining({
+        issueKey: qaIssue!.key,
+        attentionKind: 'owner_review',
+        summary: 'QA could not observe criterion c2; read its report, then accept it',
+      }),
+    );
+
+    const [user] = await testDb.select().from(users).orderBy(asc(users.id)).limit(1);
+    await createReconcileDeliveryService(testDb).acceptDelivery({
+      orderId: row!.qaOrderId!,
+      ownerKey: `user:${user!.id}`,
+      requestId: randomUUID(),
+      expectedDeliveryId: deliveryId,
+    });
+    expect(await orderState()).toBe('accepted');
   });
 
   it('holds the qa order as deploy_not_observed on a non-retryable release and surfaces it', async () => {

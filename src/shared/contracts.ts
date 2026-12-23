@@ -237,6 +237,12 @@ export const createIssueRequestSchema = z.object({
   // TB-3 single-level sub-issues: omitted/null creates a top-level issue.
   parentId: positiveIntSchema('Parent id').nullable().optional(),
   startMode: startModeSchema.optional(),
+  // Draft uploads claimed in the same transaction that creates the issue,
+  // so the first queued order already sees the files. MCP create omits this.
+  attachmentIds: z
+    .array(positiveIntSchema('Attachment id'))
+    .max(20, 'An issue can have at most 20 files')
+    .optional(),
 });
 
 export const updateIssueRequestSchema = z.object({
@@ -3045,3 +3051,16 @@ export interface PushTestResponse {
   sent: number;
   failed: number;
 }
+
+// Issue attachments (TB-54). Bytes never appear on these shapes.
+
+export const issueAttachmentResponseSchema = z.object({
+  id: z.number(),
+  issueId: z.number().nullable(),
+  filename: z.string(),
+  contentType: z.string(),
+  byteSize: z.number(),
+  createdAt: z.string(),
+});
+
+export type IssueAttachmentResponse = z.infer<typeof issueAttachmentResponseSchema>;

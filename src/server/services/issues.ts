@@ -42,6 +42,7 @@ import {
   holdDependentsAfterPredecessorReopen,
 } from './issueLinks.js';
 import { autoQueueIssueTx, releaseQueuedParentForContainerTx, requeueIssueTx } from './autoQueue.js';
+import { attachDraftsToIssueTx, lockDraftAttachmentsTx } from './attachments.js';
 import { countSubIssues, maybeCompleteParent, type SubIssueCounts } from '../lib/subIssues.js';
 import {
   addCommentRequestSchema,
@@ -79,6 +80,9 @@ export interface CreateIssueInput {
   // the issue. MCP passes 'agent'; the REST route passes 'user'. Recorded
   // on the `created` activity so the inbox can derive agent-created issues.
   actorKind?: AuthorKind;
+  // Session user claiming draft attachments. REST create sets this; MCP
+  // never sends attachment ids.
+  uploadedBy?: number;
 }
 
 export interface ListIssuesFilters {
@@ -675,6 +679,10 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
     // Read off the raw input: the request schema strips `actorKind`, and an
     // omitted actor means the default REST/user path.
     const actorKind: AuthorKind = input.actorKind ?? (actor !== undefined ? 'agent' : 'user');
+    const attachmentIds = data.attachmentIds ?? [];
+    if (attachmentIds.length > 0 && (actorKind !== 'user' || input.uploadedBy === undefined)) {
+      throw new ApiError(403, 'Only the owner can attach files');
+    }
 
     const row = await db.transaction(async (tx) => {
       // Parent validation runs before the counter moves so a rejected
@@ -709,6 +717,9 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           .orderBy(asc(projectRepositories.repositoryId));
         repositoryIds = projectRepos.map((r) => r.repositoryId);
       }
+      if (attachmentIds.length > 0) {
+        await lockDraftAttachmentsTx(tx, attachmentIds, input.uploadedBy!, new Date());
+      }
       // Counter, row, activities and links live in the shared core
       // (5C) so follow-up capture mints issues identically inside its
       // own run-locked transaction; repository existence is asserted
@@ -730,6 +741,9 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         actor,
         actorKind,
       );
+      if (attachmentIds.length > 0) {
+        await attachDraftsToIssueTx(tx, inserted.id, attachmentIds);
+      }
       await autoQueueIssueTx(tx, inserted.id);
       return inserted;
     });

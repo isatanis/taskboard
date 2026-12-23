@@ -14,6 +14,7 @@
     "build:runner": "tsc -p runner/tsconfig.json --noEmit false",
     "start": "node dist/server/index.js",
     "runner": "tsx runner/src/index.ts",
+    "qa:local": "tsx scripts/qa-local.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit -p tsconfig.server.json && tsc --noEmit -p tsconfig.json && tsc --noEmit -p runner/tsconfig.json",
     "db:generate": "drizzle-kit generate",

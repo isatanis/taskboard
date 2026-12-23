@@ -608,6 +608,12 @@ export default function WorkControls({
                 canRevise: actions.has('revise'),
               })}
             </p>
+          ) : order.kind === 'qa' &&
+            view.delivery.checks.some((check) => check.result === 'unknown') ? (
+            <p className="state-message">
+              QA could not observe every criterion. Read its report, check what it names yourself
+              if it matters, then accept.
+            </p>
           ) : (
             <p className="state-message">
               Evidence checks pass for owner acceptance (automatic gates may still be waiting on

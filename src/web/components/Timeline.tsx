@@ -180,29 +180,89 @@ export default function Timeline({
   const earlierCount = items.length - TIMELINE_NEWEST_VISIBLE;
 
   // Questions, agent work, and the proposal panel load after the timeline
-  // and sit above it. Follow the comment until that layout stops moving.
+  // and sit above it. Follow the comment until that layout stops moving,
+  // or until the reader interacts. Depend on the link alone so revealing
+  // earlier entries or refreshing the same comment does not land again.
+  // Programmatic scrollIntoView does not count as interaction: it fires
+  // `scroll`, not wheel/touch/key/pointer.
   useEffect(() => {
     if (linkedId === null) return;
+
     const anchor = commentAnchorId(linkedId);
     let frame = 0;
+    let stopped = false;
+    let aligning = false;
+    let listening = false;
+    let observer: ResizeObserver | null = null;
+    let mutations: MutationObserver | null = null;
+    let alignTimeout = 0;
+    let waitTimeout = 0;
+
+    const onReaderInput = () => {
+      stopAligning();
+    };
+
+    const stopAligning = () => {
+      if (stopped) return;
+      stopped = true;
+      mutations?.disconnect();
+      observer?.disconnect();
+      window.clearTimeout(alignTimeout);
+      window.clearTimeout(waitTimeout);
+      cancelAnimationFrame(frame);
+      if (!listening) return;
+      listening = false;
+      window.removeEventListener('wheel', onReaderInput, true);
+      window.removeEventListener('touchstart', onReaderInput, true);
+      window.removeEventListener('keydown', onReaderInput, true);
+      window.removeEventListener('mousedown', onReaderInput, true);
+      window.removeEventListener('pointerdown', onReaderInput, true);
+    };
+
     const align = () => {
+      if (stopped) return;
       document.getElementById(anchor)?.scrollIntoView({ block: 'start' });
     };
-    align();
-    const page = document.querySelector('main.page');
-    if (page === null) return;
-    const observer = new ResizeObserver(() => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(align);
-    });
-    observer.observe(page);
-    const stop = window.setTimeout(() => observer.disconnect(), 4000);
-    return () => {
-      observer.disconnect();
-      window.clearTimeout(stop);
-      cancelAnimationFrame(frame);
+
+    const beginAligning = () => {
+      if (stopped || aligning) return;
+      if (document.getElementById(anchor) === null) return;
+      aligning = true;
+      mutations?.disconnect();
+      mutations = null;
+      window.clearTimeout(waitTimeout);
+      align();
+      const page = document.querySelector('main.page');
+      if (page === null) return;
+      observer = new ResizeObserver(() => {
+        if (stopped) return;
+        cancelAnimationFrame(frame);
+        frame = requestAnimationFrame(align);
+      });
+      observer.observe(page);
+      window.addEventListener('wheel', onReaderInput, { capture: true, passive: true });
+      window.addEventListener('touchstart', onReaderInput, { capture: true, passive: true });
+      window.addEventListener('keydown', onReaderInput, true);
+      window.addEventListener('mousedown', onReaderInput, true);
+      window.addEventListener('pointerdown', onReaderInput, true);
+      listening = true;
+      alignTimeout = window.setTimeout(stopAligning, 4000);
     };
-  }, [linkedId, showEarlier]);
+
+    if (document.getElementById(anchor) !== null) {
+      beginAligning();
+    } else {
+      mutations = new MutationObserver(() => {
+        beginAligning();
+      });
+      mutations.observe(document.documentElement, { childList: true, subtree: true });
+      waitTimeout = window.setTimeout(stopAligning, 4000);
+    }
+
+    return () => {
+      stopAligning();
+    };
+  }, [linkedId]);
 
   if (items.length === 0) return <p className="state-message">No activity yet.</p>;
   return (

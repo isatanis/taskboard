@@ -3,6 +3,7 @@ import {
   bigint,
   boolean,
   check,
+  customType,
   foreignKey,
   index,
   integer,
@@ -178,6 +179,15 @@ const timestamps = {
     .notNull()
     .$onUpdateFn(() => new Date()),
 };
+
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType() {
+    return 'bytea';
+  },
+  fromDriver(value) {
+    return Buffer.isBuffer(value) ? value : Buffer.from(value);
+  },
+});
 
 export const users = pgTable('users', {
   id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
@@ -358,6 +368,44 @@ export const comments = pgTable('comments', {
   authorKind: authorKindEnum('author_kind').notNull(),
   bodyMd: text('body_md').notNull(),
   ...timestamps,
+});
+
+// Metadata only: issue, list, and context queries must never join the
+// bytes table. `issue_id` is null while the upload is an unused draft.
+export const issueAttachments = pgTable(
+  'issue_attachments',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    issueId: integer('issue_id').references(() => issues.id, { onDelete: 'cascade' }),
+    uploadedBy: integer('uploaded_by')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    filename: text('filename').notNull(),
+    contentType: text('content_type').notNull(),
+    byteSize: integer('byte_size').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('issue_attachments_issue_id_idx').on(table.issueId),
+    index('issue_attachments_draft_created_at_idx')
+      .on(table.createdAt)
+      .where(sql`${table.issueId} IS NULL`),
+    check(
+      'issue_attachments_byte_size_range',
+      sql`${table.byteSize} > 0 AND ${table.byteSize} <= 10485760`,
+    ),
+    check(
+      'issue_attachments_filename_length',
+      sql`char_length(${table.filename}) BETWEEN 1 AND 255`,
+    ),
+  ],
+);
+
+export const issueAttachmentBytes = pgTable('issue_attachment_bytes', {
+  attachmentId: integer('attachment_id')
+    .primaryKey()
+    .references(() => issueAttachments.id, { onDelete: 'cascade' }),
+  bytes: bytea('bytes').notNull(),
 });
 
 // Managed-execution registrations (2A). One `agents` row per
