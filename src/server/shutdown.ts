@@ -1,17 +1,25 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+
 /** Stay under Docker's default 10s stop timeout so the process exits before SIGKILL. */
 export const SHUTDOWN_TIMEOUT_MS = 8_000;
 
+/** How often the drain looks for event streams it has to end. */
+const STREAM_SWEEP_MS = 20;
+
+type RequestListener = (req: IncomingMessage, res: ServerResponse) => void;
+
 export interface ShutdownServer {
   close(callback?: (err?: Error) => void): unknown;
-  closeIdleConnections?: () => void;
   closeAllConnections?: () => void;
+  prependListener(event: 'request', listener: RequestListener): unknown;
+  off(event: 'request', listener: RequestListener): unknown;
 }
 
 export interface GracefulShutdownOptions {
   server: ShutdownServer;
   timeoutMs?: number;
-  /** Wake long-polls and stop background timers before draining requests. */
-  onStopAccepting?: () => void | Promise<void>;
+  /** Wake long-polls and stop background timers when the drain starts. */
+  onDrainStart?: () => void | Promise<void>;
   /** Resolves when background work that still needs the pool has finished. */
   waitForBackground?: () => Promise<void>;
   closePool: () => Promise<void>;
@@ -30,10 +38,22 @@ function closeListeningServer(server: ShutdownServer): Promise<void> {
       if (err) reject(err);
       else resolve();
     });
-    server.closeIdleConnections?.();
+    // `close` still waits for a connection that never sent a request (a proxy's
+    // spare dial), so drop whatever is left: no request is in flight here.
+    server.closeAllConnections?.();
   });
 }
 
+/** A subscription that only the client ends, such as `GET /mcp`. */
+function isEventStream(req: IncomingMessage): boolean {
+  return req.method === 'GET' && (req.headers.accept?.includes('text/event-stream') ?? false);
+}
+
+/**
+ * The reverse proxy keeps routing to this container until it dies, so the
+ * listener stays open through the drain: it closes only once nothing is in
+ * flight, immediately before the process exits.
+ */
 export function installGracefulShutdown(options: GracefulShutdownOptions): GracefulShutdownHandle {
   const timeoutMs = options.timeoutMs ?? SHUTDOWN_TIMEOUT_MS;
   const exit = options.exit ?? ((code: number) => process.exit(code));
@@ -41,14 +61,21 @@ export function installGracefulShutdown(options: GracefulShutdownOptions): Grace
 
   let draining = false;
   let exited = false;
+  let backgroundDone = false;
+  let closing = false;
   let timeout: NodeJS.Timeout | undefined;
-  let idleCloser: NodeJS.Timeout | undefined;
+  let streamSweep: NodeJS.Timeout | undefined;
+  const inFlight = new Map<ServerResponse, IncomingMessage>();
+
+  const clearTimers = () => {
+    if (timeout !== undefined) clearTimeout(timeout);
+    if (streamSweep !== undefined) clearInterval(streamSweep);
+  };
 
   const finish = (code: number) => {
     if (exited) return;
     exited = true;
-    if (timeout !== undefined) clearTimeout(timeout);
-    if (idleCloser !== undefined) clearInterval(idleCloser);
+    clearTimers();
     exit(code);
   };
 
@@ -57,20 +84,60 @@ export function installGracefulShutdown(options: GracefulShutdownOptions): Grace
     finish(1);
   };
 
-  const drain = async () => {
-    timeout = setTimeout(forceStop, timeoutMs);
-    idleCloser = setInterval(() => {
-      options.server.closeIdleConnections?.();
-    }, 50);
-    idleCloser.unref();
+  const closeAndExit = async () => {
+    closing = true;
     try {
-      const closed = closeListeningServer(options.server);
-      await options.onStopAccepting?.();
-      if (exited) return;
-      await Promise.all([closed, options.waitForBackground?.() ?? Promise.resolve()]);
+      await closeListeningServer(options.server);
       if (exited) return;
       await options.closePool();
       finish(0);
+    } catch {
+      forceStop();
+    }
+  };
+
+  const exitIfIdle = () => {
+    if (exited || closing || !backgroundDone || inFlight.size > 0) return;
+    void closeAndExit();
+  };
+
+  // Two turns of the event loop, so a request that has already reached the
+  // socket is read and counted before the listener closes.
+  const checkIdleSoon = () => {
+    setImmediate(() => setImmediate(exitIfIdle));
+  };
+
+  const track: RequestListener = (req, res) => {
+    inFlight.set(res, req);
+    // The proxy must not pool a connection to a server that is about to exit.
+    if (draining) res.shouldKeepAlive = false;
+    res.once('close', () => {
+      inFlight.delete(res);
+      if (draining) checkIdleSoon();
+    });
+  };
+  // Prepended: the app's own listener may write the headers synchronously.
+  options.server.prependListener('request', track);
+
+  const endEventStreams = () => {
+    for (const [res, req] of inFlight) {
+      // Only once the headers are out: cutting it earlier reads as a 502.
+      if (isEventStream(req) && res.headersSent && !res.writableEnded) res.end();
+    }
+  };
+
+  const drain = async () => {
+    timeout = setTimeout(forceStop, timeoutMs);
+    streamSweep = setInterval(endEventStreams, STREAM_SWEEP_MS);
+    for (const res of inFlight.keys()) {
+      if (!res.headersSent) res.shouldKeepAlive = false;
+    }
+    try {
+      await options.onDrainStart?.();
+      await options.waitForBackground?.();
+      backgroundDone = true;
+      endEventStreams();
+      checkIdleSoon();
     } catch {
       forceStop();
     }
@@ -102,8 +169,8 @@ export function installGracefulShutdown(options: GracefulShutdownOptions): Grace
         process.off('SIGTERM', onSignal);
         process.off('SIGINT', onSignal);
       }
-      if (timeout !== undefined) clearTimeout(timeout);
-      if (idleCloser !== undefined) clearInterval(idleCloser);
+      clearTimers();
+      options.server.off('request', track);
     },
   };
 }

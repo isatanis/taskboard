@@ -55,7 +55,7 @@ let pushWatcherStopped: Promise<void> | undefined;
 
 installGracefulShutdown({
   server,
-  onStopAccepting: () => {
+  onDrainStart: () => {
     releaseWaitForWorkWaits();
     stopFactoryMergeBackground();
     pushWatcherStopped = pushWatcher.stop();

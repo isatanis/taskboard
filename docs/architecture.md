@@ -19,7 +19,7 @@ Contributor rules for changing this layout live in [AGENTS.md](../AGENTS.md). Th
 
 ## Repository layout
 
-- `src/server/` — Hono app. `index.ts` loads env, opens the database, runs migrations, listens, and shuts down cleanly on `SIGTERM` or `SIGINT`. `app.ts` is the `createApp` factory.
+- `src/server/` — Hono app. `index.ts` loads env, opens the database, runs migrations, listens, and on `SIGTERM` or `SIGINT` drains while still serving, exiting once idle ([Shutdown](deployment.md#shutdown)). `app.ts` is the `createApp` factory.
   - `routes/` — thin HTTP handlers.
   - `services/` — business logic used by REST, MCP, and the webhook.
   - `auth/` — passwords, sessions, API tokens, CSRF, login rate limit.

@@ -144,7 +144,7 @@ describe.skipIf(!url)('server shutdown', () => {
     const handle = installGracefulShutdown({
       server,
       listenSignals: false,
-      onStopAccepting: () => {
+      onDrainStart: () => {
         releaseWaitForWorkWaits();
         stopFactoryMergeBackground();
         pushStopped = pushWatcher.stop();
@@ -259,7 +259,7 @@ describe.skipIf(!url)('server shutdown', () => {
       server,
       listenSignals: false,
       timeoutMs: 2_000,
-      onStopAccepting: () => {
+      onDrainStart: () => {
         watcherStopped = watcher.stop();
       },
       waitForBackground: async () => {
