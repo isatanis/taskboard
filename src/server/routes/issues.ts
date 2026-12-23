@@ -99,7 +99,11 @@ export function createIssuesRoutes(
     if (!db) return error(c, 500, 'Internal server error');
 
     try {
-      const issue = await createIssuesService(db).createIssue({ ...parsed.data, actorKind: 'user' });
+      const issue = await createIssuesService(db).createIssue({
+        ...parsed.data,
+        actorKind: 'user',
+        uploadedBy: c.get('user').id,
+      });
       return c.json(issue, 201);
     } catch (err) {
       const response = apiErrorResponse(c, err);

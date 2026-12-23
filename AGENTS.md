@@ -186,7 +186,9 @@ These are load-bearing; relaxing any of them is a behavior change, not a refacto
   mutations also require the double-submit CSRF token (`tb_csrf` cookie →
   `x-csrf-token` header). `/api/v1/work` stays after `csrfProtection` and
   is session-only — API tokens cannot approve, queue, accept, mark shipped,
-  register agents, or write factory settings.
+  register agents, or write factory settings. Attachment upload, list,
+  download, and delete are the same session-only surface; agents have no
+  attachment API in this slice.
 - `/mcp` requires a Bearer API token (`requireMcpToken`) and does not use
   the session cookie. Only token, password, and session hashes are stored
   — plaintext API tokens are returned exactly once at creation and must
@@ -208,9 +210,9 @@ These are load-bearing; relaxing any of them is a behavior change, not a refacto
   `runner.env.example`. `TASKBOARD_WAIT_FOR_WORK_ENABLED` is opt-in and
   enables only when the value is exactly `true`.
 - Global `secureHeaders()`, login rate limiting, the per-token `/mcp`
-  request limit, and bounded request bodies on auth/webhook paths stay in
-  place. Password changes revoke other sessions; setup creation is
-  serialized (single-user race).
+  request limit, and bounded request bodies on auth/webhook/attachment
+  paths stay in place. Password changes revoke other sessions; setup
+  creation is serialized (single-user race).
 - Never commit `runner.env` or `runner.env.local`. Never put
   `RUNNER_API_TOKEN` in `.env`, Compose, Coolify, or git. Runner error
   messages name the variable and must not echo secret values.

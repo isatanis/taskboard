@@ -10,6 +10,7 @@ import {
   stopFactoryMergeBackground,
   waitForFactoryMergeIdle,
 } from './services/factoryMerge.js';
+import { startAttachmentDraftCleanup } from './services/attachmentCleanup.js';
 import { startPushWatcher } from './services/pushWatcher.js';
 import { releaseWaitForWorkWaits } from './services/workQueue.js';
 import { installGracefulShutdown } from './shutdown.js';
@@ -58,8 +59,10 @@ const server = serve(
 );
 
 const pushWatcher = startPushWatcher(db);
+const attachmentCleanup = startAttachmentDraftCleanup(db);
 
 let pushWatcherStopped: Promise<void> | undefined;
+let attachmentCleanupStopped: Promise<void> | undefined;
 
 installGracefulShutdown({
   server,
@@ -67,10 +70,12 @@ installGracefulShutdown({
     releaseWaitForWorkWaits();
     stopFactoryMergeBackground();
     pushWatcherStopped = pushWatcher.stop();
+    attachmentCleanupStopped = attachmentCleanup.stop();
   },
   waitForBackground: async () => {
     await Promise.all([
       pushWatcherStopped ?? Promise.resolve(),
+      attachmentCleanupStopped ?? Promise.resolve(),
       waitForFactoryMergeIdle(),
       waitForPendingWork(),
     ]);
