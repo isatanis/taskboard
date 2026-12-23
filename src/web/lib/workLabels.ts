@@ -112,6 +112,8 @@ const HOLD_SENTENCES: Record<string, string> = {
     'A prerequisite issue was reopened. Finish it again, then supersede this work; it cannot be retried.',
   factory_cycle_cap:
     'The automatic implement and review loop reached its limit. Revise with feedback or cancel the work.',
+  usage_limit:
+    'The agent account hit its usage limit. Retry it once the limit resets, or cancel it.',
   usage_limit_repeated:
     'The agent account kept hitting its usage limit. Check the account and the runner log, then retry or cancel it.',
   factory_review_inconclusive:
