@@ -1001,6 +1001,17 @@ export const workRepositorySchema = z.object({
   baseSha: z.string().nullable(),
 });
 
+// Agent-facing attachment metadata (TB-56). Bytes never appear here.
+export const agentAttachmentMetaSchema = z.object({
+  id: z.number(),
+  name: z.string(),
+  type: z.string(),
+  size: z.number(),
+  issueKey: z.string(),
+});
+
+export type AgentAttachmentMeta = z.infer<typeof agentAttachmentMetaSchema>;
+
 export const workSchema = z.object({
   runId: z.number(),
   orderId: z.number(),
@@ -1044,6 +1055,8 @@ export const workSchema = z.object({
     })
     .nullable()
     .optional(),
+  // Issue and parent file metadata (TB-56). Absent on older servers.
+  attachments: z.array(agentAttachmentMetaSchema).optional(),
 });
 
 export const acquisitionResponseSchema = z.object({
@@ -1914,6 +1927,7 @@ export const workContextResponseSchema = workSchema.extend({
   pullRequests: z.array(pullRequestResponseSchema),
   issueDecisions: z.array(workContextIssueDecisionSchema),
   omittedHistory: z.record(z.string(), z.number().int().nonnegative()),
+  attachments: z.array(agentAttachmentMetaSchema).optional(),
 });
 
 // `since_version` equal to the current `contextVersion` (5B): the caller
@@ -2573,6 +2587,40 @@ export type ReviewVerdict = z.infer<typeof reviewVerdictSchema>;
 export type ReviewFinding = z.infer<typeof reviewFindingSchema>;
 export type ReviewVerdictDocument = z.infer<typeof reviewVerdictDocumentSchema>;
 
+// ---------------------------------------------------------------------------
+// Why queued work has not started
+// ---------------------------------------------------------------------------
+
+/** Why a runner is not claiming. A closed set: no CLI output reaches the server. */
+export const runnerPauseReasonSchema = z.enum(['usage_cap', 'account_limit']);
+export type RunnerPauseReason = z.infer<typeof runnerPauseReasonSchema>;
+
+export const mcpReportRunnerPauseInputSchema = z.object({
+  reason: runnerPauseReasonSchema,
+  until: z.string().datetime({ message: 'until must be an ISO 8601 UTC time' }),
+});
+export type ReportRunnerPauseRequest = z.infer<typeof mcpReportRunnerPauseInputSchema>;
+
+export const reportRunnerPauseResponseSchema = z.object({ pausedUntil: z.string() });
+
+export const waitingReasonSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('project_paused') }),
+  z.object({
+    kind: z.literal('prerequisites'),
+    issues: z.array(z.object({ key: z.string(), status: z.string() })).min(1),
+  }),
+  z.object({ kind: z.literal('duplicate'), key: z.string() }),
+  z.object({ kind: z.literal('scope_changed') }),
+  z.object({ kind: z.literal('missing_repository') }),
+  z.object({ kind: z.literal('retry_wait'), until: z.string() }),
+  z.object({ kind: z.literal('no_agent') }),
+  z.object({ kind: z.literal('no_reviewer') }),
+  z.object({ kind: z.literal('busy') }),
+  z.object({ kind: z.literal('paused'), cause: runnerPauseReasonSchema, until: z.string() }),
+  z.object({ kind: z.literal('offline') }),
+]);
+export type WaitingReason = z.infer<typeof waitingReasonSchema>;
+
 // The owner issue view behind GET /work/issues/:id: current order and
 // its immutable scope, last run, the delivery under review, the gate
 // verdicts (automatic vs manual acceptance), and the actions the
@@ -2626,6 +2674,8 @@ export const workIssueViewResponseSchema = z.object({
   // and the issue is not done. Null when the button is offered, a live
   // order exists, or the issue is done.
   queueBlockedReason: z.string().nullable(),
+  // Why the queued order has not started, when the server knows.
+  waiting: waitingReasonSchema.nullable(),
 });
 
 export type WorkAction = z.infer<typeof workActionSchema>;
@@ -2781,6 +2831,7 @@ export const workOverviewItemSchema = z.object({
   criteria: z.array(workOverviewCriterionSchema),
   dependencies: z.array(workOverviewDependencySchema),
   duplicateOf: workOverviewDependencySchema.nullable(),
+  waiting: waitingReasonSchema.nullable(),
 });
 
 const workOverviewPageSchema = z.object({
@@ -3064,3 +3115,31 @@ export const issueAttachmentResponseSchema = z.object({
 });
 
 export type IssueAttachmentResponse = z.infer<typeof issueAttachmentResponseSchema>;
+
+export const mcpIssueDetailResponseSchema = issueDetailResponseSchema.extend({
+  attachments: z.array(agentAttachmentMetaSchema),
+});
+
+export type McpIssueDetailResponse = z.infer<typeof mcpIssueDetailResponseSchema>;
+
+export const ATTACHMENT_READ_DEFAULT_BYTES = 16 * 1024;
+export const ATTACHMENT_READ_MAX_BYTES = 32 * 1024;
+
+export const mcpReadAttachmentInputSchema = z.object({
+  attachment_id: positiveIntSchema('Attachment id'),
+  offset: z.number().int().nonnegative().optional(),
+  limit: z.number().int().positive().max(ATTACHMENT_READ_MAX_BYTES).optional(),
+});
+
+export const readAttachmentResponseSchema = z.object({
+  id: z.number(),
+  name: z.string(),
+  type: z.string(),
+  size: z.number(),
+  offset: z.number().int().nonnegative(),
+  text: z.string(),
+  nextOffset: z.number().int().nonnegative().nullable(),
+  done: z.boolean(),
+});
+
+export type ReadAttachmentResponse = z.infer<typeof readAttachmentResponseSchema>;

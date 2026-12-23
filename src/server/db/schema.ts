@@ -98,6 +98,8 @@ export const executionModeEnum = pgEnum('execution_mode', ['legacy', 'managed', 
 
 export const startModeEnum = pgEnum('start_mode', ['human_gated', 'autonomous']);
 
+export const runnerPauseReasonEnum = pgEnum('runner_pause_reason', ['usage_cap', 'account_limit']);
+
 export const factoryRoleEnum = pgEnum('factory_role', ['implementer', 'reviewer', 'qa']);
 
 export const workOrderStateEnum = pgEnum('work_order_state', [
@@ -443,6 +445,10 @@ export const agents = pgTable(
     modelProfileRevision: integer('model_profile_revision').notNull().default(1),
     runnerLabel: text('runner_label'),
     lastSeenAt: timestamp('last_seen_at', { withTimezone: true }),
+    // What the runner last reported about not claiming. Ignored once
+    // `pausedUntil` has passed; cleared by its next acquisition.
+    pauseReason: runnerPauseReasonEnum('pause_reason'),
+    pausedUntil: timestamp('paused_until', { withTimezone: true }),
     ...timestamps,
   },
   (table) => [check('agents_capacity_range', sql`${table.capacity} BETWEEN 1 AND 16`)],

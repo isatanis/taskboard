@@ -4,13 +4,14 @@ import type { Db } from '../db/client.js';
 import { agentRuns, agents, apiTokens, pushEvents, workOrders } from '../db/schema.js';
 import type { PushMessage } from './push.js';
 import { createWorkOverviewService } from './workOverview.js';
+import { RUNNER_OFFLINE_AFTER_MS } from './waitingReasons.js';
 import { agentMatchesOrder } from './workQueue.js';
 
 const MINUTE_MS = 60_000;
 /** How long a problem must persist, so self-healing states stay quiet. */
 const ATTENTION_DELAY_MS = 2 * MINUTE_MS;
 const EXPIRED_RUN_DELAY_MS = 10 * MINUTE_MS;
-export const RUNNER_OFFLINE_AFTER_MS = 15 * MINUTE_MS;
+export { RUNNER_OFFLINE_AFTER_MS };
 
 // Null: the state resolves itself or is only informational.
 const HEADLINES: Record<WorkOverviewAttentionKind, string | null> = {

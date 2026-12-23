@@ -12,6 +12,7 @@ import {
   workOrders,
 } from '../db/schema.js';
 import { ApiError } from '../lib/errors.js';
+import { listItem, quoteBlock } from '../lib/markdownBlocks.js';
 import { insertIssueTx } from './issues.js';
 import { insertIssueLinkTx } from './issueLinks.js';
 import { bumpContext, transitionIssue } from './issueTransitions.js';
@@ -142,16 +143,17 @@ export function createQaService(db: Db, deps?: { now?: () => Date }): QaService 
       };
       const at = now();
 
-      const shaLines = targets.map((t) => `- repository ${t.repositoryId}: ${t.sha}`);
       const descriptionMd = [
         `Post-deploy QA of ${issue.key} (${issue.title}).`,
+        '## Merged commits',
         'Merged commit(s) the deployed app must run (or a newer commit that contains them):',
-        ...shaLines,
-        `App URL: ${qaTarget.appUrl}`,
-        `Health URL: ${qaTarget.healthUrl}`,
-        ...(qaProfile.data.notes ? [`Notes: ${qaProfile.data.notes}`] : []),
-        `Objective of the change: ${source.objective}`,
-      ].join('\n');
+        targets.map((t) => listItem(`repository ${t.repositoryId}: ${t.sha}`)).join('\n'),
+        '## Deployed app',
+        [listItem(`App URL: ${qaTarget.appUrl}`), listItem(`Health URL: ${qaTarget.healthUrl}`)].join('\n'),
+        ...(qaProfile.data.notes ? ['Notes:', quoteBlock(qaProfile.data.notes)] : []),
+        '## Objective of the change',
+        quoteBlock(source.objective),
+      ].join('\n\n');
 
       const qaIssue = await insertIssueTx(
         tx,

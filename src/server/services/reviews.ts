@@ -16,6 +16,7 @@ import {
   workOrders,
 } from '../db/schema.js';
 import { ApiError, firstIssueMessage, invalidResult } from '../lib/errors.js';
+import { listItem, quoteBlock } from '../lib/markdownBlocks.js';
 import { factoryRoleAllowsKind } from '../lib/factoryRole.js';
 import { agentMatchesModelPolicy } from '../lib/modelPolicy.js';
 import { insertIssueTx } from './issues.js';
@@ -389,7 +390,7 @@ function truncate(text: string, maxChars: number): string {
  * and the revision digest. Never the implementer's private session —
  * handoffs, progress notes and transcripts are not read here.
  */
-function buildEvidenceDescription(args: {
+export function buildEvidenceDescription(args: {
   sourceIssue: typeof issues.$inferSelect;
   snapshot: WorkOrderSnapshot;
   delivery: DeliveryRow;
@@ -397,27 +398,33 @@ function buildEvidenceDescription(args: {
   artifacts: ArtifactRow[];
   digest: string;
 }): string {
-  const lines = [
+  const blocks = [
     `Independent review of ${args.sourceIssue.key} (${args.sourceIssue.title}) delivery #${String(args.delivery.id)}.`,
     `Revision digest (sha256): ${args.digest}`,
     `Implementer: agent ${String(args.run.agentId)}, run ${String(args.run.id)}. The implementer's private session is not included; review only the references below.`,
-    `Objective: ${args.snapshot.objective}`,
-    'Criteria:',
-    ...args.snapshot.criteria.map((c) => `- [${c.id}] ${c.text}`),
-    `Delivery summary: ${truncate(args.delivery.summary, 1000)}`,
-    'Delivery checks:',
-    ...args.delivery.checks.map(
-      (check) => `- ${check.criterionId}: ${check.result} — ${truncate(check.evidence, 300)}`,
-    ),
-    'Delivered artifacts (exact references):',
-    ...args.artifacts.map(
-      (artifact) =>
-        `- ${artifact.role} (${artifact.kind}) repository: ${artifact.repositoryId ?? 'none'}` +
-        `${artifact.headSha ? ` head_sha: ${artifact.headSha}` : ''} value: ${truncate(artifact.value, 800)}`,
-    ),
+    '## Objective',
+    quoteBlock(args.snapshot.objective),
+    '## Criteria',
+    args.snapshot.criteria.map((c) => listItem(`[${c.id}] ${c.text}`)).join('\n'),
+    '## Delivery summary',
+    quoteBlock(truncate(args.delivery.summary, 1000)),
+    '## Delivery checks',
+    args.delivery.checks
+      .map((check) => listItem(`${check.criterionId}: ${check.result} — ${truncate(check.evidence, 300)}`))
+      .join('\n'),
+    '## Delivered artifacts (exact references)',
+    args.artifacts
+      .map((artifact) =>
+        listItem(
+          `${artifact.role} (${artifact.kind}) repository: ${artifact.repositoryId ?? 'none'}` +
+            `${artifact.headSha ? ` head_sha: ${artifact.headSha}` : ''} value: ${truncate(artifact.value, 800)}`,
+        ),
+      )
+      .join('\n'),
+    '## Verdict',
     'Record exactly one verdict (pass | changes_requested | inconclusive) with findings referencing criteria and paths. This review is read-only: do not modify code, the delivery, or the source order.',
   ];
-  const joined = lines.join('\n');
+  const joined = blocks.filter((block) => block !== '').join('\n\n');
   return joined.length <= MAX_EVIDENCE_CHARS ? joined : `${joined.slice(0, MAX_EVIDENCE_CHARS)}…`;
 }
 

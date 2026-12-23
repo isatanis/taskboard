@@ -1,3 +1,4 @@
+import { loadWaitingContext, waitingReason } from './waitingReasons.js';
 import { asc, desc, eq, inArray } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import {
@@ -650,6 +651,8 @@ export function createWorkOverviewService(
   async function classifyAll(): Promise<{
     items: WorkOverviewItem[];
     queuePosition: Map<number, number>;
+    orderById: Map<number, OrderRow>;
+    existingRepoIds: Set<number>;
   }> {
     const at = now();
     const [projectRows, issueRows, orderRows, runRows, questionRows, deliveryRows, linkRows, repoRows, agentRows, factoryProfileRows] =
@@ -948,6 +951,7 @@ export function createWorkOverviewService(
                 result: checkByCriterion.get(criterion.id) ?? null,
               }))
             : [],
+        waiting: null,
         dependencies: unmet.map((p) => ({
           issueId: p.id,
           key: p.key,
@@ -1003,7 +1007,51 @@ export function createWorkOverviewService(
         ? [record.buildItem(classification)]
         : [];
     });
-    return { items, queuePosition };
+    const orderById = new Map(orderRows.map((order) => [order.id, order]));
+    return { items, queuePosition, orderById, existingRepoIds };
+  }
+
+  /**
+   * Fills `waiting` on the rows of one page that sit in the queue. The
+   * others already say what they need from the owner.
+   */
+  async function addWaitingReasons(
+    items: WorkOverviewItem[],
+    orderById: Map<number, OrderRow>,
+    existingRepoIds: Set<number>,
+  ): Promise<void> {
+    const queued = items.flatMap((item) => {
+      const order = item.order === null ? undefined : orderById.get(item.order.id);
+      const explains =
+        item.section === 'ready' ||
+        item.attentionKind === 'dependency_waiting' ||
+        item.attentionKind === 'retry_cooldown';
+      return explains && order !== undefined ? [{ item, order }] : [];
+    });
+    if (queued.length === 0) return;
+    const at = now();
+    const context = await loadWaitingContext(
+      db,
+      queued.filter(({ order }) => order.kind === 'review').map(({ order }) => order.id),
+      at,
+    );
+    for (const { item, order } of queued) {
+      item.waiting = waitingReason({
+        now: at,
+        projectId: item.projectId,
+        projectPaused: false,
+        // Stale scope is its own overview row and never reaches here.
+        scopeVersion: order.scopeVersion,
+        order,
+        unmetPredecessors: item.dependencies,
+        duplicateOfKey: item.duplicateOf?.key ?? null,
+        repositoryMissing: (order.snapshot.allowedRepositoryIds ?? []).some(
+          (id) => !existingRepoIds.has(id),
+        ),
+        review: context.reviewByOrder.get(order.id) ?? null,
+        agents: context.agents,
+      });
+    }
   }
 
   async function getOverview(input: WorkOverviewInput = {}): Promise<WorkOverviewResponse> {
@@ -1011,7 +1059,7 @@ export function createWorkOverviewService(
       WORK_OVERVIEW_SECTION_LIMIT,
       Math.max(1, Math.floor(input.limit ?? WORK_OVERVIEW_SECTION_LIMIT)),
     );
-    const { items: all, queuePosition } = await classifyAll();
+    const { items: all, queuePosition, orderById, existingRepoIds } = await classifyAll();
     const sections = {} as WorkOverviewResponse['sections'];
     for (const section of WORK_OVERVIEW_SECTIONS) {
       const offset = Math.max(0, Math.floor(input.offsets?.[section] ?? 0));
@@ -1022,6 +1070,11 @@ export function createWorkOverviewService(
       );
       sections[section] = paginateWorkOverviewSection(inSection, offset, limit);
     }
+    await addWaitingReasons(
+      Object.values(sections).flatMap((page) => page.items),
+      orderById,
+      existingRepoIds,
+    );
     return { generatedAt: now().toISOString(), limit, sections };
   }
 

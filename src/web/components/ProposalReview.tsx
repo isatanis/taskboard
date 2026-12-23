@@ -4,26 +4,15 @@ import MarkdownEditor from './MarkdownEditor.js';
 import type {
   ApplyWorkProposalResponse,
   RejectWorkProposalResponse,
-  WorkProposalContent,
   WorkProposalPreviewResponse,
   WorkProposalResponse,
 } from '../../../src/shared/contracts.js';
 import { DecidedProposal, ProposalContent } from './ProposalContent.js';
-import { parseCommaList } from '../lib/factorySettings.js';
-
-function linesToList(text: string): string[] {
-  return text
-    .split('\n')
-    .map((line) => line.replace(/^[-*]\s*/, '').trim())
-    .filter((line) => line !== '');
-}
-
-function csvToIds(text: string): number[] {
-  return text
-    .split(',')
-    .map((part) => Number(part.trim()))
-    .filter((n) => Number.isInteger(n) && n > 0);
-}
+import {
+  proposalContentFromDraft,
+  proposalDraftFromContent,
+  type ProposalEditDraft,
+} from '../lib/proposalDraft.js';
 
 /**
  * Owner review surface for refinement proposals (7B). A proposal is a
@@ -54,7 +43,7 @@ export default function ProposalReview({
   const editingRef = useRef(false);
   const loadedIssueRef = useRef<number | null>(null);
   editingRef.current = editing;
-  const [draft, setDraft] = useState<WorkProposalContent | null>(null);
+  const [draft, setDraft] = useState<ProposalEditDraft | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const loadList = useCallback(async (): Promise<WorkProposalResponse[]> => {
@@ -65,13 +54,22 @@ export default function ProposalReview({
     return rows;
   }, [issueId]);
 
-  const loadPreview = useCallback(async (proposalId: number) => {
+  const loadPreview = useCallback(async (
+    proposalId: number,
+    options?: { keepUnsavedDraft?: boolean },
+  ) => {
     const data = await api<WorkProposalPreviewResponse>(
       `/api/v1/work/proposals/${String(proposalId)}`,
     );
     setPreview(data);
-    setDraft(data.proposal.content);
-    setEditing(false);
+    // A failed save still reloads so a retry can send the current revision,
+    // but the typed draft must stay in the open form while the proposal is pending.
+    const keepUnsavedDraft =
+      options?.keepUnsavedDraft === true && data.proposal.state === 'pending';
+    if (!keepUnsavedDraft) {
+      setDraft(proposalDraftFromContent(data.proposal.content));
+      setEditing(false);
+    }
     return data;
   }, []);
 
@@ -101,9 +99,9 @@ export default function ProposalReview({
     };
   }, [issueId, workState, loadList, loadPreview]);
 
-  async function refresh(): Promise<void> {
+  async function refresh(options?: { keepUnsavedDraft?: boolean }): Promise<void> {
     const rows = await loadList();
-    if (selectedId !== null) await loadPreview(selectedId);
+    if (selectedId !== null) await loadPreview(selectedId, options);
     void rows;
   }
 
@@ -113,14 +111,18 @@ export default function ProposalReview({
     setBusy(true);
     setActionError(null);
     setNotice(null);
+    let saved = false;
     try {
       await fn();
+      saved = true;
       await refresh();
       onChanged?.();
       return true;
     } catch (err) {
       setActionError(errorMessage(err));
-      await refresh().catch(() => undefined);
+      // Keep the draft only when the mutation itself failed. A successful
+      // save whose follow-up reload failed must still close the form.
+      await refresh({ keepUnsavedDraft: !saved && editingRef.current }).catch(() => undefined);
       return false;
     } finally {
       acting.current = false;
@@ -137,7 +139,7 @@ export default function ProposalReview({
         jsonInit('POST', {
           requestId: crypto.randomUUID(),
           expectedRevision: preview.proposal.revision,
-          content: draft,
+          content: proposalContentFromDraft(draft, preview.proposal.content),
         }),
       );
       setNotice('Proposal edits saved.');
@@ -179,7 +181,7 @@ export default function ProposalReview({
 
   function patchChild(
     index: number,
-    patch: Partial<WorkProposalContent['children'][number]>,
+    patch: Partial<ProposalEditDraft['children'][number]>,
   ): void {
     setDraft((current) =>
       current === null
@@ -279,7 +281,7 @@ export default function ProposalReview({
                 className="secondary-button"
                 disabled={busy}
                 onClick={() => {
-                  setDraft(proposal.content);
+                  setDraft(proposalDraftFromContent(proposal.content));
                   setEditing(true);
                 }}
               >
@@ -319,29 +321,27 @@ export default function ProposalReview({
                 <label htmlFor="proposal-criteria">Criteria (one per line)</label>
                 <textarea
                   id="proposal-criteria"
-                  value={draft.criteria.join('\n')}
+                  value={draft.criteria}
                   rows={3}
-                  onChange={(e) => setDraft({ ...draft, criteria: linesToList(e.target.value) })}
+                  onChange={(e) => setDraft({ ...draft, criteria: e.target.value })}
                 />
               </div>
               <div className="field">
                 <label htmlFor="proposal-non-goals">Non-goals (one per line)</label>
                 <textarea
                   id="proposal-non-goals"
-                  value={draft.nonGoals.join('\n')}
+                  value={draft.nonGoals}
                   rows={2}
-                  onChange={(e) => setDraft({ ...draft, nonGoals: linesToList(e.target.value) })}
+                  onChange={(e) => setDraft({ ...draft, nonGoals: e.target.value })}
                 />
               </div>
               <div className="field">
                 <label htmlFor="proposal-unresolved">Unresolved decisions (one per line)</label>
                 <textarea
                   id="proposal-unresolved"
-                  value={draft.unresolvedDecisions.join('\n')}
+                  value={draft.unresolvedDecisions}
                   rows={2}
-                  onChange={(e) =>
-                    setDraft({ ...draft, unresolvedDecisions: linesToList(e.target.value) })
-                  }
+                  onChange={(e) => setDraft({ ...draft, unresolvedDecisions: e.target.value })}
                 />
               </div>
               <div className="field">
@@ -358,11 +358,11 @@ export default function ProposalReview({
                   <label htmlFor="proposal-duplicates">Candidate duplicate keys (comma)</label>
                   <input
                     id="proposal-duplicates"
-                    value={draft.candidateDuplicateKeys.join(', ')}
+                    value={draft.candidateDuplicateKeys}
                     onChange={(e) =>
                       setDraft({
                         ...draft,
-                        candidateDuplicateKeys: parseCommaList(e.target.value),
+                        candidateDuplicateKeys: e.target.value,
                       })
                     }
                   />
@@ -373,11 +373,11 @@ export default function ProposalReview({
                   </label>
                   <input
                     id="proposal-repo-suggestions"
-                    value={draft.repositorySuggestions.join(', ')}
+                    value={draft.repositorySuggestions}
                     onChange={(e) =>
                       setDraft({
                         ...draft,
-                        repositorySuggestions: csvToIds(e.target.value),
+                        repositorySuggestions: e.target.value,
                       })
                     }
                   />
@@ -412,9 +412,9 @@ export default function ProposalReview({
                     </label>
                     <textarea
                       id={`proposal-child-criteria-${String(index)}`}
-                      value={child.criteria.join('\n')}
+                      value={child.criteria}
                       rows={2}
-                      onChange={(e) => patchChild(index, { criteria: linesToList(e.target.value) })}
+                      onChange={(e) => patchChild(index, { criteria: e.target.value })}
                     />
                   </div>
                   <div className="field-row">
@@ -424,10 +424,8 @@ export default function ProposalReview({
                       </label>
                       <input
                         id={`proposal-child-repos-${String(index)}`}
-                        value={child.repositoryIds.join(', ')}
-                        onChange={(e) =>
-                          patchChild(index, { repositoryIds: csvToIds(e.target.value) })
-                        }
+                        value={child.repositoryIds}
+                        onChange={(e) => patchChild(index, { repositoryIds: e.target.value })}
                       />
                     </div>
                     <div className="field">
@@ -436,9 +434,9 @@ export default function ProposalReview({
                       </label>
                       <input
                         id={`proposal-child-deps-${String(index)}`}
-                        value={child.dependsOnLocalIds.join(', ')}
+                        value={child.dependsOnLocalIds}
                         onChange={(e) =>
-                          patchChild(index, { dependsOnLocalIds: parseCommaList(e.target.value) })
+                          patchChild(index, { dependsOnLocalIds: e.target.value })
                         }
                       />
                     </div>
@@ -455,7 +453,7 @@ export default function ProposalReview({
                   className="secondary-button"
                   disabled={busy}
                   onClick={() => {
-                    setDraft(proposal.content);
+                    setDraft(proposalDraftFromContent(proposal.content));
                     setEditing(false);
                   }}
                 >

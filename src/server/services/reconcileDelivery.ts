@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import {
   activities,
@@ -12,6 +12,7 @@ import {
   pullRequests,
   projects,
   workOrders,
+  repositories,
 } from '../db/schema.js';
 import { countSubIssues } from '../lib/subIssues.js';
 import { lockIssueRow, lockProjectRow } from './issueTransitions.js';
@@ -39,7 +40,13 @@ import {
   type ReviewRecord,
 } from './reviews.js';
 import { loadNoChecksDeliveryIds } from './mergeWait.js';
-import { dependencyBlockedReasons } from './issueLinks.js';
+import {
+  dependencyBlockedReasons,
+  loadDuplicateCanonical,
+  loadUnmetPredecessors,
+} from './issueLinks.js';
+import { loadWaitingContext, waitingReason } from './waitingReasons.js';
+import type { WaitingReason } from '../../shared/contracts.js';
 import {
   autoQueueBlockedReasonText,
   evaluateAutoQueueEligibilityTx,
@@ -154,6 +161,7 @@ export interface WorkIssueView {
   mergedPullRequests: string[];
   markedShipped: boolean;
   queueBlockedReason: string | null;
+  waiting: WaitingReason | null;
 }
 
 export interface ReconcileDeliveryService {
@@ -1136,6 +1144,40 @@ export function createReconcileDeliveryService(
           queueBlockedReason = autoQueueBlockedReasonText(eligibility.block);
         }
       }
+      let waiting: WaitingReason | null = null;
+      if (
+        managedFamily &&
+        liveOrder &&
+        (liveOrder.state === 'queued' || liveOrder.state === 'retry_wait') &&
+        (issue.status === 'backlog' || issue.status === 'todo')
+      ) {
+        const at = now();
+        const context = await loadWaitingContext(
+          tx,
+          liveOrder.kind === 'review' ? [liveOrder.id] : [],
+          at,
+        );
+        const repoIds = liveOrder.snapshot.allowedRepositoryIds ?? [];
+        const existingRepos =
+          repoIds.length > 0
+            ? await tx
+                .select({ id: repositories.id })
+                .from(repositories)
+                .where(inArray(repositories.id, repoIds))
+            : [];
+        waiting = waitingReason({
+          now: at,
+          projectId: projectRow.id,
+          projectPaused: executionMode === 'paused',
+          scopeVersion: issue.scopeVersion,
+          order: liveOrder,
+          unmetPredecessors: await loadUnmetPredecessors(tx, issueId),
+          duplicateOfKey: (await loadDuplicateCanonical(tx, issueId))?.key ?? null,
+          repositoryMissing: existingRepos.length < new Set(repoIds).size,
+          review: context.reviewByOrder.get(liveOrder.id) ?? null,
+          agents: context.agents,
+        });
+      }
       let markedShipped = false;
       if (issue.status === 'done') {
         // The latest move into done decides: a later acceptance after a
@@ -1178,6 +1220,7 @@ export function createReconcileDeliveryService(
         mergedPullRequests,
         markedShipped,
         queueBlockedReason,
+        waiting,
       };
     });
   }

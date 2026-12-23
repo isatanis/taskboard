@@ -17,9 +17,16 @@ import {
   type MaterializeSkillsInput,
   type MaterializeSkillsResult,
 } from './skills.js';
+import {
+  AttachmentDownloadError,
+  buildAttachmentAppendix,
+  materializeAttachments,
+  type DownloadedAttachment,
+} from './attachments.js';
 import { consoleLogger, type RunnerLogger } from './runner.js';
 import type { AgentSpawner, SpawnOutcome } from './spawner.js';
 import {
+  type RunnerPauseReason,
   managedErrorCodeOf,
   type CapabilitiesPayload,
   type ManagedReleaseReason,
@@ -182,6 +189,9 @@ const MAX_TRANSPORT_ATTEMPTS = 3;
 const HEARTBEAT_RETRY_MS = 30_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 180_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+export const ATTACHMENT_DOWNLOAD_RETRY_BASE_MS = 250;
+/** Cap matches the `/mcp` 60-second window so a Retry-After cannot stall a run indefinitely. */
+export const ATTACHMENT_DOWNLOAD_RETRY_AFTER_CAP_MS = 60_000;
 
 type TimerHandle = unknown;
 
@@ -283,6 +293,17 @@ export function effectiveWaitTimeoutMs(remainingMs: number, requestTimeoutMs: nu
     cap = Math.min(cap, requestTimeoutMs - WAIT_TRANSPORT_BUFFER_MS);
   }
   return Math.max(0, Math.floor(cap));
+}
+
+function retryAfterMsOf(err: unknown): number | undefined {
+  if (typeof err !== 'object' || err === null) return undefined;
+  const value = (err as { retryAfterMs?: unknown }).retryAfterMs;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return undefined;
+  return Math.min(Math.floor(value), ATTACHMENT_DOWNLOAD_RETRY_AFTER_CAP_MS);
+}
+
+export function attachmentDownloadRetryDelayMs(err: unknown, attempt: number): number {
+  return retryAfterMsOf(err) ?? ATTACHMENT_DOWNLOAD_RETRY_BASE_MS * 2 ** Math.max(0, attempt - 1);
 }
 
 /** `retryAfterMs` plus bounded jitter (< 1s), never below the server ask. */
@@ -475,6 +496,9 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       .map(([, value]) => value ?? ''),
   ].filter((value): value is string => typeof value === 'string' && value !== '');
   let usageLimitReleaseAdvertised = false;
+  let pauseReportAdvertised = false;
+  // The pause the server was last told about, so each one is sent once.
+  let reportedPause: string | null = null;
   const usageRecorded = new Set<number>();
   let usagePauseLoggedFor: number | null = null;
 
@@ -487,6 +511,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
   // responses never rewind it); a hint itself grants nothing — the
   // claim that follows decides authoritatively.
   let waitFeatureAdvertised = false;
+  let attachmentsFeatureAdvertised = false;
   const waitRevision: Record<string, number> = {};
   let stopped = false;
   let polling = false;
@@ -558,6 +583,10 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       advertised.includes('wait_for_work') &&
       typeof client.waitForWork === 'function';
     usageLimitReleaseAdvertised = capabilities.features.includes('release_usage_limit');
+    pauseReportAdvertised =
+      capabilities.features.includes('report_runner_pause') &&
+      typeof client.reportRunnerPause === 'function';
+    attachmentsFeatureAdvertised = capabilities.features.includes('issue_attachments');
     capabilityVerified = true;
     return null;
   }
@@ -1309,17 +1338,84 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         }
       }
 
+      let downloadedAttachments: DownloadedAttachment[] = [];
+      if (attachmentsFeatureAdvertised) {
+        if (!workspace) {
+          entry.errors++;
+          logger.error(`run ${control.runId}: attachment download requires a provisioned workspace; not spawning`);
+          await dispatchRelease('workspace_uncertain', false);
+          return entry;
+        }
+        if (typeof client.downloadAttachment !== 'function') {
+          entry.errors++;
+          logger.error(
+            `run ${control.runId}: server advertises issue_attachments but this client cannot download; not spawning`,
+          );
+          await dispatchRelease('crash', true);
+          return entry;
+        }
+        try {
+          const homeDir = deps.homeDir ?? homedir();
+          const rootInput = config.managedWorkspaceRoot?.trim();
+          let containmentRoot: string | undefined;
+          if (rootInput) {
+            const rootRaw = expandHome(rootInput, homeDir);
+            const rootAbs = isAbsolute(rootRaw) ? rootRaw : resolve(deps.cwd ?? process.cwd(), rootRaw);
+            containmentRoot = (await realpath(rootAbs).catch(() => null)) ?? undefined;
+          }
+          const files = freshWork.attachments ?? [];
+          downloadedAttachments = await materializeAttachments({
+            workspaceDir: workspace.dir,
+            worktreePaths: Object.values(workspace.pathsByRepositoryId),
+            files,
+            containmentRoot,
+            download: async (id) => {
+              let lastError: unknown = new Error('unknown');
+              for (let attempt = 1; attempt <= MAX_TRANSPORT_ATTEMPTS; attempt++) {
+                try {
+                  return await withRequestTimeout('download_attachment', () =>
+                    client.downloadAttachment!(id),
+                  );
+                } catch (err) {
+                  lastError = err;
+                  if (attempt >= MAX_TRANSPORT_ATTEMPTS) break;
+                  await sleep(attachmentDownloadRetryDelayMs(err, attempt));
+                }
+              }
+              throw lastError;
+            },
+          });
+        } catch (err) {
+          if (control.leaseLost) {
+            entry.lostLease = 1;
+            logger.error(`run ${control.runId}: lease lost during attachment download; not spawning`);
+            return entry;
+          }
+          const detail = err instanceof Error ? err.message : String(err);
+          logger.error(
+            `run ${control.runId}: attachment download failed after retries (${detail}); not spawning`,
+          );
+          await dispatchRelease(
+            err instanceof AttachmentDownloadError ? 'workspace_uncertain' : 'crash',
+            err instanceof AttachmentDownloadError ? false : true,
+          );
+          return entry;
+        }
+      }
+
       const workspacePrompt = withWorkspaceAppendix(freshWork.prompt, appendixEntries, {
         workBranch,
         notes: workspace.notes,
         sandboxTools: childEnvSource.TASKBOARD_SANDBOX_TOOLS === '1',
         deployedCommit,
       });
-      const prompt = `${
-        skillAppendixIndex
-          ? withSkillAppendix(workspacePrompt, skillAppendixIndex, skillPaths)
-          : workspacePrompt
-      }\n${buildOutcomeInstructions({ runId: freshWork.runId, resultPath })}\n`;
+      const skilledPrompt = skillAppendixIndex
+        ? withSkillAppendix(workspacePrompt, skillAppendixIndex, skillPaths)
+        : workspacePrompt;
+      const attachedPrompt = attachmentsFeatureAdvertised
+        ? `${skilledPrompt.endsWith('\n') ? skilledPrompt : `${skilledPrompt}\n`}\n${buildAttachmentAppendix(downloadedAttachments)}\n`
+        : skilledPrompt;
+      const prompt = `${attachedPrompt}\n${buildOutcomeInstructions({ runId: freshWork.runId, resultPath })}\n`;
       const childEnv = buildManagedChildEnv(childEnvSource, {
         TASKBOARD_ISSUE_KEY: freshWork.issueKey,
         TASKBOARD_RUN_ID: String(freshWork.runId),
@@ -1518,13 +1614,16 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
             logger.warn(
               `run ${control.runId}: retained workspace path(s) for recovery: ${cleanup.retainedPaths.join(', ')}`,
             );
-          } else if (skillDestDir && !workspace.persistent) {
-            // Clean worktrees are gone; leftover skill copies would keep
-            // the run directory from being removed.
-            await rm(skillDestDir, { recursive: true, force: true }).catch(() => undefined);
-            if (skillRunDir) {
-              await rmdir(skillRunDir).catch(() => undefined);
+          } else if (!workspace.persistent) {
+            // Clean worktrees are gone; leftover skill copies or attachments
+            // would keep the run directory from being removed.
+            if (skillDestDir) {
+              await rm(skillDestDir, { recursive: true, force: true }).catch(() => undefined);
             }
+            await rm(join(workspace.dir, '.attachments'), { recursive: true, force: true }).catch(
+              () => undefined,
+            );
+            await rmdir(skillRunDir ?? workspace.dir).catch(() => undefined);
           }
         } catch {
           entry.retainedWorkspacePaths.push(workspace.cwd);
@@ -1618,6 +1717,8 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
     | { kind: 'error'; error: unknown; definite: boolean };
 
   async function claimOnce(): Promise<ClaimOutcome> {
+    // The server drops a reported pause when the agent claims.
+    reportedPause = null;
     // One UUID per logical claim, retained across its transport retries.
     const requestId = uuid();
     let lastError: unknown = new Error('unknown');
@@ -1650,10 +1751,12 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
    * the cap so concurrent claims cannot overshoot it. `resumeAt` is set
    * only when recorded starts alone fill the window.
    */
-  function usageGate(): { paused: boolean; resumeAt: number | null } {
+  type UsageGate = { paused: boolean; resumeAt: number | null; reason?: RunnerPauseReason };
+
+  function usageGate(): UsageGate {
     const at = now();
     const cooling = cooldown.until(at);
-    if (cooling !== null) return { paused: true, resumeAt: cooling };
+    if (cooling !== null) return { paused: true, resumeAt: cooling, reason: 'account_limit' };
     if (usage === null) return { paused: false, resumeAt: null };
     const starts = usage.count(at);
     const unrecorded = [...inFlight.keys()].filter((id) => !usageRecorded.has(id)).length;
@@ -1661,7 +1764,28 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
     return {
       paused: true,
       resumeAt: starts >= usage.maxRuns ? usage.oldestExpiresAt(at) : null,
+      reason: 'usage_cap',
     };
+  }
+
+  /**
+   * Tells the server why nothing is being claimed. Only for the owner's
+   * information: it never throws, and a failure is retried at the next check.
+   */
+  async function reportPause(gate: UsageGate): Promise<void> {
+    const { reason, resumeAt } = gate;
+    if (!pauseReportAdvertised || reason === undefined || resumeAt === null) return;
+    const key = `${reason}:${resumeAt}`;
+    if (key === reportedPause) return;
+    reportedPause = key;
+    try {
+      await withRequestTimeout('report_runner_pause', () =>
+        client.reportRunnerPause!({ reason, until: new Date(resumeAt).toISOString() }),
+      );
+    } catch (err) {
+      if (reportedPause === key) reportedPause = null;
+      logger.warn(`could not report the pause to the server (${errorTag(err)})`);
+    }
   }
 
   function logUsagePause(resumeAt: number | null): void {
@@ -1757,6 +1881,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         summary.followupsCreated += r.followupsCreated;
         summary.unsubmittedFollowups.push(...r.unsubmittedFollowups);
       }
+      await reportPause(usageGate());
       return summary;
     } finally {
       summary.usagePaused = usageGate().paused;
@@ -1849,9 +1974,26 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
     return stopped ? 'stopped' : 'refused';
   }
 
+  // A pending timer keeps the process alive, so the loop's own waits are
+  // cancelled by stop(). Sleeps inside a run are left alone: it has to drain.
+  const idleTimers = new Set<() => void>();
+
+  function idleSleep(ms: number): Promise<void> {
+    if (deps.sleep) return deps.sleep(ms);
+    return new Promise<void>((res) => {
+      const cancel = (): void => {
+        clearTimeoutFn(handle);
+        idleTimers.delete(cancel);
+        res();
+      };
+      const handle = setTimeoutFn(cancel, ms);
+      idleTimers.add(cancel);
+    });
+  }
+
   async function waitOrStop(ms: number): Promise<void> {
-    if (ms <= 0) return;
-    await Promise.race([sleep(ms), stopPromise]);
+    if (ms <= 0 || stopped) return;
+    await Promise.race([idleSleep(ms), stopPromise]);
   }
 
   async function run(): Promise<void> {
@@ -1884,6 +2026,8 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           const gate = usageGate();
           if (gate.paused) {
             logUsagePause(gate.resumeAt);
+            // Not awaited: a slow server must not hold up the loop.
+            void reportPause(gate);
             if (gate.resumeAt !== null) {
               usageWaitMs = Math.min(
                 Math.max(gate.resumeAt - now(), 1_000),
@@ -1979,6 +2123,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
     stop: () => {
       stopped = true;
       resolveStop?.();
+      for (const cancel of [...idleTimers]) cancel();
     },
     inFlightRunIds: () => [...inFlight.keys()],
   };

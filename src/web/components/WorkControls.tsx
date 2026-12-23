@@ -19,6 +19,7 @@ import {
   WORK_KIND_LABELS,
   WORK_STATE_LABELS,
 } from '../lib/workLabels.js';
+import { waitingSentence } from '../lib/waitingSentence.js';
 import ApprovedPlan from './ApprovedPlan.js';
 import Markdown from './Markdown.js';
 import MarkdownEditor from './MarkdownEditor.js';
@@ -512,7 +513,9 @@ export default function WorkControls({
       )}
 
       {queuedForAgent && (
-        <p className="state-message">An agent will take this issue.</p>
+        <p className="state-message">
+          {view.waiting ? waitingSentence(view.waiting) : 'An agent will take this issue.'}
+        </p>
       )}
 
       {view.project.executionMode === 'paused' && order === null && view.queueBlockedReason === null && (

@@ -204,6 +204,13 @@
       "when": 1798032765147,
       "tag": "0028_bizarre_pyro",
       "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1798044718377,
+      "tag": "0029_keen_silvermane",
+      "breakpoints": true
     }
   ]
 }
