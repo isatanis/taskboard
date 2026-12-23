@@ -4,7 +4,9 @@ import { Hono } from 'hono';
 import { secureHeaders } from 'hono/secure-headers';
 import {
   createLoginRateLimiter,
+  createMcpRateLimiter,
   csrfProtection,
+  limitMcpRequests,
   requireMcpToken,
   type AuthEnv,
 } from './auth/middleware.js';
@@ -43,6 +45,9 @@ export interface AppDeps {
   webRoot?: string;
   // Web push transport; tests inject a fake so nothing leaves the process.
   pushSender?: PushSender;
+  // Clock for the `/mcp` per-token rate limiter. Tests inject a fake so
+  // the 60-second window can be advanced without waiting.
+  now?: () => number;
 }
 
 function isNonPagePath(path: string): boolean {
@@ -132,7 +137,8 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
   // `/api/v1/*` on purpose: it requires neither a session cookie nor
   // CSRF — only the bearer token. Stateless Streamable HTTP: a fresh
   // server + transport per request, no session ids.
-  app.all('/mcp', requireMcpToken, async (c) => {
+  const mcpRateLimiter = createMcpRateLimiter({ now: deps.now });
+  app.all('/mcp', requireMcpToken, limitMcpRequests(mcpRateLimiter), async (c) => {
     const server = createMcpServer({ ...deps, githubClient }, c.get('mcpToken'));
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,

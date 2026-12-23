@@ -22,7 +22,7 @@ Contributor rules for changing this layout live in [AGENTS.md](../AGENTS.md). Th
 - `src/server/` — Hono app. `index.ts` loads env, opens the database, runs migrations, listens, and on `SIGTERM` or `SIGINT` drains while still serving, exiting once idle ([Shutdown](deployment.md#shutdown)). `app.ts` is the `createApp` factory.
   - `routes/` — thin HTTP handlers.
   - `services/` — business logic used by REST, MCP, and the webhook.
-  - `auth/` — passwords, sessions, API tokens, CSRF, login rate limit.
+  - `auth/` — passwords, sessions, API tokens, CSRF, login rate limit, MCP request rate limit.
   - `db/` — Drizzle schema and client.
   - `github/` — App client and webhook signature check.
   - `mcp/` — MCP server and tool registration.
@@ -209,6 +209,7 @@ These checks fail closed. The details agents must not relax are in [AGENTS.md](.
 - **Tokens.** Passwords use argon2id. Session tokens and API tokens are stored as SHA-256 hashes. Creating an API token returns the plaintext once; listing tokens returns metadata only. `/mcp` accepts `Authorization: Bearer tb_…` and does not use the session cookie.
 - **Webhook.** `POST /webhooks/github` has no session. The handler counts the raw body up to 5 MiB (`413` over the cap), then checks the HMAC, and only then parses JSON. A missing or bad signature is `401`. An unset webhook secret rejects every delivery.
 - **Login rate limit.** Failed logins are limited to 5 in a 15-minute window for the same client address and email. A successful login clears that key's failures.
+- **MCP request rate limit.** Each API token may make 120 `/mcp` requests in any 60-second window, including a token that belongs to a registered agent. Further requests from that token get HTTP `429` with a JSON `error` and a `Retry-After` header in seconds, and they do not reach the MCP server. Rejected requests are not counted. A missing, unknown, or revoked token is still `401`. The count is in-memory per process, like the login limiter.
 - **Body size.** Auth request bodies are limited to 64 KiB (`413` when larger). The webhook cap is the 5 MiB limit above.
 - **Headers.** `secureHeaders()` is applied globally.
 - **Web push.** `/api/v1/push` is session-only with CSRF. Subscriptions are accepted only for `https` endpoints on the default port of a known push service, because the server POSTs to them (SSRF). The VAPID private key, endpoints, and subscription keys are never returned or logged.

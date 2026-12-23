@@ -232,6 +232,74 @@ export function createLoginRateLimiter(
 
 export const loginRateLimiter: LoginRateLimiter = createLoginRateLimiter();
 
+export const MCP_RATE_LIMIT = 120;
+export const MCP_RATE_WINDOW_MS = 60 * 1000;
+
+export interface McpRateLimiter {
+  take(tokenId: number): number | null;
+}
+
+export function createMcpRateLimiter(
+  opts: {
+    maxRequests?: number;
+    windowMs?: number;
+    now?: () => number;
+  } = {},
+): McpRateLimiter {
+  const maxRequests = opts.maxRequests ?? MCP_RATE_LIMIT;
+  const windowMs = opts.windowMs ?? MCP_RATE_WINDOW_MS;
+  const now = opts.now ?? Date.now;
+  // Sliding window of accepted-request timestamps per token id. Rejected
+  // takes are omitted so a client that keeps retrying recovers as earlier
+  // accepted requests leave the window.
+  const stampsByToken = new Map<number, number[]>();
+
+  function prune(tokenId: number, at: number): number[] {
+    const stamps = stampsByToken.get(tokenId);
+    if (!stamps) return [];
+    const cutoff = at - windowMs;
+    const live = stamps.filter((ts) => ts > cutoff);
+    if (live.length === 0) stampsByToken.delete(tokenId);
+    else if (live.length !== stamps.length) stampsByToken.set(tokenId, live);
+    return live;
+  }
+
+  function sweepExpired(at: number): void {
+    for (const tokenId of [...stampsByToken.keys()]) prune(tokenId, at);
+  }
+
+  return {
+    take(tokenId) {
+      const at = now();
+      const live = prune(tokenId, at);
+      if (live.length >= maxRequests) {
+        const retryAfterMs = live[0]! + windowMs - at;
+        return Math.max(1, Math.ceil(retryAfterMs / 1000));
+      }
+      live.push(at);
+      stampsByToken.set(tokenId, live);
+      if (stampsByToken.size > 1000) sweepExpired(at);
+      return null;
+    },
+  };
+}
+
+/**
+ * Per-token `/mcp` request limit. Runs after `requireMcpToken` so a missing,
+ * unknown, or revoked token still gets 401 and is not counted.
+ */
+export function limitMcpRequests(limiter: McpRateLimiter): MiddlewareHandler<AuthEnv> {
+  return async (c, next) => {
+    const retryAfter = limiter.take(c.get('mcpToken').id);
+    if (retryAfter !== null) {
+      return c.json({ error: 'Too many MCP requests. Try again later.' }, 429, {
+        'Retry-After': String(retryAfter),
+      });
+    }
+    await next();
+  };
+}
+
 export function loginRateLimitKey(c: Context, email: string): string {
   // Trusted-proxy assumption: `x-real-ip` / `x-forwarded-for` are only
   // meaningful when the app sits behind a proxy that sets/strips them
