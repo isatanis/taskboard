@@ -1427,9 +1427,9 @@ time, .picker-repo-meta, .token-meta, .entity-slug {
 
 /* Saved comments sit in ol.timeline, whose nested-list defaults would
    otherwise change markers compared with Preview. */
-.markdown ul:not(.contains-task-list) { list-style-type: disc; }
-.markdown ul ul:not(.contains-task-list) { list-style-type: circle; }
-.markdown ul ul ul:not(.contains-task-list) { list-style-type: square; }
+.markdown ul { list-style-type: disc; }
+.markdown ul ul { list-style-type: circle; }
+.markdown ul ul ul { list-style-type: square; }
 .markdown ol { list-style-type: decimal; }
 .markdown ol ol { list-style-type: lower-alpha; }
 .markdown ol ol ol { list-style-type: lower-roman; }
@@ -1438,9 +1438,16 @@ time, .picker-repo-meta, .token-meta, .entity-slug {
 .markdown li > ul,
 .markdown li > ol { margin: 0.25em 0; }
 
-.markdown ul.contains-task-list {
-  list-style: none;
+.markdown ul.contains-task-list,
+.markdown ol.contains-task-list {
   padding-left: 1.5em;
+}
+
+/* The checkbox sits in the marker space, so a number or bullet there
+   would be drawn on top of it. Hide the marker on the item only, so a
+   neighbouring plain item in the same list keeps its own marker. */
+.markdown .task-list-item {
+  list-style: none;
 }
 
 .markdown .task-list-item input,
@@ -2736,6 +2743,13 @@ a.entity-title:hover {
 @media (max-width: 719px) {
   .work-overview-item {
     flex-direction: column;
+    /* Column + flex-start sizes the main column to its content, so a
+       long code line or wide table grows the Work page sideways. */
+    align-items: stretch;
+  }
+
+  .work-overview-main {
+    width: 100%;
   }
 
   .work-overview-actions {

@@ -150,6 +150,12 @@ describe('Markdown task lists', () => {
     expect(html).toContain('nested');
     expect(html).toMatch(/<li class="task-list-item">[\s\S]*<ul>[\s\S]*nested/);
   });
+
+  it('marks numbered task lists so the item marker can be hidden', () => {
+    const html = render('1. [ ] first\n2. [x] second');
+    expect(html).toContain('<ol class="contains-task-list">');
+    expect(html).toContain('<li class="task-list-item">');
+  });
 });
 
 describe('Markdown code highlighting', () => {
