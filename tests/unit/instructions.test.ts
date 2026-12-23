@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import {
   buildInstructionBlock,
+  buildQaInteractiveWorkInstructions,
+  buildQaRunnerWorkInstructions,
   buildReviewInteractiveWorkInstructions,
   buildReviewRunnerWorkInstructions,
 } from '../../src/server/lib/instructions.js';
@@ -28,6 +30,24 @@ describe('independent review instructions', () => {
       expect(text).toContain('record its check as `unknown`');
       expect(text).toContain('never report a result you did not observe');
       expect(text).toContain('That alone is not a reason for `inconclusive`');
+    },
+  );
+});
+
+describe('post-deploy QA instructions', () => {
+  it.each([buildQaRunnerWorkInstructions, buildQaInteractiveWorkInstructions])(
+    'keep QA signed out of production and test the rest on a local copy',
+    (build) => {
+      const text = build('TB-1');
+      expect(text).toContain('only what works without signing in, read-only');
+      expect(text).toContain('run the exact merged commit from your checkout locally');
+      expect(text).toContain('throwaway database and a test account you create there');
+      expect(text).toContain('Never sign in to the deployed app');
+      expect(text).toContain('not having them is never a reason for a question');
+      expect(text).toContain('QA notes (`Notes:` in this issue\'s description) explicitly provide');
+      expect(text).toContain('(`deployed` or `local copy`)');
+      expect(text).toContain('record its check as `unknown`');
+      expect(text).toContain('file no follow-up for it');
     },
   );
 });

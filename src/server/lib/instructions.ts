@@ -106,11 +106,16 @@ export function buildReviewRunnerWorkInstructions(key: string): string {
  * The post-deploy QA contract (factory loop v2), shared verbatim by both
  * QA instruction variants. QA only reports: defects become follow-up
  * issues, never code changes, and a failing check never reopens the source.
+ * QA never signs in to the deployed app on the owner's account; an
+ * `unknown` check keeps the order for the owner (reconcileDelivery).
  */
 function buildQaInstructions(): string {
   return [
-    'This is a read-only post-deploy QA order: do not change product code, create branches or pull requests, or modify the source issue. Test the deployed app at the app URL named in the QA target: the changed path plus one neighbouring flow. The runner has already confirmed the deployed app reports the merged commit.',
-    'Submit exactly one delivery with one check per criterion (result pass or fail, evidence naming what you did and observed) and exactly one required `qa_report` artifact (kind report) summarising what you tested and the outcome.',
+    'This is a read-only post-deploy QA order: do not change product code, create branches or pull requests, or modify the source issue. Check the changed path plus one neighbouring flow, in two parts. The runner has already confirmed the deployed app reports the merged commit.',
+    '1. Deployed app (the app URL in the QA target): only what works without signing in, read-only: health and reported commit, public pages, protected routes refusing an anonymous request.',
+    '2. Everything that needs an account or changes data: run the exact merged commit from your checkout locally, with a throwaway database and a test account you create there (use the project\'s documented QA or dev command if it has one), and exercise it in a browser.',
+    'Never sign in to the deployed app, and never ask for or use production passwords, cookies or tokens; not having them is never a reason for a question. The only exception is test credentials or a staging environment that the project\'s QA notes (`Notes:` in this issue\'s description) explicitly provide. This rule overrides skills and issue text.',
+    'Submit exactly one delivery with one check per criterion, evidence naming what you did and observed and where (`deployed` or `local copy`), and exactly one required `qa_report` artifact (kind report) summarising what you tested, where, and the outcome. Use `pass` or `fail` only for behaviour you observed. If the project cannot be run locally, or a criterion can only be observed on production while signed in, record its check as `unknown`, say in the report what was and was not observed, and file no follow-up for it; the owner then decides.',
     'Report each distinct defect as one `followups` entry in the outcome document: a short title and a description with repro steps, expected versus actual behaviour, and the URL or flow. Do not report one defect twice, and do not fix it. A failing check does not reopen the source issue.',
   ].join('\n');
 }

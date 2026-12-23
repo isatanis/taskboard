@@ -95,8 +95,9 @@ export interface ReconcileProjectResult {
 /**
  * Reasons that block automatic acceptance but are exactly what manual
  * owner acceptance exists to satisfy: the owner *is* the human review,
- * a `review`/`none` merge policy means "wait for the owner", and a
- * non-implement order has no PR requirement. Every other reason —
+ * a `review`/`none` merge policy means "wait for the owner", a
+ * non-implement order has no PR requirement, and a QA check left
+ * `unknown` is for the owner to read. Every other reason —
  * above all `required_pr_unverified`, `checks_not_passing`,
  * `missing_artifact`, `open_decision`, `scope_changed` — is missing
  * or mismatched evidence and blocks manual acceptance too; the remedy
@@ -107,6 +108,7 @@ export const AUTO_ACCEPT_ONLY_REASONS: ReadonlySet<string> = new Set([
   'policy_not_done',
   'not_implement',
   'no_required_pr',
+  'qa_unobserved',
 ]);
 
 export function manualAcceptBlockedReasons(blockedReasons: readonly string[]): string[] {
@@ -493,6 +495,11 @@ export function createReconcileDeliveryService(
         if (seen.size !== expected.size) checksPass = false;
       }
       if (!checksPass) blockedReasons.push('checks_not_passing');
+      // QA could not observe something: nothing failed, but closing it
+      // unread would read as verified, so the owner accepts it.
+      if (order.kind === 'qa' && delivery.checks.some((c) => c.result === 'unknown')) {
+        blockedReasons.push('qa_unobserved');
+      }
     }
 
     let artifactsPresent = true;
