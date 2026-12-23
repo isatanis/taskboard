@@ -20,6 +20,7 @@ import {
 import { consoleLogger, type RunnerLogger } from './runner.js';
 import type { AgentSpawner, SpawnOutcome } from './spawner.js';
 import {
+  type RunnerPauseReason,
   managedErrorCodeOf,
   type CapabilitiesPayload,
   type ManagedReleaseReason,
@@ -475,6 +476,9 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       .map(([, value]) => value ?? ''),
   ].filter((value): value is string => typeof value === 'string' && value !== '');
   let usageLimitReleaseAdvertised = false;
+  let pauseReportAdvertised = false;
+  // The pause the server was last told about, so each one is sent once.
+  let reportedPause: string | null = null;
   const usageRecorded = new Set<number>();
   let usagePauseLoggedFor: number | null = null;
 
@@ -558,6 +562,9 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       advertised.includes('wait_for_work') &&
       typeof client.waitForWork === 'function';
     usageLimitReleaseAdvertised = capabilities.features.includes('release_usage_limit');
+    pauseReportAdvertised =
+      capabilities.features.includes('report_runner_pause') &&
+      typeof client.reportRunnerPause === 'function';
     capabilityVerified = true;
     return null;
   }
@@ -1618,6 +1625,8 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
     | { kind: 'error'; error: unknown; definite: boolean };
 
   async function claimOnce(): Promise<ClaimOutcome> {
+    // The server drops a reported pause when the agent claims.
+    reportedPause = null;
     // One UUID per logical claim, retained across its transport retries.
     const requestId = uuid();
     let lastError: unknown = new Error('unknown');
@@ -1650,10 +1659,12 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
    * the cap so concurrent claims cannot overshoot it. `resumeAt` is set
    * only when recorded starts alone fill the window.
    */
-  function usageGate(): { paused: boolean; resumeAt: number | null } {
+  type UsageGate = { paused: boolean; resumeAt: number | null; reason?: RunnerPauseReason };
+
+  function usageGate(): UsageGate {
     const at = now();
     const cooling = cooldown.until(at);
-    if (cooling !== null) return { paused: true, resumeAt: cooling };
+    if (cooling !== null) return { paused: true, resumeAt: cooling, reason: 'account_limit' };
     if (usage === null) return { paused: false, resumeAt: null };
     const starts = usage.count(at);
     const unrecorded = [...inFlight.keys()].filter((id) => !usageRecorded.has(id)).length;
@@ -1661,7 +1672,28 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
     return {
       paused: true,
       resumeAt: starts >= usage.maxRuns ? usage.oldestExpiresAt(at) : null,
+      reason: 'usage_cap',
     };
+  }
+
+  /**
+   * Tells the server why nothing is being claimed. Only for the owner's
+   * information: it never throws, and a failure is retried at the next check.
+   */
+  async function reportPause(gate: UsageGate): Promise<void> {
+    const { reason, resumeAt } = gate;
+    if (!pauseReportAdvertised || reason === undefined || resumeAt === null) return;
+    const key = `${reason}:${resumeAt}`;
+    if (key === reportedPause) return;
+    reportedPause = key;
+    try {
+      await withRequestTimeout('report_runner_pause', () =>
+        client.reportRunnerPause!({ reason, until: new Date(resumeAt).toISOString() }),
+      );
+    } catch (err) {
+      if (reportedPause === key) reportedPause = null;
+      logger.warn(`could not report the pause to the server (${errorTag(err)})`);
+    }
   }
 
   function logUsagePause(resumeAt: number | null): void {
@@ -1757,6 +1789,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         summary.followupsCreated += r.followupsCreated;
         summary.unsubmittedFollowups.push(...r.unsubmittedFollowups);
       }
+      await reportPause(usageGate());
       return summary;
     } finally {
       summary.usagePaused = usageGate().paused;
@@ -1901,6 +1934,8 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           const gate = usageGate();
           if (gate.paused) {
             logUsagePause(gate.resumeAt);
+            // Not awaited: a slow server must not hold up the loop.
+            void reportPause(gate);
             if (gate.resumeAt !== null) {
               usageWaitMs = Math.min(
                 Math.max(gate.resumeAt - now(), 1_000),

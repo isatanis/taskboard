@@ -232,6 +232,8 @@ export interface ManagedAskQuestionInput {
   usage?: CamelUsage;
 }
 
+export type RunnerPauseReason = 'usage_cap' | 'account_limit';
+
 /** The managed surface the 3C supervisor depends on. Tests inject fakes. */
 export interface ManagedTaskboardClient {
   listTools(): Promise<string[]>;
@@ -253,6 +255,8 @@ export interface ManagedTaskboardClient {
     afterRevision: Record<string, number>;
     timeoutMs: number;
   }): Promise<{ revision: Record<string, number>; changed: boolean }>;
+  /** Optional for the same reason as `waitForWork`. */
+  reportRunnerPause?(input: { reason: RunnerPauseReason; until: string }): Promise<void>;
   getWorkContext(runId: number): Promise<ManagedWorkPayload>;
   heartbeatRun(
     runId: number,
@@ -620,6 +624,10 @@ export class HttpMcpClient implements ManagedTaskboardClient {
       revision: revision as Record<string, number>,
       changed: structured.changed,
     };
+  }
+
+  async reportRunnerPause(input: { reason: RunnerPauseReason; until: string }): Promise<void> {
+    await this.callTool('report_runner_pause', { reason: input.reason, until: input.until });
   }
 
   async getWorkContext(runId: number): Promise<ManagedWorkPayload> {

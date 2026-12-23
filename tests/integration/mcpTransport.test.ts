@@ -126,7 +126,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('MCP Streamable HTTP transport',
     // 3A added the six managed operations, 4A added submit_work, and 7D
     // added wait_for_work. The exact 30 names are pinned in
     // tests/integration/mcp.test.ts.
-    expect(tools).toHaveLength(30);
+    expect(tools).toHaveLength(31);
     expect(tools.map((t) => t.name)).toContain('get_capabilities');
   });
 
