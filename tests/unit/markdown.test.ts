@@ -1,7 +1,10 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, it, expect } from 'vitest';
-import Markdown, { IssueKeyPrefixContext } from '../../src/web/components/Markdown.js';
+import Markdown, {
+  AttachmentIndexProvider,
+  IssueKeyPrefixContext,
+} from '../../src/web/components/Markdown.js';
 import { remarkIssueKeys, splitIssueKeyText } from '../../src/web/lib/issueKeys.js';
 import { highlightCode, resolveHighlightLanguage } from '../../src/web/lib/highlightCode.js';
 
@@ -14,6 +17,36 @@ function render(md: string, prefixes: readonly string[] = []): string {
     ),
   );
 }
+
+describe('Markdown attachments', () => {
+  it('renders an issue image as a full-size control that fits the column', () => {
+    const html = render('![shot](/api/v1/attachments/4)');
+    expect(html).toContain('src="/api/v1/attachments/4"');
+    expect(html).toContain('markdown-image-link');
+    expect(html).toContain('alt="shot"');
+  });
+
+  it('does not call a file gone from the issue list alone', () => {
+    const html = renderToStaticMarkup(
+      createElement(
+        IssueKeyPrefixContext.Provider,
+        { value: [] },
+        createElement(AttachmentIndexProvider, {
+          ids: [1],
+          children: createElement(
+            Markdown,
+            null,
+            '![shot](/api/v1/attachments/4)\n\n[notes.txt (2 KB)](/api/v1/attachments/4)',
+          ),
+        }),
+      ),
+    );
+    expect(html).toContain('src="/api/v1/attachments/4"');
+    expect(html).toContain('href="/api/v1/attachments/4"');
+    expect(html).not.toContain('shot is gone');
+    expect(html).not.toContain('notes.txt (2 KB) is gone');
+  });
+});
 
 describe('Markdown links', () => {
   it('external http(s) links get target=_blank + rel and keep title', () => {

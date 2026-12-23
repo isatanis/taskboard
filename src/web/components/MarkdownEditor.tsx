@@ -1,11 +1,28 @@
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type ClipboardEvent,
+  type DragEvent,
   type KeyboardEvent,
 } from 'react';
+import type { IssueAttachmentResponse } from '../../shared/contracts.js';
+import { api, errorMessage } from '../api/client.js';
+import {
+  ATTACHMENT_FILE_ACCEPT,
+  attachmentMarkdown,
+  clipboardFiles,
+  dispatchIssueAttachmentsChanged,
+  draftAttachmentUploadPath,
+  escapeMarkdownLabel,
+  insertAtIndex,
+  issueAttachmentUploadPath,
+  pastePrefersText,
+  replaceEditorSnippet,
+  shiftSelectionAfterReplace,
+} from '../lib/attachments.js';
 import {
   applyMarkdownAction,
   continueMarkdownBlock,
@@ -16,7 +33,7 @@ import {
   type MarkdownEdit,
   type MarkdownSelection,
 } from '../lib/markdownEditor.js';
-import Markdown from './Markdown.js';
+import Markdown, { AttachmentIndexProvider } from './Markdown.js';
 
 const TOOLBAR: { action: MarkdownAction; label: string }[] = [
   { action: 'heading', label: 'Heading' },
@@ -162,6 +179,12 @@ function applyUndoableEdit(
   textarea.setSelectionRange(edit.selection.start, edit.selection.end);
 }
 
+export type MarkdownUploadTarget =
+  | { kind: 'issue'; issueId: number }
+  | { kind: 'draft'; onUploaded?: (file: IssueAttachmentResponse) => void };
+
+type UploadProgress = { key: string; name: string; loaded: number; total: number };
+
 export default function MarkdownEditor({
   id,
   value,
@@ -171,6 +194,9 @@ export default function MarkdownEditor({
   disabled = false,
   required = false,
   autoFocus = false,
+  upload,
+  attachmentIds = null,
+  onUploadingChange,
 }: {
   id: string;
   value: string;
@@ -180,24 +206,54 @@ export default function MarkdownEditor({
   disabled?: boolean;
   required?: boolean;
   autoFocus?: boolean;
+  upload?: MarkdownUploadTarget;
+  attachmentIds?: readonly number[] | null;
+  onUploadingChange?: (uploading: boolean) => void;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const pendingSelection = useRef<MarkdownSelection | null>(null);
+  const pendingSelectionFocus = useRef(true);
+  const mountedRef = useRef(true);
+  const uploadErrorsRef = useRef<string[]>([]);
   const [mode, setMode] = useState<'write' | 'preview'>('write');
   const pendingValidate = useRef(false);
   const previewId = useId();
   const writeTabId = useId();
   const previewTabId = useId();
+  const valueRef = useRef(value);
+  const propValueRef = useRef(value);
+  const pendingLocalRef = useRef(false);
+  if (value !== propValueRef.current) {
+    propValueRef.current = value;
+    if (!pendingLocalRef.current || value === valueRef.current) {
+      valueRef.current = value;
+      pendingLocalRef.current = false;
+    }
+  }
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+  const onUploadingChangeRef = useRef(onUploadingChange);
+  onUploadingChangeRef.current = onUploadingChange;
+  const [uploads, setUploads] = useState<UploadProgress[]>([]);
+  const [pendingUploads, setPendingUploads] = useState(0);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploadedIds, setUploadedIds] = useState<number[]>([]);
+  const uploading = pendingUploads > 0;
+  const pendingUploadsRef = useRef(0);
+  const uploadChain = useRef(Promise.resolve());
+  const uploadCaretRef = useRef<number | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const pending = pendingSelection.current;
     const textarea = textareaRef.current;
     if (textarea === null) return;
     growTextarea(textarea);
     if (pending !== null) {
-      textarea.focus();
+      if (pendingSelectionFocus.current) textarea.focus();
       textarea.setSelectionRange(pending.start, pending.end);
       pendingSelection.current = null;
+      pendingSelectionFocus.current = true;
     }
     if (mode === 'write' && pendingValidate.current) {
       pendingValidate.current = false;
@@ -210,6 +266,11 @@ export default function MarkdownEditor({
     const form = textareaRef.current?.form;
     if (form === null || form === undefined) return;
     const onSubmit = (event: Event) => {
+      if (uploading) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       if (!required || value.trim() !== '') return;
       event.preventDefault();
       event.stopPropagation();
@@ -218,13 +279,33 @@ export default function MarkdownEditor({
     };
     form.addEventListener('submit', onSubmit, true);
     return () => form.removeEventListener('submit', onSubmit, true);
-  }, [required, value]);
+  }, [required, value, uploading]);
+
+  useEffect(() => {
+    onUploadingChangeRef.current?.(uploading);
+  }, [uploading]);
+
+  useEffect(() => {
+    return () => onUploadingChangeRef.current?.(false);
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   function applyEdit(edit: MarkdownEdit) {
     const textarea = textareaRef.current;
     if (textarea === null || disabled) return;
     pendingSelection.current = edit.selection;
-    applyUndoableEdit(textarea, value, edit, onChange);
+    pendingSelectionFocus.current = true;
+    applyUndoableEdit(textarea, valueRef.current, edit, (next) => {
+      pendingLocalRef.current = true;
+      valueRef.current = next;
+      onChange(next);
+    });
   }
 
   function apply(action: MarkdownAction) {
@@ -232,7 +313,7 @@ export default function MarkdownEditor({
     if (textarea === null || disabled) return;
     applyEdit(
       applyMarkdownAction(
-        value,
+        valueRef.current,
         { start: textarea.selectionStart, end: textarea.selectionEnd },
         action,
       ),
@@ -278,7 +359,7 @@ export default function MarkdownEditor({
     }
 
     if (event.key === 'Enter' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
-      const continued = continueMarkdownBlock(value, selection);
+      const continued = continueMarkdownBlock(valueRef.current, selection);
       if (continued !== null) {
         event.preventDefault();
         applyEdit(continued);
@@ -287,7 +368,7 @@ export default function MarkdownEditor({
     }
 
     if (event.key === 'Tab' && !event.metaKey && !event.ctrlKey && !event.altKey) {
-      const indented = indentMarkdownList(value, selection, event.shiftKey);
+      const indented = indentMarkdownList(valueRef.current, selection, event.shiftKey);
       if (indented !== null) {
         event.preventDefault();
         applyEdit(indented);
@@ -295,12 +376,152 @@ export default function MarkdownEditor({
     }
   }
 
+  function emitValue(next: string, caret?: number): void {
+    pendingLocalRef.current = true;
+    valueRef.current = next;
+    if (caret !== undefined) {
+      pendingSelection.current = { start: caret, end: caret };
+      pendingSelectionFocus.current = true;
+      uploadCaretRef.current = caret;
+      const textarea = textareaRef.current;
+      if (textarea !== null) {
+        try {
+          textarea.setSelectionRange(caret, caret);
+        } catch {
+          // The controlled value may still be the previous text until React commits.
+        }
+      }
+    }
+    onChangeRef.current(next);
+  }
+
+  function replaceInValue(from: string, to: string): void {
+    if (!mountedRef.current) return;
+    const current = valueRef.current;
+    const next = replaceEditorSnippet(current, from, to);
+    const textarea = textareaRef.current;
+    const index = current.indexOf(from);
+    const selection =
+      textarea === null
+        ? { start: next.length, end: next.length }
+        : { start: textarea.selectionStart, end: textarea.selectionEnd };
+    const shifted =
+      index === -1
+        ? selection
+        : shiftSelectionAfterReplace(selection, index, from.length, to.length);
+    pendingLocalRef.current = true;
+    valueRef.current = next;
+    pendingSelection.current = shifted;
+    pendingSelectionFocus.current = false;
+    if (uploadCaretRef.current !== null && index !== -1) {
+      uploadCaretRef.current = shiftSelectionAfterReplace(
+        { start: uploadCaretRef.current, end: uploadCaretRef.current },
+        index,
+        from.length,
+        to.length,
+      ).start;
+    }
+    onChangeRef.current(next);
+  }
+
+  async function uploadOne(file: File): Promise<void> {
+    if (upload === undefined || !mountedRef.current) return;
+    const key = `${String(Date.now())}-${Math.random().toString(16).slice(2)}`;
+    const placeholder = `![Uploading ${escapeMarkdownLabel(file.name)}…](upload:${key})`;
+    const textarea = textareaRef.current;
+    const current = valueRef.current;
+    const insertAt =
+      uploadCaretRef.current ??
+      pendingSelection.current?.end ??
+      (textarea !== null ? textarea.selectionEnd : current.length);
+    const next = insertAtIndex(current, insertAt, placeholder);
+    emitValue(next, insertAt + placeholder.length);
+    setUploads((currentUploads) => [
+      ...currentUploads,
+      { key, name: file.name, loaded: 0, total: file.size },
+    ]);
+    const path =
+      upload.kind === 'issue'
+        ? issueAttachmentUploadPath(upload.issueId, file.name)
+        : draftAttachmentUploadPath(file.name);
+    try {
+      const stored = await api<IssueAttachmentResponse>(
+        path,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': file.type || 'application/octet-stream' },
+          body: file,
+        },
+        {
+          onProgress: (progress) => {
+            if (!mountedRef.current) return;
+            setUploads((currentUploads) =>
+              currentUploads.map((item) =>
+                item.key === key
+                  ? { ...item, loaded: progress.loaded, total: progress.total || file.size }
+                  : item,
+              ),
+            );
+          },
+        },
+      );
+      if (upload.kind === 'issue') dispatchIssueAttachmentsChanged(upload.issueId);
+      if (!mountedRef.current) return;
+      replaceInValue(placeholder, attachmentMarkdown(stored));
+      setUploadedIds((ids) => (ids.includes(stored.id) ? ids : [...ids, stored.id]));
+      if (upload.kind === 'draft') upload.onUploaded?.(stored);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      replaceInValue(placeholder, '');
+      uploadErrorsRef.current = [
+        ...uploadErrorsRef.current,
+        `${file.name}: ${errorMessage(err)}`,
+      ];
+      setUploadError(uploadErrorsRef.current.join(' '));
+    } finally {
+      if (mountedRef.current) {
+        setUploads((currentUploads) => currentUploads.filter((item) => item.key !== key));
+      }
+    }
+  }
+
+  function uploadFiles(files: readonly File[]): void {
+    if (upload === undefined || disabled || files.length === 0) return;
+    if (pendingUploadsRef.current === 0) {
+      uploadErrorsRef.current = [];
+      setUploadError(null);
+    }
+    pendingUploadsRef.current += files.length;
+    setPendingUploads((count) => count + files.length);
+    for (const file of files) {
+      uploadChain.current = uploadChain.current
+        .then(() => uploadOne(file))
+        .finally(() => {
+          pendingUploadsRef.current = Math.max(0, pendingUploadsRef.current - 1);
+          if (!mountedRef.current) return;
+          setPendingUploads((count) => {
+            const next = Math.max(0, count - 1);
+            if (next === 0) uploadCaretRef.current = null;
+            return next;
+          });
+        });
+    }
+  }
+
   function onPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
     const textarea = textareaRef.current;
     if (textarea === null || disabled) return;
+    if (upload !== undefined && !pastePrefersText(event.clipboardData)) {
+      const files = clipboardFiles(event.clipboardData);
+      if (files.length > 0) {
+        event.preventDefault();
+        uploadFiles(files);
+        return;
+      }
+    }
     const pasted = event.clipboardData.getData('text/plain');
     const linked = pasteUrlOverSelection(
-      value,
+      valueRef.current,
       { start: textarea.selectionStart, end: textarea.selectionEnd },
       pasted,
     );
@@ -309,8 +530,26 @@ export default function MarkdownEditor({
     applyEdit(linked);
   }
 
+  function onDragOver(event: DragEvent<HTMLDivElement>) {
+    if (upload === undefined || disabled) return;
+    if ([...event.dataTransfer.types].includes('Files')) event.preventDefault();
+  }
+
+  function onDrop(event: DragEvent<HTMLDivElement>) {
+    if (upload === undefined || disabled) return;
+    const files = [...event.dataTransfer.files];
+    if (files.length === 0) return;
+    event.preventDefault();
+    uploadFiles(files);
+  }
+
+  const previewIds =
+    attachmentIds === null && uploadedIds.length === 0
+      ? null
+      : [...(attachmentIds ?? []), ...uploadedIds];
+
   return (
-    <div className="md-editor">
+    <div className="md-editor" onDragOver={onDragOver} onDrop={onDrop}>
       <div className="md-editor-toolbar">
         <div className="md-editor-tabs" role="tablist" aria-label="Markdown editor">
           <button
@@ -354,10 +593,56 @@ export default function MarkdownEditor({
                 <ToolbarIcon action={item.action} />
               </button>
             ))}
-            <span className="md-editor-attach-slot" aria-hidden="true" />
+            {upload !== undefined && (
+              <>
+                <button
+                  type="button"
+                  className="md-editor-action"
+                  title="Attach files"
+                  aria-label="Attach files"
+                  disabled={disabled}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  Attach
+                </button>
+                <input
+                  ref={fileInputRef}
+                  className="md-editor-file-input"
+                  type="file"
+                  accept={ATTACHMENT_FILE_ACCEPT}
+                  multiple
+                  disabled={disabled}
+                  onChange={(event) => {
+                    const files = event.target.files === null ? [] : [...event.target.files];
+                    event.target.value = '';
+                    uploadFiles(files);
+                  }}
+                />
+              </>
+            )}
           </div>
         )}
       </div>
+
+      {uploads.length > 0 && (
+        <ul className="md-editor-uploads" aria-live="polite">
+          {uploads.map((item) => {
+            const percent =
+              item.total > 0 ? Math.min(100, Math.round((item.loaded / item.total) * 100)) : 0;
+            return (
+              <li key={item.key}>
+                Uploading {item.name}… {String(percent)}%
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {uploadError !== null && (
+        <p className="inline-error md-editor-upload-error" role="alert">
+          {uploadError}
+        </p>
+      )}
 
       <textarea
         ref={textareaRef}
@@ -372,7 +657,12 @@ export default function MarkdownEditor({
         tabIndex={mode === 'write' ? undefined : -1}
         aria-hidden={mode !== 'write'}
         className={mode === 'write' ? undefined : 'md-editor-textarea-previewing'}
-        onChange={(event) => onChange(event.target.value)}
+        onChange={(event) => {
+          pendingLocalRef.current = true;
+          valueRef.current = event.target.value;
+          uploadCaretRef.current = null;
+          onChange(event.target.value);
+        }}
         onKeyDown={onKeyDown}
         onPaste={onPaste}
       />
@@ -381,8 +671,12 @@ export default function MarkdownEditor({
         <div className="md-editor-preview" id={previewId} role="tabpanel" aria-labelledby={previewTabId}>
           {value.trim() === '' ? (
             <p className="md-editor-preview-empty">Nothing to preview.</p>
-          ) : (
+          ) : previewIds === null ? (
             <Markdown>{value}</Markdown>
+          ) : (
+            <AttachmentIndexProvider ids={previewIds}>
+              <Markdown>{value}</Markdown>
+            </AttachmentIndexProvider>
           )}
         </div>
       )}
