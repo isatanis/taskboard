@@ -5,6 +5,7 @@ import { setupTestDb, testDb, truncateAll, closeTestDb } from '../setup/testDb.j
 import {
   apiTokens,
   comments,
+  issueLinks,
   issues,
   projectFactoryProfiles,
   projectRepositories,
@@ -17,6 +18,8 @@ import {
 import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 import { createAgentsService } from '../../src/server/services/agents.js';
 import { createDeliveriesService } from '../../src/server/services/deliveries.js';
+import { createIssueLinksService } from '../../src/server/services/issueLinks.js';
+import { transitionIssue } from '../../src/server/services/issueTransitions.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
 import { createProposalsService } from '../../src/server/services/proposals.js';
 import { createWorkOverviewService } from '../../src/server/services/workOverview.js';
@@ -161,6 +164,7 @@ async function runRefine(args: {
   profile: AgentModelProfile;
   content: WorkProposalContent;
   requestId?: string;
+  beforeSubmit?: () => Promise<void>;
 }) {
   const { agent, owner } = await seedAgent(args.projectId, args.repoId, args.profile);
   const acquired = await createWorkQueueService(testDb).acquire(owner, {
@@ -171,6 +175,7 @@ async function runRefine(args: {
   expect(acquired.work).not.toBeNull();
   const [order] = await testDb.select().from(workOrders).where(eq(workOrders.id, args.orderId));
   const requestId = args.requestId ?? randomUUID();
+  await args.beforeSubmit?.();
   const submitted = await createDeliveriesService(testDb).submit(
     owner,
     { runId: acquired.work!.runId, requestId },
@@ -342,6 +347,135 @@ describe.skipIf(!url)('refine-first auto-queue', () => {
     const [row] = await testDb.select().from(workProposals);
     expect(row?.state).toBe('pending');
     expect((await issueRow(issue.id)).refinedAt).toBeNull();
+  });
+
+  /** Completes a predecessor the way accepted work does, queueing its dependents. */
+  async function finish(issueId: number) {
+    await testDb.transaction(async (tx) => {
+      await transitionIssue(tx, await issueRow(issueId), {
+        actor: { kind: 'user' },
+        cause: 'work_order',
+        toStatus: 'done',
+        at: new Date(),
+      });
+    });
+  }
+
+  type LinkCase = 'blocks another' | 'blocked by another' | 'related_to another';
+
+  /** A refine run whose source gains a dependency link before it submits. */
+  async function refineLinkedIssue(
+    linkCase: LinkCase,
+    startMode: StartMode,
+    content: WorkProposalContent,
+  ) {
+    const { project, repo } = await seedProject({
+      profile: { refineModelPolicy: REFINE_POLICY, defaultModelPolicy: DEFAULT_POLICY },
+    });
+    const issue = await createFactoryIssue(project.id, { startMode });
+    const other = await insertUnqueuedIssue(testDb, { projectId: project.id, title: 'Other' });
+    const refine = (await liveOrder(issue.id))!;
+    await runRefine({
+      projectId: project.id,
+      repoId: repo.id,
+      issueKey: issue.key,
+      orderId: refine.id,
+      profile: PROFILE_OPUS,
+      content,
+      beforeSubmit: async () => {
+        if (linkCase === 'blocked by another') {
+          // The link API refuses to block a running order, so seed the row.
+          await testDb
+            .insert(issueLinks)
+            .values({ sourceId: other.id, targetId: issue.id, kind: 'blocks' });
+          return;
+        }
+        await createIssueLinksService(testDb).createLink(issue.id, 'user:1', randomUUID(), {
+          otherIssueId: other.id,
+          relation: linkCase === 'blocks another' ? 'blocks' : 'related_to',
+        });
+      },
+    });
+    const [row] = await testDb.select().from(workProposals);
+    return { issue, other, proposalRow: row! };
+  }
+
+  describe.each<LinkCase>(['blocks another', 'blocked by another', 'related_to another'])(
+    'child-less proposal on an issue that %s',
+    (linkCase) => {
+      async function expectAppliedAndScheduled(issueId: number, otherId: number) {
+        const after = await issueRow(issueId);
+        expect(after.refinedAt).not.toBeNull();
+        expect(after.scopeVersion).toBe(2);
+        expect(after.status).toBe('backlog');
+        if (linkCase === 'blocked by another') {
+          expect(await liveOrder(issueId)).toBeUndefined();
+          await finish(otherId);
+        }
+        expect(await liveOrder(issueId)).toMatchObject({
+          kind: 'implement',
+          state: 'queued',
+          scopeVersion: 2,
+        });
+      }
+
+      it('is applied automatically', async () => {
+        const { issue, other, proposalRow } = await refineLinkedIssue(
+          linkCase,
+          'autonomous',
+          proposal(),
+        );
+        expect(proposalRow.state).toBe('applied');
+        await expectAppliedAndScheduled(issue.id, other.id);
+      });
+
+      it('is applied by the owner', async () => {
+        const { issue, other, proposalRow } = await refineLinkedIssue(
+          linkCase,
+          'human_gated',
+          proposal(),
+        );
+        expect(proposalRow.state).toBe('pending');
+        const proposals = createProposalsService(testDb);
+        const preview = await proposals.getPreview(proposalRow.id, 'user:1');
+        expect(preview.applyBlockers).toEqual([]);
+        await proposals.applyProposal(proposalRow.id, 'user:1', randomUUID(), {
+          expectedScopeVersion: 1,
+          expectedRevision: proposalRow.revision,
+        });
+        await expectAppliedAndScheduled(issue.id, other.id);
+      });
+    },
+  );
+
+  it('shows a blocker and refuses a proposal with children on a blocking issue', async () => {
+    const { issue, proposalRow } = await refineLinkedIssue(
+      'blocks another',
+      'autonomous',
+      proposal({
+        children: [
+          {
+            localId: 'a',
+            title: 'Part A',
+            descriptionMd: 'First half.',
+            repositoryIds: [],
+            criteria: ['A works'],
+            dependsOnLocalIds: [],
+          },
+        ],
+      }),
+    );
+    expect(proposalRow.state).toBe('pending');
+    const proposals = createProposalsService(testDb);
+    const preview = await proposals.getPreview(proposalRow.id, 'user:1');
+    expect(preview.applyBlockers).toEqual([expect.stringContaining('dependency endpoint')]);
+    await expect(
+      proposals.applyProposal(proposalRow.id, 'user:1', randomUUID(), {
+        expectedScopeVersion: 1,
+        expectedRevision: proposalRow.revision,
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(await testDb.select().from(issues).where(eq(issues.parentId, issue.id))).toHaveLength(0);
   });
 
   it('creates refined children that go straight to implement', async () => {

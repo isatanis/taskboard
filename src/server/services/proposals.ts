@@ -824,10 +824,15 @@ export function createProposalsService(
     // (counter, activities, family bumps) under the validated
     // parent; every check that can fail ran above, so a failure
     // here still rolls the whole application back atomically.
-    const parent = await assertValidParent(tx, source.id, source.projectId);
     const createdByLocalId = new Map<string, IssueRow>();
     const childIds: number[] = [];
     const childKeys: string[] = [];
+    // Without children the source stays a leaf, which may carry
+    // dependency links; only a planning container may not.
+    const parent =
+      content.children.length > 0
+        ? await assertValidParent(tx, source.id, source.projectId)
+        : null;
     for (const child of content.children) {
       const inserted = await insertIssueTx(
         tx,
