@@ -1301,6 +1301,14 @@ a.chip, .pr-chip {
   margin-top: 12px;
 }
 
+.timeline-earlier {
+  margin: 0 0 12px;
+}
+
+.timeline-earlier .secondary-button {
+  width: auto;
+}
+
 .timeline {
   list-style: none;
   margin: 0 0 24px 4px;
@@ -2332,6 +2340,10 @@ a.entity-title:hover {
   margin-left: 8px;
   color: var(--status-blocked);
   font-size: 13px;
+  font-weight: 400;
+}
+
+.work-evidence-count {
   font-weight: 400;
 }
 
