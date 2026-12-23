@@ -651,6 +651,80 @@ describe('managed runner supervisor', () => {
     expect(summary.released).toBe(1);
   });
 
+  const GROK_LIMIT =
+    'Error: You’ve reached your free Grok Build usage limit for now. Get SuperGrok for much higher limits, or try again later: https://grok.com/';
+
+  async function exitWith(
+    h: ReturnType<typeof harness>,
+    runId: number,
+    outcome: Parameters<typeof h.spawner.resolveFor>[1],
+  ) {
+    h.client.claimQueue.push(work(runId, h.clock));
+    const p = h.runner.pollOnce();
+    await untilSpawnPending(h.spawner, runId);
+    h.spawner.resolveFor(runId, outcome);
+    return p;
+  }
+
+  it('account limit -> release usage_limit, stop claiming until the cool-down ends, survive a restart', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'tb-limit-'));
+    dirsToClean.push(root);
+    const h = harness({ config: { managedWorkspaceRoot: root } });
+    h.client.capabilities.features.push('release_usage_limit');
+    await exitWith(h, 42, { exitCode: 1, stderrTail: `${GROK_LIMIT}\n` });
+    expect(h.client.releases).toEqual([
+      expect.objectContaining({ runId: 42, reason: 'usage_limit', retryable: true }),
+    ]);
+    expect(JSON.stringify(h.client.releases)).not.toContain('Grok');
+
+    h.client.claimQueue.push(work(43, h.clock));
+    const claimed = h.client.claims.length;
+    await h.runner.pollOnce();
+    const restarted = harness({ config: { managedWorkspaceRoot: root } });
+    restarted.clock.nowMs = h.clock.nowMs;
+    restarted.client.claimQueue = [work(44, h.clock)];
+    await restarted.runner.pollOnce();
+    expect(h.client.claims).toHaveLength(claimed);
+    expect(restarted.client.claims).toHaveLength(0);
+
+    h.clock.nowMs += 30 * 60_000;
+    const after = harness({ config: { managedWorkspaceRoot: root } });
+    after.clock.nowMs = h.clock.nowMs;
+    await exitWith(after, 45, { exitCode: 0 });
+    expect(after.client.claims.length).toBeGreaterThan(0);
+  });
+
+  it('account limit against a server without the feature releases as crash and still pauses', async () => {
+    const h = harness();
+    await exitWith(h, 42, { exitCode: 1, stderrTail: GROK_LIMIT });
+    expect(h.client.releases).toEqual([expect.objectContaining({ reason: 'crash', retryable: true })]);
+    const claimed = h.client.claims.length;
+    await h.runner.pollOnce();
+    expect(h.client.claims).toHaveLength(claimed);
+  });
+
+  it('a clean exit that only discusses a limit is handled normally', async () => {
+    const h = harness();
+    h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId!));
+    const summary = await exitWith(h, 42, { exitCode: 0, stdoutTail: GROK_LIMIT });
+    expect(summary.submitted).toBe(1);
+    expect(h.client.releases).toHaveLength(0);
+    const claimed = h.client.claims.length;
+    await h.runner.pollOnce();
+    expect(h.client.claims.length).toBeGreaterThan(claimed);
+  });
+
+  it('logs the exit code and a redacted hint for any other nonzero exit', async () => {
+    const h = harness();
+    await exitWith(h, 42, { exitCode: 7, stderrTail: 'boom \u0007 token tb_abcdef123456\n' });
+    const line = h.logs.find((m) => m.includes('agent command failed'))!;
+    expect(line).toContain('exit 7');
+    expect(line).toContain('boom');
+    expect(line).not.toContain('tb_abcdef123456');
+    expect(line).not.toContain('\u0007');
+    expect(JSON.stringify(h.client.releases)).not.toContain('boom');
+  });
+
   it('timeout -> release timeout (retryable)', async () => {
     const h = harness();
     h.client.claimQueue = [work(42, h.clock)];
@@ -2598,6 +2672,8 @@ describe('usage cap', () => {
     expect(h.client.claims).toHaveLength(1);
     expect(h.logs.filter((l) => l.includes('usage cap reached'))).toHaveLength(1);
     expect(h.logs.join('\n')).toContain(new Date(BASE + HOUR).toISOString());
+    // Once for the capability gate, then a check-in on each paused wake-up.
+    expect(h.client.getCapabilitiesCalls).toBe(3);
 
     h.clock.nowMs = BASE + HOUR;
     wakers.shift()!();

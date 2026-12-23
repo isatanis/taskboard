@@ -328,6 +328,59 @@ describe.skipIf(!url)('agent runs: leases, fencing, release and expiry (2C)', ()
     expect((await orderRow(first.order.id)).consecutiveFailures).toBe(1);
   });
 
+  it('usage_limit release re-queues without counting a failure, even past the attempt cap', async () => {
+    const { owner, work, order, issue } = await acquiredRun();
+    const runsSvc = createRunsService(testDb, { now });
+    // One more failure would hold the order.
+    await testDb.update(workOrders).set({ consecutiveFailures: 2 }).where(eq(workOrders.id, order.id));
+
+    const out = await runsSvc.release(owner, { runId: work.runId, requestId: randomUUID() }, 'usage_limit', true);
+    expect(out.orderState).toBe('retry_wait');
+    const run = await runRow(work.runId);
+    expect(run.state).toBe('released');
+    expect(run.failureCode).toBe('usage_limit');
+    const orderAfter = await orderRow(order.id);
+    expect(orderAfter.consecutiveFailures).toBe(2);
+    expect(orderAfter.holdReason).toBeNull();
+    expect(orderAfter.retryAt!.getTime() - now().getTime()).toBe(60_000);
+    const issueAfter = await issueRow(issue.id);
+    expect(issueAfter.status).toBe('todo');
+    expect(issueAfter.assigneeKind).toBe('agent');
+  });
+
+  it('holds an order after 12 usage_limit releases in a row; another outcome or a human retry restarts the count', async () => {
+    const acquired = await acquiredRun();
+    const { owner, agent, order } = acquired;
+    const runsSvc = createRunsService(testDb, { now });
+    const queue = createWorkQueueService(testDb, { now });
+    let runId = acquired.work.runId;
+    const release = async (reason: 'usage_limit' | 'crash') =>
+      (await runsSvc.release(owner, { runId, requestId: randomUUID() }, reason, true)).orderState;
+    const reacquire = async () => {
+      advance(5 * 60_000);
+      runId = (await queue.acquire(owner, { agentId: agent.id, requestId: randomUUID() })).work!.runId;
+    };
+
+    for (let i = 0; i < 11; i++) {
+      expect(await release('usage_limit')).toBe('retry_wait');
+      await reacquire();
+    }
+    expect(await release('crash')).toBe('retry_wait');
+    await reacquire();
+    for (let i = 0; i < 11; i++) {
+      expect(await release('usage_limit')).toBe('retry_wait');
+      await reacquire();
+    }
+    expect(await release('usage_limit')).toBe('held');
+    expect((await orderRow(order.id)).holdReason).toBe('usage_limit_repeated');
+    expect((await issueRow(acquired.issue.id)).status).toBe('blocked');
+
+    const user = await seedUser(`retrier-${randomUUID()}@example.com`);
+    await createWorkOrdersService(testDb, { now }).retry(order.id, `user:${user.id}`, randomUUID());
+    await reacquire();
+    expect(await release('usage_limit')).toBe('retry_wait');
+  });
+
   it('voluntary release holds work without counting a failure; same-UUID replay is free, new-UUID duplicate conflicts', async () => {
     const { owner, work, order, issue } = await acquiredRun();
     const runsSvc = createRunsService(testDb, { now });

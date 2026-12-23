@@ -1066,7 +1066,8 @@ export const progressRunResponseSchema = z.object({
 // Bounded reason code on release: `voluntary` gives work back without a
 // failure; `invalid_result`/`workspace_uncertain`/`deploy_not_observed`
 // are nonretryable failures; `crash`/`timeout` are retryable runner
-// failures.
+// failures; `usage_limit` (the agent's account is limited) re-queues the
+// work without counting a failure.
 export const releaseReasonSchema = z.enum([
   'voluntary',
   'invalid_result',
@@ -1074,6 +1075,7 @@ export const releaseReasonSchema = z.enum([
   'deploy_not_observed',
   'crash',
   'timeout',
+  'usage_limit',
 ]);
 
 // Optional observed usage for one run (6B). SELF-REPORTED by the

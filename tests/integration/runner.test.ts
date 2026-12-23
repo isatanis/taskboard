@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { eq } from 'drizzle-orm';
 import { setupTestDb, truncateAll, testDb, closeTestDb } from '../setup/testDb.js';
 import { createApp } from '../../src/server/app.js';
-import { apiTokens, issueQuestions, issues } from '../../src/server/db/schema.js';
+import { apiTokens, issueQuestions, issues, workOrders } from '../../src/server/db/schema.js';
 import { hashToken } from '../../src/server/auth/tokens.js';
 import { createAgentsService } from '../../src/server/services/agents.js';
 import { createIssuesService } from '../../src/server/services/issues.js';
@@ -13,7 +13,7 @@ import { createProjectsService } from '../../src/server/services/projects.js';
 import { createRepositoriesService } from '../../src/server/services/repositories.js';
 import { createManagedRunner } from '../../runner/src/managedRunner.js';
 import { HttpMcpClient } from '../../runner/src/taskboardClient.js';
-import type { AgentSpawner, SpawnOutcome, SpawnRequest } from '../../runner/src/spawner.js';
+import { NodeAgentSpawner, type AgentSpawner, type SpawnOutcome, type SpawnRequest } from '../../runner/src/spawner.js';
 import type { RunnerConfig } from '../../runner/src/config.js';
 import type { RunnerLogger } from '../../runner/src/runner.js';
 
@@ -200,6 +200,34 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('managed agent runner (real MCP)
     const detail = await createIssuesService(testDb).getIssueByKey(key);
     expect(['review', 'done']).toContain(detail.status);
     expect(detail.assigneeKind).toBe('agent');
+  });
+
+  it('re-queues without counting an attempt when a real child hits its account limit', async () => {
+    const { folder, key, agentId, repoId } = await seedManagedWork();
+    const script = join(makeTempDir('tb-fake-agent-'), 'agent.sh');
+    writeFileSync(
+      script,
+      '#!/bin/sh\ncat >/dev/null\necho "Error: You’ve reached your free Grok Build usage limit for now." >&2\nexit 1\n',
+      { mode: 0o755 },
+    );
+    const real = new NodeAgentSpawner();
+    const spawner = new RecordingSpawner();
+    const runner = makeRunner(spawner, agentId, folder, repoId);
+    spawner.spawn = (request) => {
+      spawner.calls.push(request);
+      return real.spawn({ ...request, commandTemplate: script });
+    };
+
+    const summary = await runner.pollOnce();
+    expect(summary.released).toBe(1);
+    expect(summary.failed).toBe(0);
+    const [order] = await testDb.select().from(workOrders);
+    expect(order).toMatchObject({ state: 'retry_wait', consecutiveFailures: 0 });
+    const [issue] = await testDb.select().from(issues).where(eq(issues.key, key));
+    expect(issue!.status).toBe('todo');
+
+    await runner.pollOnce();
+    expect(spawner.calls).toHaveLength(1);
   });
 
   it('does not spawn while a structured question is open', async () => {

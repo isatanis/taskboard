@@ -112,6 +112,7 @@ describe('refine instructions', () => {
       buildOutcomeInstructions({ runId: 1, resultPath: '/x' }),
     ]) {
       expect(text).toContain('never restate the description');
+      expect(text).toContain('carry over what still applies');
       expect(text).toContain('not standard project steps');
     }
   });

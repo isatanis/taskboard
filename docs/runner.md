@@ -89,7 +89,7 @@ The live runner is the managed supervisor. The full protocol is in [Managed supe
 2. **Acquire.** While slots remain (`RUNNER_MAX_CONCURRENT`, default 1), call `claim_next_issue` for `RUNNER_AGENT_ID`. Queued backlog work (and leftover `todo` + `agent` orders) is eligible. An empty queue returns `{ work: null, retryAfterMs }`. An open question refuses acquisition.
 3. **Workspace.** Provision isolated worktrees under `RUNNER_MANAGED_WORKSPACE_ROOT`. A missing mapping or unverifiable checkout asks a setup question and does not spawn.
 4. **Spawn** the agent command in that workspace with the managed work prompt, and wait, enforcing `RUNNER_RUN_TIMEOUT_MS` (SIGTERM, then SIGKILL after `RUNNER_KILL_GRACE_MS`).
-5. **Outcome.** A valid child outcome is submitted with `submit_work` or asked as a run-bound question. A crash or timeout releases the run with backoff.
+5. **Outcome.** A valid child outcome is submitted with `submit_work` or asked as a run-bound question. A crash or timeout releases the run with backoff; an [agent account limit](#agent-account-limit) re-queues it and pauses claiming.
 
 `RUNNER_MODE=legacy` refuses to start.
 
@@ -177,7 +177,8 @@ A valid outcome may add follow-up suggestions for unrelated defects, e.g. `"foll
 | Clean exit + valid `question` | Managed `ask_question` (`run_id` + `request_id` + `handoff_md`, never `issue_key`) |
 | Clean exit + valid `submission` | The supervisor's default submit adapter calls the real `submit_work` tool over HTTP (`HttpMcpClient.submitWork`, snake_case wire mapping); an injected adapter may override it in tests. A lost acknowledgement replays the same `request_id` (one delivery per run); a definite refusal (for example `STALE_RUN`/`NOT_OWNER`/`INVALID_RESULT` from `_meta.errorCode`) takes no fallback action. A client with no submit capability at all holds the run via `release_work` `invalid_result` — never half-submitted |
 | Clean exit + missing/malformed/wrong-run/oversized result | `release_work` `invalid_result`, non-retryable (held for a human) |
-| Nonzero exit, spawn error, or timeout before a confirmed outcome | `release_work` `crash`/`timeout`, retryable — bounded reason codes only, no raw stderr is sent anywhere |
+| Nonzero exit whose last output lines report an account usage or rate limit | `release_work` `usage_limit`; no attempt is counted and claiming pauses (see [Agent account limit](#agent-account-limit)) |
+| Any other nonzero exit, spawn error, or timeout before a confirmed outcome | `release_work` `crash`/`timeout`, retryable — bounded reason codes only, no raw stderr is sent anywhere |
 | Lease lost (stale/not-owner/expiry) at any point | Child aborted via signal; **no** outcome action, never release a lost lease |
 | Outcome acknowledgement lost | Same operation id replayed (bounded); exhausted retries take no contradictory action and the lease expires |
 
@@ -204,6 +205,7 @@ All limits are environment variables; the full table is in the [README](../READM
 - `RUNNER_RUN_TIMEOUT_MS` (default 30 min) — every run is killed (SIGTERM, then SIGKILL after `RUNNER_KILL_GRACE_MS`) when it overruns.
 - `RUNNER_MAX_CONCURRENT` (default 1, max 16) — bounds parallel agent sessions per runner.
 - Server-side attempt backoff and cap (above) — a crashing issue cannot respawn in a tight loop.
+- [Agent account limit](#agent-account-limit) cool-down — a limited account is not spent on repeated spawns.
 - `RUNNER_POLL_INTERVAL_MS` (default 30 s, min 1 s) — bounds how often the runner talks to the server.
 - `RUNNER_MAX_RUNS_PER_WINDOW` (optional; see [Usage cap](#usage-cap)) — bounds run starts per sliding window.
 
@@ -217,6 +219,18 @@ And the structural ones:
 ### Usage cap
 
 Set `RUNNER_MAX_RUNS_PER_WINDOW` (positive integer) to keep a subscription-backed runner from burning the operator's interactive window. The supervisor counts run starts, meaning spawned children only; a claim that spawns nothing (setup blocked, policy blocked) is not counted. Starts are kept in a sliding window of `RUNNER_USAGE_WINDOW_MS` (default 18000000, 5 h; minimum 60000) and persisted to `<RUNNER_MANAGED_WORKSPACE_ROOT>/.usage/<agentId>.json`, written atomically, so a restart does not reset the cap (the cap therefore requires `RUNNER_MANAGED_WORKSPACE_ROOT`). A missing or corrupt file starts empty and is logged. When the window is full the supervisor does not claim: it logs once per pause with the resume time and sleeps (at most 5 minutes per sleep, then re-checks) until the oldest start ages out. It never falls back to another model. Runs already in flight finish normally. `--once` reports the state in its summary as `usagePaused`, `usageStarts` and `usageMaxRuns`. Unset means no cap.
+
+### Agent account limit
+
+When the agent command exits nonzero and one of the last 20 lines of its stderr or stdout begins with a usage or rate limit message (for example `You've reached your ... usage limit`, `Claude AI usage limit reached|<unix time>`, or `Error: Rate limit exceeded`), the runner treats it as a limit on the CLI's account, not a failed attempt. A run that exits 0 is never classified this way, whatever it printed. The wording comes from the CLIs and can change; an unrecognised message is handled as a crash.
+
+- The run is released as `usage_limit`: the order returns to `retry_wait` for one minute without counting a failure, so it is not held and another runner on a different account can take it. A server that does not advertise `release_usage_limit` gets `crash` instead, which counts an attempt; upgrade the server first.
+- After 12 `usage_limit` releases in a row on one order (counted since any human retry) the server holds it as `usage_limit_repeated`, so a permanently limited account or a misread message reaches you. Any other run outcome in between restarts the count.
+- The runner stops claiming (`--once` reports `usagePaused`). It waits until the reset time when the message gives one (`|<unix time>`, `resets 3pm (Europe/London)`, `try again in 2h 30m`), at most 24 hours. Otherwise it waits 30 minutes, doubling on each further limit up to 4 hours, until a run exits cleanly again.
+- While paused (here or by the [usage cap](#usage-cap)) the polling runner calls `get_capabilities` at least every 5 minutes, so it is not reported offline.
+- The pause survives a restart only when `RUNNER_MANAGED_WORKSPACE_ROOT` is set: it is then persisted to `<RUNNER_MANAGED_WORKSPACE_ROOT>/.usage/<agentId>.limit.json`. Without it the pause is kept in memory. Delete that file and restart only if you know the limit is gone, for example after switching accounts.
+
+For any other nonzero exit or spawn error the runner logs the exit code and at most the last three output lines, cut to 300 characters, with control characters escaped and recognised secrets redacted. The log stays on the runner machine; no child output is sent to the server. Redaction is pattern-based, so treat the log as sensitive.
 
 ### Isolation
 
@@ -366,6 +380,7 @@ journalctl -u taskboard-runner@claude -f
 - **Factory run held as `workspace_uncertain` after skill materialization** — `materializeSkills` failed (clone, pin mismatch, missing selected skill, or destination/symlink refusal). The supervisor releases the run non-retryable and starts no child. Fix the pack URL, pin, selected skills, or destination on the runner machine, then retry the held work from Agent work controls.
 - **QA run held as `deploy_not_observed`** — the health URL never reported the merged commit within `deployTimeoutMs`. Check that the deploy finished and that the app exposes its commit on the health URL (Coolify: `SOURCE_COMMIT` must reach the running app; Taskboard itself reports it on `/healthz` when `SOURCE_COMMIT` is set), that `healthUrl` in the project's factory settings is reachable from the runner machine, and that the merged commit is the one deployed. Then retry the held QA order from the work controls.
 - **Managed provisioning refuses `projectSlug`** — the work's project slug is not a safe directory component. No child was started; the control plane must send a slug that is a single path segment.
+- **Runner logs `agent account limit`** — the agent CLI reported a usage or rate limit. Claiming resumes by itself at the logged time; see [Agent account limit](#agent-account-limit).
 - **Runner logs `usage cap reached ... not claiming work until <time>`** — `RUNNER_MAX_RUNS_PER_WINDOW` starts have been used in the window. This is intended; the runner resumes by itself. Delete `<root>/.usage/<agentId>.json` only if you deliberately want to reset the count.
 - **Agent exits cleanly but the issue never completes** — the child must write a valid outcome file. The supervisor submits that outcome with `submit_work`. A missing or malformed file is released as `invalid_result` and held for a human. The runner log names the reason (`outcome file rejected: …`).
 
