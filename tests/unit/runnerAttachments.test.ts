@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readFile, rm, writeFile, symlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -97,7 +97,23 @@ describe('materializeAttachments', () => {
       files: [{ id: 1, name: 'notes.md', type: 'text/plain', size: 5, issueKey: 'IS-1' }],
       download: async () => Buffer.from('hello'),
     });
-    expect(written[0]!.path.startsWith(dir)).toBe(true);
+    expect(written[0]!.path.startsWith(await realpath(dir))).toBe(true);
     await expect(readFile(join(outside, '1-notes.md'))).rejects.toThrow();
+  });
+
+  it('works when the workspace is reached through a symlinked parent', async () => {
+    const { dir } = await workspace();
+    const parent = await mkdtemp(join(tmpdir(), 'tb-attach-link-'));
+    cleanups.push(parent);
+    const linked = join(parent, 'ws');
+    await symlink(dir, linked);
+    const written = await materializeAttachments({
+      workspaceDir: linked,
+      worktreePaths: [join(linked, 'app')],
+      files: [{ id: 1, name: 'notes.md', type: 'text/plain', size: 5, issueKey: 'IS-1' }],
+      download: async () => Buffer.from('hello'),
+    });
+    expect(written[0]!.path).toBe(join(await realpath(dir), '.attachments', '1-notes.md'));
+    expect(await readFile(written[0]!.path, 'utf8')).toBe('hello');
   });
 });

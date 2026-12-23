@@ -103,7 +103,8 @@ export async function materializeAttachments(options: {
     if (diskName.includes('/') || diskName.includes('\\')) {
       throw new AttachmentDownloadError(`attachment name ${file.name} is not a safe file name`);
     }
-    const dest = join(destDir, diskName);
+    // The canonical directory: the workspace may sit below a symlink (macOS /var).
+    const dest = join(destCanon, diskName);
     const destAbs = resolve(dest);
     if (!isInside(destAbs, destCanon) || destAbs === destCanon) {
       throw new AttachmentDownloadError(`attachment path ${dest} escapes ${destDir}`);
