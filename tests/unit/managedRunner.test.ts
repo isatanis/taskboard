@@ -680,6 +680,7 @@ describe('managed runner supervisor', () => {
       ]);
       expect(h.submitCalls).toHaveLength(0);
       expect(h.client.asks).toHaveLength(0);
+      expect(h.logs.join('\n')).toMatch(/run 42: outcome file rejected: .*(does not exist|not valid JSON)/);
     }
   });
 
