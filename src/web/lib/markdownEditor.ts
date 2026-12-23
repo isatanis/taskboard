@@ -276,6 +276,9 @@ export function continueMarkdownBlock(
   const block = parseBlockLine(line);
   if (block === null) return null;
 
+  const prefixLength = line.length - block.content.length;
+  if (start - bounds.start < prefixLength) return null;
+
   if (block.content.trim() === '') {
     return {
       value: value.slice(0, bounds.start) + value.slice(bounds.end),
@@ -300,6 +303,88 @@ function selectedLineRange(value: string, selection: MarkdownSelection): Markdow
   return { start: first.start, end: last.end };
 }
 
+function previousListParent(
+  value: string,
+  lineStart: number,
+  currentIndent: number,
+  outdent: boolean,
+): BlockLine | null {
+  let pos = lineStart;
+  while (pos > 0) {
+    const previous = lineBounds(value, pos - 1);
+    const parsed = parseBlockLine(value.slice(previous.start, previous.end));
+    if (parsed === null || parsed.kind === 'quote') return null;
+    if (outdent ? parsed.indent.length < currentIndent : parsed.indent.length <= currentIndent) {
+      return parsed;
+    }
+    pos = previous.start;
+  }
+  return null;
+}
+
+function listIndentWidth(
+  value: string,
+  lineStart: number,
+  block: BlockLine,
+  outdent: boolean,
+): number {
+  const parent = previousListParent(value, lineStart, block.indent.length, outdent);
+  if (parent !== null) return parent.marker.length;
+  // A top-level item has no parent marker. Four or more leading spaces would
+  // turn `10. item` into an indented code block, so keep the indent at most 3.
+  return Math.min(block.marker.length, 3);
+}
+
+function removeIndent(line: string, amount: number): string {
+  if (line.startsWith('\t')) return line.slice(1);
+  let removed = 0;
+  while (removed < amount && line[removed] === ' ') removed += 1;
+  return line.slice(removed);
+}
+
+function replaceOrderedNumber(line: string, number: number): string {
+  return line.replace(/^(\s*)\d+/, `$1${String(number)}`);
+}
+
+function previousOrderedSiblingNumber(prefix: string, indent: number): number | null {
+  const lines = prefix.split('\n');
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index] ?? '';
+    if (line === '' && index === lines.length - 1) continue;
+    const parsed = parseBlockLine(line);
+    if (parsed === null || parsed.kind === 'quote') return null;
+    if (parsed.indent.length > indent) continue;
+    if (parsed.indent.length < indent || parsed.kind !== 'ol') return null;
+    return parsed.number;
+  }
+  return null;
+}
+
+function mapIndentedOffset(
+  offset: number,
+  range: MarkdownSelection,
+  lines: readonly string[],
+  deltas: readonly number[],
+  outdent: boolean,
+): number {
+  if (offset <= range.start) return offset;
+  let original = range.start;
+  let mapped = range.start;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? '';
+    const delta = deltas[index] ?? 0;
+    const lineEnd = original + line.length;
+    if (offset <= lineEnd) {
+      const inLine = offset - original;
+      if (outdent) return mapped + Math.max(0, inLine + delta);
+      return mapped + inLine + delta;
+    }
+    original = lineEnd + 1;
+    mapped += line.length + delta + 1;
+  }
+  return mapped;
+}
+
 export function indentMarkdownList(
   value: string,
   selection: MarkdownSelection,
@@ -310,34 +395,52 @@ export function indentMarkdownList(
   const range = selectedLineRange(value, selection);
   const block = value.slice(range.start, range.end);
   const lines = block.split('\n');
-  if (!lines.every((line) => {
-    const parsed = parseBlockLine(line);
-    return parsed !== null && parsed.kind !== 'quote';
-  })) {
+  const parsedLines = lines.map((line) => parseBlockLine(line));
+  if (!parsedLines.every((parsed) => parsed !== null && parsed.kind !== 'quote')) {
     return null;
   }
-  if (outdent && lines.every((line) => !/^(?: {1,2}|\t)/.test(line))) {
+  if (outdent && lines.every((line) => !/^[ \t]/.test(line))) {
     return null;
   }
 
-  const nextLines = lines.map((line) => {
-    if (outdent) {
-      if (line.startsWith('\t')) return line.slice(1);
-      if (line.startsWith('  ')) return line.slice(2);
-      if (line.startsWith(' ')) return line.slice(1);
-      return line;
+  const deltas: number[] = [];
+  let lineStart = range.start;
+  const nextLines: string[] = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? '';
+    const parsed = parsedLines[index];
+    if (parsed === null || parsed === undefined) {
+      nextLines.push(line);
+      deltas.push(0);
+      lineStart += line.length + 1;
+      continue;
     }
-    return `  ${line}`;
-  });
+    const amount = listIndentWidth(value, lineStart, parsed, outdent);
+    let next = outdent ? removeIndent(line, amount) : `${' '.repeat(amount)}${line}`;
+    const rewritten = parseBlockLine(next);
+    // CommonMark will not nest `   2. item` under `1. parent`; the nested
+    // marker has to start at 1 or the line is read as paragraph text.
+    if (rewritten !== null && rewritten.kind === 'ol') {
+      const parent = previousListParent(value, lineStart, parsed.indent.length, false);
+      if (!outdent && parent !== null && rewritten.number !== 1) {
+        next = replaceOrderedNumber(next, 1);
+      } else if (outdent) {
+        const prefix = value.slice(0, range.start) + nextLines.join('\n') + (nextLines.length > 0 ? '\n' : '');
+        const previous = previousOrderedSiblingNumber(prefix, rewritten.indent.length);
+        if (previous !== null) next = replaceOrderedNumber(next, previous + 1);
+      }
+    }
+    nextLines.push(next);
+    deltas.push(next.length - line.length);
+    lineStart += line.length + 1;
+  }
   const nextBlock = nextLines.join('\n');
-  const delta = nextBlock.length - block.length;
   const { start, end } = clampSelection(value, selection);
-  const shift = outdent ? -Math.min(2, start - range.start) : 2;
   return {
     value: value.slice(0, range.start) + nextBlock + value.slice(range.end),
     selection: {
-      start: Math.max(range.start, start + (start === range.start && outdent ? 0 : shift)),
-      end: Math.max(range.start, end + delta),
+      start: mapIndentedOffset(start, range, lines, deltas, outdent),
+      end: mapIndentedOffset(end, range, lines, deltas, outdent),
     },
   };
 }

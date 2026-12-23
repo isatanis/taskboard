@@ -102,6 +102,14 @@ describe('continueMarkdownBlock', () => {
     expect(continueMarkdownBlock('plain', { start: 5, end: 5 })).toBeNull();
   });
 
+  it('leaves Enter alone when the caret is still inside the marker', () => {
+    expect(continueMarkdownBlock('- one', { start: 0, end: 0 })).toBeNull();
+    expect(continueMarkdownBlock('- one', { start: 1, end: 1 })).toBeNull();
+    expect(continueMarkdownBlock('- [ ] one', { start: 2, end: 2 })).toBeNull();
+    expect(continueMarkdownBlock('1. one', { start: 0, end: 0 })).toBeNull();
+    expect(continueMarkdownBlock('> quoted', { start: 1, end: 1 })).toBeNull();
+  });
+
   it('does not continue or indent list-like lines inside a fence', () => {
     const fenced = '```\n- item\n```';
     const caret = fenced.indexOf('- item') + '- item'.length;
@@ -122,6 +130,30 @@ describe('indentMarkdownList', () => {
   it('does not trap Tab when the line is not a list item, or Shift+Tab at the margin', () => {
     expect(indentMarkdownList('plain', { start: 5, end: 5 }, false)).toBeNull();
     expect(indentMarkdownList('- one', { start: 5, end: 5 }, true)).toBeNull();
+  });
+
+  it('indents a numbered item by the parent marker width', () => {
+    const indented = indentMarkdownList('1. a\n2. b', { start: 8, end: 8 }, false);
+    expect(indented).toEqual({
+      value: '1. a\n   1. b',
+      selection: { start: 11, end: 11 },
+    });
+    expect(indentMarkdownList(indented!.value, indented!.selection, true)).toEqual({
+      value: '1. a\n2. b',
+      selection: { start: 8, end: 8 },
+    });
+    expect(indentMarkdownList('10. a\n11. b', { start: 11, end: 11 }, false)?.value).toBe(
+      '10. a\n    1. b',
+    );
+    expect(indentMarkdownList('10. a\n    1. b', { start: 14, end: 14 }, true)?.value).toBe(
+      '10. a\n11. b',
+    );
+  });
+
+  it('does not turn a top-level 10. item into an indented code block', () => {
+    const indented = indentMarkdownList('10. only', { start: 8, end: 8 }, false);
+    expect(indented?.value).toBe('   10. only');
+    expect(indentMarkdownList(indented!.value, indented!.selection, true)?.value).toBe('10. only');
   });
 });
 

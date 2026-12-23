@@ -127,6 +127,31 @@ describe('issue key links', () => {
   });
 });
 
+describe('Markdown nested numbered lists', () => {
+  it('nests an ordered sub-item only when it is indented and starts at 1', () => {
+    expect(render('1. a\n  2. b')).toContain('<li>a</li>');
+    expect(render('1. a\n   2. b')).toContain('2. b');
+    expect(render('1. a\n   2. b')).not.toMatch(/<ol>[\s\S]*<ol>/);
+    const nested = render('1. a\n   1. b');
+    expect(nested).toMatch(/<li>a\s*<ol>/);
+    expect(nested).toContain('<li>b</li>');
+    expect(render('10. a\n    1. b')).toMatch(/<ol start="10">[\s\S]*<ol>/);
+    expect(render('   10. only')).toContain('<ol start="10">');
+    expect(render('    10. only')).toContain('markdown-code');
+  });
+});
+
+describe('Markdown task lists', () => {
+  it('keeps inline markup and nested lists inside the item', () => {
+    const html = render('- [ ] Update **bold words** in the `config` file\n  - nested');
+    expect(html).toContain('type="checkbox"');
+    expect(html).toContain('<strong>bold words</strong>');
+    expect(html).toContain('<code>config</code>');
+    expect(html).toContain('nested');
+    expect(html).toMatch(/<li class="task-list-item">[\s\S]*<ul>[\s\S]*nested/);
+  });
+});
+
 describe('Markdown code highlighting', () => {
   it('highlights a known language and leaves unknown or missing languages plain', () => {
     expect(resolveHighlightLanguage('ts')).toBe('typescript');

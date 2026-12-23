@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
-import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
+import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import { Link, useInRouterContext, useLocation } from 'react-router-dom';
 import remarkGfm from 'remark-gfm';
 import type { ProjectResponse } from '../../shared/contracts.js';
@@ -133,6 +133,36 @@ function CodeBlock({ code, language }: { code: string; language: string | undefi
   );
 }
 
+const markdownComponents: Components = {
+  a: ({ href, children: linkChildren, title }) => (
+    <MarkdownLink href={href} title={title}>
+      {linkChildren}
+    </MarkdownLink>
+  ),
+  img: ({ src, alt, title }) => {
+    const safe = safeUrl(typeof src === 'string' ? src : undefined);
+    if (safe === undefined) return null;
+    return <img src={safe} alt={alt ?? ''} title={title} />;
+  },
+  table: ({ children: tableChildren }) => (
+    <div className="markdown-table-wrap">
+      <table>{tableChildren}</table>
+    </div>
+  ),
+  pre: ({ children: preChildren }) => {
+    const child = Array.isArray(preChildren) ? preChildren[0] : preChildren;
+    const className =
+      child !== null &&
+      typeof child === 'object' &&
+      'props' in child &&
+      typeof (child as { props?: { className?: unknown } }).props?.className === 'string'
+        ? ((child as { props: { className: string } }).props.className)
+        : undefined;
+    const code = textFromNode(preChildren).replace(/\n$/, '');
+    return <CodeBlock code={code} language={languageFromClass(className)} />;
+  },
+};
+
 export default function Markdown({ children }: { children: string }) {
   const prefixes = useContext(IssueKeyPrefixContext);
   return (
@@ -140,35 +170,7 @@ export default function Markdown({ children }: { children: string }) {
       <ReactMarkdown
         remarkPlugins={[remarkGfm, remarkHideComments, remarkIssueKeys(prefixes)]}
         urlTransform={defaultUrlTransform}
-        components={{
-          a: ({ href, children: linkChildren, title }) => (
-            <MarkdownLink href={href} title={title}>
-              {linkChildren}
-            </MarkdownLink>
-          ),
-          img: ({ src, alt, title }) => {
-            const safe = safeUrl(typeof src === 'string' ? src : undefined);
-            if (safe === undefined) return null;
-            return <img src={safe} alt={alt ?? ''} title={title} />;
-          },
-          table: ({ children: tableChildren }) => (
-            <div className="markdown-table-wrap">
-              <table>{tableChildren}</table>
-            </div>
-          ),
-          pre: ({ children: preChildren }) => {
-            const child = Array.isArray(preChildren) ? preChildren[0] : preChildren;
-            const className =
-              child !== null &&
-              typeof child === 'object' &&
-              'props' in child &&
-              typeof (child as { props?: { className?: unknown } }).props?.className === 'string'
-                ? ((child as { props: { className: string } }).props.className)
-                : undefined;
-            const code = textFromNode(preChildren).replace(/\n$/, '');
-            return <CodeBlock code={code} language={languageFromClass(className)} />;
-          },
-        }}
+        components={markdownComponents}
       >
         {children}
       </ReactMarkdown>
