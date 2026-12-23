@@ -183,6 +183,8 @@ describe('workspace prompt appendix', () => {
 
   it('renders an explicit no-repositories appendix for repo-less work', () => {
     expect(buildWorkspaceAppendix([])).toContain('no repositories');
+    expect(buildWorkspaceAppendix(entries)).not.toContain('tb-with-db');
+    expect(buildWorkspaceAppendix(entries, { sandboxTools: true })).toContain('tb-with-db <command>');
     expect(withWorkspaceAppendix('PROMPT', [])).toContain('no repositories');
   });
 });

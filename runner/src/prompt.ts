@@ -47,6 +47,8 @@ export interface WorkspaceAppendixOptions {
   workBranch?: string | null;
   /** Runner-observed facts about a reused workspace (e.g. a diverged branch). */
   notes?: string[];
+  /** The runner is in the sandbox image, which ships a browser and Postgres. */
+  sandboxTools?: boolean;
 }
 
 /**
@@ -93,6 +95,12 @@ export function buildWorkspaceAppendix(
       );
     }
     for (const note of options.notes ?? []) lines.push('', `Runner note: ${note}`);
+  }
+  if (options.sandboxTools) {
+    lines.push(
+      '',
+      'Installed here, so do not install your own: headless Chromium at /usr/bin/chromium (for Playwright, pass it as `executablePath`) and `tb-with-db <command>`, which runs the command with TEST_DATABASE_URL and DATABASE_URL set to a throwaway Postgres.',
+    );
   }
   return lines.join('\n');
 }

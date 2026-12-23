@@ -183,7 +183,7 @@ A valid outcome may add follow-up suggestions for unrelated defects, e.g. `"foll
 | Lease lost (stale/not-owner/expiry) at any point | Child aborted via signal; **no** outcome action, never release a lost lease |
 | Outcome acknowledgement lost | Same operation id replayed (bounded); exhausted retries take no contradictory action and the lease expires |
 
-**Child credentials.** Managed children get an allowlisted environment only (PATH/HOME/locale/TMPDIR-style system variables plus `TASKBOARD_ISSUE_KEY`, `TASKBOARD_RUN_ID`, and `TASKBOARD_RESULT_PATH`). `RUNNER_API_TOKEN` and every other secret in the supervisor's environment are stripped — the prompt appendix carries the file protocol and no credentials, and the token never appears in argv or logs (logs carry run/op event ids, not prompts or output tails). Provider CLIs authenticate from their own on-disk config under `HOME`; the child writes the outcome file and nothing else to Taskboard.
+**Child credentials.** Managed children get an allowlisted environment only (PATH/HOME/locale/TMPDIR-style system variables, the sandbox image's [browser variables](#browser-and-database), plus `TASKBOARD_ISSUE_KEY`, `TASKBOARD_RUN_ID`, and `TASKBOARD_RESULT_PATH`). `RUNNER_API_TOKEN` and every other secret in the supervisor's environment are stripped — the prompt appendix carries the file protocol and no credentials, and the token never appears in argv or logs (logs carry run/op event ids, not prompts or output tails). Provider CLIs authenticate from their own on-disk config under `HOME`; the child writes the outcome file and nothing else to Taskboard.
 
 ## Outcomes
 
@@ -243,7 +243,7 @@ Started with `npm run runner` (or systemd), the runner and every agent it spawns
 
 ## Docker sandbox
 
-`runner/sandbox.sh` runs one runner, and the agent CLIs it spawns, in one container per instance. It needs Docker with Compose v2 on macOS (Docker Desktop) or Linux (amd64 or arm64). The image (`runner/Dockerfile`) carries Node 22, git, `gh`, a C/C++ toolchain, Python 3, Claude Code, and Grok Build (formerly the Cursor CLI), both with self-update disabled. To change a version, commit it and start again:
+`runner/sandbox.sh` runs one runner, and the agent CLIs it spawns, in one container per instance. It needs Docker with Compose v2 on macOS (Docker Desktop) or Linux (amd64 or arm64). The image (`runner/Dockerfile`) carries Node 22, git, `gh`, a C/C++ toolchain, Python 3, [a headless browser and Postgres](#browser-and-database), Claude Code, and Grok Build (formerly the Cursor CLI), both with self-update disabled. To change a version, commit it and start again:
 
 - **Claude Code:** edit `runner/cli/package.json` and run `npm install --package-lock-only --ignore-scripts` in `runner/cli`. The lockfile holds the integrity hashes.
 - **Grok Build:** set `GROK_VERSION` and both `GROK_SHA256_*` values in `runner/Dockerfile`. This is the unified build, which signs in with a Cursor account; the npm package `@xai-official/grok` only knows xAI accounts, whose allowance is separate.
@@ -331,6 +331,44 @@ To update, `git pull`, then run `start` for each instance.
 - **It is a container, not a VM.** It shares the kernel of the Docker host.
 
 Agents in the sandbox also cannot use what only your machine had: your global agent instructions, skills and MCP servers, Docker (so tests that need it, or a database you start with it, cannot run), or system package installs.
+
+### Browser and database
+
+The image carries what agents need to verify work in any project, so they do not spend a run installing it. When the runner runs in this image (`TASKBOARD_SANDBOX_TOOLS=1`, set by the Dockerfile), it says so in one sentence of the agent prompt. Both packages come from Debian and, like the other apt packages, are not version-pinned.
+
+**Chromium** is at `/usr/bin/chromium`, with the Liberation, DejaVu, and Noto color emoji fonts. It runs headless as the non-root user and renders local pages without a network. The image sets `CHROME_BIN` and `PUPPETEER_EXECUTABLE_PATH`, and stops Puppeteer and Playwright packages from downloading browsers on install; the runner passes these on to agents. Playwright has no such variable for the executable, so pass the path:
+
+```js
+const browser = await chromium.launch({ executablePath: '/usr/bin/chromium' });
+```
+
+The project still needs `playwright` or `puppeteer` in its own dependencies. A Playwright version newer than the Debian Chromium may use features that it lacks.
+
+Chromium's own sandbox is **off** (`--no-sandbox`, set in `/etc/chromium.d/taskboard-sandbox` for every launcher): it needs user namespaces or a setuid helper, which the container's seccomp profile, dropped capabilities, and `no-new-privileges` refuse. A hostile page that exploits the browser therefore gets what the agent already has, including the credentials in the container. Open the project's own pages, not untrusted sites.
+
+**`tb-with-db <command…>`** runs a command against a throwaway Postgres cluster:
+
+```bash
+tb-with-db npm test
+```
+
+It creates the cluster under `/tmp`, listens on a free port on `127.0.0.1` only, sets `TEST_DATABASE_URL` and `DATABASE_URL` to an empty database `tb_test`, and returns the command's exit code. The cluster is stopped and deleted when the command ends, fails, or is killed. Concurrent calls get separate clusters. Durability is off (`fsync=off`), and the files count against `TB_TMP_SIZE` and `TB_MEMORY`. The server version is the one in the image's Debian release (15 on bookworm), which may differ from what a project uses in CI.
+
+**Reviewer permissions.** A headless Claude reviewer can only run the commands its permission rules allow. To let it run database-backed tests, add narrow entries to `~/.claude/settings.json` in that instance's home volume (`runner/sandbox.sh shell <name>`), matching the project's own commands:
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "Bash(npm ci)",
+      "Bash(tb-with-db npm test:*)",
+      "Bash(tb-with-db npx vitest run:*)"
+    ]
+  }
+}
+```
+
+Do not allow `Bash(tb-with-db:*)`: the helper runs whatever follows it, so that rule allows every command. Even the narrow rules execute code from the change under review, which can read the container's credentials; add them only for repositories where you accept that.
 
 ## Running on a server (Ubuntu)
 
