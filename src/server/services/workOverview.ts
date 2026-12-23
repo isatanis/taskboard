@@ -287,7 +287,7 @@ export function classifyWorkOverviewItem(
       order.holdReason === 'context_budget_exceeded'
         ? 'On hold — required context exceeds the 24 KiB budget; consolidate with the owner'
         : order.holdReason === 'deploy_not_observed'
-          ? 'On hold (deploy_not_observed) — the deployed app never reported the merged commit; check the deploy and the health URL, then retry QA'
+          ? 'On hold (deploy_not_observed) — the deployed app never reported the merged commit or a newer one containing it; check the deploy and the health URL, then retry QA'
         : order.holdReason === 'usage_limit_repeated'
           ? 'On hold (usage_limit_repeated) — every recent attempt ended on an agent account limit; check the account and the runner log, then retry'
         : order.holdReason === 'factory_cycle_cap'

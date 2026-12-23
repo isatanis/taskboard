@@ -23,6 +23,7 @@ describe('commitMatches', () => {
     expect(commitMatches(SHA.slice(0, 6), SHA)).toBe(false);
     expect(commitMatches('1234567', SHA)).toBe(false);
     expect(commitMatches('', SHA)).toBe(false);
+    expect(commitMatches(`${SHA} && id`, SHA)).toBe(false);
   });
 });
 
@@ -86,6 +87,43 @@ describe('waitForDeploy', () => {
       ...c,
     });
     expect(result).toEqual({ status: 'timeout', lastObserved: null });
+  });
+
+  it('asks about another commit only when it is hex, and keeps waiting on failure', async () => {
+    const asked: string[] = [];
+    const reported = ['--upload-pack=x', 'main', `${SHA}; id`, 'f'.repeat(40), 'e'.repeat(40)];
+    let i = 0;
+    const result = await waitForDeploy({
+      healthUrl: 'https://app.test/healthz',
+      targetShas: [SHA],
+      timeoutMs: 90_000,
+      fetchFn: async () => json({ commit: reported[Math.min(i++, reported.length - 1)] }),
+      containsTarget: async (observed) => {
+        asked.push(observed);
+        if (observed.startsWith('f')) throw new Error('git failed');
+        return true;
+      },
+      ...clock(),
+    });
+    expect(result).toEqual({ status: 'observed', commit: 'e'.repeat(40) });
+    expect(asked).toEqual(['f'.repeat(40), 'e'.repeat(40)]);
+  });
+
+  it('aborts when the run is lost while the commit is being checked', async () => {
+    let lost = false;
+    const result = await waitForDeploy({
+      healthUrl: 'https://app.test/healthz',
+      targetShas: [SHA],
+      timeoutMs: 60_000,
+      fetchFn: async () => json({ commit: 'f'.repeat(40) }),
+      containsTarget: async () => {
+        lost = true;
+        return true;
+      },
+      shouldStop: () => lost,
+      ...clock(),
+    });
+    expect(result).toEqual({ status: 'aborted' });
   });
 
   it('stops without polling when told to', async () => {

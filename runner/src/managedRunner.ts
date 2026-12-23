@@ -37,6 +37,7 @@ import {
 } from './agentLimit.js';
 import {
   cleanupIssueWorkspace as defaultCleanupIssueWorkspace,
+  createDeployedCommitCheck,
   prepareWorkspace as defaultPrepareWorkspace,
   isInside,
   isSafeProjectSlug,
@@ -671,6 +672,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       finished: false,
     };
     let qaSubmitted = false;
+    let deployedCommit: string | null = null;
     let workspace: PreparedWorkspace | null = null;
     let outcomeDir: string | null = null;
     let resultPath: string | null = null;
@@ -869,7 +871,8 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       scheduleRenewal(control);
 
       // --- QA deploy wait: never test (or spawn) before the deployed app
-      // reports the merged commit. Lease renewal keeps running meanwhile.
+      // runs the merged commit or a newer one that contains it. Lease renewal
+      // keeps running meanwhile.
       if (claimedWork.kind === 'qa') {
         const target = claimedWork.qaTarget ?? null;
         if (target === null) {
@@ -880,11 +883,24 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           return entry;
         }
         logger.info(
-          `run ${control.runId}: waiting up to ${Math.round(target.deployTimeoutMs / 1000)}s for ${target.healthUrl} to report the merged commit`,
+          `run ${control.runId}: waiting up to ${Math.round(target.deployTimeoutMs / 1000)}s for ${target.healthUrl} to report the merged commit or a newer one that contains it`,
         );
         const waited = await waitForDeploy({
           healthUrl: target.healthUrl,
           targetShas: target.mergeCommitShas.map((entryItem) => entryItem.sha),
+          containsTarget: createDeployedCommitCheck({
+            repositories: claimedWork.repositories,
+            targets: target.mergeCommitShas,
+            mappings: config.repositories,
+            root: config.managedWorkspaceRoot,
+            homeDir: deps.homeDir,
+            cwd: deps.cwd,
+            ...(claimedWork.projectSlug !== undefined
+              ? { projectSlug: claimedWork.projectSlug }
+              : {}),
+            signal: control.childAbort.signal,
+            now,
+          }),
           timeoutMs: target.deployTimeoutMs,
           fetchFn,
           now,
@@ -898,13 +914,14 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         }
         if (waited.status === 'timeout') {
           logger.error(
-            `run ${control.runId}: deployed app never reported the merged commit within the timeout (last reported: ${waited.lastObserved ?? 'none'}); releasing as deploy_not_observed, no child spawned`,
+            `run ${control.runId}: deployed app never reported the merged commit or a newer one containing it within the timeout (last reported: ${waited.lastObserved ?? 'none'}); releasing as deploy_not_observed, no child spawned`,
           );
           await dispatchRelease('deploy_not_observed', false, () => {
             entry.failed++;
           });
           return entry;
         }
+        deployedCommit = waited.commit;
         logger.info(`run ${control.runId}: deployed app reports ${waited.commit}; starting QA`);
       }
 
@@ -1296,6 +1313,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
         workBranch,
         notes: workspace.notes,
         sandboxTools: childEnvSource.TASKBOARD_SANDBOX_TOOLS === '1',
+        deployedCommit,
       });
       const prompt = `${
         skillAppendixIndex

@@ -145,7 +145,7 @@ export function createQaService(db: Db, deps?: { now?: () => Date }): QaService 
       const shaLines = targets.map((t) => `- repository ${t.repositoryId}: ${t.sha}`);
       const descriptionMd = [
         `Post-deploy QA of ${issue.key} (${issue.title}).`,
-        'Merged commit(s) the deployed app must report:',
+        'Merged commit(s) the deployed app must run (or a newer commit that contains them):',
         ...shaLines,
         `App URL: ${qaTarget.appUrl}`,
         `Health URL: ${qaTarget.healthUrl}`,
@@ -263,7 +263,7 @@ export function createQaService(db: Db, deps?: { now?: () => Date }): QaService 
       await tx.insert(comments).values({
         issueId: issue.id,
         authorKind: 'system',
-        bodyMd: `Post-deploy QA queued as ${qaIssue.key}: it starts once the deployed app reports the merged commit. QA never reopens this issue; defects become new linked issues.`,
+        bodyMd: `Post-deploy QA queued as ${qaIssue.key}: it starts once the deployed app runs the merged commit or a newer one that contains it. QA never reopens this issue; defects become new linked issues.`,
       });
       return { qaIssueKey: qaIssue.key };
     });

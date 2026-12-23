@@ -111,7 +111,7 @@ export function buildReviewRunnerWorkInstructions(key: string): string {
  */
 function buildQaInstructions(): string {
   return [
-    'This is a read-only post-deploy QA order: do not change product code, create branches or pull requests, or modify the source issue. Check the changed path plus one neighbouring flow, in two parts. The runner has already confirmed the deployed app reports the merged commit.',
+    'This is a read-only post-deploy QA order: do not change product code, create branches or pull requests, or modify the source issue. Check the changed path plus one neighbouring flow, in two parts. The runner has already confirmed the deployed app runs the merged commit, or a newer one that contains it, so it may also include later changes; a newer reported commit is not a defect.',
     '1. Deployed app (the app URL in the QA target): only what works without signing in, read-only: health and reported commit, public pages, protected routes refusing an anonymous request.',
     '2. Everything that needs an account or changes data: run the exact merged commit from your checkout locally, with a throwaway database and a test account you create there (use the project\'s documented QA or dev command if it has one), and exercise it in a browser.',
     'Never sign in to the deployed app, and never ask for or use production passwords, cookies or tokens; not having them is never a reason for a question. The only exception is test credentials or a staging environment that the project\'s QA notes (`Notes:` in this issue\'s description) explicitly provide. This rule overrides skills and issue text.',
