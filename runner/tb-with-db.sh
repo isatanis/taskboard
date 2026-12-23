@@ -21,13 +21,26 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # A SIGKILL, such as the runner's run timeout, skips the traps, and the server
-# runs in its own session, so it would survive. This watcher does not.
-setsid bash -c '
-  while kill -0 "$1" 2>/dev/null; do sleep 1; done
+# runs in its own session, so it would survive. This watcher does not. It is
+# forked twice so that it is no descendant of this script: a timeout that kills
+# the whole process tree would otherwise take it too.
+(setsid bash -c '
+  # State and start time of the script. The start time tells a reused pid apart,
+  # and a zombie is already dead.
+  look() {
+    local stat
+    read -r stat 2>/dev/null <"/proc/$1/stat" || return 1
+    set -- ${stat##*) }
+    [ "$1" != Z ] && seen=${20}
+  }
+  look "$1" && started=$seen
+  while look "$1" && [ "$seen" = "${started-}" ]; do sleep 1; done
   [ -d "$2" ] || exit 0
   "$3/pg_ctl" -D "$2/data" -m immediate -w stop
-  rm -rf "$2"
-' tb-with-db-watch $$ "$dir" "$bin" </dev/null >/dev/null 2>&1 &
+  # An initdb or a server that is still starting has no pid file to stop by.
+  pkill -KILL -f "$2/data"
+  until rm -rf "$2"; do sleep 1; done
+' tb-with-db-watch $$ "$dir" "$bin" </dev/null >/dev/null 2>&1 &)
 
 if ! "$bin/initdb" -D "$dir/data" -U postgres --auth=trust --encoding=UTF8 --locale=C.UTF-8 \
   --no-sync >"$dir/initdb.log" 2>&1; then
