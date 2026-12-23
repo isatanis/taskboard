@@ -150,8 +150,46 @@ export interface FactoryMergeServiceDeps {
   githubClient?: Partial<FactoryMergeGitHubClient> | null;
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
-  /** Runs a deferred re-evaluation; the default timer does not outlive the process. */
+  /** Runs a deferred re-evaluation; the default timer is cancelled on shutdown. */
   schedule?: (task: () => Promise<unknown>, ms: number) => void;
+}
+
+const pendingMergeTimers = new Set<NodeJS.Timeout>();
+const inFlightMergeTasks = new Set<Promise<unknown>>();
+let mergeBackgroundStopped = false;
+
+function scheduleMergeRecheck(task: () => Promise<unknown>, ms: number): void {
+  if (mergeBackgroundStopped) return;
+  const timer = setTimeout(() => {
+    pendingMergeTimers.delete(timer);
+    if (mergeBackgroundStopped) return;
+    const running = Promise.resolve()
+      .then(task)
+      .catch(() => undefined)
+      .finally(() => {
+        inFlightMergeTasks.delete(running);
+      });
+    inFlightMergeTasks.add(running);
+  }, ms);
+  timer.unref();
+  pendingMergeTimers.add(timer);
+}
+
+/** Drop delayed merge rechecks that have not started; in-flight ones still finish. */
+export function stopFactoryMergeBackground(): void {
+  mergeBackgroundStopped = true;
+  for (const timer of pendingMergeTimers) clearTimeout(timer);
+  pendingMergeTimers.clear();
+}
+
+export async function waitForFactoryMergeIdle(): Promise<void> {
+  await Promise.allSettled([...inFlightMergeTasks]);
+}
+
+export function resetFactoryMergeBackground(): void {
+  mergeBackgroundStopped = false;
+  for (const timer of pendingMergeTimers) clearTimeout(timer);
+  pendingMergeTimers.clear();
 }
 
 export interface FactoryMergeService {
@@ -195,11 +233,7 @@ export function createFactoryMergeService(
   const now = deps?.now ?? (() => new Date());
   const sleep =
     deps?.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const schedule =
-    deps?.schedule ??
-    ((task: () => Promise<unknown>, ms: number) => {
-      setTimeout(() => void task(), ms).unref();
-    });
+  const schedule = deps?.schedule ?? scheduleMergeRecheck;
   const reconcile = createReconcileDeliveryService(db, { now });
 
   async function postSystemComment(issueId: number, bodyMd: string): Promise<void> {
