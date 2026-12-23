@@ -1,6 +1,6 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import { and, asc, eq } from 'drizzle-orm';
 import { setupTestDb, testDb, truncateAll, closeTestDb } from '../setup/testDb.js';
 import { createApp } from '../../src/server/app.js';
@@ -230,8 +230,8 @@ async function setup(opts: { autoMerge?: boolean; cycleCap?: number; noProfile?:
   });
   const work = acquired.work!;
 
-  async function submitWork() {
-    return createDeliveriesService(testDb).submit(
+  async function submitWork(githubClient?: GitHubAppClient) {
+    return createDeliveriesService(testDb, { githubClient }).submit(
       implementer.owner,
       { runId: work.runId, requestId: randomUUID() },
       {
@@ -254,9 +254,8 @@ async function setup(opts: { autoMerge?: boolean; cycleCap?: number; noProfile?:
     );
   }
 
-  /** Submit the delivery, then have the reviewer decide `pass`, with the fake GitHub injected. */
-  async function submitAndPass(github: GitHubAppClient) {
-    await submitWork();
+  /** The reviewer takes the review queued for the submitted delivery. */
+  async function acquireReview() {
     const [row] = await testDb.select().from(reviewRequestsTable);
     const reviewIssue = await testDb.query.issues.findFirst({
       where: (t, { eq: e }) => e(t.id, row!.reviewIssueId),
@@ -266,9 +265,13 @@ async function setup(opts: { autoMerge?: boolean; cycleCap?: number; noProfile?:
       issueKey: reviewIssue!.key,
       requestId: randomUUID(),
     });
+    return acquiredReview.work!;
+  }
+
+  async function passReview(runId: number, github: GitHubAppClient) {
     return createDeliveriesService(testDb, { githubClient: github }).submit(
       reviewer.owner,
-      { runId: acquiredReview.work!.runId, requestId: randomUUID() },
+      { runId, requestId: randomUUID() },
       {
         summary: 'Independent review verdict: pass',
         checks: [
@@ -286,7 +289,14 @@ async function setup(opts: { autoMerge?: boolean; cycleCap?: number; noProfile?:
     );
   }
 
-  return { project: project!, repo: repo!, issue, order, implementer, reviewer, submitWork, submitAndPass };
+  /** Submit the delivery, then have the reviewer decide `pass`, with the fake GitHub injected. */
+  async function submitAndPass(github: GitHubAppClient) {
+    await submitWork();
+    const review = await acquireReview();
+    return passReview(review.runId, github);
+  }
+
+  return { project: project!, repo: repo!, issue, order, implementer, reviewer, submitWork, submitAndPass, acquireReview, passReview };
 }
 
 async function orderStates(issueId: number) {
@@ -696,6 +706,143 @@ describe.skipIf(!url)('factory merge and CI repair', () => {
     ).toEqual({ scanned: 0, merged: 0 });
     expect(await testDb.select().from(pullRequestMergeRequests)).toHaveLength(0);
     expect((await orderStates(s.issue.id)).map((o) => o.state)).toEqual(['submitted']);
+  });
+
+  describe('a conflict known before the review', () => {
+    const dirty = () => {
+      github.state.pr = { ...github.state.pr, mergeableState: 'dirty' };
+    };
+    const states = async (issueId: number) => (await orderStates(issueId)).map((o) => o.state);
+    const reviewRows = () => testDb.select().from(reviewRequestsTable);
+    /** Submitted while GitHub was not asked, with its review queued. */
+    async function submitted(opts: Parameters<typeof setup>[0] = {}) {
+      const s = await setup(opts);
+      await s.submitWork();
+      return s;
+    }
+    const mergedElsewhere = () =>
+      postWebhook(
+        'pull_request',
+        JSON.stringify({
+          action: 'closed',
+          repository: { id: 111_001 },
+          pull_request: {
+            number: 99,
+            html_url: 'https://github.com/owner/repo-a/pull/99',
+            title: 'other work',
+            state: 'closed',
+            merged: true,
+            merge_commit_sha: 'e'.repeat(40),
+            head: { ref: 'other', sha: 'd'.repeat(40) },
+            user: { login: 'dev' },
+          },
+        }),
+      );
+
+    it('repairs at submission and disposes the queued review', async () => {
+      dirty();
+      const s = await setup();
+      await s.submitWork(github.client);
+
+      expect(await states(s.issue.id)).toEqual(['superseded', 'queued']);
+      expect(await reviewRows()).toEqual([expect.objectContaining({ state: 'cancelled' })]);
+      expect(await testDb.select().from(factoryCyclesTable)).toEqual([
+        expect.objectContaining({ kind: 'conflict', headSha: HEAD, state: 'repairing' }),
+      ]);
+      expect(await systemComments(s.issue.id, 'Merge conflict on')).toHaveLength(1);
+      expect(github.state.merges).toHaveLength(0);
+    });
+
+    it('repairs the submitted delivery after another pull request merges', async () => {
+      const s = await setup();
+      await s.submitWork(github.client);
+      expect(await states(s.issue.id)).toEqual(['submitted']);
+
+      dirty();
+      expect((await mergedElsewhere()).status).toBe(200);
+      await vi.waitFor(async () => expect(await states(s.issue.id)).toEqual(['superseded', 'queued']));
+      expect(await reviewRows()).toEqual([expect.objectContaining({ state: 'cancelled' })]);
+    });
+
+    it('lets a running review finish and repairs on its verdict', async () => {
+      const s = await submitted();
+      const review = await s.acquireReview();
+      dirty();
+      const service = createFactoryMergeService(testDb, { githubClient: github.client });
+
+      expect(await service.handleRepositoryMerged(s.repo.id)).toBe(1);
+      expect(await states(s.issue.id)).toEqual(['submitted']);
+      expect(await testDb.select().from(pullRequestMergeRequests)).toHaveLength(0);
+
+      github.state.runs = [];
+      await s.passReview(review.runId, github.client);
+      expect(await states(s.issue.id)).toEqual(['superseded', 'queued']);
+    });
+
+    it('queues one repair under concurrent triggers', async () => {
+      const s = await submitted();
+      dirty();
+      const service = createFactoryMergeService(testDb, { githubClient: github.client });
+
+      const outcomes = await Promise.all([
+        service.repairKnownConflict(s.order.id),
+        service.repairKnownConflict(s.order.id),
+        service.repairKnownConflict(s.order.id),
+      ]);
+      expect(outcomes.sort()).toEqual(['repaired', 'skipped', 'skipped']);
+      expect(await testDb.select().from(factoryCyclesTable)).toHaveLength(1);
+      expect(await systemComments(s.issue.id, 'Merge conflict on')).toHaveLength(1);
+    });
+
+    it('looks again while mergeability is unknown, a bounded number of times', async () => {
+      const s = await submitted();
+      github.state.pr = { ...github.state.pr, mergeableState: 'unknown' };
+      const { service, sleeps, scheduled } = deferredService();
+
+      await service.repairKnownConflict(s.order.id);
+      expect(sleeps).toEqual([1_000, 2_000]);
+      for (let i = 0; i < scheduled.length && i < 10; i++) await scheduled[i]!.task();
+      expect(scheduled.map((entry) => entry.ms)).toEqual([30_000, 120_000, 600_000]);
+      expect(await states(s.issue.id)).toEqual(['submitted']);
+
+      await service.repairKnownConflict(s.order.id);
+      dirty();
+      await scheduled.at(-1)!.task();
+      expect(await states(s.issue.id)).toEqual(['superseded', 'queued']);
+    });
+
+    it('holds the order when the repair reaches the cycle cap', async () => {
+      dirty();
+      const s = await setup({ cycleCap: 1 });
+      await s.submitWork(github.client);
+      expect(await orderStates(s.issue.id)).toEqual([
+        expect.objectContaining({ state: 'held', holdReason: 'factory_cycle_cap' }),
+      ]);
+    });
+
+    it.each([
+      ['auto-merge is off', { autoMerge: false }, {}],
+      ['there is no factory profile', { noProfile: true }, {}],
+      ['the head has moved', {}, { headSha: 'c'.repeat(40) }],
+    ])('leaves the delivery alone when %s', async (_, opts, pr) => {
+      github.state.pr = { ...github.state.pr, mergeableState: 'dirty', ...pr };
+      const s = await setup(opts);
+      await s.submitWork(github.client);
+      expect(await states(s.issue.id)).toEqual(['submitted']);
+      expect(await testDb.select().from(factoryCyclesTable)).toHaveLength(0);
+    });
+
+    it('records the submission when GitHub fails', async () => {
+      const s = await setup();
+      await s.submitWork({
+        ...github.client,
+        async getPullRequest() {
+          throw Object.assign(new Error('boom'), { status: 500 });
+        },
+      });
+      expect(await states(s.issue.id)).toEqual(['submitted']);
+      expect(await reviewRows()).toEqual([expect.objectContaining({ state: 'pending' })]);
+    });
   });
 
   it('verifies the HMAC before reading a check_suite payload', async () => {
