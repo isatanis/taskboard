@@ -817,9 +817,11 @@ describe.skipIf(!url)('work queue acquisition (2C)', () => {
     expect(implementerClaim.work?.issueKey).toBe(issue.key);
   });
 
-  it('hands out the replacement of a delivered order before a first attempt of the same priority', async () => {
+  it('hands out urgent work, then replacements of delivered orders, then first attempts by priority', async () => {
     const project = await seedProject('managed', 'FF');
-    const fresh = await approvedIssue({ title: 'Fresh', project, priority: 'medium' });
+    const low = await approvedIssue({ title: 'Fresh low', project, priority: 'low' });
+    advance(1000);
+    const high = await approvedIssue({ title: 'Fresh high', project, priority: 'high' });
     advance(1000);
     const urgent = await approvedIssue({ title: 'Urgent fresh', project, priority: 'urgent' });
     advance(1000);
@@ -848,7 +850,7 @@ describe.skipIf(!url)('work queue acquisition (2C)', () => {
     });
 
     const overview = await createWorkOverviewService(testDb, { now }).getOverview();
-    const expected = [urgent.issue.key, delivered.issue.key, fresh.issue.key];
+    const expected = [urgent.issue.key, delivered.issue.key, high.issue.key, low.issue.key];
     expect(overview.sections.ready.items.map((item) => item.issueKey)).toEqual(expected);
 
     const claimed: (string | undefined)[] = [];

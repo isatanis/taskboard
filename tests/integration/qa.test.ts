@@ -430,9 +430,9 @@ describe.skipIf(!url)('post-deploy QA', () => {
     ).rejects.toThrow(/QA orders are created by the server/);
   });
 
-  it('queues a qa order by its source priority, ahead of earlier new work of that priority', async () => {
+  it('queues a qa order ahead of earlier new work of a higher priority', async () => {
     const s = await setup();
-    await testDb.update(issues).set({ priority: 'high' }).where(eq(issues.id, s.issue.id));
+    await testDb.update(issues).set({ priority: 'low' }).where(eq(issues.id, s.issue.id));
     const fresh = await insertUnqueuedIssue(testDb, { projectId: s.project.id, title: 'New', priority: 'high' });
     const [user] = await testDb.select().from(users).orderBy(asc(users.id)).limit(1);
     const [source] = await testDb.select().from(workOrdersTable).where(eq(workOrdersTable.issueId, s.issue.id));

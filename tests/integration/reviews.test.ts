@@ -2931,10 +2931,9 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     });
   });
 
-  it('queues a review by its source priority, ahead of equal and lower new work', async () => {
+  it('queues a review of an unprioritised source after urgent work and before new high work', async () => {
     const s = await setup({ requiresIndependentReview: true });
-    await testDb.update(issuesTable).set({ priority: 'medium' }).where(eq(issuesTable.id, s.issue.id));
-    async function newWork(title: string, priority: 'high' | 'medium' | 'low') {
+    async function newWork(title: string, priority: 'urgent' | 'high') {
       const issue = await insertUnqueuedIssue(testDb, { projectId: s.project.id, title, priority });
       await createWorkOrdersService(testDb).approve(
         issue.id,
@@ -2946,21 +2945,24 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
       );
       return issue;
     }
-    const low = await newWork('New low', 'low');
-    const medium = await newWork('New medium', 'medium');
-    const high = await newWork('New high', 'high');
+    const refine = await newWork('New refine', 'high');
+    // Approving a real refine order needs a refine profile; only the kind matters to the order.
+    await testDb.update(workOrdersTable).set({ kind: 'refine' }).where(eq(workOrdersTable.issueId, refine.id));
+    const urgent = await newWork('New urgent', 'urgent');
     await s.submitWork();
     const [row] = await testDb.select().from(reviewRequestsTable);
     const reviewKey = (await issueRow(row!.reviewIssueId)).key;
+    const readyKeys = async () =>
+      (await createWorkOverviewService(testDb).getOverview()).sections.ready.items.map((item) => item.issueKey);
 
-    const overview = await createWorkOverviewService(testDb).getOverview();
-    expect(overview.sections.ready.items.map((item) => item.issueKey)).toEqual([
-      high.key,
-      reviewKey,
-      medium.key,
-      low.key,
-    ]);
-    await testDb.update(issuesTable).set({ priority: 'low' }).where(eq(issuesTable.id, high.id));
+    expect(await readyKeys()).toEqual([urgent.key, reviewKey, refine.key]);
+
+    // An urgent source makes its review urgent too.
+    await testDb.update(issuesTable).set({ priority: 'urgent' }).where(eq(issuesTable.id, s.issue.id));
+    expect(await readyKeys()).toEqual([reviewKey, urgent.key, refine.key]);
+
+    await testDb.update(issuesTable).set({ priority: 'none' }).where(eq(issuesTable.id, s.issue.id));
+    await testDb.update(issuesTable).set({ priority: 'high' }).where(eq(issuesTable.id, urgent.id));
     const acquired = await s.queue.acquire(s.reviewer.owner, {
       agentId: s.reviewer.agent.id,
       requestId: randomUUID(),

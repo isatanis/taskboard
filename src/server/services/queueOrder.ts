@@ -15,9 +15,8 @@ const effectiveRank = sql`least(
   )
 )`;
 
-// Within one priority, finish what is started: review and QA, then the
-// replacement of a delivered order (changes requested, CI, conflict), then
-// first attempts.
+// Finish what is started: review and QA, then the replacement of a delivered
+// order (changes requested, CI, conflict), then first attempts.
 const stageRank = sql`case
   when ${workOrders.kind}::text in ('review', 'qa') then 0
   when exists (select 1 from "work_orders" "prev" inner join "deliveries" "d" on "d"."order_id" = "prev"."id" where "prev"."issue_id" = ${workOrders.issueId} and "prev"."kind" = ${workOrders.kind} and "prev"."state"::text = 'superseded') then 1
@@ -29,8 +28,10 @@ end`;
  * query over `work_orders` joined to `issues`.
  */
 export const workQueueOrder: SQL[] = [
-  asc(effectiveRank),
+  // Urgent work is never passed by non-urgent finishing work.
+  sql`(${effectiveRank} > 0) asc`,
   asc(stageRank),
+  asc(effectiveRank),
   asc(workOrders.approvedAt),
   asc(workOrders.id),
 ];

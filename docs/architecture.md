@@ -60,11 +60,12 @@ Dependencies (5A, `issueLinks.ts`) are scheduling, kept separate from both other
 
 Acquisition (`claim_next_issue`) and the overview's `ready` section share one ordering (`services/queueOrder.ts`), so work that finishes something already started comes first:
 
-1. Priority, `urgent` → `none`. A `review` or `qa` order counts with its source issue's priority (or its own issue's, if the owner set that higher).
-2. Within one priority: `review` and `qa` orders, then the replacement of a delivered order (changes requested, failing CI, merge conflict), then first attempts.
-3. Earliest `approvedAt`, then order id.
+1. `urgent` work. An order is urgent when its own issue is, or, for a `review` or `qa` order, its source issue is.
+2. `review` and `qa` orders.
+3. Replacements of a delivered order (changes requested, failing CI, merge conflict).
+4. First attempts.
 
-Priority comes first, so a `review` never passes higher-priority work. The order applies to what is queued at poll time; nothing is reserved for work that has not been queued yet.
+Inside each group: priority `urgent` → `none` (a `review` or `qa` order counts with its source issue's priority, or its own issue's if the owner set that higher), then earliest `approvedAt`, then order id. The order applies to what is queued at poll time; nothing is reserved for work that has not been queued yet.
 
 ### Mark as shipped
 
