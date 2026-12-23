@@ -187,10 +187,12 @@ These are load-bearing; relaxing any of them is a behavior change, not a refacto
   `x-csrf-token` header). `/api/v1/work` stays after `csrfProtection` and
   is session-only — API tokens cannot approve, queue, accept, mark shipped,
   register agents, or write factory settings. Attachment upload, list,
-  download, and delete are the same session-only surface; agents have no
-  attachment API in this slice.
-- `/mcp` requires a Bearer API token (`requireMcpToken`) and does not use
-  the session cookie. Only token, password, and session hashes are stored
+  download, and delete are the same session-only surface. Agents list
+  attachment metadata and read text through MCP, and download raw bytes
+  from `GET /mcp/attachments/:id`.
+- `/mcp` and routes below `/mcp/` require a Bearer API token
+  (`requireMcpToken`) and do not use the session cookie. Only token,
+  password, and session hashes are stored
   — plaintext API tokens are returned exactly once at creation and must
   never be logged, listed, or re-fetched. List responses carry metadata
   only. Run ownership comes from the bearer token; owner fields in tool
