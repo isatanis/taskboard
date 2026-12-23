@@ -2,7 +2,11 @@
 
 Taskboard exposes a remote MCP server over HTTP at `https://<host>/mcp`. Clients authenticate with `Authorization: Bearer tb_…` using an API token for your account. The route is stateless: each request builds a new MCP server and transport (`sessionIdGenerator` is unset). There is no MCP session cookie.
 
-Send MCP JSON-RPC to `POST /mcp` with that bearer header. A missing, unknown, or revoked token is `401` before any tool runs. Tool failures from the issue services come back as an MCP result with `isError: true` and the error message, not as an HTTP 500. Input that fails schema validation is also an `isError` result.
+Send MCP JSON-RPC to `POST /mcp` with that bearer header. A missing, unknown, or revoked token is `401` before any tool runs.
+
+Each API token, including a token that belongs to a registered agent, may make 120 `/mcp` requests in any 60-second window. Further requests from that token get HTTP `429` with JSON `{ "error": "Too many MCP requests. Try again later." }` and a `Retry-After` header in seconds, and they do not reach the MCP server. Rejected requests are not counted, so a client that keeps retrying is accepted again as its earlier accepted requests leave the window. A missing, unknown, or revoked token is still `401` and is not counted.
+
+Tool failures from the issue services come back as an MCP result with `isError: true` and the error message, not as an HTTP 500. Input that fails schema validation is also an `isError` result.
 
 ## 1. Create an API token
 

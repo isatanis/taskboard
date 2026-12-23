@@ -204,9 +204,10 @@ These are load-bearing; relaxing any of them is a behavior change, not a refacto
   Runner variables are parsed in `runner/src/config.ts` and documented in
   `runner.env.example`. `TASKBOARD_WAIT_FOR_WORK_ENABLED` is opt-in and
   enables only when the value is exactly `true`.
-- Global `secureHeaders()`, login rate limiting, and bounded request bodies
-  on auth/webhook paths stay in place. Password changes revoke other
-  sessions; setup creation is serialized (single-user race).
+- Global `secureHeaders()`, login rate limiting, the per-token `/mcp`
+  request limit, and bounded request bodies on auth/webhook paths stay in
+  place. Password changes revoke other sessions; setup creation is
+  serialized (single-user race).
 - Never commit `runner.env` or `runner.env.local`. Never put
   `RUNNER_API_TOKEN` in `.env`, Compose, Coolify, or git. Runner error
   messages name the variable and must not echo secret values.
