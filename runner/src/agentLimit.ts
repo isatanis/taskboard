@@ -24,7 +24,7 @@ const ERROR_PREFIX = /^[\s>!×✗✖⚠●•⎿]*((?:(?:api )?[a-z]*error:\s*)*
 // limit is about the work, and must count as a failed attempt.
 const ACCOUNT_LIMIT_PATTERNS = [
   /^you(?:'ve| have) (?:hit|reached) your limits?(?=$|\s*[|·∙.:;,(—-])/i,
-  /^you(?:'ve| have) (?:hit|reached) your (?:[\w.-]+ ){0,6}?(?:usage|rate|session|weekly|monthly|daily|\d+-hour|spend|spending) limits?\b/i,
+  /^you(?:'ve| have) (?:hit|reached) your (?:[\w.-]+ ){0,6}?(?:usage|rate|session|weekly|monthly|daily|\d+-hour|spend|spending|opus|sonnet|haiku|fable) limits?\b/i,
   /^you(?:'re| are) out of (?:extra )?usage\b/i,
   /^(?:(?:claude(?: ai)?|5-hour|weekly|session) (?:(?:usage|rate) )?|(?:usage|rate) )limit reached(?=$|\s*[|·∙.:;,(])/i,
 ];

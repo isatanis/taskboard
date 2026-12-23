@@ -30,6 +30,7 @@ describe('detectAgentLimit', () => {
     'Claude AI usage limit reached|1798034400',
     "You've hit your limit · resets 3pm (Europe/London)",
     "You've hit your session limit.",
+    "You've reached your Opus limit for this week.",
     "\u001b[31mError: You've hit your usage limit\u001b[0m",
     'API Error: 429 {"type":"error","error":{"type":"rate_limit_error"}}',
     'Error: Rate limit exceeded',
