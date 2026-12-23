@@ -85,3 +85,65 @@ describe('api()', () => {
     expect((err as ApiError).status).toBe(500);
   });
 });
+
+describe('api() binary upload', () => {
+  it('sends a binary body with CSRF, credentials, and progress through XMLHttpRequest', async () => {
+    const progress: { loaded: number; total: number }[] = [];
+    class FakeXhr {
+      status = 201;
+      responseText = JSON.stringify({ id: 7, filename: 'shot.png' });
+      withCredentials = false;
+      upload: { onprogress: ((event: { loaded: number; total: number; lengthComputable: boolean }) => void) | null } =
+        { onprogress: null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      headers: Record<string, string> = {};
+      open(): void {}
+      setRequestHeader(name: string, value: string): void {
+        this.headers[name.toLowerCase()] = value;
+      }
+      send(body: unknown): void {
+        expect(body).toBeInstanceOf(Blob);
+        expect(this.withCredentials).toBe(true);
+        expect(this.headers['x-csrf-token']).toBe('csrf-token-123');
+        this.upload.onprogress?.({ loaded: 4, total: 8, lengthComputable: true });
+        this.onload?.();
+      }
+    }
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    const file = new Blob(['png-bytes'], { type: 'image/png' });
+    const result = await api<{ id: number }>('/api/v1/attachments?filename=shot.png', {
+      method: 'POST',
+      headers: { 'Content-Type': 'image/png' },
+      body: file,
+    }, {
+      onProgress: (item) => progress.push(item),
+    });
+    expect(result).toEqual({ id: 7, filename: 'shot.png' });
+    expect(progress).toEqual([{ loaded: 4, total: 8 }]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects a failed binary upload with the server reason', async () => {
+    class FakeXhr {
+      status = 400;
+      responseText = JSON.stringify({ error: 'This file type is not allowed' });
+      withCredentials = false;
+      upload = { onprogress: null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      open(): void {}
+      setRequestHeader(): void {}
+      send(): void {
+        this.onload?.();
+      }
+    }
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    const err = await api('/api/v1/attachments?filename=x.exe', {
+      method: 'POST',
+      body: new Blob(['nope']),
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).message).toBe('This file type is not allowed');
+  });
+});

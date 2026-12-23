@@ -27,12 +27,14 @@ export default function QuickCreate() {
   const [projectId, setProjectId] = useState<number | ''>('');
   const [title, setTitle] = useState('');
   const [descriptionMd, setDescriptionMd] = useState('');
+  const [draftAttachmentIds, setDraftAttachmentIds] = useState<number[]>([]);
   const [priority, setPriority] = useState<Priority>('none');
   // Capture (unassigned) vs assign (agent) are distinct acts chosen by
   // the caller — the `+` menu and this select agree on the seed value.
   const [assigneeKind, setAssigneeKind] = useState<AssigneeKind>('unassigned');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const submitting = useRef(false);
   const titleRef = useRef<HTMLInputElement>(null);
 
@@ -41,6 +43,7 @@ export default function QuickCreate() {
       const detail = (event as CustomEvent<{ assigneeKind?: string }>).detail;
       setTitle('');
       setDescriptionMd('');
+      setDraftAttachmentIds([]);
       setPriority('none');
       setAssigneeKind(
         detail?.assigneeKind === 'agent' || detail?.assigneeKind === 'user'
@@ -104,7 +107,7 @@ export default function QuickCreate() {
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (submitting.current) return;
+    if (submitting.current || uploading) return;
     if (projectId === '') {
       setError('Choose a project');
       return;
@@ -120,6 +123,7 @@ export default function QuickCreate() {
       projectId,
       title: title.trim(),
       ...(descriptionMd.trim() !== '' ? { descriptionMd } : {}),
+      ...(draftAttachmentIds.length > 0 ? { attachmentIds: draftAttachmentIds } : {}),
       priority,
       assigneeKind,
     };
@@ -227,6 +231,13 @@ export default function QuickCreate() {
               rows={4}
               value={descriptionMd}
               disabled={busy}
+              upload={{
+                kind: 'draft',
+                onUploaded: (file) =>
+                  setDraftAttachmentIds((ids) => (ids.includes(file.id) ? ids : [...ids, file.id])),
+              }}
+              attachmentIds={draftAttachmentIds}
+              onUploadingChange={setUploading}
               onChange={setDescriptionMd}
             />
           </div>
@@ -276,7 +287,7 @@ export default function QuickCreate() {
             <button
               type="submit"
               className="primary-button"
-              disabled={busy || projectsLoading || projectId === ''}
+              disabled={busy || uploading || projectsLoading || projectId === ''}
             >
               {busy ? 'Creating…' : 'Create issue'}
             </button>
