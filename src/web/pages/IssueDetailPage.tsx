@@ -316,7 +316,7 @@ export default function IssueDetailPage() {
     };
   }, [issue?.id, issue?.parentId, issue?.projectId, issue?.subIssues.length]);
 
-  const workPageRevision = `${issue?.subIssues.map((sub) => sub.id).join(',') ?? ''}|${links.map((link) => link.id).join(',')}`;
+  const workPageRevision = `${issue?.subIssues.map((sub) => sub.id).join(',') ?? ''}|${links.map((link) => link.id).join(',')}|${issue?.assigneeKind ?? ''}`;
   const linkedIdsKey = issue?.repositories.map((repository) => repository.id).join(',') ?? '';
   useEffect(() => {
     if (repoSelectionDirty) return;

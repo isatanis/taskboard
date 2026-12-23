@@ -173,8 +173,8 @@ interface WorkControlsProps {
   issueStatus: string;
   /**
    * Changes when the issue page adds or removes a prerequisite or a
-   * sub-issue. Reloading the view keeps this panel mounted so an open
-   * Revise form is not discarded.
+   * sub-issue, or when the saved assignee changes. Reloading the view
+   * keeps this panel mounted so an open Revise form is not discarded.
    */
   pageRevision: string;
   issueDescription: string;
