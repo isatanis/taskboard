@@ -64,13 +64,22 @@ export default function ProposalReview({
     return rows;
   }, [issueId]);
 
-  const loadPreview = useCallback(async (proposalId: number) => {
+  const loadPreview = useCallback(async (
+    proposalId: number,
+    options?: { keepUnsavedDraft?: boolean },
+  ) => {
     const data = await api<WorkProposalPreviewResponse>(
       `/api/v1/work/proposals/${String(proposalId)}`,
     );
     setPreview(data);
-    setDraft(data.proposal.content);
-    setEditing(false);
+    // A failed save still reloads so a retry can send the current revision,
+    // but the typed draft must stay in the open form while the proposal is pending.
+    const keepUnsavedDraft =
+      options?.keepUnsavedDraft === true && data.proposal.state === 'pending';
+    if (!keepUnsavedDraft) {
+      setDraft(data.proposal.content);
+      setEditing(false);
+    }
     return data;
   }, []);
 
@@ -100,9 +109,9 @@ export default function ProposalReview({
     };
   }, [issueId, workState, loadList, loadPreview]);
 
-  async function refresh(): Promise<void> {
+  async function refresh(options?: { keepUnsavedDraft?: boolean }): Promise<void> {
     const rows = await loadList();
-    if (selectedId !== null) await loadPreview(selectedId);
+    if (selectedId !== null) await loadPreview(selectedId, options);
     void rows;
   }
 
@@ -110,14 +119,18 @@ export default function ProposalReview({
     setBusy(true);
     setActionError(null);
     setNotice(null);
+    let saved = false;
     try {
       await fn();
+      saved = true;
       await refresh();
       onChanged?.();
       return true;
     } catch (err) {
       setActionError(errorMessage(err));
-      await refresh().catch(() => undefined);
+      // Keep the draft only when the mutation itself failed. A successful
+      // save whose follow-up reload failed must still close the form.
+      await refresh({ keepUnsavedDraft: !saved && editingRef.current }).catch(() => undefined);
       return false;
     } finally {
       setBusy(false);
