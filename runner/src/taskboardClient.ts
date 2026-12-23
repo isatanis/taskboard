@@ -55,10 +55,28 @@ export class TaskboardHttpError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    readonly retryAfterMs?: number,
   ) {
     super(message);
     this.name = 'TaskboardHttpError';
   }
+}
+
+export function retryAfterMsFromHeader(
+  header: string | null,
+  nowMs = Date.now(),
+): number | undefined {
+  if (header === null) return undefined;
+  const trimmed = header.trim();
+  if (trimmed === '') return undefined;
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (!Number.isSafeInteger(seconds) || seconds < 0) return undefined;
+    return seconds * 1000;
+  }
+  const at = Date.parse(trimmed);
+  if (Number.isNaN(at)) return undefined;
+  return Math.max(0, at - nowMs);
 }
 
 /** Reads a machine-readable managed error code off any thrown value. */
@@ -576,7 +594,11 @@ export class HttpMcpClient implements ManagedTaskboardClient {
     });
     if (res.status === 404) return 'missing';
     if (!res.ok) {
-      throw new TaskboardHttpError(res.status, `attachment download failed (${res.status})`);
+      throw new TaskboardHttpError(
+        res.status,
+        `attachment download failed (${res.status})`,
+        retryAfterMsFromHeader(res.headers.get('retry-after')),
+      );
     }
     return Buffer.from(await res.arrayBuffer());
   }

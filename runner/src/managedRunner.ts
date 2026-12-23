@@ -188,6 +188,9 @@ const MAX_TRANSPORT_ATTEMPTS = 3;
 const HEARTBEAT_RETRY_MS = 30_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 180_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+export const ATTACHMENT_DOWNLOAD_RETRY_BASE_MS = 250;
+/** Cap matches the `/mcp` 60-second window so a Retry-After cannot stall a run indefinitely. */
+export const ATTACHMENT_DOWNLOAD_RETRY_AFTER_CAP_MS = 60_000;
 
 type TimerHandle = unknown;
 
@@ -289,6 +292,17 @@ export function effectiveWaitTimeoutMs(remainingMs: number, requestTimeoutMs: nu
     cap = Math.min(cap, requestTimeoutMs - WAIT_TRANSPORT_BUFFER_MS);
   }
   return Math.max(0, Math.floor(cap));
+}
+
+function retryAfterMsOf(err: unknown): number | undefined {
+  if (typeof err !== 'object' || err === null) return undefined;
+  const value = (err as { retryAfterMs?: unknown }).retryAfterMs;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return undefined;
+  return Math.min(Math.floor(value), ATTACHMENT_DOWNLOAD_RETRY_AFTER_CAP_MS);
+}
+
+export function attachmentDownloadRetryDelayMs(err: unknown, attempt: number): number {
+  return retryAfterMsOf(err) ?? ATTACHMENT_DOWNLOAD_RETRY_BASE_MS * 2 ** Math.max(0, attempt - 1);
 }
 
 /** `retryAfterMs` plus bounded jitter (< 1s), never below the server ask. */
@@ -1358,6 +1372,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
                 } catch (err) {
                   lastError = err;
                   if (attempt >= MAX_TRANSPORT_ATTEMPTS) break;
+                  await sleep(attachmentDownloadRetryDelayMs(err, attempt));
                 }
               }
               throw lastError;
@@ -1903,7 +1918,6 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       if (raced.kind === 'error') {
         if (managedErrorCodeOf(raced.err) === 'UNSUPPORTED_PROTOCOL') {
           waitFeatureAdvertised = false;
-          attachmentsFeatureAdvertised = false;
           logger.warn(
             'wait_for_work refused as unsupported by this server; falling back to periodic polling',
           );

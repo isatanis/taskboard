@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { parseRunnerConfig, RunnerConfigError, type RunnerConfig } from '../../runner/src/config.js';
 import {
+  ATTACHMENT_DOWNLOAD_RETRY_BASE_MS,
+  attachmentDownloadRetryDelayMs,
   createManagedRunner,
   effectiveWaitTimeoutMs,
   WAIT_FOR_WORK_MAX_TIMEOUT_MS,
@@ -1447,6 +1449,19 @@ describe('HttpMcpClient managed methods (wire mapping + validation)', () => {
     expect(calls[0]!.args).toEqual({ run_id: 42, request_id: 'r1', reason: 'invalid_result', retryable: false });
     expect(calls[1]!.args).toEqual({ run_id: 42, request_id: 'r2', question_md: 'Q?', handoff_md: 'H' });
   });
+
+  it('downloadAttachment surfaces Retry-After on HTTP 429', async () => {
+    const fetchFn = (async () =>
+      new Response(JSON.stringify({ error: 'Too many MCP requests. Try again later.' }), {
+        status: 429,
+        headers: { 'Retry-After': '2', 'content-type': 'application/json' },
+      })) as unknown as typeof fetch;
+    const client = new HttpMcpClient({ baseUrl: 'http://localhost:8787', token: 'tb_t', fetchFn });
+    await expect(client.downloadAttachment(7)).rejects.toMatchObject({
+      status: 429,
+      retryAfterMs: 2_000,
+    });
+  });
 });
 
 describe('HttpMcpClient submitWork mapping', () => {
@@ -2266,7 +2281,12 @@ describe('managed runner follow-ups and resume refs (5C)', () => {
   });
 
   it('does not spawn when a download fails after retries, and releases the run', async () => {
-    const h = harness();
+    const delays: number[] = [];
+    const h = harness({
+      sleep: async (ms) => {
+        delays.push(ms);
+      },
+    });
     h.client.capabilities.features.push('issue_attachments');
     h.client.claimQueue = [work(42, h.clock, {
       attachments: [{ id: 7, name: 'notes.txt', type: 'text/plain', size: 5, issueKey: 'IS-42' }],
@@ -2277,10 +2297,43 @@ describe('managed runner follow-ups and resume refs (5C)', () => {
     const summary = await h.runner.pollOnce();
     expect(h.spawner.requests).toHaveLength(0);
     expect(h.client.downloads).toEqual([7, 7, 7]);
+    expect(delays).toEqual([
+      ATTACHMENT_DOWNLOAD_RETRY_BASE_MS,
+      ATTACHMENT_DOWNLOAD_RETRY_BASE_MS * 2,
+    ]);
     expect(h.client.releases).toHaveLength(1);
     expect(h.client.releases[0]).toMatchObject({ runId: 42, reason: 'crash', retryable: true });
     expect(h.logs.join('\n')).toContain('attachment download failed after retries');
     expect(summary.spawned).toBe(0);
+  });
+
+  it('honours Retry-After between attachment download attempts', async () => {
+    const delays: number[] = [];
+    const h = harness({
+      sleep: async (ms) => {
+        delays.push(ms);
+      },
+    });
+    h.client.capabilities.features.push('issue_attachments');
+    h.client.claimQueue = [work(42, h.clock, {
+      attachments: [{ id: 7, name: 'notes.txt', type: 'text/plain', size: 5, issueKey: 'IS-42' }],
+    })];
+    let attempts = 0;
+    h.client.downloadImpl = async () => {
+      attempts++;
+      if (attempts === 1) {
+        throw Object.assign(new Error('rate limited'), { status: 429, retryAfterMs: 2_000 });
+      }
+      return Buffer.from('file-7');
+    };
+    h.spawner.onSpawn = (req) => writeOutcome(req, questionDoc(42));
+    const p = h.runner.pollOnce();
+    await untilSpawnPending(h.spawner, 42);
+    expect(h.client.downloads).toEqual([7, 7]);
+    expect(delays).toEqual([2_000]);
+    expect(attachmentDownloadRetryDelayMs({ retryAfterMs: 2_000 }, 1)).toBe(2_000);
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    await p;
   });
 
   it('skips a file the owner deleted and still starts the agent', async () => {
@@ -2410,6 +2463,61 @@ describe('wake hints (7D): wait_for_work idle loop', () => {
     await untilSpawnPending(h.spawner, 42);
     expect(h.client.waits).toHaveLength(1);
     expect(h.spawner.requests.map((r) => r.runId)).toContain(42);
+    h.runner.stop();
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    await runPromise;
+  });
+
+  it('UNSUPPORTED_PROTOCOL from wait keeps attachment downloads on later claims', async () => {
+    const h = harness();
+    enableWait(h);
+    h.client.capabilities.features.push('issue_attachments');
+    h.client.claimImpl = async () => {
+      if (h.clock.nowMs < BASE + 30_000) return { work: null, retryAfterMs: 30_000 };
+      const w = work(42, h.clock, {
+        attachments: [{ id: 7, name: 'notes.txt', type: 'text/plain', size: 5, issueKey: 'IS-42' }],
+      });
+      h.client.works.set(w.runId, w);
+      return { work: w, retryAfterMs: 0 };
+    };
+    h.client.waitImpl = async () => {
+      throw coded('UNSUPPORTED_PROTOCOL', 'wait_for_work is disabled');
+    };
+    h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId ?? 0));
+    const runPromise = h.runner.run();
+    await waitUntil('the refused wait', () => h.client.waits.length === 1);
+    await h.clock.advance(30_000);
+    await untilSpawnPending(h.spawner, 42);
+    expect(h.client.downloads).toEqual([7]);
+    expect(h.spawner.requests[0]!.prompt).toContain('Attachments (runner-downloaded)');
+    expect(existsSync(join(h.tempDir, '.attachments', '7-notes.txt'))).toBe(true);
+    h.runner.stop();
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    await runPromise;
+  });
+
+  it('an ordinary wait error still downloads attachments on the next claim', async () => {
+    const h = harness();
+    enableWait(h);
+    h.client.capabilities.features.push('issue_attachments');
+    h.client.claimImpl = async () => {
+      if (h.clock.nowMs < BASE + 30_000) return { work: null, retryAfterMs: 30_000 };
+      const w = work(42, h.clock, {
+        attachments: [{ id: 7, name: 'notes.txt', type: 'text/plain', size: 5, issueKey: 'IS-42' }],
+      });
+      h.client.works.set(w.runId, w);
+      return { work: w, retryAfterMs: 0 };
+    };
+    h.client.waitImpl = async () => {
+      throw new Error('wait transport failed');
+    };
+    h.spawner.onSpawn = (req) => writeOutcome(req, submissionDoc(req.runId ?? 0));
+    const runPromise = h.runner.run();
+    await waitUntil('the failed wait', () => h.client.waits.length === 1);
+    await h.clock.advance(30_000);
+    await untilSpawnPending(h.spawner, 42);
+    expect(h.client.downloads).toEqual([7]);
+    expect(h.spawner.requests[0]!.prompt).toContain('Attachments (runner-downloaded)');
     h.runner.stop();
     h.spawner.resolveFor(42, { exitCode: 0 });
     await runPromise;
