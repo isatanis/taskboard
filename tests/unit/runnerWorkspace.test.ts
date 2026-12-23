@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   WorkspaceSetupError,
   cleanupIssueWorkspace,
+  createDeployedCommitCheck,
   isSafeWorkBranch,
   prepareWorkspace,
   type ManagedWork,
@@ -970,5 +971,98 @@ describe('cleanupIssueWorkspace', () => {
       removedPaths: [],
       retainedPaths: [],
     });
+  });
+});
+
+describe('createDeployedCommitCheck', () => {
+  async function push(repo: FixtureRepo, message: string): Promise<string> {
+    await git(repo.source, '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', message);
+    await git(repo.source, 'push', 'origin', 'HEAD:main');
+    return git(repo.source, 'rev-parse', 'HEAD');
+  }
+
+  async function setup(extra: { signal?: AbortSignal; now?: () => number } = {}) {
+    const repo = await makeRepo('deploy');
+    const merged = await push(repo, 'squash merge');
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'tb-deploy-root-')));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const check = createDeployedCommitCheck({
+      repositories: [{ id: 7, slug: 'app', defaultBranch: 'main', baseSha: merged }],
+      targets: [{ repositoryId: 7, sha: merged }],
+      mappings: [{ id: 7, path: repo.source, expectedRemote: repo.origin }],
+      root,
+      projectSlug: 'taskboard',
+      ...extra,
+    });
+    const clone = join(root, 'projects', 'taskboard', 'repos', 'app');
+    /** Each `git fetch` in the durable clone rewrites FETCH_HEAD. */
+    const fetchHead = join(clone, '.git', 'FETCH_HEAD');
+    const fetchedSinceLastCall = async (): Promise<boolean> => {
+      const seen = await lstat(fetchHead).then(() => true, () => false);
+      await rm(fetchHead, { force: true });
+      return seen;
+    };
+    return { repo, merged, root, clone, check, fetchedSinceLastCall };
+  }
+
+  it('clones a missing durable clone and accepts the target and its descendants only', async () => {
+    const { repo, merged, clone, check } = await setup();
+    const newer = await push(repo, 'a later merge');
+    await git(repo.source, 'checkout', '-b', 'other', repo.headSha);
+    await git(repo.source, '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'other');
+    await git(repo.source, 'push', 'origin', 'other');
+    const unrelated = await git(repo.source, 'rev-parse', 'HEAD');
+
+    await expect(check(newer)).resolves.toBe(true);
+    await expect(check(newer.slice(0, 9).toUpperCase())).resolves.toBe(true);
+    await expect(check(merged)).resolves.toBe(true);
+    await expect(check(repo.headSha)).resolves.toBe(false); // older deploy or rollback
+    await expect(check(unrelated)).resolves.toBe(false); // branch without the merge
+    await expect(git(clone, 'remote', 'get-url', 'origin')).resolves.toBe(repo.origin);
+  });
+
+  it('fetches once for each new unknown commit, not on every poll', async () => {
+    const { repo, check, fetchedSinceLastCall } = await setup();
+    await expect(check('f'.repeat(40))).resolves.toBe(false);
+    expect(await fetchedSinceLastCall()).toBe(true);
+    await expect(check('f'.repeat(40))).resolves.toBe(false);
+    expect(await fetchedSinceLastCall()).toBe(false);
+
+    const newer = await push(repo, 'deployed after the clone');
+    await expect(check(newer)).resolves.toBe(true);
+    expect(await fetchedSinceLastCall()).toBe(true);
+  });
+
+  it('never accepts a non-hex value or a ref named like a commit', async () => {
+    const { repo, check } = await setup();
+    await push(repo, 'a later merge');
+    await git(repo.source, 'push', 'origin', 'HEAD:refs/heads/abcdef1');
+    await expect(check('--upload-pack=touch')).resolves.toBe(false);
+    await expect(check('HEAD')).resolves.toBe(false);
+    await expect(check('origin/main')).resolves.toBe(false);
+    await expect(check('abcdef1')).resolves.toBe(false);
+  });
+
+  it('keeps answering false while git fails, and retries after a pause', async () => {
+    let nowMs = 0;
+    const { repo, check } = await setup({ now: () => nowMs });
+    await expect(check('f'.repeat(40))).resolves.toBe(false); // creates the clone
+    const newer = await push(repo, 'a later merge');
+    await rm(repo.origin, { recursive: true, force: true });
+    await expect(check(newer)).resolves.toBe(false);
+
+    await exec('git', ['clone', '--bare', repo.source, repo.origin]);
+    await git(repo.origin, 'update-ref', 'refs/heads/main', newer);
+    await expect(check(newer)).resolves.toBe(false); // still inside the pause
+    nowMs = 60_000;
+    await expect(check(newer)).resolves.toBe(true);
+  });
+
+  it('runs no git once the run is aborted', async () => {
+    const abort = new AbortController();
+    abort.abort();
+    const { merged, clone, check } = await setup({ signal: abort.signal });
+    await expect(check(merged)).resolves.toBe(false);
+    await expect(lstat(clone)).rejects.toThrow();
   });
 });

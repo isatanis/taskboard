@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
 import { existsSync, mkdtempSync, mkdirSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -2545,6 +2546,45 @@ describe('managed runner: post-deploy QA', () => {
     h.spawner.onSpawn = (req) => writeOutcome(req, qaSubmissionDoc(42));
     const p = h.runner.pollOnce();
     await untilSpawnPending(h.spawner, 42);
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    expect((await p).submitted).toBe(1);
+  });
+
+  it('accepts a newer deployed commit that contains the merge and tells the agent', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'tb-qa-newer-'));
+    dirsToClean.push(base);
+    const git = (...args: string[]) =>
+      execFileSync('git', ['-C', join(base, 'origin'), ...args], { encoding: 'utf8' }).trim();
+    execFileSync('git', ['init', '--template=', join(base, 'origin')]);
+    const commit = (message: string): string => {
+      git(
+        '-c', 'user.name=T', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false',
+        'commit', '--allow-empty', '-m', message,
+      );
+      return git('rev-parse', 'HEAD');
+    };
+    const merged = commit('merge');
+    const newer = commit('a later merge');
+
+    const h = harness({
+      config: {
+        managedWorkspaceRoot: join(base, 'root'),
+        repositories: [{ id: 7, expectedRemote: join(base, 'origin') }],
+      },
+      fetchImpl: async () => healthResponse(newer),
+    });
+    h.client.claimQueue = [
+      qaWork(42, h.clock, {
+        repositories: [{ id: 7, slug: 'app', defaultBranch: 'main', baseSha: merged }],
+        qaTarget: qaTarget({ mergeCommitShas: [{ repositoryId: 7, sha: merged }] }),
+      }),
+    ];
+    h.spawner.onSpawn = (req) => writeOutcome(req, qaSubmissionDoc(42));
+    const p = h.runner.pollOnce();
+    await untilSpawnPending(h.spawner, 42);
+    expect(JSON.stringify(h.spawner.requests[0])).toContain(
+      `The deployed app reported commit ${newer} before this run started`,
+    );
     h.spawner.resolveFor(42, { exitCode: 0 });
     expect((await p).submitted).toBe(1);
   });

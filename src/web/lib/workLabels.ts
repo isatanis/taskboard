@@ -102,7 +102,7 @@ const HOLD_SENTENCES: Record<string, string> = {
   workspace_uncertain:
     'The runner could not tell what state its workspace was in, so it stopped. Check the runner, then retry or cancel.',
   deploy_not_observed:
-    'The deployed app never reported the merged commit. Check the deploy and its health URL, then retry.',
+    'The deployed app never reported the merged commit or a newer one containing it. Check the deploy and its health URL, then retry.',
   crash: 'The agent run crashed. Check the runner, then retry or cancel.',
   timeout: 'The agent run ran out of time. Retry it or cancel it.',
   expired: 'The agent stopped responding. Retry the work or cancel it.',

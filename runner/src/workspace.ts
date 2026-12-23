@@ -157,10 +157,11 @@ export class WorkspaceSetupError extends Error {
 
 const execFileAsync = promisify(execFile);
 
-export async function git(cwd: string, args: string[]): Promise<string> {
+export async function git(cwd: string, args: string[], signal?: AbortSignal): Promise<string> {
   try {
     const { stdout } = await execFileAsync('git', args, {
       cwd,
+      signal,
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
       maxBuffer: 4 * 1024 * 1024,
     });
@@ -324,16 +325,21 @@ async function ensureDurableClone(
   expectedRemote: string,
   root: string,
   repositoryId: number,
+  signal?: AbortSignal,
 ): Promise<string> {
   const before = await inspectManagedDir(dest, root, 'durable repository clone');
   if (before === 'missing') {
     try {
-      await git(dirname(dest), [
-        'clone',
-        ...(mappedSource === undefined ? [] : ['--no-hardlinks']),
-        mappedSource ?? expectedRemote,
-        dest,
-      ]);
+      await git(
+        dirname(dest),
+        [
+          'clone',
+          ...(mappedSource === undefined ? [] : ['--no-hardlinks']),
+          mappedSource ?? expectedRemote,
+          dest,
+        ],
+        signal,
+      );
     } catch (err) {
       throw block(
         `failed to create durable clone for repository ${repositoryId} at ${dest}: ${errorText(err)}`,
@@ -1212,6 +1218,132 @@ export async function prepareWorkspace(
       }
       return cleanupWorktrees(created, workDir);
     },
+  };
+}
+
+const DEPLOY_FETCH_TIMEOUT_MS = 60_000;
+const DEPLOY_CLONE_TIMEOUT_MS = 5 * 60_000;
+const DEPLOY_GIT_RETRY_MS = 60_000;
+
+export interface DeployedCommitCheckOptions {
+  repositories: readonly ManagedWorkRepository[];
+  /** Merge commit per repository; containing any one of them counts. */
+  targets: ReadonlyArray<{ repositoryId: number; sha: string }>;
+  mappings: readonly RunnerRepositoryMapping[];
+  root?: string;
+  homeDir?: string;
+  cwd?: string;
+  projectSlug?: string;
+  /** Aborts an in-flight clone or fetch when the run is lost. */
+  signal?: AbortSignal;
+  now?: () => number;
+}
+
+/**
+ * Answers whether the commit a deployed app reports is a descendant of a
+ * merge commit, using the runner's durable clones. `observed` comes from an
+ * untrusted HTTP response: only hex reaches git, and it must resolve to the
+ * object it abbreviates, never to a ref that happens to be named like one.
+ * Anything unproven is `false`.
+ */
+export function createDeployedCommitCheck(
+  options: DeployedCommitCheckOptions,
+): (observed: string) => Promise<boolean> {
+  const now = options.now ?? Date.now;
+  const clones = new Map<number, string>();
+  const fetched = new Set<string>();
+  const retryAt = new Map<number, number>();
+
+  const bounded = (ms: number): AbortSignal =>
+    options.signal
+      ? AbortSignal.any([options.signal, AbortSignal.timeout(ms)])
+      : AbortSignal.timeout(ms);
+
+  async function openClone(repo: ManagedWorkRepository): Promise<string | null> {
+    const mapping = options.mappings.find((m) => m.id === repo.id);
+    const rootInput = options.root?.trim();
+    const projectSlug = options.projectSlug?.trim() ?? '';
+    if (!mapping || !rootInput || !isSafeProjectSlug(projectSlug)) return null;
+    const homeDir = options.homeDir ?? homedir();
+    const cwdBase = options.cwd ?? process.cwd();
+    const absolute = (path: string): string => resolve(cwdBase, expandHome(path, homeDir));
+    await mkdir(absolute(rootInput), { recursive: true });
+    const root = await realpath(absolute(rootInput));
+    // As in provisioning: never create directories inside an operator checkout.
+    for (const other of options.mappings) {
+      if (other.path === undefined) continue;
+      const source = await realpath(absolute(other.path.trim())).catch(() => null);
+      if (source !== null && isInside(root, source)) return null;
+    }
+    const projects = await ensureContainedDir(join(root, 'projects'), root, 'projects directory');
+    const project = await ensureContainedDir(join(projects, projectSlug), root, 'project directory');
+    const repos = await ensureContainedDir(join(project, 'repos'), root, 'project repos directory');
+    const dest = join(repos, durableRepoDirName(repo));
+    const release = await acquireGuard(dest);
+    try {
+      return await ensureDurableClone(
+        undefined,
+        dest,
+        mapping.expectedRemote,
+        root,
+        repo.id,
+        bounded(DEPLOY_CLONE_TIMEOUT_MS),
+      );
+    } finally {
+      release();
+    }
+  }
+
+  async function resolveObserved(clone: string, observed: string): Promise<string | null> {
+    const full = await gitMaybe(clone, ['rev-parse', '--verify', '--quiet', `${observed}^{commit}`]);
+    return full !== null && full.toLowerCase().startsWith(observed.toLowerCase()) ? full : null;
+  }
+
+  async function contains(
+    repo: ManagedWorkRepository,
+    target: string,
+    observed: string,
+  ): Promise<boolean> {
+    if (now() < (retryAt.get(repo.id) ?? 0)) return false;
+    try {
+      let clone = clones.get(repo.id);
+      if (clone === undefined) {
+        const opened = await openClone(repo);
+        if (opened === null) return false;
+        clones.set(repo.id, opened);
+        clone = opened;
+      }
+      let full = await resolveObserved(clone, observed);
+      const fetchKey = `${repo.id}:${observed.toLowerCase()}`;
+      if (full === null && !fetched.has(fetchKey)) {
+        const release = await acquireGuard(clone);
+        try {
+          await git(clone, ['fetch', '--no-tags', 'origin'], bounded(DEPLOY_FETCH_TIMEOUT_MS));
+        } finally {
+          release();
+        }
+        fetched.add(fetchKey);
+        full = await resolveObserved(clone, observed);
+      }
+      return (
+        full !== null &&
+        (await gitSucceeds(clone, ['merge-base', '--is-ancestor', target, full]))
+      );
+    } catch {
+      retryAt.set(repo.id, now() + DEPLOY_GIT_RETRY_MS);
+      return false;
+    }
+  }
+
+  return async (observed) => {
+    if (!HEX_SHA_PATTERN.test(observed)) return false;
+    for (const { repositoryId, sha } of options.targets) {
+      if (options.signal?.aborted) return false;
+      const repo = options.repositories.find((r) => r.id === repositoryId);
+      if (repo === undefined || !HEX_SHA_PATTERN.test(sha)) continue;
+      if (await contains(repo, sha, observed)) return true;
+    }
+    return false;
   };
 }
 
