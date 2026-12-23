@@ -296,10 +296,12 @@ describe.skipIf(!url)('owner queue for an agent', () => {
     });
     await testDb.update(issuesTable).set({ status: 'in_progress' }).where(eq(issuesTable.id, wrong.id));
     const wrongView = await view(wrong.id);
-    expect(wrongView.queueBlockedReason).toMatch(/in_progress/);
+    expect(wrongView.queueBlockedReason).toMatch(/in progress/);
+    expect(wrongView.queueBlockedReason).not.toMatch(/in_progress/);
     const wrongQueue = await queue(wrong.id);
     expect(wrongQueue.status).toBe(409);
-    expect(wrongQueue.body.error).toMatch(/in_progress/);
+    expect(wrongQueue.body.error).toMatch(/in progress/);
+    expect(wrongQueue.body.error).not.toMatch(/in_progress/);
     expect(await liveOrders(wrong.id)).toHaveLength(0);
   });
 
