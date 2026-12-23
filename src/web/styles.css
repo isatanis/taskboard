@@ -1434,9 +1434,23 @@ time, .picker-repo-meta, .token-meta, .entity-slug {
   padding-left: 1.5em;
 }
 
-.markdown .task-list-item input {
+.markdown .task-list-item input,
+.field .markdown .task-list-item input {
+  /* Preview sits in `.field`, whose input rule would otherwise stretch the box. */
+  display: revert;
+  width: revert;
+  min-width: revert;
+  min-height: revert;
+  padding: revert;
+  border-radius: revert;
+  border: revert;
+  background: revert;
   margin: 0.2em 0.4em 0.25em -1.4em;
   vertical-align: middle;
+}
+
+.field .markdown .task-list-item input:hover {
+  border-color: revert;
 }
 
 .markdown blockquote {

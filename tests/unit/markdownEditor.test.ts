@@ -155,6 +155,24 @@ describe('indentMarkdownList', () => {
     expect(indented?.value).toBe('   10. only');
     expect(indentMarkdownList(indented!.value, indented!.selection, true)?.value).toBe('10. only');
   });
+
+  it('returns null when a second Tab cannot nest the item any deeper', () => {
+    const bullet = indentMarkdownList('- only', { start: 6, end: 6 }, false);
+    expect(bullet?.value).toBe('  - only');
+    expect(indentMarkdownList(bullet!.value, bullet!.selection, false)).toBeNull();
+
+    const ordered = indentMarkdownList('10. only', { start: 8, end: 8 }, false);
+    expect(ordered?.value).toBe('   10. only');
+    expect(indentMarkdownList(ordered!.value, ordered!.selection, false)).toBeNull();
+
+    const nested = indentMarkdownList('- parent\n- child', { start: 16, end: 16 }, false);
+    expect(nested?.value).toBe('- parent\n  - child');
+    expect(indentMarkdownList(nested!.value, nested!.selection, false)).toBeNull();
+
+    const numbered = indentMarkdownList('1. a\n2. b', { start: 8, end: 8 }, false);
+    expect(numbered?.value).toBe('1. a\n   1. b');
+    expect(indentMarkdownList(numbered!.value, numbered!.selection, false)).toBeNull();
+  });
 });
 
 describe('pasteUrlOverSelection', () => {

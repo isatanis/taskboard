@@ -327,11 +327,21 @@ function listIndentWidth(
   lineStart: number,
   block: BlockLine,
   outdent: boolean,
-): number {
+): number | null {
   const parent = previousListParent(value, lineStart, block.indent.length, outdent);
-  if (parent !== null) return parent.marker.length;
-  // A top-level item has no parent marker. Four or more leading spaces would
-  // turn `10. item` into an indented code block, so keep the indent at most 3.
+  if (outdent) {
+    if (parent !== null) return parent.marker.length;
+    // A top-level item has no parent marker. Four or more leading spaces would
+    // turn `10. item` into an indented code block, so keep the indent at most 3.
+    return Math.min(block.marker.length, 3);
+  }
+  if (parent !== null) {
+    const nestedIndent = parent.indent.length + parent.marker.length;
+    if (block.indent.length >= nestedIndent) return null;
+    return nestedIndent - block.indent.length;
+  }
+  // With no parent, a second indent would pass 3 spaces and become a code block.
+  if (block.indent.length > 0) return null;
   return Math.min(block.marker.length, 3);
 }
 
@@ -416,6 +426,12 @@ export function indentMarkdownList(
       continue;
     }
     const amount = listIndentWidth(value, lineStart, parsed, outdent);
+    if (amount === null) {
+      nextLines.push(line);
+      deltas.push(0);
+      lineStart += line.length + 1;
+      continue;
+    }
     let next = outdent ? removeIndent(line, amount) : `${' '.repeat(amount)}${line}`;
     const rewritten = parseBlockLine(next);
     // CommonMark will not nest `   2. item` under `1. parent`; the nested
@@ -435,6 +451,7 @@ export function indentMarkdownList(
     lineStart += line.length + 1;
   }
   const nextBlock = nextLines.join('\n');
+  if (nextBlock === block) return null;
   const { start, end } = clampSelection(value, selection);
   return {
     value: value.slice(0, range.start) + nextBlock + value.slice(range.end),

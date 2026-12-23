@@ -128,6 +128,17 @@ function growTextarea(textarea: HTMLTextAreaElement): void {
   textarea.style.overflowY = textarea.scrollHeight > MAX_EDITOR_HEIGHT ? 'auto' : 'hidden';
 }
 
+function formSubmitBlocked(form: HTMLFormElement): boolean {
+  const submit = [...form.querySelectorAll('button, input')].find((element) => {
+    if (element instanceof HTMLButtonElement) return element.type === 'submit';
+    return element instanceof HTMLInputElement && element.type === 'submit';
+  });
+  if (submit instanceof HTMLButtonElement || submit instanceof HTMLInputElement) {
+    return submit.disabled;
+  }
+  return false;
+}
+
 function applyUndoableEdit(
   textarea: HTMLTextAreaElement,
   current: string,
@@ -260,7 +271,7 @@ export default function MarkdownEditor({
         const form = textarea.form;
         if (form !== null) {
           event.preventDefault();
-          form.requestSubmit();
+          if (!event.repeat && !formSubmitBlocked(form)) form.requestSubmit();
         }
         return;
       }
