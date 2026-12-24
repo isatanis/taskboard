@@ -38,6 +38,25 @@ function activity(id: number): TimelineItem {
   };
 }
 
+function statusChanged(
+  id: number,
+  payload: Record<string, unknown>,
+  actorKind: 'user' | 'agent' | 'github' | 'system' = 'system',
+): TimelineItem {
+  return {
+    kind: 'activity',
+    activity: {
+      id,
+      issueId: 1,
+      kind: 'status_changed',
+      actorKind,
+      payload,
+      createdAt: `2026-01-01T00:00:${String(id).padStart(2, '0')}.000Z`,
+      updatedAt: `2026-01-01T00:00:${String(id).padStart(2, '0')}.000Z`,
+    },
+  };
+}
+
 function timelineHtml(items: TimelineItem[], hash = ''): string {
   return renderToStaticMarkup(createElement(Timeline, { items, hash }));
 }
@@ -121,6 +140,68 @@ describe('Timeline', () => {
     expect(html).toContain('Comment 2');
     expect(html).toContain('id="comment-16"');
     expect(html.match(/<li /g)).toHaveLength(16);
+  });
+
+  it('renders an auto-queue release as a planning-container message, not a status change', () => {
+    const html = timelineHtml([
+      statusChanged(1, { from: 'backlog', to: 'backlog', autoQueueReleased: true, workOrderId: 4 }),
+    ]);
+    expect(html).toContain('Queued work released: issue became a planning container');
+    expect(html).not.toContain('Status changed from');
+    expect(html).not.toContain('Status changed to');
+  });
+
+  it('renders an auto-queue release the same way when the parent is not in backlog', () => {
+    const html = timelineHtml([
+      statusChanged(1, { from: 'todo', to: 'todo', autoQueueReleased: true }),
+    ]);
+    expect(html).toContain('Queued work released: issue became a planning container');
+    expect(html).not.toContain('Status changed from');
+    expect(html).not.toContain('To do');
+  });
+
+  it('renders an ordinary status change as before', () => {
+    const html = timelineHtml([
+      statusChanged(1, { from: 'backlog', to: 'in_progress' }, 'agent'),
+    ]);
+    expect(html).toContain('Status changed from Backlog to In progress');
+    expect(html).not.toContain('Queued work released');
+  });
+
+  it('keeps the sub-issues-completed, stale-claim and marked-as-shipped suffixes', () => {
+    const completed = timelineHtml([
+      statusChanged(1, { from: 'backlog', to: 'done', reason: 'sub_issues_completed' }),
+    ]);
+    expect(completed).toContain('Status changed from Backlog to Done (all sub-issues completed)');
+
+    const reclaimed = timelineHtml([
+      statusChanged(2, { from: 'in_progress', to: 'todo', reclaimed: true }, 'agent'),
+    ]);
+    expect(reclaimed).toContain('Status changed from In progress to To do (stale claim reclaimed)');
+
+    const shipped = timelineHtml([
+      statusChanged(
+        3,
+        {
+          from: 'review',
+          to: 'done',
+          markedShipped: true,
+          pullRequests: ['https://github.com/example/taskboard/pull/1'],
+        },
+        'user',
+      ),
+    ]);
+    expect(shipped).toContain(
+      'Status changed from Review to Done. Marked as shipped by the owner (https://github.com/example/taskboard/pull/1)',
+    );
+  });
+
+  it('still renders a same-status lifecycle fact as a status change', () => {
+    const html = timelineHtml([
+      statusChanged(1, { from: 'blocked', to: 'blocked', managedStop: true }, 'user'),
+    ]);
+    expect(html).toContain('Status changed from Blocked to Blocked');
+    expect(html).not.toContain('Queued work released');
   });
 });
 
