@@ -50,6 +50,9 @@ explicitly calls for one.
   - `routes/work.ts` is the session-only owner surface for managed work
     (approval, acceptance, agent pairing, factory settings). Mount it
     after `csrfProtection`; API tokens cannot call it.
+  - `GET /api/v1/events` is a session-only Server-Sent Events change
+    hint. Pages refetch through their existing endpoints; the stream
+    carries no issue content.
 - `src/shared/contracts.ts` — **the** place for Zod request/response and MCP
   input schemas shared by web, server, and MCP. Append new sections there;
   do not create per-route schema files. Keep this module runtime-agnostic
@@ -189,7 +192,9 @@ These are load-bearing; relaxing any of them is a behavior change, not a refacto
   register agents, or write factory settings. Attachment upload, list,
   download, and delete are the same session-only surface. Agents list
   attachment metadata and read text through MCP, and download raw bytes
-  from `GET /mcp/attachments/:id`.
+  from `GET /mcp/attachments/:id`. `GET /api/v1/events` is session-only
+  as well: API tokens are rejected, and the stream closes when its
+  session is logged out, expired, or revoked.
 - `/mcp` and routes below `/mcp/` require a Bearer API token
   (`requireMcpToken`) and do not use the session cookie. Only token,
   password, and session hashes are stored

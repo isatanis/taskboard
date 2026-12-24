@@ -10,6 +10,8 @@ import type {
 } from '../../shared/contracts.js';
 import { api, errorMessage, jsonInit } from '../api/client.js';
 import { dispatchInboxChanged } from '../lib/inboxEvents.js';
+import { useLiveRefresh } from '../lib/liveUpdates.js';
+import { loadWorkOverviewKeeping } from '../lib/workOverview.js';
 import { plainSnippet } from '../lib/inboxSnippet.js';
 import { statusLabel } from '../components/StatusPill.js';
 import WorkOverviewItemRow from '../components/WorkOverviewItem.js';
@@ -116,23 +118,28 @@ export default function InboxPage() {
   const attentionItemsRef = useRef(attentionItems);
   attentionItemsRef.current = attentionItems;
 
-  const loadAttention = useCallback(async (mode: 'replace' | 'append') => {
+  const loadAttention = useCallback(async (mode: 'replace' | 'append' | 'live') => {
     const seq = attentionSeq.current + 1;
     attentionSeq.current = seq;
     const offset =
       mode === 'append' ? attentionItemsRef.current.length : 0;
     if (mode === 'append') setAttentionBusy(true);
     try {
-      const response = await api<WorkOverviewResponse>(
-        `/api/v1/work/overview?needsAttentionOffset=${String(offset)}`,
-      );
+      const response =
+        mode === 'live'
+          ? await loadWorkOverviewKeeping({
+              needsAttention: attentionItemsRef.current.length,
+            })
+          : await api<WorkOverviewResponse>(
+              `/api/v1/work/overview?needsAttentionOffset=${String(offset)}`,
+            );
       if (attentionSeq.current !== seq) return;
       const page = response.sections.needsAttention;
       setAttentionTotal(page.total);
       setAttentionNextOffset(page.nextOffset);
       setAttentionError(null);
       setAttentionItems((prev) => {
-        if (mode === 'replace') return page.items;
+        if (mode === 'replace' || mode === 'live') return page.items;
         const seen = new Set(prev.map((row) => row.issueId));
         return [...prev, ...page.items.filter((row) => !seen.has(row.issueId))];
       });
@@ -152,30 +159,49 @@ export default function InboxPage() {
     api<InboxUnreadCountResponse>('/api/v1/inbox/unread-count')
       .then((counts) => setAttentionCount(counts.attentionCount))
       .catch(() => setAttentionCount(null));
-    const onFocus = () => void loadAttention('replace');
+    const onFocus = () => void loadAttention('live');
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
   }, [loadAttention]);
 
+  const historySeq = useRef(0);
+  const unreadFirstRef = useRef(unreadFirst);
+  unreadFirstRef.current = unreadFirst;
+
+  const loadHistory = useCallback(async (mode: 'initial' | 'live') => {
+    const seq = historySeq.current + 1;
+    historySeq.current = seq;
+    if (mode === 'initial') {
+      setLoading(true);
+      setError(null);
+    }
+    const query = unreadFirstRef.current ? '?order=unread_first' : '';
+    try {
+      const rows = await api<InboxItemResponse[]>(`/api/v1/inbox${query}`);
+      if (historySeq.current !== seq) return;
+      setItems(rows);
+      setError(null);
+    } catch (err: unknown) {
+      if (historySeq.current !== seq) return;
+      setError(errorMessage(err));
+    } finally {
+      if (historySeq.current === seq) setLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    const query = unreadFirst ? '?order=unread_first' : '';
-    api<InboxItemResponse[]>(`/api/v1/inbox${query}`)
-      .then((rows) => {
-        if (!cancelled) setItems(rows);
-      })
-      .catch((err: unknown) => {
-        if (!cancelled) setError(errorMessage(err));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [unreadFirst, retryNonce]);
+    void loadHistory('initial');
+  }, [unreadFirst, retryNonce, loadHistory]);
+
+  useLiveRefresh(async () => {
+    await Promise.all([
+      loadHistory('live'),
+      loadAttention('live'),
+      api<InboxUnreadCountResponse>('/api/v1/inbox/unread-count')
+        .then((counts) => setAttentionCount(counts.attentionCount))
+        .catch(() => undefined),
+    ]);
+  });
 
   async function markAllRead() {
     if (markAllBusy) return;

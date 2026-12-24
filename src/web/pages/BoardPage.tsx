@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type DragEvent, type MouseEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type DragEvent, type MouseEvent } from 'react';
 import { Link } from 'react-router-dom';
 import type {
   IssueListItemResponse,
@@ -8,6 +8,7 @@ import type {
 } from '../../shared/contracts.js';
 import { api, errorMessage } from '../api/client.js';
 import BoardColumn, { BOARD_STATUSES } from '../components/BoardColumn.js';
+import { useLiveRefresh } from '../lib/liveUpdates.js';
 
 /**
  * Wide-viewport gate: below 1024px the board is not rendered (and its data
@@ -46,6 +47,13 @@ export default function BoardPage() {
   const [draggingId, setDraggingId] = useState<number | null>(null);
   const [dropTarget, setDropTarget] = useState<IssueStatus | null>(null);
   const justDraggedAt = useRef(0);
+  const requestSeq = useRef(0);
+  const projectIdRef = useRef(projectId);
+  projectIdRef.current = projectId;
+  const draggingIdRef = useRef(draggingId);
+  draggingIdRef.current = draggingId;
+  const movesInFlight = useRef(0);
+  const pendingLive = useRef(false);
 
   useEffect(() => {
     if (!wide) return;
@@ -62,30 +70,55 @@ export default function BoardPage() {
     };
   }, [wide]);
 
+  const loadBoard = useCallback(async (mode: 'initial' | 'live') => {
+    if (mode === 'live' && (draggingIdRef.current !== null || movesInFlight.current > 0)) {
+      pendingLive.current = true;
+      return;
+    }
+    const seq = requestSeq.current + 1;
+    requestSeq.current = seq;
+    if (mode === 'initial') {
+      setLoading(true);
+      setError(null);
+    }
+    const params = new URLSearchParams();
+    if (projectIdRef.current !== '') params.set('projectId', String(projectIdRef.current));
+    const query = params.toString();
+    try {
+      const rows = await api<IssueListItemResponse[]>(
+        `/api/v1/issues${query !== '' ? `?${query}` : ''}`,
+      );
+      if (requestSeq.current !== seq) return;
+      if (draggingIdRef.current !== null || movesInFlight.current > 0) {
+        pendingLive.current = true;
+        return;
+      }
+      setIssues(rows);
+      setError(null);
+    } catch (err: unknown) {
+      if (requestSeq.current !== seq) return;
+      setError(errorMessage(err));
+    } finally {
+      if (requestSeq.current === seq) setLoading(false);
+    }
+  }, []);
+
+  const flushPendingLive = useCallback(() => {
+    if (!pendingLive.current) return;
+    if (draggingIdRef.current !== null || movesInFlight.current > 0) return;
+    pendingLive.current = false;
+    void loadBoard('live');
+  }, [loadBoard]);
+
   useEffect(() => {
     if (!wide) return;
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    const params = new URLSearchParams();
-    if (projectId !== '') params.set('projectId', String(projectId));
-    const query = params.toString();
-    api<IssueListItemResponse[]>(`/api/v1/issues${query !== '' ? `?${query}` : ''}`)
-      .then((rows) => {
-        if (!cancelled) setIssues(rows);
-      })
-      .catch((err: unknown) => {
-        if (!cancelled) setError(errorMessage(err));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [wide, projectId, retryNonce]);
+    void loadBoard('initial');
+  }, [wide, projectId, retryNonce, loadBoard]);
+
+  useLiveRefresh(() => loadBoard('live'));
 
   function onCardDragStart(issueId: number, event: DragEvent<HTMLAnchorElement>) {
+    draggingIdRef.current = issueId;
     setDraggingId(issueId);
     setMoveError(null);
     event.dataTransfer.effectAllowed = 'move';
@@ -94,8 +127,10 @@ export default function BoardPage() {
 
   function onCardDragEnd() {
     justDraggedAt.current = Date.now();
+    draggingIdRef.current = null;
     setDraggingId(null);
     setDropTarget(null);
+    flushPendingLive();
   }
 
   // A click that follows a drag (some browsers fire one after drop near the
@@ -121,14 +156,18 @@ export default function BoardPage() {
     event.preventDefault();
     setDropTarget(null);
     const issueId = draggingId;
+    draggingIdRef.current = null;
     setDraggingId(null);
     if (issueId === null) return;
 
-    const previous = issues;
     const moving = issues.find((issue) => issue.id === issueId);
-    if (!moving || moving.status === status) return;
+    if (!moving || moving.status === status) {
+      flushPendingLive();
+      return;
+    }
 
     justDraggedAt.current = Date.now();
+    movesInFlight.current += 1;
     setIssues((current) =>
       current.map((issue) =>
         issue.id === issueId ? { ...issue, status } : issue,
@@ -147,8 +186,15 @@ export default function BoardPage() {
         ),
       );
     } catch (err) {
-      setIssues(previous);
+      setIssues((current) =>
+        current.map((issue) =>
+          issue.id === issueId ? { ...issue, status: moving.status } : issue,
+        ),
+      );
       setMoveError(errorMessage(err));
+    } finally {
+      movesInFlight.current -= 1;
+      flushPendingLive();
     }
   }
 

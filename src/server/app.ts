@@ -27,7 +27,9 @@ import { createRepositoriesRoutes } from './routes/repositories.js';
 import { createSettingsRoutes } from './routes/settings.js';
 import { createWebhookRoutes } from './routes/webhook.js';
 import { createWorkRoutes } from './routes/work.js';
+import { createEventsRoutes } from './routes/events.js';
 import { createMcpServer } from './mcp/server.js';
+import { connectionStringFromDb, createChangeHub } from './services/changeHints.js';
 
 export interface AppDeps {
   db: Db;
@@ -50,6 +52,9 @@ export interface AppDeps {
   // Clock for the `/mcp` per-token rate limiter. Tests inject a fake so
   // the 60-second window can be advanced without waiting.
   now?: () => number;
+  // Postgres URL for the LISTEN connection behind `/api/v1/events`.
+  // Falls back to the drizzle pool's connection string when omitted.
+  databaseUrl?: string;
 }
 
 function isNonPagePath(path: string): boolean {
@@ -132,6 +137,12 @@ export function createApp(deps: AppDeps): Hono<AuthEnv> {
   // activation and delivery decisions. Registered after csrfProtection
   // like every other /api/v1 route above; never move it above that line.
   app.route('/api/v1/work', createWorkRoutes(githubClient));
+  // Session-only change hints. GET, so CSRF does not apply; API tokens
+  // are rejected because requireSession looks only at the session cookie.
+  const changeHub = createChangeHub(
+    deps.databaseUrl ?? (deps.db ? connectionStringFromDb(deps.db) : null),
+  );
+  app.route('/api/v1/events', createEventsRoutes(changeHub));
 
   // Authenticated by HMAC signature, not session/CSRF: mounted outside
   // `/api/v1` so the CSRF middleware above never applies to it.

@@ -7,9 +7,11 @@ import type {
 import { api, errorMessage } from '../api/client.js';
 import WorkOverviewItemRow from '../components/WorkOverviewItem.js';
 import {
+  loadWorkOverviewKeeping,
   workSectionEmptyText,
   workSectionTitle,
 } from '../lib/workOverview.js';
+import { useLiveRefresh } from '../lib/liveUpdates.js';
 
 const SECTIONS: readonly WorkOverviewSection[] = [
   'needsAttention',
@@ -63,12 +65,12 @@ export default function WorkPage() {
   sectionsRef.current = sections;
 
   const load = useCallback(
-    async (mode: 'replace' | WorkOverviewSection) => {
+    async (mode: 'replace' | 'live' | WorkOverviewSection) => {
       const seq = requestSeq.current + 1;
       requestSeq.current = seq;
       const current = sectionsRef.current;
       const query = new URLSearchParams();
-      if (mode === 'replace') {
+      if (mode === 'replace' || mode === 'live') {
         for (const section of SECTIONS) query.set(`${section}Offset`, '0');
       } else {
         for (const section of SECTIONS) {
@@ -78,13 +80,20 @@ export default function WorkPage() {
         setBusySection(mode);
       }
       try {
-        const response = await api<WorkOverviewResponse>(
-          `/api/v1/work/overview?${query.toString()}`,
-        );
+        const response =
+          mode === 'live'
+            ? await loadWorkOverviewKeeping(
+                Object.fromEntries(
+                  SECTIONS.map((section) => [section, current[section].items.length]),
+                ) as Record<WorkOverviewSection, number>,
+              )
+            : await api<WorkOverviewResponse>(
+                `/api/v1/work/overview?${query.toString()}`,
+              );
         // Ignore stale replies: a newer refresh superseded this request.
         if (requestSeq.current !== seq) return;
         setError(null);
-        if (mode === 'replace') {
+        if (mode === 'replace' || mode === 'live') {
           setSections(toSectionState(response));
         } else {
           setSections((prev) => {
@@ -120,18 +129,19 @@ export default function WorkPage() {
 
   // Refresh on focus and while the page is visible (bounded poll);
   // hidden tabs never poll, and unsaved drafts on other pages are
-  // untouched because this page owns no form state.
+  // untouched because this page owns no form state. Live hints keep
+  // rows loaded with Show more.
   useEffect(() => {
     const onFocus = () => {
-      if (!document.hidden) void load('replace');
+      if (!document.hidden) void load('live');
     };
     const onVisibility = () => {
-      if (!document.hidden) void load('replace');
+      if (!document.hidden) void load('live');
     };
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibility);
     const timer = window.setInterval(() => {
-      if (!document.hidden) void load('replace');
+      if (!document.hidden) void load('live');
     }, POLL_MS);
     return () => {
       window.removeEventListener('focus', onFocus);
@@ -139,6 +149,8 @@ export default function WorkPage() {
       window.clearInterval(timer);
     };
   }, [load]);
+
+  useLiveRefresh(() => load('live'));
 
   const attentionTotal = sections.needsAttention.total;
 

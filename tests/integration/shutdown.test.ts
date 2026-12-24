@@ -22,6 +22,7 @@ import {
   waitForFactoryMergeIdle,
 } from '../../src/server/services/factoryMerge.js';
 import { startPushWatcher } from '../../src/server/services/pushWatcher.js';
+import { stopAllChangeHubs } from '../../src/server/services/changeHints.js';
 import {
   releaseWaitForWorkWaits,
   resetWaitForWorkWaits,
@@ -124,6 +125,7 @@ describe.skipIf(!url)('server shutdown', () => {
     }
     resetWaitForWorkWaits();
     resetFactoryMergeBackground();
+    void stopAllChangeHubs();
   });
 
   async function listenApp(hold: Promise<void> = Promise.resolve()): Promise<{
@@ -259,6 +261,31 @@ describe.skipIf(!url)('server shutdown', () => {
     expect(res.headers.get('connection')).toBe('close');
     expect((await parseJsonRpc(res)).result.tools.length).toBeGreaterThan(0);
     release();
+    await expect(srv.exitCode).resolves.toBe(0);
+  });
+
+  it('ends an open change stream so shutdown is not held up', async () => {
+    const srv = await listenApp();
+    const setup = await fetch(`http://127.0.0.1:${srv.port}/api/v1/auth/setup`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'owner@example.com',
+        password: 'correct horse battery staple',
+      }),
+    });
+    expect(setup.status).toBe(201);
+    const cookie = setup.headers.getSetCookie?.().map((line) => line.split(';')[0]).join('; ')
+      ?? setup.headers.get('set-cookie')?.split(';')[0]
+      ?? '';
+    const stream = await fetch(`http://127.0.0.1:${srv.port}/api/v1/events`, {
+      headers: { cookie, accept: 'text/event-stream' },
+    });
+    expect(stream.status).toBe(200);
+    const started = Date.now();
+    srv.shutdown();
+    await stream.text();
+    expect(Date.now() - started).toBeLessThan(2_000);
     await expect(srv.exitCode).resolves.toBe(0);
   });
 

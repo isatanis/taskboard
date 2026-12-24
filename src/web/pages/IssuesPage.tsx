@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   IssueListItemResponse,
   IssueStatus,
@@ -7,6 +7,7 @@ import type {
 import { api, errorMessage } from '../api/client.js';
 import IssueCard from '../components/IssueCard.js';
 import { ISSUE_STATUSES, statusLabel } from '../components/StatusPill.js';
+import { useLiveRefresh } from '../lib/liveUpdates.js';
 
 /**
  * Orders subs directly beneath their parent when both survive the active
@@ -47,6 +48,9 @@ export default function IssuesPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
+  const requestSeq = useRef(0);
+  const filtersRef = useRef({ projectId, status, agentOnly, debouncedSearch });
+  filtersRef.current = { projectId, status, agentOnly, debouncedSearch };
 
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedSearch(searchInput.trim()), 300);
@@ -67,30 +71,41 @@ export default function IssuesPage() {
     };
   }, []);
 
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
+  const loadIssues = useCallback(async (mode: 'initial' | 'live') => {
+    const seq = requestSeq.current + 1;
+    requestSeq.current = seq;
+    if (mode === 'initial') {
+      setLoading(true);
+      setError(null);
+    }
+    const filters = filtersRef.current;
     const params = new URLSearchParams();
-    if (projectId !== '') params.set('projectId', String(projectId));
-    if (status !== '') params.set('status', status);
-    if (agentOnly) params.set('assigneeKind', 'agent');
-    if (debouncedSearch !== '') params.set('search', debouncedSearch);
+    if (filters.projectId !== '') params.set('projectId', String(filters.projectId));
+    if (filters.status !== '') params.set('status', filters.status);
+    if (filters.agentOnly) params.set('assigneeKind', 'agent');
+    if (filters.debouncedSearch !== '') params.set('search', filters.debouncedSearch);
     const query = params.toString();
-    api<IssueListItemResponse[]>(`/api/v1/issues${query !== '' ? `?${query}` : ''}`)
-      .then((rows) => {
-        if (!cancelled) setIssues(rows);
-      })
-      .catch((err: unknown) => {
-        if (!cancelled) setError(errorMessage(err));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [projectId, status, agentOnly, debouncedSearch, retryNonce]);
+    try {
+      const rows = await api<IssueListItemResponse[]>(
+        `/api/v1/issues${query !== '' ? `?${query}` : ''}`,
+      );
+      if (requestSeq.current !== seq) return;
+      setIssues(rows);
+      setError(null);
+    } catch (err: unknown) {
+      if (requestSeq.current !== seq) return;
+      // A failed live refresh leaves the current rows on screen.
+      setError(errorMessage(err));
+    } finally {
+      if (requestSeq.current === seq) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadIssues('initial');
+  }, [projectId, status, agentOnly, debouncedSearch, retryNonce, loadIssues]);
+
+  useLiveRefresh(() => loadIssues('live'));
 
   const hasFilters = projectId !== '' || status !== '' || agentOnly || debouncedSearch !== '';
 

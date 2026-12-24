@@ -14,6 +14,7 @@ import { startAttachmentDraftCleanup } from './services/attachmentCleanup.js';
 import { startPushWatcher } from './services/pushWatcher.js';
 import { releaseWaitForWorkWaits } from './services/workQueue.js';
 import { installGracefulShutdown } from './shutdown.js';
+import { stopAllChangeHubs } from './services/changeHints.js';
 
 const env = parseEnv();
 const { db, pool } = createDb(env.DATABASE_URL);
@@ -45,6 +46,7 @@ const app = createApp({
   waitForWorkEnabled: env.TASKBOARD_WAIT_FOR_WORK_ENABLED === 'true',
   sourceCommit: env.SOURCE_COMMIT,
   webRoot,
+  databaseUrl: env.DATABASE_URL,
 });
 
 const server = serve(
@@ -63,6 +65,7 @@ const attachmentCleanup = startAttachmentDraftCleanup(db);
 
 let pushWatcherStopped: Promise<void> | undefined;
 let attachmentCleanupStopped: Promise<void> | undefined;
+let changeHubsStopped: Promise<void> | undefined;
 
 installGracefulShutdown({
   server,
@@ -71,11 +74,13 @@ installGracefulShutdown({
     stopFactoryMergeBackground();
     pushWatcherStopped = pushWatcher.stop();
     attachmentCleanupStopped = attachmentCleanup.stop();
+    changeHubsStopped = stopAllChangeHubs();
   },
   waitForBackground: async () => {
     await Promise.all([
       pushWatcherStopped ?? Promise.resolve(),
       attachmentCleanupStopped ?? Promise.resolve(),
+      changeHubsStopped ?? Promise.resolve(),
       waitForFactoryMergeIdle(),
       waitForPendingWork(),
     ]);
