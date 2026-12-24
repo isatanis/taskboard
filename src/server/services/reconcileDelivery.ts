@@ -14,7 +14,7 @@ import {
   workOrders,
   repositories,
 } from '../db/schema.js';
-import { countSubIssues } from '../lib/subIssues.js';
+import { countSubIssues, maybeCompleteParent } from '../lib/subIssues.js';
 import { lockIssueRow, lockProjectRow } from './issueTransitions.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import { insertWorkEvent } from './workEvents.js';
@@ -566,6 +566,7 @@ export function createReconcileDeliveryService(
           managedAutoAccept: true,
         },
       });
+      await maybeCompleteParent(tx, ctx.issue.parentId);
       await tx
         .update(workOrders)
         .set({ state: 'accepted', acceptedAt: at, endedAt: at, retryAt: null, holdReason: null })
@@ -843,6 +844,7 @@ export function createReconcileDeliveryService(
             managedAccept: true,
           },
         });
+        await maybeCompleteParent(tx, ctx.issue.parentId);
         await tx
           .update(workOrders)
           .set({ state: 'accepted', acceptedAt: at, endedAt: at, retryAt: null, holdReason: null })

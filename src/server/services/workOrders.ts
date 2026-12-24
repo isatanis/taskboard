@@ -19,7 +19,7 @@ import {
   reviewRequests,
   workOrders,
 } from '../db/schema.js';
-import { countSubIssues } from '../lib/subIssues.js';
+import { countSubIssues, maybeCompleteParent } from '../lib/subIssues.js';
 import { isStrictProfileTask, tupleFromProfile } from '../lib/modelPolicy.js';
 import { ApiError, firstIssueMessage } from '../lib/errors.js';
 import {
@@ -96,7 +96,9 @@ export interface WorkOrdersService {
    * Acknowledge a managed parent's terminal children (4C): exact
    * current child ids, every child terminal, explicit cancelled-id
    * acknowledgment. All-cancelled children cancel the parent; any
-   * done child completes it. No automatic managed rollup exists.
+   * done child completes it. Automatic rollup covers parents whose
+   * children are all done; acknowledgment remains for cancelled
+   * children, stuck parents, and a parent the owner reopened.
    */
   acknowledgeChildren(
     issueId: number,
@@ -1685,10 +1687,12 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
 
   /**
    * Managed parent acknowledgment (4C). A managed parent with children
-   * is a planning container — never schedulable and never rolled up
-   * automatically. The owner names the exact current child ids and
-   * explicitly acknowledges the cancelled subset; every child must be
-   * terminal. All-cancelled children cancel the parent (cancellation
+   * is a planning container and is never schedulable. When every child
+   * is done the parent rolls up automatically; acknowledgment remains
+   * when any child was cancelled, when a parent was left open, or when
+   * the owner reopened it. The owner names the exact current child ids
+   * and explicitly acknowledges the cancelled subset; every child must
+   * be terminal. All-cancelled children cancel the parent (cancellation
    * is offered, acceptance is not); any done child completes it.
    * Locks run project → parent → children in ascending id order.
    */
@@ -1881,6 +1885,7 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
             ...(liveOrder ? { workOrderId: liveOrder.id } : {}),
           },
         });
+        await maybeCompleteParent(tx, issue.parentId);
         if (liveOrder) {
           await disposeReviewsForSourceOrderTx(tx, {
             sourceOrderId: liveOrder.id,

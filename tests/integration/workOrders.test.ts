@@ -847,7 +847,7 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     expect(row.status).toBe('done');
   });
 
-  it('disables automatic parent completion for managed projects', async () => {
+  it('does not complete a managed parent from a child edit after statuses were written directly', async () => {
     const project = await seedProject('managed');
     const issuesSvc = createIssuesService(testDb);
     const parent = await issuesSvc.createIssue({ projectId: project.id, title: 'Container' });
@@ -855,7 +855,7 @@ describe.skipIf(!url)('work orders: approval, receipts and executionMode guards 
     const childB = await issuesSvc.createIssue({ projectId: project.id, title: 'B', parentId: parent.id });
     await testDb.update(issuesTable).set({ status: 'done' }).where(eq(issuesTable.id, childA.id));
     await testDb.update(issuesTable).set({ status: 'done' }).where(eq(issuesTable.id, childB.id));
-    // A service write under the same parent triggers the rollup check.
+    // Only a child's transition to done rolls the parent up; an edit must not.
     await issuesSvc.updateIssue(childB.id, { priority: 'high' });
     const [row] = await testDb.select().from(issuesTable).where(eq(issuesTable.id, parent.id));
     expect(row.status).not.toBe('done');
