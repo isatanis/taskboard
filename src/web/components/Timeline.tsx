@@ -66,6 +66,9 @@ function activitySummary(activity: ActivityResponse): string {
     case 'created':
       return 'Issue created';
     case 'status_changed': {
+      if (payload.autoQueueReleased === true) {
+        return 'Queued work released: issue became a planning container';
+      }
       const from = statusText(payload.from);
       const to = statusText(payload.to);
       const suffix = payload.reclaimed === true ? ' (stale claim reclaimed)' : '';
