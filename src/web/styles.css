@@ -1265,6 +1265,7 @@ a.chip, .pr-chip {
 
 .issue-controls .record-actions {
   margin-top: 0;
+  margin-left: auto;
 }
 
 .property-row {

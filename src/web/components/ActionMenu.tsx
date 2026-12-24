@@ -51,7 +51,10 @@ export default function ActionMenu({
         role="group"
         aria-label={label}
         onClick={() => {
-          if (ref.current) ref.current.open = false;
+          if (!ref.current) return;
+          ref.current.open = false;
+          // The chosen item is hidden now; without this, focus drops to the page.
+          ref.current.querySelector('summary')?.focus();
         }}
       >
         {children}
