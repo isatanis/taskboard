@@ -38,7 +38,7 @@ export default function IssueCard({
       </span>
       <span className="issue-card-meta">
         <StatusPill status={issue.status} />
-        <PriorityPill priority={issue.priority} />
+        {issue.priority !== 'none' && <PriorityPill priority={issue.priority} />}
         {progress !== null && (
           <span className="sub-progress" aria-label={`${progress} sub-issues`}>
             {progress}

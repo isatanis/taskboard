@@ -30,7 +30,14 @@ function formatDuration(ms: number | null): string {
 }
 
 function weekLabel(iso: string): string {
-  return iso.slice(0, 10);
+  const date = new Date(iso);
+  // Buckets start at UTC midnight; local time would show the day before.
+  return date.toLocaleDateString('en-GB', {
+    day: 'numeric',
+    month: 'short',
+    timeZone: 'UTC',
+    ...(date.getUTCFullYear() === new Date().getUTCFullYear() ? {} : { year: 'numeric' }),
+  });
 }
 
 /** Exact micros formatting (per-cycle averages may be fractional). */
@@ -167,26 +174,30 @@ export default function InsightsPage() {
                       <span className="insights-flow-label">
                         {weekLabel(bucket.weekStart)}
                       </span>
-                      <div className="insights-flow-bars">
-                        <div className="insights-bar-line">
-                          <span
-                            className="insights-bar insights-bar--created"
-                            style={{ width: barWidth(bucket.created) }}
-                          />
-                          <span className="insights-bar-value">
-                            {bucket.created} created
-                          </span>
+                      {bucket.created === 0 && bucket.completed === 0 ? (
+                        <span className="insights-bar-value">No activity</span>
+                      ) : (
+                        <div className="insights-flow-bars">
+                          <div className="insights-bar-line">
+                            <span
+                              className="insights-bar insights-bar--created"
+                              style={{ width: barWidth(bucket.created) }}
+                            />
+                            <span className="insights-bar-value">
+                              {bucket.created} created
+                            </span>
+                          </div>
+                          <div className="insights-bar-line">
+                            <span
+                              className="insights-bar insights-bar--completed"
+                              style={{ width: barWidth(bucket.completed) }}
+                            />
+                            <span className="insights-bar-value">
+                              {bucket.completed} completed
+                            </span>
+                          </div>
                         </div>
-                        <div className="insights-bar-line">
-                          <span
-                            className="insights-bar insights-bar--completed"
-                            style={{ width: barWidth(bucket.completed) }}
-                          />
-                          <span className="insights-bar-value">
-                            {bucket.completed} completed
-                          </span>
-                        </div>
-                      </div>
+                      )}
                     </div>
                   ))}
                 </>

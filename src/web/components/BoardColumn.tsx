@@ -81,7 +81,7 @@ export default function BoardColumn({
               {issue.title}
             </span>
             <span className="issue-card-meta">
-              <PriorityPill priority={issue.priority} />
+              {issue.priority !== 'none' && <PriorityPill priority={issue.priority} />}
               {issue.subIssueCounts.total > 0 && (
                 <span className="sub-progress">
                   {issue.subIssueCounts.done} done · {issue.subIssueCounts.cancelled} cancelled /{' '}
