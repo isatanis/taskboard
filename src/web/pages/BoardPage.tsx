@@ -287,7 +287,17 @@ export default function BoardPage() {
         </p>
       )}
 
-      <div className="board-columns">
+      <div
+        className="board-columns"
+        style={{
+          // An empty column stays wide enough to drop a card on.
+          gridTemplateColumns: BOARD_STATUSES.map((status) =>
+            visibleIssues.some((issue) => issue.status === status)
+              ? 'minmax(0, 1fr)'
+              : 'minmax(120px, 0.5fr)',
+          ).join(' '),
+        }}
+      >
         {BOARD_STATUSES.map((status) => (
           <BoardColumn
             key={status}

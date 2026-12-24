@@ -192,7 +192,7 @@ export default function WorkPage() {
           return (
             <section
               key={section}
-              className="detail-section"
+              className={`detail-section${state.items.length === 0 ? ' detail-section--empty' : ''}`}
               aria-labelledby={`work-${section}-title`}
             >
               <h2 id={`work-${section}-title`}>
@@ -202,7 +202,7 @@ export default function WorkPage() {
               {state.items.length === 0 ? (
                 <p className="state-message">{workSectionEmptyText(section)}</p>
               ) : (
-                <ol className="inbox-list">
+                <ol className={`inbox-list${section === 'running' ? ' job-slips' : ''}`}>
                   {state.items.map((item) => (
                     <WorkOverviewItemRow key={item.issueId} item={item} />
                   ))}

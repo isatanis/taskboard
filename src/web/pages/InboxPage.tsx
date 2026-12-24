@@ -14,8 +14,9 @@ import { useLiveRefresh } from '../lib/liveUpdates.js';
 import { loadWorkOverviewKeeping } from '../lib/workOverview.js';
 import { plainSnippet } from '../lib/inboxSnippet.js';
 import { statusLabel } from '../components/StatusPill.js';
+import ActionMenu from '../components/ActionMenu.js';
 import WorkOverviewItemRow from '../components/WorkOverviewItem.js';
-import { formatDate } from '../lib/workLabels.js';
+import { formatDate, formatShortDate } from '../lib/workLabels.js';
 
 function kindLabel(item: InboxItemResponse): string {
   switch (item.kind) {
@@ -57,7 +58,9 @@ function InboxItemRow({
         <div className="inbox-item-top">
           {!item.read && <span className="inbox-unread-dot" aria-label="Unread" />}
           <span className="inbox-kind">{kindLabel(item)}</span>
-          <time dateTime={item.createdAt}>{formatDate(item.createdAt)}</time>
+          <time dateTime={item.createdAt} title={formatDate(item.createdAt)}>
+            {formatShortDate(item.createdAt)}
+          </time>
         </div>
         <Link className="inbox-issue-link" to={`/issues/${item.issue.key}`}>
           {item.issue.key} · {item.issue.title}
@@ -72,22 +75,14 @@ function InboxItemRow({
         )}
       </div>
       <div className="inbox-item-actions">
-        <button
-          type="button"
-          className="secondary-button inbox-snooze-button"
-          disabled={snoozeBusy}
-          onClick={() => onSnooze(item, 'tomorrow')}
-        >
-          Tomorrow
-        </button>
-        <button
-          type="button"
-          className="secondary-button inbox-snooze-button"
-          disabled={snoozeBusy}
-          onClick={() => onSnooze(item, 'next_week')}
-        >
-          Next week
-        </button>
+        <ActionMenu label="Snooze" disabled={snoozeBusy}>
+          <button type="button" onClick={() => onSnooze(item, 'tomorrow')}>
+            Until tomorrow
+          </button>
+          <button type="button" onClick={() => onSnooze(item, 'next_week')}>
+            Until next week
+          </button>
+        </ActionMenu>
       </div>
     </li>
   );

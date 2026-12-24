@@ -27,6 +27,7 @@ import MarkdownEditor from '../components/MarkdownEditor.js';
 import { ISSUE_ATTACHMENTS_CHANGED_EVENT } from '../lib/attachments.js';
 import PrChips from '../components/PrChips.js';
 import RepoChips from '../components/RepoChips.js';
+import ActionMenu from '../components/ActionMenu.js';
 import { PRIORITIES, priorityLabel } from '../components/PriorityPill.js';
 import Slip from '../components/Slip.js';
 import StatusPill, { ISSUE_STATUSES, statusLabel } from '../components/StatusPill.js';
@@ -754,76 +755,102 @@ export default function IssueDetailPage() {
           {isStaleClaim && <span className="agent-badge">Agent not responding</span>}
         </div>
         {!editing && <h1>{issue.title}</h1>}
-        <div className="property-row">
-          <div className="field">
-            <details ref={statusMenuRef} className="status-menu">
-              <summary>
-                <span className="property-label">Status</span>
-                <span className={`status-option status-option--${issue.status} current`}>
-                  <span aria-hidden="true" className="status-option-dot" />
-                  <span>{statusLabel(issue.status)}</span>
-                </span>
-              </summary>
-              {statusError !== null && (
-                <p className="inline-error" role="alert">
-                  {statusError}
-                </p>
+        <div className="issue-controls">
+          <div className="property-row">
+            <div className="field">
+              <details ref={statusMenuRef} className="status-menu">
+                <summary>
+                  <span className="property-label">Status</span>
+                  <span className={`status-option status-option--${issue.status} current`}>
+                    <span aria-hidden="true" className="status-option-dot" />
+                    <span>{statusLabel(issue.status)}</span>
+                  </span>
+                </summary>
+                {statusError !== null && (
+                  <p className="inline-error" role="alert">
+                    {statusError}
+                  </p>
+                )}
+                <div className="status-changer" role="group" aria-label="Set status">
+                  {ISSUE_STATUSES.map((status) => {
+                    const isCurrent = status === issue.status;
+                    return (
+                      <button
+                        key={status}
+                        type="button"
+                        className={`status-option status-option--${status}${isCurrent ? ' current' : ''}`}
+                        aria-current={isCurrent ? 'true' : undefined}
+                        disabled={isCurrent || statusBusy !== null || propertyBusy}
+                        onClick={() => void changeStatus(status)}
+                      >
+                        <span aria-hidden="true" className="status-option-dot" />
+                        <span>{statusBusy === status ? 'Saving…' : statusLabel(status)}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </details>
+            </div>
+            <div className="field">
+              <label htmlFor="issue-property-priority">Priority</label>
+              <select
+                id="issue-property-priority"
+                value={priorityDraft ?? issue.priority}
+                disabled={propertyBusy || statusBusy !== null}
+                onChange={(event) => {
+                  const priority = event.target.value as Priority;
+                  setPriorityDraft(priority);
+                  void patchProperty({ priority }).finally(() => setPriorityDraft(null));
+                }}
+              >
+                {PRIORITIES.map((option) => (
+                  <option key={option} value={option}>
+                    {priorityLabel(option)}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="issue-property-assignee">Assignee</label>
+              <select
+                id="issue-property-assignee"
+                value={assigneeDraft ?? issue.assigneeKind}
+                disabled={propertyBusy || statusBusy !== null}
+                onChange={(event) => {
+                  const assigneeKind = event.target.value as AssigneeKind;
+                  setAssigneeDraft(assigneeKind);
+                  void patchProperty({ assigneeKind }).finally(() => setAssigneeDraft(null));
+                }}
+              >
+                <option value="unassigned">Unassigned</option>
+                <option value="user">User</option>
+                <option value="agent">Agent</option>
+              </select>
+            </div>
+          </div>
+          <div className="record-actions">
+            {!editing && (
+              <button type="button" className="secondary-button" onClick={() => setEditing(true)}>
+                Edit details
+              </button>
+            )}
+            <ActionMenu
+              label={deleteBusy ? 'Deleting…' : detachBusyId === issue.id ? 'Detaching…' : 'More'}
+              disabled={deleteBusy || detachBusyId !== null}
+            >
+              {issue.parentKey !== null && (
+                <button type="button" onClick={() => void onDetach(issue.id)}>
+                  Detach from parent
+                </button>
               )}
-              <div className="status-changer" role="group" aria-label="Set status">
-                {ISSUE_STATUSES.map((status) => {
-                  const isCurrent = status === issue.status;
-                  return (
-                    <button
-                      key={status}
-                      type="button"
-                      className={`status-option status-option--${status}${isCurrent ? ' current' : ''}`}
-                      aria-current={isCurrent ? 'true' : undefined}
-                      disabled={isCurrent || statusBusy !== null || propertyBusy}
-                      onClick={() => void changeStatus(status)}
-                    >
-                      <span aria-hidden="true" className="status-option-dot" />
-                      <span>{statusBusy === status ? 'Saving…' : statusLabel(status)}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </details>
-          </div>
-          <div className="field">
-            <label htmlFor="issue-property-priority">Priority</label>
-            <select
-              id="issue-property-priority"
-              value={priorityDraft ?? issue.priority}
-              disabled={propertyBusy || statusBusy !== null}
-              onChange={(event) => {
-                const priority = event.target.value as Priority;
-                setPriorityDraft(priority);
-                void patchProperty({ priority }).finally(() => setPriorityDraft(null));
-              }}
-            >
-              {PRIORITIES.map((option) => (
-                <option key={option} value={option}>
-                  {priorityLabel(option)}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="field">
-            <label htmlFor="issue-property-assignee">Assignee</label>
-            <select
-              id="issue-property-assignee"
-              value={assigneeDraft ?? issue.assigneeKind}
-              disabled={propertyBusy || statusBusy !== null}
-              onChange={(event) => {
-                const assigneeKind = event.target.value as AssigneeKind;
-                setAssigneeDraft(assigneeKind);
-                void patchProperty({ assigneeKind }).finally(() => setAssigneeDraft(null));
-              }}
-            >
-              <option value="unassigned">Unassigned</option>
-              <option value="user">User</option>
-              <option value="agent">Agent</option>
-            </select>
+              <button
+                type="button"
+                className="delete-issue-button"
+                onClick={() => void onDeleteIssue()}
+              >
+                Delete issue
+              </button>
+            </ActionMenu>
           </div>
         </div>
         {propertyError !== null && (
@@ -864,31 +891,6 @@ export default function IssueDetailPage() {
             {deleteError}
           </p>
         )}
-        <div className="record-actions">
-          {!editing && (
-            <button type="button" className="secondary-button" onClick={() => setEditing(true)}>
-              Edit details
-            </button>
-          )}
-          {issue.parentKey !== null && (
-            <button
-              type="button"
-              className="secondary-button"
-              disabled={detachBusyId !== null}
-              onClick={() => void onDetach(issue.id)}
-            >
-              {detachBusyId === issue.id ? 'Detaching…' : 'Detach from parent'}
-            </button>
-          )}
-          <button
-            type="button"
-            className="secondary-button delete-issue-button"
-            disabled={deleteBusy}
-            onClick={() => void onDeleteIssue()}
-          >
-            {deleteBusy ? 'Deleting…' : 'Delete issue'}
-          </button>
-        </div>
       </header>
 
       {refreshError !== null && (

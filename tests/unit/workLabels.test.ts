@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { workOrderKindSchema, workOrderStateSchema } from '../../src/shared/contracts.js';
 import {
+  formatShortDate,
   isEndedOrderState,
   markShippedMessage,
   mergeWaitNote,
@@ -11,6 +12,16 @@ import {
 } from '../../src/web/lib/workLabels.js';
 
 describe('work labels', () => {
+  it('shortens a date to what is needed to place it', () => {
+    const now = new Date(2026, 11, 24, 9, 0);
+    const at = (...parts: [number, number, number, number, number]) =>
+      formatShortDate(new Date(...parts).toISOString(), now);
+    expect(at(2026, 11, 24, 0, 58)).toBe('00:58');
+    expect(at(2026, 11, 23, 23, 11)).toBe('23 Dec, 23:11');
+    expect(at(2025, 11, 31, 8, 5)).toBe('31 Dec 2025, 08:05');
+    expect(formatShortDate('not a date', now)).toBe('not a date');
+  });
+
   it('names every work order kind in operator wording', () => {
     for (const kind of workOrderKindSchema.options) {
       expect(WORK_KIND_LABELS[kind]).toMatch(/^[A-Z]/);
