@@ -768,7 +768,9 @@ export default function WorkControls({
             ))}
           </ul>
           <p className="state-message">
-            This parent finishes only when you acknowledge these sub-issues.
+            {view.children.some((c) => c.status === 'cancelled')
+              ? 'A cancelled sub-issue keeps this parent open until you acknowledge the children.'
+              : 'This parent moves to done when every sub-issue is done.'}
           </p>
         </div>
       )}

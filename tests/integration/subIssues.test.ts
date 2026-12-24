@@ -346,7 +346,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('sub-issues (TB-3)', () => {
     expect(missingParent.status).toBe(404);
   });
 
-  it('rollup: managed parents stay open when every sub is terminal', async () => {
+  it('rollup: a cancelled sub-issue keeps the parent open even when the rest are terminal', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);
     const service = createIssuesService(testDb);
@@ -380,7 +380,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('sub-issues (TB-3)', () => {
     expect(await rollupActivities(parent.id)).toHaveLength(0);
   });
 
-  it('managed parent: no automatic rollup; explicit acknowledgment completes it (4C)', async () => {
+  it('managed parent: a cancelled child blocks automatic rollup; acknowledgment completes it (4C)', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);
     await testDb.update(projects).set({ executionMode: 'managed' }).where(eq(projects.id, project.id));
@@ -402,7 +402,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('sub-issues (TB-3)', () => {
     expect((early as ApiError).status).toBe(409);
 
     await testDb.update(issues).set({ status: 'cancelled' }).where(eq(issues.id, subB.id));
-    // No automatic managed rollup even with every child terminal.
+    // A cancelled child keeps the parent open for explicit acknowledgment.
     expect((await getDetail(session, parent.key)).status).toBe('backlog');
     expect(await rollupActivities(parent.id)).toHaveLength(0);
 
@@ -584,7 +584,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('sub-issues (TB-3)', () => {
     expect(parentCtx.structured.subIssueCounts).toEqual({ total: 1, done: 0, cancelled: 0 });
   });
 
-  it('lifecycle: parent claim refuses and terminal children do not auto-complete the parent', async () => {
+  it('lifecycle: parent claim refuses and writing child statuses directly does not complete the parent', async () => {
     const session = await setupSession();
     const project = await createProjectOk(session);
     const service = createIssuesService(testDb);

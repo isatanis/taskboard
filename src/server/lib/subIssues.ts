@@ -1,6 +1,6 @@
-import { eq } from 'drizzle-orm';
+import { and, eq, notInArray } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
-import { issues, projects } from '../db/schema.js';
+import { issues, projects, workOrders } from '../db/schema.js';
 import {
   lockIssueRow,
   lockProjectRow,
@@ -26,11 +26,15 @@ export function countSubIssues(
   };
 }
 
+const ENDED_ORDER_STATES = ['accepted', 'superseded', 'cancelled'] as const;
+
 /**
- * Parent rollup (TB-3): when every direct sub-issue is terminal (`done` or
- * `cancelled`), move the parent to `done` and record the system transition.
- * Idempotent: a parent already in a terminal state (including manually
- * completed) or with no sub-issues is left untouched, so repeated terminal
+ * Parent rollup (TB-3 / TB-89): when a sub-issue becomes done and every
+ * direct sub-issue of its parent is now done, move the parent to `done`
+ * and record the system transition. Managed parents with any cancelled
+ * sub-issue stay open for the explicit acknowledge-children step.
+ * Idempotent: a parent already in a terminal state, with no sub-issues,
+ * or with a live work order is left untouched, so repeated terminal
  * transitions on subs never duplicate the activity row.
  *
  * Concurrency: callers that can complete children hold the project lock
@@ -39,6 +43,11 @@ export function countSubIssues(
  * exactly one rollup. The move itself goes through the shared transition
  * helper, which clears any claim lease and withdraws an open question
  * instead of leaving them stranded on a done parent.
+ *
+ * The mode is re-read only after the project lock — the same lock the
+ * mode switch takes — so a legacy→managed flip committing while the last
+ * child completes cannot be followed by a rollup that ignores the new
+ * managed cancelled-child rule.
  */
 export async function maybeCompleteParent(
   executor: SubIssueExecutor,
@@ -53,26 +62,37 @@ export async function maybeCompleteParent(
   if (!peek || peek.status === 'done' || peek.status === 'cancelled') return;
 
   await lockProjectRow(executor, peek.projectId);
-  // Managed parents complete only by explicit human acknowledgment (4C):
-  // automatic rollup is disabled for managed-family projects (2B). The
-  // mode is re-read only after the project lock (Fix A) — the same lock
-  // the mode switch takes — so a legacy→managed flip committing while
-  // the last child completes cannot be followed by a rollup to done.
   const [modeRow] = await executor
     .select({ executionMode: projects.executionMode })
     .from(projects)
     .where(eq(projects.id, peek.projectId))
     .limit(1);
-  if (modeRow !== undefined && modeRow.executionMode !== 'legacy') return;
+  const managed = modeRow !== undefined && modeRow.executionMode !== 'legacy';
   const parent = await lockIssueRow(executor, parentId);
   if (parent.status === 'done' || parent.status === 'cancelled') return;
+
+  const [live] = await executor
+    .select({ id: workOrders.id })
+    .from(workOrders)
+    .where(
+      and(
+        eq(workOrders.issueId, parentId),
+        notInArray(workOrders.state, [...ENDED_ORDER_STATES]),
+      ),
+    )
+    .limit(1);
+  if (live) return;
 
   const subs = await executor
     .select({ status: issues.status })
     .from(issues)
     .where(eq(issues.parentId, parentId));
   if (subs.length === 0) return;
-  if (!subs.every((s) => s.status === 'done' || s.status === 'cancelled')) return;
+  if (managed) {
+    if (!subs.every((s) => s.status === 'done')) return;
+  } else if (!subs.every((s) => s.status === 'done' || s.status === 'cancelled')) {
+    return;
+  }
 
   await transitionIssue(executor, parent, {
     actor: { kind: null },

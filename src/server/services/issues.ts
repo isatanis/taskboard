@@ -1135,12 +1135,20 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
           now(),
         );
       }
-      // Rollup (TB-3): check both the old and new parent so a terminal
-      // transition, an attach, and a detach that leaves only terminal subs
-      // all complete their parent. Manual completion of a parent never
-      // touches its subs — this only ever moves the parent to done.
-      for (const affectedParentId of new Set([existing.parentId, current.parentId])) {
-        await maybeCompleteParent(tx, affectedParentId);
+      // Rollup (TB-3 / TB-89): a managed parent completes only when a
+      // sub-issue actually becomes done. Edits, attach, and detach must
+      // not close a parent the owner reopened. Legacy still rolls up on
+      // any terminal child change, attach, or detach. Manual completion
+      // of a parent never touches its subs — this only ever moves the
+      // parent to done.
+      if (managed) {
+        if (existing.status !== 'done' && current.status === 'done') {
+          await maybeCompleteParent(tx, current.parentId);
+        }
+      } else {
+        for (const affectedParentId of new Set([existing.parentId, current.parentId])) {
+          await maybeCompleteParent(tx, affectedParentId);
+        }
       }
       return current;
     });
