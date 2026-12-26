@@ -282,7 +282,8 @@ export function createInboxService(db: Db, deps?: InboxServiceDeps): InboxServic
       inner join issues i on i.id = e.issue_id
       left join inbox_states s
         on s.source_kind = e.source_kind and s.source_id = e.source_id
-      where s.snoozed_until is null or s.snoozed_until <= ${now().toISOString()}
+      where i.kind = 'task'
+        and (s.snoozed_until is null or s.snoozed_until <= ${now().toISOString()})
       order by ${orderBy}
     `);
     const rows = (result as unknown as { rows: InboxListRow[] }).rows;
@@ -337,9 +338,11 @@ export function createInboxService(db: Db, deps?: InboxServiceDeps): InboxServic
     const result = await db.execute(sql`
       select count(*)::int as count
       from (${derived}) e
+      inner join issues i on i.id = e.issue_id
       left join inbox_states s
         on s.source_kind = e.source_kind and s.source_id = e.source_id
-      where (s.snoozed_until is null or s.snoozed_until <= ${now().toISOString()})
+      where i.kind = 'task'
+        and (s.snoozed_until is null or s.snoozed_until <= ${now().toISOString()})
         and s.read_at is null
     `);
     return Number((result as unknown as { rows: { count: number }[] }).rows[0]?.count ?? 0);

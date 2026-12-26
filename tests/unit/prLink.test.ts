@@ -29,6 +29,11 @@ describe('extractIssueKeys', () => {
     expect(extractIssueKeys('no issue keys here', ['IS'])).toEqual([]);
     expect(extractIssueKeys('IS-15', [])).toEqual([]);
   });
+
+  it('does not treat a review or QA step key as the source key', () => {
+    expect(extractIssueKeys('Fixes TB-55-R1 and TB-55-Q1', ['TB'])).toEqual([]);
+    expect(extractIssueKeys('See TB-55 and TB-55-R1', ['TB'])).toEqual(['TB-55']);
+  });
 });
 
 describe('extractClosingIssueKeys', () => {
@@ -58,6 +63,11 @@ describe('extractClosingIssueKeys', () => {
     expect(extractClosingIssueKeys('Fixes IS-1. Closes IS-1 again.', ['IS'])).toEqual([
       'IS-1',
     ]);
+  });
+
+  it('does not close the source issue when the closing reference is a step key', () => {
+    expect(extractClosingIssueKeys('Fixes TB-55-R1', ['TB'])).toEqual([]);
+    expect(extractClosingIssueKeys('Fixes TB-55-Q1', ['TB'])).toEqual([]);
   });
 });
 
@@ -137,6 +147,10 @@ describe('parseIssueKeyFromBranch', () => {
 
   it('returns null when digits are not followed by a dash or end of string', () => {
     expect(parseIssueKeyFromBranch('IS-15fix', ['IS'])).toBeNull();
+  });
+
+  it('still parses the source key from a branch that continues after the number', () => {
+    expect(parseIssueKeyFromBranch('TB-55-R1-review', ['TB'])).toBe('TB-55');
   });
 });
 

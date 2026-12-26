@@ -208,6 +208,9 @@ describe.skipIf(!url)('post-deploy QA', () => {
     expect(rows).toHaveLength(1);
     const [qaIssue] = await testDb.select().from(issues).where(eq(issues.id, rows[0]!.qaIssueId));
     expect(qaIssue!.title).toBe('QA: IS-1 Managed task');
+    expect(qaIssue!.key).toBe('IS-1-Q1');
+    expect(qaIssue!.kind).toBe('qa_step');
+    expect(qaIssue!.sourceIssueId).toBe(s.issue.id);
     expect(qaIssue!.parentId).toBeNull();
     expect(qaIssue!.descriptionMd).toContain('\n\n## Deployed app\n\n- App URL: ');
     expect(qaIssue!.descriptionMd).toContain('\n\n## Objective of the change\n\n> ');
@@ -419,7 +422,7 @@ describe.skipIf(!url)('post-deploy QA', () => {
     const overview = await createWorkOverviewService(testDb).getOverview();
     expect(overview.sections.needsAttention.items).toContainEqual(
       expect.objectContaining({
-        issueKey: qaIssue!.key,
+        issueKey: s.issue.key,
         attentionKind: 'owner_review',
         summary: 'QA could not observe criterion c2; read its report, then accept it',
       }),
@@ -461,7 +464,7 @@ describe.skipIf(!url)('post-deploy QA', () => {
     expect(order).toMatchObject({ state: 'held', holdReason: 'deploy_not_observed' });
 
     const overview = await createWorkOverviewService(testDb).getOverview();
-    const item = overview.sections.needsAttention.items.find((i) => i.issueKey === qaIssue!.key);
+    const item = overview.sections.needsAttention.items.find((i) => i.issueKey === s.issue.key);
     expect(item).toBeDefined();
     expect(item!.summary).toContain('deploy_not_observed');
     expect(await testDb.select().from(issues)).toHaveLength(2);

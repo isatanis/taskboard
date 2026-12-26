@@ -218,6 +218,20 @@
       "when": 1798054000000,
       "tag": "0030_change_hints",
       "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "7",
+      "when": 1798319941686,
+      "tag": "0031_light_silver_fox",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1798319941687,
+      "tag": "0032_issue_steps_backfill",
+      "breakpoints": true
     }
   ]
 }

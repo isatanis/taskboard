@@ -2656,6 +2656,18 @@ a.entity-title:hover {
   margin-bottom: 12px;
 }
 
+.issue-step-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.issue-step {
+  border-top: 1px solid var(--line);
+  margin-top: 12px;
+  padding-top: 12px;
+}
+
 .work-subsection {
   border-top: 1px solid var(--line);
   margin-top: 16px;

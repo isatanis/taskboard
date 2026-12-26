@@ -14,6 +14,7 @@ import {
 import { ApiError } from '../lib/errors.js';
 import { listItem, quoteBlock } from '../lib/markdownBlocks.js';
 import { insertIssueTx } from './issues.js';
+import { allocateStepKeyTx } from './issueSteps.js';
 import { insertIssueLinkTx } from './issueLinks.js';
 import { bumpContext, transitionIssue } from './issueTransitions.js';
 import { insertWorkEvent } from './workEvents.js';
@@ -155,6 +156,7 @@ export function createQaService(db: Db, deps?: { now?: () => Date }): QaService 
         quoteBlock(source.objective),
       ].join('\n\n');
 
+      const qaKey = await allocateStepKeyTx(tx, issue, 'qa_step');
       const qaIssue = await insertIssueTx(
         tx,
         {
@@ -165,6 +167,7 @@ export function createQaService(db: Db, deps?: { now?: () => Date }): QaService 
           repositoryIds: [...source.allowedRepositoryIds],
           parent: null,
           startMode: source.startMode,
+          step: { kind: 'qa_step', sourceIssueId: issue.id, key: qaKey },
         },
         undefined,
         'system',

@@ -266,6 +266,9 @@ function toIssueListItemOutput(item: IssueListItem): IssueListItemResponse {
     id: item.id,
     projectId: item.projectId,
     key: item.key,
+    kind: item.kind,
+    sourceIssueId: item.sourceIssueId,
+    sourceKey: item.sourceKey,
     title: item.title,
     descriptionMd: item.descriptionMd,
     acceptanceCriteriaMd: item.acceptanceCriteriaMd,
@@ -739,7 +742,8 @@ export function registerTools(
     'list_issues',
     {
       title: 'List issues',
-      description: 'List issues, optionally filtered by project key, status, repository, assignee, or search text.',
+      description:
+        'List task issues, optionally filtered by project key, status, repository, assignee, or search text. Review and QA steps are omitted; open a step with get_issue by its key.',
       inputSchema: mcpListIssuesInputSchema,
       outputSchema: z.object({ issues: z.array(issueListItemResponseSchema) }),
     },
@@ -768,7 +772,7 @@ export function registerTools(
     {
       title: 'Get issue',
       description:
-        'Get one issue by key (e.g. `IS-1`), including repositories, pull requests, timeline, and attachment metadata (id, name, type, size). A sub-issue also lists its parent\'s files.',
+        'Get one issue by key (e.g. `IS-1` or a step key `IS-1-R1`), including repositories, pull requests, timeline, kind, sourceKey, and attachment metadata (id, name, type, size). A sub-issue also lists its parent\'s files.',
       inputSchema: mcpGetIssueInputSchema,
       outputSchema: mcpIssueDetailResponseSchema,
     },

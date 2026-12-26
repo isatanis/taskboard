@@ -491,7 +491,7 @@ type Shippability =
  */
 export async function loadShippability(
   tx: Executor,
-  issue: Pick<typeof issues.$inferSelect, 'id' | 'key' | 'status'>,
+  issue: Pick<typeof issues.$inferSelect, 'id' | 'key' | 'status' | 'kind'>,
 ): Promise<Shippability> {
   const refuse = (reason: string): Shippability => ({
     refusal: `Issue ${issue.key} cannot be marked as shipped: ${reason}`,
@@ -501,7 +501,7 @@ export async function loadShippability(
   if (child) return refuse('it has sub-issues; acknowledge them instead');
   const [review] = await tx.select({ id: reviewRequests.id }).from(reviewRequests).where(eq(reviewRequests.reviewIssueId, issue.id)).limit(1);
   const [qa] = await tx.select({ id: qaRequests.id }).from(qaRequests).where(eq(qaRequests.qaIssueId, issue.id)).limit(1);
-  if (review || qa) return refuse('review and QA issues are finished by their own run');
+  if (issue.kind !== 'task' || review || qa) return refuse('review and QA issues are finished by their own run');
 
   const [latest] = await tx
     .select()
@@ -1042,6 +1042,12 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           parsedSnapshot = parsed.data;
         }
         const resolvedKind: WorkOrderKind = explicitKind ?? derived!.kind;
+        if (issue.kind !== 'task') {
+          throw new ApiError(
+            409,
+            `Issue ${issue.key} is a review or QA step and cannot be approved for other work`,
+          );
+        }
         if (issue.status !== 'backlog' && issue.status !== 'todo') {
           throw new ApiError(
             409,

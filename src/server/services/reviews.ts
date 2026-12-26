@@ -20,6 +20,7 @@ import { listItem, quoteBlock } from '../lib/markdownBlocks.js';
 import { factoryRoleAllowsKind } from '../lib/factoryRole.js';
 import { agentMatchesModelPolicy } from '../lib/modelPolicy.js';
 import { insertIssueTx } from './issues.js';
+import { allocateStepKeyTx } from './issueSteps.js';
 import { insertIssueLinkTx } from './issueLinks.js';
 import { bumpContext, lockIssueRow, transitionIssue } from './issueTransitions.js';
 import { insertWorkEvent } from './workEvents.js';
@@ -772,6 +773,7 @@ export function createReviewsService(
       artifacts,
       digest,
     });
+    const reviewKey = await allocateStepKeyTx(tx, issue, 'review_step');
     const reviewIssue = await insertIssueTx(
       tx,
       {
@@ -786,6 +788,7 @@ export function createReviewsService(
         // Keep the review issue on the source approval's start mode so a
         // later factory-profile default cannot rewrite it.
         startMode: snapshot.startMode,
+        step: { kind: 'review_step', sourceIssueId: issue.id, key: reviewKey },
       },
       undefined,
       args.actorKind,

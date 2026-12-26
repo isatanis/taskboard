@@ -195,6 +195,8 @@ export const issueStatusSchema = z.enum([
   'cancelled',
 ]);
 
+export const issueKindSchema = z.enum(['task', 'review_step', 'qa_step']);
+
 export const prioritySchema = z.enum(['urgent', 'high', 'medium', 'low', 'none']);
 
 export const assigneeKindSchema = z.enum(['unassigned', 'user', 'agent']);
@@ -1279,6 +1281,9 @@ export const issueResponseSchema = z.object({
   id: z.number(),
   projectId: z.number(),
   key: z.string(),
+  kind: issueKindSchema,
+  sourceIssueId: z.number().nullable(),
+  sourceKey: z.string().nullable(),
   title: z.string(),
   descriptionMd: z.string(),
   acceptanceCriteriaMd: z.string().nullable(),
@@ -1350,6 +1355,7 @@ export const issueDetailResponseSchema = issueListItemResponseSchema.extend({
   subIssues: z.array(issueListItemResponseSchema),
 });
 export type IssueStatus = z.infer<typeof issueStatusSchema>;
+export type IssueKind = z.infer<typeof issueKindSchema>;
 export type Priority = z.infer<typeof prioritySchema>;
 export type AssigneeKind = z.infer<typeof assigneeKindSchema>;
 export type AuthorKind = z.infer<typeof authorKindSchema>;
@@ -2621,6 +2627,38 @@ export const waitingReasonSchema = z.discriminatedUnion('kind', [
 ]);
 export type WaitingReason = z.infer<typeof waitingReasonSchema>;
 
+export const workIssueStepSchema = z.object({
+  id: z.number(),
+  key: z.string(),
+  kind: z.enum(['review_step', 'qa_step']),
+  title: z.string(),
+  status: issueStatusSchema,
+  orderId: z.number().nullable(),
+  orderState: workOrderStateSchema.nullable(),
+  holdReason: z.string().nullable(),
+  agentDisplayName: z.string().nullable(),
+  runState: agentRunStateSchema.nullable(),
+  // Clock expiry leaves the stored run `running` until acquire or
+  // reconcile reaps it; the source page still has to treat it as expired.
+  runExpired: z.boolean(),
+  openQuestion: issueQuestionResponseSchema.nullable(),
+  review: z
+    .object({
+      state: reviewRequestStateSchema,
+      verdict: reviewVerdictSchema.nullable(),
+      summary: z.string().nullable(),
+      findings: z.array(reviewFindingSchema),
+    })
+    .nullable(),
+  qa: z
+    .object({
+      summary: z.string().nullable(),
+      checks: z.array(deliveryCheckSchema),
+    })
+    .nullable(),
+});
+export type WorkIssueStep = z.infer<typeof workIssueStepSchema>;
+
 // The owner issue view behind GET /work/issues/:id: current order and
 // its immutable scope, last run, the delivery under review, the gate
 // verdicts (automatic vs manual acceptance), and the actions the
@@ -2676,6 +2714,9 @@ export const workIssueViewResponseSchema = z.object({
   queueBlockedReason: z.string().nullable(),
   // Why the queued order has not started, when the server knows.
   waiting: waitingReasonSchema.nullable(),
+  // Review and QA steps of this source issue, oldest first, including
+  // superseded and cancelled attempts.
+  steps: z.array(workIssueStepSchema),
 });
 
 export type WorkAction = z.infer<typeof workActionSchema>;

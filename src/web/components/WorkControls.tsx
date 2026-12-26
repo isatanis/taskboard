@@ -348,7 +348,7 @@ export default function WorkControls({
     }
     if (
       !window.confirm(
-        `Request an independent review of delivery #${String(view.delivery.id)} for ${view.issue.key}? This creates a distinct review issue for a different agent; the verdict never accepts the delivery by itself.`,
+        `Request an independent review of delivery #${String(view.delivery.id)} for ${view.issue.key}? This creates a review step of this issue for a different agent; the verdict never accepts the delivery by itself.`,
       )
     ) {
       return;

@@ -461,7 +461,9 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     const reviewIssue = await issueRow(row.reviewIssueId);
     expect(reviewIssue.descriptionMd).toContain('\n\n## Criteria\n\n- [');
     expect(reviewIssue.descriptionMd).toContain('\n\n## Delivery summary\n\n> ');
-    expect(reviewIssue.key).not.toBe(s.issue.key);
+    expect(reviewIssue.key).toBe(`${s.issue.key}-R1`);
+    expect(reviewIssue.kind).toBe('review_step');
+    expect(reviewIssue.sourceIssueId).toBe(s.issue.id);
     expect(reviewIssue.parentId).toBeNull();
     expect(reviewIssue.projectId).toBe(s.project.id);
     expect((await orderRow(s.order.id)).state).toBe('submitted');
@@ -2334,332 +2336,32 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     expect(decided.verdict).toBe('pass');
   });
 
-  // Fix F (I6 partial): approving a replacement order on the review
-  // issue after its review order ended makes the replacement the
-  // issue's owner; later source disposal must not force the issue
-  // terminal underneath it.
-  async function approveReplacementOrder(
-    s: Awaited<ReturnType<typeof setup>>,
-    reviewIssueId: number,
-  ) {
-    const current = await issueRow(reviewIssueId);
-    return createWorkOrdersService(testDb).approve(
-      reviewIssueId,
-      current.scopeVersion,
-      { ...s.snapshot, objective: 'Replacement work on the same issue' },
-      ownerKey,
-      randomUUID(),
-      'implement',
-    );
-  }
-
-  async function expectReplacementAcquirable(
-    s: Awaited<ReturnType<typeof setup>>,
-    replacement: { id: number },
-    reviewIssueKey: string,
-  ) {
-    expect((await orderRow(replacement.id)).state).toBe('queued');
-    const acquired = await s.queue.acquire(s.implementer.owner, {
-      agentId: s.implementer.agent.id,
-      issueKey: reviewIssueKey,
-      requestId: randomUUID(),
-    });
-    expect(acquired.work).not.toBeNull();
-    expect(acquired.work!.orderId).toBe(replacement.id);
-  }
-
-  // Fix F (decided branch): verdict → generic supersede of the review
-  // order → replacement approved on the review issue → source
-  // superseded. Disposal used to complete the review issue (`done`)
-  // despite the live replacement — a false completion.
-  it('F: decided disposal does not complete a review issue owned by a replacement order', async () => {
+  it('refuses approving or queueing a review step for other work', async () => {
     const s = await setup({ requiresIndependentReview: true });
     await s.submitWork();
     const [row] = await testDb.select().from(reviewRequestsTable);
     const reviewIssue = await issueRow(row!.reviewIssueId);
-    await submitVerdict({
-      reviewerOwner: s.reviewer.owner,
-      reviewerAgentId: s.reviewer.agent.id,
-      reviewKey: reviewIssue.key,
-      verdict: 'pass',
-    });
-    expect((await reviewRow(row!.id)).state).toBe('decided');
-
     await createWorkOrdersService(testDb).supersede(row!.reviewOrderId!, ownerKey, randomUUID());
     expect((await issueRow(row!.reviewIssueId)).status).toBe('backlog');
 
-    const replacement = await approveReplacementOrder(s, row!.reviewIssueId);
-    expect((await issueRow(row!.reviewIssueId)).status).toBe('todo');
-
-    await createWorkOrdersService(testDb).supersede(s.order.id, ownerKey, randomUUID());
-
-    // The replacement owns the issue: disposal leaves its status and
-    // order untouched, and the verdict fact is retained.
-    expect((await issueRow(row!.reviewIssueId)).status).toBe('todo');
-    const decided = await reviewRow(row!.id);
-    expect(decided.state).toBe('decided');
-    expect(decided.verdict).toBe('pass');
-    await expectReplacementAcquirable(s, replacement, reviewIssue.key);
-  });
-
-  // Fix F (pending branch): an orphaned pending review (its order
-  // generically superseded) plus a replacement order on the review
-  // issue — source disposal still cancels the request exactly once
-  // with its event, but must not cancel the replacement-owned issue.
-  it('F: pending disposal does not cancel a review issue owned by a replacement order', async () => {
-    const s = await setup({ requiresIndependentReview: true });
-    await s.submitWork();
-    const [row] = await testDb.select().from(reviewRequestsTable);
-    const reviewIssue = await issueRow(row!.reviewIssueId);
-    expect((await reviewRow(row!.id)).state).toBe('pending');
-
-    await createWorkOrdersService(testDb).supersede(row!.reviewOrderId!, ownerKey, randomUUID());
-    expect((await issueRow(row!.reviewIssueId)).status).toBe('backlog');
-    expect((await reviewRow(row!.id)).state).toBe('pending');
-
-    const replacement = await approveReplacementOrder(s, row!.reviewIssueId);
-    expect((await issueRow(row!.reviewIssueId)).status).toBe('todo');
-
-    await createWorkOrdersService(testDb).supersede(s.order.id, ownerKey, randomUUID());
-
-    expect((await issueRow(row!.reviewIssueId)).status).toBe('todo');
-    expect((await reviewRow(row!.id)).state).toBe('cancelled');
-    const invalidated = await testDb
-      .select()
-      .from(workEvents)
-      .where(
-        and(eq(workEvents.orderId, row!.reviewOrderId!), eq(workEvents.kind, 'review_invalidated')),
-      );
-    expect(invalidated).toHaveLength(1);
-    await expectReplacementAcquirable(s, replacement, reviewIssue.key);
-  });
-
-  // Fix H helper: approve a replacement on the former review issue
-  // with NO independent-review requirement, run it to acceptance via
-  // a verified merge, and assert the review issue completed (`done`)
-  // through that accepted replacement order.
-  async function approveAndCompleteReplacement(
-    s: Awaited<ReturnType<typeof setup>>,
-    reviewIssueId: number,
-    reviewIssueKey: string,
-  ) {
-    const current = await issueRow(reviewIssueId);
-    const replacement = await createWorkOrdersService(testDb).approve(
-      reviewIssueId,
-      current.scopeVersion,
-      {
-        ...s.snapshot,
-        objective: 'Replacement work on the same issue',
-        requiresIndependentReview: false,
-      },
-      ownerKey,
-      randomUUID(),
-      'implement',
+    const current = await issueRow(row!.reviewIssueId);
+    await expectApiError(
+      createWorkOrdersService(testDb).approve(
+        reviewIssue.id,
+        current.scopeVersion,
+        { ...s.snapshot, objective: 'Replacement work on the same issue' },
+        ownerKey,
+        randomUUID(),
+        'implement',
+      ),
+      409,
     );
-    const acquired = await s.queue.acquire(s.implementer.owner, {
-      agentId: s.implementer.agent.id,
-      issueKey: reviewIssueKey,
-      requestId: randomUUID(),
-    });
-    expect(acquired.work).not.toBeNull();
-    const submitted = await createDeliveriesService(testDb).submit(
-      s.implementer.owner,
-      { runId: acquired.work!.runId, requestId: randomUUID() },
-      {
-        summary: 'Replacement shipped',
-        checks: [
-          { criterionId: 'c1', result: 'pass', evidence: 'replacement pr opened' },
-          { criterionId: 'c2', result: 'pass', evidence: 'replacement report attached' },
-        ],
-        artifacts: [
-          {
-            role: 'patch-a',
-            kind: 'pr' as const,
-            value: 'https://github.com/owner/repo-a/pull/11',
-            repositoryId: s.repo.id,
-            headSha: HEAD_B,
-          },
-          { role: 'report', kind: 'report' as const, value: 'Replacement report' },
-        ],
-      },
+    await expectApiError(
+      createIssuesService(testDb).updateIssue(reviewIssue.id, { parentId: s.issue.id }),
+      400,
     );
-    await deliverMerge(s.repo, reviewIssueKey, HEAD_B);
-    expect((await orderRow(replacement.id)).state).toBe('accepted');
-    expect((await issueRow(reviewIssueId)).status).toBe('done');
-    return { replacement, submitted };
-  }
-
-  // Fix F (cancelReview): the explicit owner cancellation has the
-  // same ownership guard — the request cancels, but a replacement
-  // order owning the review issue is not cancelled underneath.
-  it('F: cancelReview does not cancel a review issue owned by a replacement order', async () => {
-    const s = await setup({ requiresIndependentReview: true });
-    await s.submitWork();
-    const [row] = await testDb.select().from(reviewRequestsTable);
-    const reviewIssue = await issueRow(row!.reviewIssueId);
-    expect((await reviewRow(row!.id)).state).toBe('pending');
-
-    await createWorkOrdersService(testDb).supersede(row!.reviewOrderId!, ownerKey, randomUUID());
-    expect((await issueRow(row!.reviewIssueId)).status).toBe('backlog');
-
-    const replacement = await approveReplacementOrder(s, row!.reviewIssueId);
-    expect((await issueRow(row!.reviewIssueId)).status).toBe('todo');
-
-    await createReviewsService(testDb).cancelReview(row!.id, ownerKey, randomUUID());
-
-    expect((await issueRow(row!.reviewIssueId)).status).toBe('todo');
-    expect((await reviewRow(row!.id)).state).toBe('cancelled');
-    await expectReplacementAcquirable(s, replacement, reviewIssue.key);
-  });
-
-  // Fix H hole 1 (through-acceptance): a replacement implementation
-  // order requiring independent review on a former review issue must
-  // be reviewable end to end. The historical binding for the old
-  // source order is an orphaned `pending` request whose review order
-  // already ended; it must not block creating the replacement's own
-  // review (auto-created on submit, the shared lockDeliveryContext
-  // path also used by explicit requestReview).
-  it('H: replacement requiring independent review on an ex-review issue reaches acceptance', async () => {
-    const s = await setup({ requiresIndependentReview: true });
-    await s.submitWork();
-    const [row] = await testDb.select().from(reviewRequestsTable);
-    const reviewIssue = await issueRow(row!.reviewIssueId);
-    expect((await reviewRow(row!.id)).state).toBe('pending');
-
-    // Orphan the historical review: its order ends, the request stays
-    // pending, and a replacement (snapshot still requiring
-    // independent review) is approved on the same review issue.
-    await createWorkOrdersService(testDb).supersede(row!.reviewOrderId!, ownerKey, randomUUID());
-    expect((await issueRow(row!.reviewIssueId)).status).toBe('backlog');
-    expect((await reviewRow(row!.id)).state).toBe('pending');
-
-    const replacement = await approveReplacementOrder(s, row!.reviewIssueId);
-    expect((await issueRow(row!.reviewIssueId)).status).toBe('todo');
-    expect(replacement.snapshot.requiresIndependentReview).toBe(true);
-
-    const acquired = await s.queue.acquire(s.implementer.owner, {
-      agentId: s.implementer.agent.id,
-      issueKey: reviewIssue.key,
-      requestId: randomUUID(),
-    });
-    expect(acquired.work).not.toBeNull();
-    expect(acquired.work!.orderId).toBe(replacement.id);
-    const submitted = await createDeliveriesService(testDb).submit(
-      s.implementer.owner,
-      { runId: acquired.work!.runId, requestId: randomUUID() },
-      {
-        summary: 'Replacement shipped',
-        checks: [
-          { criterionId: 'c1', result: 'pass', evidence: 'replacement pr opened' },
-          { criterionId: 'c2', result: 'pass', evidence: 'replacement report attached' },
-        ],
-        artifacts: [
-          {
-            role: 'patch-a',
-            kind: 'pr' as const,
-            value: 'https://github.com/owner/repo-a/pull/11',
-            repositoryId: s.repo.id,
-            headSha: HEAD_B,
-          },
-          { role: 'report', kind: 'report' as const, value: 'Replacement report' },
-        ],
-      },
-    );
-    expect(submitted.issueStatus).toBe('review');
-
-    // The submission's preapproved path created the replacement's OWN
-    // review binding on a fresh review issue — not blocked by the
-    // historical binding from the previous source order.
-    const allRows = await testDb.select().from(reviewRequestsTable);
-    const replacementReview = allRows.find((r) => r.sourceOrderId === replacement.id);
-    expect(replacementReview).toBeDefined();
-    expect(replacementReview!.deliveryId).toBe(submitted.deliveryId);
-    expect(replacementReview!.state).toBe('pending');
-    expect(replacementReview!.reviewIssueId).not.toBe(row!.reviewIssueId);
-    const replacementReviewIssue = await issueRow(replacementReview!.reviewIssueId);
-
-    await submitVerdict({
-      reviewerOwner: s.reviewer.owner,
-      reviewerAgentId: s.reviewer.agent.id,
-      reviewKey: replacementReviewIssue.key,
-      verdict: 'pass',
-    });
-    expect((await reviewRow(replacementReview!.id)).state).toBe('decided');
-    expect((await reviewRow(replacementReview!.id)).verdict).toBe('pass');
-
-    await deliverMerge(s.repo, reviewIssue.key, HEAD_B);
-    expect((await orderRow(replacement.id)).state).toBe('accepted');
-    expect((await issueRow(row!.reviewIssueId)).status).toBe('done');
-    // The historical request belonged to the old source order, which
-    // never ended here, so it is untouched by the replacement's
-    // acceptance disposal.
-    expect((await reviewRow(row!.id)).state).toBe('pending');
-  });
-
-  // Fix H hole 2 (cancelReview): a replacement without an
-  // independent-review requirement completes and is accepted (issue
-  // `done`); cancelling the historical pending review afterwards
-  // must cancel the request but never flip the completed issue to
-  // `cancelled`. Fix F's live-order lookup misses this because an
-  // accepted order is ended, not live.
-  it('H: cancelReview after accepted replacement does not flip a done issue to cancelled', async () => {
-    const s = await setup({ requiresIndependentReview: true });
-    await s.submitWork();
-    const [row] = await testDb.select().from(reviewRequestsTable);
-    const reviewIssue = await issueRow(row!.reviewIssueId);
-    expect((await reviewRow(row!.id)).state).toBe('pending');
-
-    await createWorkOrdersService(testDb).supersede(row!.reviewOrderId!, ownerKey, randomUUID());
-    expect((await issueRow(row!.reviewIssueId)).status).toBe('backlog');
-    expect((await reviewRow(row!.id)).state).toBe('pending');
-
-    const { replacement } = await approveAndCompleteReplacement(
-      s,
-      row!.reviewIssueId,
-      reviewIssue.key,
-    );
-
-    await createReviewsService(testDb).cancelReview(row!.id, ownerKey, randomUUID());
-
-    expect((await reviewRow(row!.id)).state).toBe('cancelled');
-    expect((await issueRow(row!.reviewIssueId)).status).toBe('done');
-    expect((await orderRow(replacement.id)).state).toBe('accepted');
-  });
-
-  // Fix H hole 2 (disposal audit): the pending disposal branch is
-  // driven later by the ORIGINAL source order ending, after the
-  // replacement on the review issue was already accepted. The
-  // request still cancels exactly once, but the done issue must not
-  // be flipped to cancelled.
-  it('H: source disposal after accepted replacement does not flip a done issue to cancelled', async () => {
-    const s = await setup({ requiresIndependentReview: true });
-    await s.submitWork();
-    const [row] = await testDb.select().from(reviewRequestsTable);
-    const reviewIssue = await issueRow(row!.reviewIssueId);
-    expect((await reviewRow(row!.id)).state).toBe('pending');
-
-    await createWorkOrdersService(testDb).supersede(row!.reviewOrderId!, ownerKey, randomUUID());
-    expect((await issueRow(row!.reviewIssueId)).status).toBe('backlog');
-    expect((await reviewRow(row!.id)).state).toBe('pending');
-
-    const { replacement } = await approveAndCompleteReplacement(
-      s,
-      row!.reviewIssueId,
-      reviewIssue.key,
-    );
-
-    await createWorkOrdersService(testDb).supersede(s.order.id, ownerKey, randomUUID());
-
-    expect((await reviewRow(row!.id)).state).toBe('cancelled');
-    const invalidated = await testDb
-      .select()
-      .from(workEvents)
-      .where(
-        and(eq(workEvents.orderId, row!.reviewOrderId!), eq(workEvents.kind, 'review_invalidated')),
-      );
-    expect(invalidated).toHaveLength(1);
-    expect((await issueRow(row!.reviewIssueId)).status).toBe('done');
-    expect((await orderRow(replacement.id)).state).toBe('accepted');
+    expect((await issueRow(reviewIssue.id)).kind).toBe('review_step');
+    expect((await issueRow(reviewIssue.id)).status).toBe('backlog');
   });
 
   // Fix I helper: repurpose the former review issue for unrelated
@@ -2957,11 +2659,11 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     const readyKeys = async () =>
       (await createWorkOverviewService(testDb).getOverview()).sections.ready.items.map((item) => item.issueKey);
 
-    expect(await readyKeys()).toEqual([urgent.key, reviewKey, refine.key]);
+    expect(await readyKeys()).toEqual([urgent.key, s.issue.key, refine.key]);
 
     // An urgent source makes its review urgent too.
     await testDb.update(issuesTable).set({ priority: 'urgent' }).where(eq(issuesTable.id, s.issue.id));
-    expect(await readyKeys()).toEqual([reviewKey, urgent.key, refine.key]);
+    expect(await readyKeys()).toEqual([s.issue.key, urgent.key, refine.key]);
 
     await testDb.update(issuesTable).set({ priority: 'none' }).where(eq(issuesTable.id, s.issue.id));
     await testDb.update(issuesTable).set({ priority: 'high' }).where(eq(issuesTable.id, urgent.id));

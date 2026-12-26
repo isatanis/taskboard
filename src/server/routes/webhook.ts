@@ -248,11 +248,11 @@ export function createWebhookRoutes(
     if (!staleAfterMerge) {
       for (const key of candidates) {
         const [issue] = await db
-          .select({ id: issues.id })
+          .select({ id: issues.id, kind: issues.kind })
           .from(issues)
           .where(eq(issues.key, key))
           .limit(1);
-        if (!issue) continue;
+        if (!issue || issue.kind !== 'task') continue;
         await prService.linkPullRequest(key, { ...prInput, actorKind: 'github' });
       }
 
