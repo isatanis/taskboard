@@ -1592,6 +1592,32 @@ describe('project workspace and skill materialization', () => {
     await p;
   });
 
+  it('removes only the review checkout of the source issue after a review run', async () => {
+    const cleanupCalls: Array<Record<string, unknown>> = [];
+    const h = harness({
+      cleanupIssueImpl: async (input) => {
+        cleanupCalls.push({ ...input });
+        return { removedPaths: ['/w/IS-12/.review/app'], retainedPaths: [] };
+      },
+    });
+    h.client.claimQueue = [
+      work(43, h.clock, {
+        projectSlug: 'taskboard',
+        kind: 'review',
+        workBranch: null,
+        sourceIssueKey: 'IS-12',
+        repositories: [{ id: 7, slug: 'app', defaultBranch: 'main', baseSha: null }],
+      }),
+    ];
+    const p = h.runner.pollOnce();
+    await untilSpawnPending(h.spawner, 43);
+    h.spawner.resolveFor(43, { exitCode: 1 });
+    await p;
+    expect(cleanupCalls).toEqual([
+      expect.objectContaining({ projectSlug: 'taskboard', issueKey: 'IS-12', only: 'review' }),
+    ]);
+  });
+
   it('refuses to provision code-changing work that carries no workBranch', async () => {
     const h = harness();
     h.client.claimQueue = [work(42, h.clock, { projectSlug: 'taskboard', workBranch: null })];

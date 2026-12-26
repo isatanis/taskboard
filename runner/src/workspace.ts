@@ -1353,6 +1353,12 @@ export interface CleanupIssueWorkspaceOptions {
   cwd?: string;
   projectSlug: string;
   issueKey: string;
+  /**
+   * `review` limits the sweep to the issue's `.review/` checkouts, for the
+   * runner that ran the review: it may not run the QA that removes the whole
+   * tree, and the issue's branch worktrees may still be in use on this host.
+   */
+  only?: 'review';
 }
 
 /**
@@ -1396,7 +1402,18 @@ export async function cleanupIssueWorkspace(
 
   const worktreeDirs: string[] = [];
   const extras: string[] = [];
-  const groups = [issueCanon, join(issueCanon, '.review'), join(issueCanon, '.qa')];
+  const reviewOnly = options.only === 'review';
+  if (reviewOnly) {
+    const reviewLst = await lstat(join(issueCanon, '.review')).catch(() => null);
+    if (reviewLst === null) return result;
+    if (reviewLst.isSymbolicLink() || !reviewLst.isDirectory()) {
+      result.retainedPaths.push(join(issueCanon, '.review'));
+      return result;
+    }
+  }
+  const groups = reviewOnly
+    ? [join(issueCanon, '.review')]
+    : [issueCanon, join(issueCanon, '.review'), join(issueCanon, '.qa')];
   for (const group of groups) {
     const entries = await readdir(group, { withFileTypes: true }).catch(() => null);
     if (entries === null) continue;
@@ -1441,7 +1458,16 @@ export async function cleanupIssueWorkspace(
   }
   result.retainedPaths.push(...extras);
 
-  if (result.retainedPaths.length === 0) {
+  if (result.retainedPaths.length === 0 && reviewOnly) {
+    for (const leftover of [join(issueCanon, '.review', '.skills'), join(issueCanon, '.review', '.attachments')]) {
+      const lst = await lstat(leftover).catch(() => null);
+      if (lst && !lst.isSymbolicLink() && lst.isDirectory()) {
+        await rm(leftover, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+    await rmdir(join(issueCanon, '.review')).catch(() => undefined);
+    await rmdir(issueCanon).catch(() => undefined);
+  } else if (result.retainedPaths.length === 0) {
     for (const leftover of [
       join(issueCanon, '.skills'),
       join(issueCanon, '.attachments'),
