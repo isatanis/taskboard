@@ -1635,7 +1635,10 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
       // QA is the last stage of the source issue: once its outcome is
       // recorded, remove the whole issue workspace under the safe rules
       // (clean + pushed/merged only; anything else is retained and reported).
-      if (qaSubmitted) {
+      // A review run removes only its own `.review/` checkout: QA may run on
+      // another runner, so nothing else would ever clear it on this host.
+      const reviewDone = claimedWork.kind === 'review';
+      if (qaSubmitted || reviewDone) {
         const sourceKey = claimedWork.qaTarget?.sourceIssueKey ?? claimedWork.sourceIssueKey ?? null;
         const slug = claimedWork.projectSlug?.trim() ?? '';
         if (sourceKey !== null && slug !== '') {
@@ -1646,6 +1649,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
               cwd: deps.cwd,
               projectSlug: slug,
               issueKey: sourceKey,
+              ...(qaSubmitted ? {} : { only: 'review' as const }),
             });
             if (cleaned.removedPaths.length > 0) {
               logger.info(

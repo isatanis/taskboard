@@ -950,6 +950,42 @@ describe('cleanupIssueWorkspace', () => {
     expect(await worktreeList(await durablePath(root))).not.toContain('IS-12');
   });
 
+  it('with only review, removes the review checkout and keeps the branch worktree and QA checkout', async () => {
+    const { root, impl, review, qa } = await provisionAll('cleanup-review-only');
+    const result = await cleanupIssueWorkspace({
+      root,
+      projectSlug: SLUG,
+      issueKey: 'IS-12',
+      only: 'review',
+    });
+    expect(result).toEqual({ removedPaths: [review.cwd], retainedPaths: [] });
+    await expect(lstat(review.dir)).rejects.toThrow();
+    expect((await lstat(impl.cwd)).isDirectory()).toBe(true);
+    expect((await lstat(qa.cwd)).isDirectory()).toBe(true);
+    expect(await readFile(join(impl.dir, '.attachments', '1-notes.txt'), 'utf8')).toBe('notes\n');
+  });
+
+  it('with only review, removes the issue directory when the review checkout was all it held', async () => {
+    const repo = await makeRepo('cleanup-review-alone');
+    const root = await managedRoot();
+    const mappings = [{ id: 7, path: repo.source, expectedRemote: repo.origin }];
+    const review = await prepareWorkspace(
+      work(131, [repoRef(7, 'app', repo.headSha)], 'IS-98'),
+      mappings,
+      reviewOpts(root, { sourceIssueKey: 'IS-12' }),
+    );
+    await mkdir(join(review.dir, '.skills', 'review'), { recursive: true });
+    const result = await cleanupIssueWorkspace({
+      root,
+      projectSlug: SLUG,
+      issueKey: 'IS-12',
+      only: 'review',
+    });
+    expect(result).toEqual({ removedPaths: [review.cwd], retainedPaths: [] });
+    await expect(lstat(join(await realpath(root), 'projects', SLUG, 'issues', 'IS-12'))).rejects.toThrow();
+    expect(await worktreeList(await durablePath(root))).not.toContain('IS-12');
+  });
+
   it('retains a dirty worktree and leaves the issue directory in place', async () => {
     const { root, impl, review, qa } = await provisionAll('cleanup-dirty');
     await writeFile(join(impl.cwd, 'unsaved.txt'), 'wip\n');
