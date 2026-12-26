@@ -233,7 +233,7 @@ export default function WorkControls({
   const workState =
     view === null
       ? null
-      : `${String(view.currentOrder?.id)}:${String(view.currentOrder?.state)}:${String(view.delivery?.id)}`;
+      : `${String(view.currentOrder?.id)}:${String(view.currentOrder?.state)}:${String(view.delivery?.id)}:${String(view.independentReview?.id)}:${String(view.independentReview?.state)}:${String(view.independentReview?.verdict)}`;
   useEffect(() => {
     if (workState !== null) onWorkState?.(workState);
   }, [workState, onWorkState]);

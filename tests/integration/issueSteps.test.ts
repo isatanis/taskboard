@@ -351,12 +351,17 @@ async function postOpened(title: string, body: string, branch: string) {
   expect(res.status).toBe(200);
 }
 
-async function runBackfill() {
-  const sqlText = readFileSync(new URL('../../migrations/0032_issue_steps_backfill.sql', import.meta.url), 'utf8');
+async function runSqlFile(name: string) {
+  const sqlText = readFileSync(new URL(`../../migrations/${name}`, import.meta.url), 'utf8');
   for (const statement of sqlText.split('--> statement-breakpoint')) {
     const trimmed = statement.trim();
     if (trimmed !== '') await testDb.execute(sql.raw(trimmed));
   }
+}
+
+async function runBackfill() {
+  await runSqlFile('0032_issue_steps_backfill.sql');
+  await runSqlFile('0033_reanchor_step_followups.sql');
 }
 
 describe.skipIf(!url)('review and QA steps', () => {
@@ -445,6 +450,99 @@ describe.skipIf(!url)('review and QA steps', () => {
     expect(detail.status).toBe(200);
     expect(detail.body.kind).toBe('review_step');
     expect(detail.body.sourceKey).toBe('IS-1');
+  });
+
+  it('omits step links from the source work context and keeps the step link to its source', async () => {
+    const s = await setup();
+    await submitImplement(s, HEAD_A);
+    const [review] = await testDb.select().from(reviewRequests);
+    const [r1] = await testDb.select().from(issues).where(eq(issues.id, review!.reviewIssueId));
+    await submitVerdict(s, r1!.key, 'changes_requested');
+
+    const repair = await s.queue.acquire(s.implementer.owner, {
+      agentId: s.implementer.agent.id,
+      issueKey: s.issue.key,
+      requestId: randomUUID(),
+    });
+    expect(repair.work).not.toBeNull();
+    const sourceContext = await s.queue.getWorkContext(s.implementer.owner, repair.work!.runId);
+    expect('unchanged' in sourceContext).toBe(false);
+    if ('unchanged' in sourceContext) throw new Error('expected full source context');
+    expect(sourceContext.dependencies.map((dep) => dep.otherKey)).not.toContain(r1!.key);
+    expect(sourceContext.prompt).not.toContain(`Related to ${r1!.key}`);
+
+    await createDeliveriesService(testDb).submit(
+      s.implementer.owner,
+      { runId: repair.work!.runId, requestId: randomUUID() },
+      {
+        summary: 'Shipped the fix',
+        checks: [
+          { criterionId: 'c1', result: 'pass', evidence: 'pr opened' },
+          { criterionId: 'c2', result: 'pass', evidence: 'report attached' },
+        ],
+        artifacts: [
+          {
+            role: 'patch-a',
+            kind: 'pr' as const,
+            value: 'https://github.com/owner/repo-a/pull/11',
+            repositoryId: s.repo.id,
+            headSha: HEAD_B,
+          },
+          { role: 'report', kind: 'report' as const, value: 'Report body' },
+        ],
+      },
+    );
+    const [second] = await testDb
+      .select()
+      .from(reviewRequests)
+      .orderBy(desc(reviewRequests.id))
+      .limit(1);
+    const [r2] = await testDb.select().from(issues).where(eq(issues.id, second!.reviewIssueId));
+    const reviewRun = await s.queue.acquire(s.reviewer.owner, {
+      agentId: s.reviewer.agent.id,
+      issueKey: r2!.key,
+      requestId: randomUUID(),
+    });
+    expect(reviewRun.work).not.toBeNull();
+    const stepContext = await s.queue.getWorkContext(s.reviewer.owner, reviewRun.work!.runId);
+    expect('unchanged' in stepContext).toBe(false);
+    if ('unchanged' in stepContext) throw new Error('expected full step context');
+    expect(stepContext.dependencies).toContainEqual(
+      expect.objectContaining({ relation: 'related_to', otherKey: 'IS-1' }),
+    );
+  });
+
+  it('anchors a review follow-up to the source issue', async () => {
+    const s = await setup();
+    await submitImplement(s, HEAD_A);
+    const [review] = await testDb.select().from(reviewRequests);
+    const [step] = await testDb.select().from(issues).where(eq(issues.id, review!.reviewIssueId));
+    const acquired = await s.queue.acquire(s.reviewer.owner, {
+      agentId: s.reviewer.agent.id,
+      issueKey: step!.key,
+      requestId: randomUUID(),
+    });
+    expect(acquired.work).not.toBeNull();
+
+    const followup = await createRunsService(testDb).createFollowup(
+      s.reviewer.owner,
+      { runId: acquired.work!.runId, requestId: randomUUID() },
+      { title: 'Unrelated defect from review', descriptionMd: 'Found while reviewing.' },
+    );
+    expect(followup).toMatchObject({ sourceIssueId: s.issue.id, sourceKey: 'IS-1' });
+
+    const sourceLinks = await createIssueLinksService(testDb).listLinks(s.issue.id, ownerKey);
+    expect(sourceLinks).toHaveLength(1);
+    expect(sourceLinks[0]).toMatchObject({ kind: 'related_to' });
+    expect(
+      sourceLinks[0]!.sourceId === followup.issueId || sourceLinks[0]!.targetId === followup.issueId,
+    ).toBe(true);
+
+    const followupLinks = await createIssueLinksService(testDb).listLinks(followup.issueId, ownerKey);
+    expect(followupLinks).toHaveLength(1);
+    expect(
+      followupLinks[0]!.sourceId === s.issue.id || followupLinks[0]!.targetId === s.issue.id,
+    ).toBe(true);
   });
 
   it('does not treat a hidden step related_to as a container blocker', async () => {
@@ -615,11 +713,22 @@ describe.skipIf(!url)('review and QA steps', () => {
     const [low, high] = [s.issue.id, reused.id].sort((a, b) => a - b);
     await testDb.insert(issueLinks).values({ sourceId: low, targetId: high, kind: 'related_to' });
 
+    const followup = await insertUnqueuedIssue(testDb, {
+      projectId: s.project.id,
+      title: 'Follow-up from old review',
+    });
+    const [followLow, followHigh] = [current!.reviewIssueId, followup.id].sort((a, b) => a - b);
+    await testDb.insert(issueLinks).values({
+      sourceId: followLow,
+      targetId: followHigh,
+      kind: 'related_to',
+    });
+
     const stepRows = await testDb.select().from(issues);
     const oldKeys = new Map<number, string>();
     let n = 10;
     for (const row of stepRows) {
-      if (row.id === s.issue.id || row.id === reused.id) continue;
+      if (row.id === s.issue.id || row.id === reused.id || row.id === followup.id) continue;
       const key = `IS-${String(n++)}`;
       oldKeys.set(row.id, key);
       await testDb.update(issues).set({ key, kind: 'task', sourceIssueId: null }).where(eq(issues.id, row.id));
@@ -643,7 +752,18 @@ describe.skipIf(!url)('review and QA steps', () => {
     expect(byId.get(reused.id)?.sourceIssueId).toBeNull();
 
     const listed = await createIssuesService(testDb).listIssues({});
-    expect(listed.map((row) => row.key).sort()).toEqual(['IS-1', reused.key].sort());
+    expect(listed.map((row) => row.key).sort()).toEqual(['IS-1', reused.key, followup.key].sort());
+
+    const sourceLinks = await createIssueLinksService(testDb).listLinks(s.issue.id, ownerKey);
+    expect(sourceLinks.map((link) => (link.sourceId === s.issue.id ? link.targetKey : link.sourceKey)).sort()).toEqual(
+      [followup.key, reused.key].sort(),
+    );
+    const followupLinks = await createIssueLinksService(testDb).listLinks(followup.id, ownerKey);
+    expect(followupLinks).toHaveLength(1);
+    expect(followupLinks[0]).toMatchObject({ kind: 'related_to' });
+    expect(
+      followupLinks[0]!.sourceId === s.issue.id || followupLinks[0]!.targetId === s.issue.id,
+    ).toBe(true);
 
     const oldReviewKey = oldKeys.get(current!.reviewIssueId)!;
     await postOpened(`Fixes ${oldReviewKey}`, `Fixes ${oldReviewKey}`, `other-branch`);

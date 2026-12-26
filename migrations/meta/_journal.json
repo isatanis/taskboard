@@ -232,6 +232,13 @@
       "when": 1798319941687,
       "tag": "0032_issue_steps_backfill",
       "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1798319941688,
+      "tag": "0033_reanchor_step_followups",
+      "breakpoints": true
     }
   ]
 }

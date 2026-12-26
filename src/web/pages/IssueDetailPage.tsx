@@ -1055,6 +1055,7 @@ export default function IssueDetailPage() {
       <IssueSteps
         issueId={issue.id}
         issueStatus={issue.status}
+        workState={workState}
         onChanged={() => void refetch().catch(() => undefined)}
       />
 

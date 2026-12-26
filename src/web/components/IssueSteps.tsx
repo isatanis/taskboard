@@ -77,10 +77,12 @@ function StepQuestion({
 export default function IssueSteps({
   issueId,
   issueStatus,
+  workState,
   onChanged,
 }: {
   issueId: number;
   issueStatus: string;
+  workState: string;
   onChanged?: () => void;
 }) {
   const [steps, setSteps] = useState<WorkIssueStep[] | null>(null);
@@ -98,7 +100,7 @@ export default function IssueSteps({
 
   useEffect(() => {
     void load();
-  }, [load, issueStatus]);
+  }, [load, issueStatus, workState]);
 
   if (error !== null) {
     return (
