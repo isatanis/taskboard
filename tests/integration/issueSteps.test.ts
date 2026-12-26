@@ -662,6 +662,67 @@ describe.skipIf(!url)('review and QA steps', () => {
     expect(unknownItems[0]?.summary).toContain('could not observe');
   });
 
+  it('refuses an independent review of a submitted QA step', async () => {
+    const s = await setup();
+    await submitImplement(s, HEAD_A);
+    const [review] = await testDb.select().from(reviewRequests);
+    const [reviewIssue] = await testDb.select().from(issues).where(eq(issues.id, review!.reviewIssueId));
+    await submitVerdict(s, reviewIssue!.key, 'pass');
+    await postMerged(HEAD_A);
+
+    const [qa] = await testDb.select().from(qaRequests);
+    const [qaIssue] = await testDb.select().from(issues).where(eq(issues.id, qa!.qaIssueId));
+    const acquired = await s.queue.acquire(s.qa.owner, {
+      agentId: s.qa.agent.id,
+      issueKey: qaIssue!.key,
+      requestId: randomUUID(),
+    });
+    await createDeliveriesService(testDb).submit(
+      s.qa.owner,
+      { runId: acquired.work!.runId, requestId: randomUUID() },
+      {
+        summary: 'One criterion needs a signed-in session',
+        checks: [
+          { criterionId: 'c1', result: 'pass', evidence: 'local copy' },
+          { criterionId: 'c2', result: 'unknown', evidence: 'not observed' },
+        ],
+        artifacts: [{ role: 'qa_report', kind: 'report' as const, value: 'c2 not observed.' }],
+      },
+    );
+
+    const qaView = await createReconcileDeliveryService(testDb).getIssueWork(qa!.qaIssueId);
+    expect(qaView.delivery).not.toBeNull();
+    expect(qaView.availableActions).not.toContain('request_review');
+    expect(qaView.availableActions).toEqual(expect.arrayContaining(['accept']));
+
+    await expect(
+      createReviewsService(testDb).requestReview(qaView.delivery!.id, ownerKey, randomUUID(), {}),
+    ).rejects.toMatchObject({ status: 409 });
+
+    const refused = await req(
+      'POST',
+      `/api/v1/work/deliveries/${String(qaView.delivery!.id)}/review-requests`,
+      { requestId: randomUUID() },
+    );
+    expect(refused.status).toBe(409);
+
+    const rows = await testDb.select().from(issues);
+    expect(rows.map((row) => row.key).sort()).toEqual(['IS-1', 'IS-1-Q1', 'IS-1-R1']);
+    expect(rows.every((row) => row.sourceIssueId === null || row.sourceIssueId === s.issue.id)).toBe(
+      true,
+    );
+
+    const sourceView = await createReconcileDeliveryService(testDb).getIssueWork(s.issue.id);
+    expect(sourceView.steps.map((step) => step.key)).toEqual(['IS-1-R1', 'IS-1-Q1']);
+    const overview = await createWorkOverviewService(testDb).getOverview();
+    expect(
+      overview.sections.needsAttention.items.filter((item) => item.issueKey === 'IS-1'),
+    ).toHaveLength(1);
+    expect(
+      overview.sections.needsAttention.items.some((item) => item.issueKey.includes('Q1')),
+    ).toBe(false);
+  });
+
   it('counts a queued review as waiting work for the runner-offline alert', async () => {
     const s = await setup();
     await submitImplement(s, HEAD_A);

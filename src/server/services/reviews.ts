@@ -16,8 +16,9 @@ import {
   workOrders,
 } from '../db/schema.js';
 import { ApiError, firstIssueMessage, invalidResult } from '../lib/errors.js';
-import { listItem, quoteBlock } from '../lib/markdownBlocks.js';
 import { factoryRoleAllowsKind } from '../lib/factoryRole.js';
+import { isStepKind } from '../lib/issueSteps.js';
+import { listItem, quoteBlock } from '../lib/markdownBlocks.js';
 import { agentMatchesModelPolicy } from '../lib/modelPolicy.js';
 import { insertIssueTx } from './issues.js';
 import { allocateStepKeyTx } from './issueSteps.js';
@@ -647,6 +648,12 @@ export function createReviewsService(
         'A refinement proposal is not implementation evidence and cannot be independently reviewed; preview, apply or reject the proposal instead',
       );
     }
+    if (order.kind === 'qa' || isStepKind(issue.kind)) {
+      throw new ApiError(
+        409,
+        `Issue ${issue.key} is a review or QA step; a step delivery cannot be independently reviewed`,
+      );
+    }
     if (order.state !== 'submitted') {
       throw new ApiError(
         409,
@@ -762,6 +769,12 @@ export function createReviewsService(
   ): Promise<ReviewRecord> {
     const { ctx, delivery, run, artifacts, digest, existing } = args;
     const { issue, order, project } = ctx;
+    if (issue.kind !== 'task') {
+      throw new ApiError(
+        409,
+        `Issue ${issue.key} is not a task; a review step can only be created for a task`,
+      );
+    }
     const snapshot = order.snapshot;
     const at = now();
 

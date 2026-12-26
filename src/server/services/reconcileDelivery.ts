@@ -1098,6 +1098,7 @@ export function createReconcileDeliveryService(
             liveOrder.state === 'submitted' &&
             liveOrder.kind !== 'refine' &&
             liveOrder.kind !== 'review' &&
+            issue.kind === 'task' &&
             reviewGate !== null &&
             !reviewGate.validPass
           ) {
