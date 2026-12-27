@@ -4,51 +4,68 @@
 -- so the review is missing from the root task. Walk each nested source to
 -- the root task. Compare kind as text: a fresh database applies every
 -- migration in one transaction.
-WITH RECURSIVE ancestry AS (
-  SELECT
-    step.id AS step_id,
-    src.id AS ancestor_id,
-    src.kind AS ancestor_kind,
-    src.source_issue_id AS next_id,
-    ARRAY[step.id] AS path
-  FROM issues step
-  INNER JOIN issues src ON src.id = step.source_issue_id
-  WHERE step.kind::text <> 'task'
-    AND src.kind::text <> 'task'
-  UNION ALL
-  SELECT
-    ancestry.step_id,
-    parent.id,
-    parent.kind,
-    parent.source_issue_id,
-    ancestry.path || parent.id
-  FROM ancestry
-  INNER JOIN issues parent ON parent.id = ancestry.next_id
-  WHERE ancestry.ancestor_kind::text <> 'task'
-    AND NOT parent.id = ANY (ancestry.path)
-)
-UPDATE issues AS step
-SET source_issue_id = ancestry.ancestor_id
-FROM ancestry
-WHERE step.id = ancestry.step_id
-  AND ancestry.ancestor_kind::text = 'task'
-  AND step.source_issue_id IS DISTINCT FROM ancestry.ancestor_id;--> statement-breakpoint
--- 0033 re-anchored follow-ups of a nested review onto the QA step, and
--- left the review related_to that QA step. Point those links at the root
--- task. A related_to between two steps of the same root becomes each
--- step's link to that root. Skip the automatic related_to between a step
--- and its source. Do not change review_requests source bindings.
+-- Remember the old source of each re-parented step so the link rewrite
+-- below only moves that step off the QA issue, and leaves a related_to
+-- between two correctly attached steps of the same root untouched.
 DO $$
 DECLARE
   rec RECORD;
+  reparent RECORD;
   new_source integer;
   new_target integer;
   swapped integer;
-  step_id integer;
-  root_id integer;
   low_id integer;
   high_id integer;
 BEGIN
+  DROP TABLE IF EXISTS nested_step_reparents;
+  CREATE TEMP TABLE nested_step_reparents (
+    step_id integer PRIMARY KEY,
+    old_source_id integer NOT NULL,
+    root_id integer NOT NULL
+  );
+
+  INSERT INTO nested_step_reparents (step_id, old_source_id, root_id)
+  WITH RECURSIVE ancestry AS (
+    SELECT
+      step.id AS step_id,
+      src.id AS ancestor_id,
+      src.kind AS ancestor_kind,
+      src.source_issue_id AS next_id,
+      ARRAY[step.id] AS path
+    FROM issues step
+    INNER JOIN issues src ON src.id = step.source_issue_id
+    WHERE step.kind::text <> 'task'
+      AND src.kind::text <> 'task'
+    UNION ALL
+    SELECT
+      ancestry.step_id,
+      parent.id,
+      parent.kind,
+      parent.source_issue_id,
+      ancestry.path || parent.id
+    FROM ancestry
+    INNER JOIN issues parent ON parent.id = ancestry.next_id
+    WHERE ancestry.ancestor_kind::text <> 'task'
+      AND NOT parent.id = ANY (ancestry.path)
+  )
+  SELECT
+    step.id,
+    step.source_issue_id,
+    ancestry.ancestor_id
+  FROM ancestry
+  INNER JOIN issues step ON step.id = ancestry.step_id
+  WHERE ancestry.ancestor_kind::text = 'task'
+    AND step.source_issue_id IS DISTINCT FROM ancestry.ancestor_id;
+
+  UPDATE issues AS step
+  SET source_issue_id = nested_step_reparents.root_id
+  FROM nested_step_reparents
+  WHERE step.id = nested_step_reparents.step_id;
+
+  -- 0033 re-anchored follow-ups of a nested review onto the QA step, and
+  -- left the review related_to that QA step. Point those links at the root
+  -- task. Skip the automatic related_to between a step and its source.
+  -- Do not change review_requests source bindings.
   FOR rec IN
     SELECT
       l.id,
@@ -84,15 +101,20 @@ BEGIN
     END IF;
 
     IF new_source = new_target THEN
-      IF rec.kind::text = 'related_to' THEN
-        FOREACH step_id IN ARRAY ARRAY[rec.source_id, rec.target_id]
+      IF rec.kind::text = 'related_to' AND EXISTS (
+        SELECT 1
+        FROM nested_step_reparents n
+        WHERE (n.step_id = rec.source_id AND n.old_source_id = rec.target_id)
+           OR (n.step_id = rec.target_id AND n.old_source_id = rec.source_id)
+      ) THEN
+        FOR reparent IN
+          SELECT n.step_id, n.root_id
+          FROM nested_step_reparents n
+          WHERE (n.step_id = rec.source_id AND n.old_source_id = rec.target_id)
+             OR (n.step_id = rec.target_id AND n.old_source_id = rec.source_id)
         LOOP
-          SELECT source_issue_id INTO root_id FROM issues WHERE id = step_id;
-          IF root_id IS NULL OR root_id = step_id THEN
-            CONTINUE;
-          END IF;
-          low_id := LEAST(step_id, root_id);
-          high_id := GREATEST(step_id, root_id);
+          low_id := LEAST(reparent.step_id, reparent.root_id);
+          high_id := GREATEST(reparent.step_id, reparent.root_id);
           IF NOT EXISTS (
             SELECT 1
             FROM issue_links existing
@@ -130,4 +152,6 @@ BEGIN
       WHERE id = rec.id;
     END IF;
   END LOOP;
+
+  DROP TABLE IF EXISTS nested_step_reparents;
 END $$;

@@ -1114,6 +1114,7 @@ describe.skipIf(!url)('review and QA steps', () => {
     await insertRelatedTo(detachedReview.id, detachedFollowup.id);
     await insertRelatedTo(s.issue.id, boundFollowup.id);
     await insertRelatedTo(sourceReviewIssue!.id, sourceFollowup.id);
+    await insertRelatedTo(sourceReviewIssue!.id, qaIssue!.id);
 
     const preservedIds = new Set([
       s.issue.id,
@@ -1153,6 +1154,13 @@ describe.skipIf(!url)('review and QA steps', () => {
       s.issue.id,
       ownerKey,
     );
+    const siblingAfterBackfill = (await testDb.select().from(issueLinks)).filter(
+      (link) =>
+        link.kind === 'related_to' &&
+        ((link.sourceId === sourceReviewIssue!.id && link.targetId === qa!.qaIssueId) ||
+          (link.sourceId === qa!.qaIssueId && link.targetId === sourceReviewIssue!.id)),
+    );
+    expect(siblingAfterBackfill).toHaveLength(1);
 
     await runSqlFile('0034_root_nested_step_sources.sql');
 
@@ -1235,6 +1243,13 @@ describe.skipIf(!url)('review and QA steps', () => {
       detachedRelated[0]!.sourceId === s.issue.id ||
         detachedRelated[0]!.targetId === s.issue.id,
     ).toBe(true);
+    const siblingAfterRepair = boundReviewLinks.filter(
+      (link) =>
+        link.kind === 'related_to' &&
+        ((link.sourceId === sourceReviewIssue!.id && link.targetId === qa!.qaIssueId) ||
+          (link.sourceId === qa!.qaIssueId && link.targetId === sourceReviewIssue!.id)),
+    );
+    expect(siblingAfterRepair).toEqual(siblingAfterBackfill);
 
     const sourceLinksAfterRepair = await createIssueLinksService(testDb).listLinks(
       s.issue.id,
@@ -1256,5 +1271,60 @@ describe.skipIf(!url)('review and QA steps', () => {
     expect(await testDb.select().from(issueLinks).orderBy(asc(issueLinks.id))).toEqual(
       snapshotLinks,
     );
+  });
+
+  it('keeps a related_to link between two correctly attached steps of the same root', async () => {
+    const s = await setup();
+    await submitImplement(s, HEAD_A);
+    const [review] = await testDb.select().from(reviewRequests);
+    const [reviewIssue] = await testDb
+      .select()
+      .from(issues)
+      .where(eq(issues.id, review!.reviewIssueId));
+    await submitVerdict(s, reviewIssue!.key, 'pass');
+    await postMerged(HEAD_A);
+
+    const [qa] = await testDb.select().from(qaRequests);
+    const [qaIssue] = await testDb.select().from(issues).where(eq(issues.id, qa!.qaIssueId));
+    await insertRelatedTo(reviewIssue!.id, qaIssue!.id);
+
+    const [reviewBefore] = await testDb
+      .select()
+      .from(issues)
+      .where(eq(issues.id, reviewIssue!.id));
+    const [qaBefore] = await testDb.select().from(issues).where(eq(issues.id, qaIssue!.id));
+    expect(reviewBefore?.kind).toBe('review_step');
+    expect(reviewBefore?.sourceIssueId).toBe(s.issue.id);
+    expect(qaBefore?.kind).toBe('qa_step');
+    expect(qaBefore?.sourceIssueId).toBe(s.issue.id);
+
+    const linksBefore = await testDb.select().from(issueLinks).orderBy(asc(issueLinks.id));
+    const siblingBefore = linksBefore.filter(
+      (link) =>
+        link.kind === 'related_to' &&
+        ((link.sourceId === reviewIssue!.id && link.targetId === qaIssue!.id) ||
+          (link.sourceId === qaIssue!.id && link.targetId === reviewIssue!.id)),
+    );
+    expect(siblingBefore).toHaveLength(1);
+
+    await runSqlFile('0034_root_nested_step_sources.sql');
+
+    const [reviewAfter] = await testDb
+      .select()
+      .from(issues)
+      .where(eq(issues.id, reviewIssue!.id));
+    const [qaAfter] = await testDb.select().from(issues).where(eq(issues.id, qaIssue!.id));
+    expect(reviewAfter?.sourceIssueId).toBe(s.issue.id);
+    expect(qaAfter?.sourceIssueId).toBe(s.issue.id);
+
+    const linksAfter = await testDb.select().from(issueLinks).orderBy(asc(issueLinks.id));
+    expect(linksAfter).toEqual(linksBefore);
+
+    await runSqlFile('0034_root_nested_step_sources.sql');
+    expect(await testDb.select().from(issueLinks).orderBy(asc(issueLinks.id))).toEqual(linksBefore);
+    expect(await testDb.select().from(issues).where(eq(issues.id, reviewIssue!.id))).toEqual([
+      reviewAfter,
+    ]);
+    expect(await testDb.select().from(issues).where(eq(issues.id, qaIssue!.id))).toEqual([qaAfter]);
   });
 });
