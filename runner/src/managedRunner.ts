@@ -834,7 +834,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
             return 'abort';
           }
           try {
-            await withRequestTimeout('create_followup', () =>
+            const captured = await withRequestTimeout('create_followup', () =>
               client.createFollowup({
                 runId: control.runId,
                 requestId,
@@ -847,6 +847,7 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
                   : {}),
               }),
             );
+            if (captured.outcome !== 'merged') entry.followupsCreated++;
             done = true;
             break;
           } catch (err) {
@@ -876,7 +877,6 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
             }
           }
         }
-        if (done) entry.followupsCreated++;
       }
       return 'ok';
     };

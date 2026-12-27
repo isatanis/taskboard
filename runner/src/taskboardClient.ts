@@ -236,6 +236,7 @@ export interface ManagedFollowupPayload {
   sourceKey: string;
   linkId: number;
   repositoryIds: number[];
+  outcome?: 'created' | 'merged';
 }
 
 export interface ManagedAcquisitionPayload {

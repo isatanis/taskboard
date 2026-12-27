@@ -45,6 +45,7 @@ export async function truncateAll(db: Db): Promise<void> {
     'pull_request_merge_observations',
     'pr_merge_rule_receipts',
     'comments',
+    'followup_captures',
     'activities',
     'issue_questions',
     'work_receipts',

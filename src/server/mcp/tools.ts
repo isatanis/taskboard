@@ -1130,7 +1130,7 @@ export function registerTools(
     {
       title: 'Capture a follow-up from a managed run',
       description:
-        'Capture an unrelated defect spotted while working on your live managed run as a new unassigned backlog issue in the same project, linked `related_to` the source issue. Repositories default to the approved scope; `repository_ids` may only narrow that scope. The follow-up is never a sub-issue, a blocking dependency, an approval, or a closing reference, and capturing it changes neither the source approval nor the queue. Only the owning token of a running attempt may call this; replaying the same `request_id` with the same body returns the recorded follow-up.',
+        'Capture an observed, reproducible defect from your live managed run. Report only defects you observed, not ideas or improvements. If the title and description match an open or recently closed issue in the same project, the server adds a comment there instead of creating a new issue. Otherwise it opens a new unassigned backlog issue linked `related_to` the source issue (for a review or QA run, the issue that step checks, not the step). Repositories default to the approved scope; `repository_ids` may only narrow that scope. The follow-up is never a sub-issue, a blocking dependency, an approval, or a closing reference, and capturing it changes neither the source approval nor the queue. The response `outcome` is `created` or `merged`. Only the owning token of a running attempt may call this; replaying the same `request_id` with the same body returns the recorded follow-up.',
       inputSchema: mcpCreateFollowupInputSchema,
       outputSchema: followupResponseSchema,
     },

@@ -274,7 +274,7 @@ export function createQaService(
         : `Verify ${issue.key} after deploy`,
       description: deployCheck
         ? `Deploy check of ${issue.key} at ${qaTarget.appUrl}. Confirm the health URL reports the merge commit or a descendant and returns OK. Do not test product criteria.`
-        : `Read-only post-deploy QA of ${issue.key}, deployed at ${qaTarget.appUrl}. Test the changed path and one neighbouring flow as the instructions describe, record one check per criterion and a qa_report, and report each distinct defect as a follow-up. Do not change code.`,
+        : `Read-only post-deploy QA of ${issue.key}, deployed at ${qaTarget.appUrl}. Test the changed path and one neighbouring flow as the instructions describe, record one check per criterion and a qa_report, and report each distinct observed, reproducible defect as a follow-up. Do not report ideas or improvements, and do not change code.`,
       criteria,
       allowedRepositoryIds: [...source.allowedRepositoryIds],
       requiredCapabilities: [],

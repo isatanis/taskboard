@@ -28,6 +28,7 @@ import {
   HttpMcpClient,
   TaskboardToolError,
   type CapabilitiesPayload,
+  type ManagedFollowupPayload,
   type QuestionPayload,
 } from '../../runner/src/taskboardClient.js';
 
@@ -244,10 +245,11 @@ class FakeManagedClient implements ManagedTaskboardClient {
     if (this.downloadImpl) return this.downloadImpl(id);
     return Buffer.from(`file-${id}`);
   }
-  async createFollowup(input: { runId: number; requestId: string; title: string; descriptionMd?: string; repositoryIds?: number[] }) {
+  async createFollowup(input: { runId: number; requestId: string; title: string; descriptionMd?: string; repositoryIds?: number[] }): Promise<ManagedFollowupPayload> {
     const call = { ...input };
     this.followups.push(call);
-    if (this.followupImpl) await this.followupImpl(call);
+    const implResult = this.followupImpl ? await this.followupImpl(call) : undefined;
+    if (implResult !== undefined) return implResult as ManagedFollowupPayload;
     const n = this.followups.length;
     return {
       issueId: 900 + n,
@@ -259,6 +261,7 @@ class FakeManagedClient implements ManagedTaskboardClient {
       sourceKey: 'IS-42',
       linkId: 700 + n,
       repositoryIds: input.repositoryIds ?? [],
+      outcome: 'created',
     };
   }
   async askRunQuestion(runId: number, requestId: string, input: { questionMd: string; options?: string[]; recommendedDefaultMd?: string | null; handoffMd: string }) {
@@ -474,7 +477,7 @@ function makeHarness(opts: {
   client.followupImpl = async (call) => {
     events.push(`followup:${call.runId}`);
     followupCounter++;
-    if (opts.followupImpl) await opts.followupImpl(call, followupCounter);
+    if (opts.followupImpl) return opts.followupImpl(call, followupCounter);
   };
   if (opts.omitSubmit) {
     (client as unknown as { submitWork: unknown }).submitWork = undefined;
@@ -2146,6 +2149,36 @@ describe('managed runner follow-ups and resume refs (5C)', () => {
     expect(h.events.indexOf('followup:42')).toBeGreaterThanOrEqual(0);
     expect(h.events.indexOf('followup:42')).toBeLessThan(h.events.indexOf('submit:42'));
     expect(h.client.releases).toHaveLength(0);
+  });
+
+  it('does not count a merged follow-up as created', async () => {
+    const h = harness({
+      followupImpl: async () => ({
+        issueId: 901,
+        key: 'IS-901',
+        title: 'Already tracked',
+        status: 'todo',
+        projectId: 3,
+        sourceIssueId: 42,
+        sourceKey: 'IS-42',
+        linkId: 701,
+        repositoryIds: [7],
+        outcome: 'merged' as const,
+      }),
+    });
+    h.client.claimQueue = [work(42, h.clock)];
+    h.spawner.onSpawn = (req) =>
+      writeOutcome(req, {
+        ...(submissionDoc(42) as Record<string, unknown>),
+        followups: [{ title: 'Already tracked', description_md: 'Seen again' }],
+      });
+    const p = h.runner.pollOnce();
+    await untilSpawnPending(h.spawner, 42);
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    const summary = await p;
+    expect(summary.submitted).toBe(1);
+    expect(summary.followupsCreated).toBe(0);
+    expect(h.client.followups.map((f) => f.title)).toEqual(['Already tracked']);
   });
 
   it('question followups are created before ask_question', async () => {

@@ -7,6 +7,8 @@ import {
   activities,
   agentRuns,
   apiTokens,
+  comments,
+  followupCaptures,
   issueLinks,
   issueRepositories,
   issues as issuesTable,
@@ -170,6 +172,7 @@ describe.skipIf(!url)('follow-ups (5C)', () => {
     expect(created.status).toBe('backlog');
     expect(created.projectId).toBe(project.id);
     expect(created.sourceKey).toBe(source.key);
+    expect(created.outcome).toBe('created');
     // Default repositories come from the approved scope.
     expect([...created.repositoryIds].sort((a, b) => a - b)).toEqual(
       [repo1.id, repo2.id].sort((a, b) => a - b),
@@ -225,6 +228,7 @@ describe.skipIf(!url)('follow-ups (5C)', () => {
     });
     expect(replayed.issueId).toBe(created.issueId);
     expect(replayed.key).toBe(created.key);
+    expect(replayed.outcome).toBe('created');
     expect(await relatedLinksBetween(source.id, created.issueId)).toHaveLength(1);
     expect(
       await testDb
@@ -300,26 +304,552 @@ describe.skipIf(!url)('follow-ups (5C)', () => {
     ).toEqual([]);
   });
 
-  it('duplicate titles under different request ids are not merged; both surface as related links only', async () => {
-    const { issue: source, owner, work } = await liveRun();
+  it('merges a matching follow-up into an open issue with one comment and no new issue', async () => {
+    const { project, issue: source, owner, work } = await liveRun();
+    const existing = await insertUnqueuedIssue(testDb, {
+      projectId: project.id,
+      title: 'Save button does nothing',
+      descriptionMd: 'Click save on the issue page. Expected saved. Actual nothing happens.',
+    });
+    const hookEvents: Array<Record<string, unknown>> = [];
+    const fakeAutomations = {
+      runForEvent: async (event: Record<string, unknown>) => {
+        hookEvents.push(event);
+      },
+    } as unknown as AutomationsService;
+    const runsSvc = createRunsService(testDb, { now, automations: fakeAutomations });
+    const requestId = randomUUID();
+    const body = {
+      title: 'Save button does nothing',
+      descriptionMd: 'Click save on the issue page. Expected saved. Actual nothing happens.',
+    };
+
+    const merged = await runsSvc.createFollowup(owner, { runId: work.runId, requestId }, body);
+    expect(merged.outcome).toBe('merged');
+    expect(merged.issueId).toBe(existing.id);
+    expect(merged.key).toBe(existing.key);
+    expect(
+      await testDb.select().from(issuesTable).where(eq(issuesTable.title, 'Save button does nothing')),
+    ).toHaveLength(1);
+    const mergeComments = await testDb
+      .select()
+      .from(comments)
+      .where(and(eq(comments.issueId, existing.id), eq(comments.authorKind, 'agent')));
+    expect(mergeComments).toHaveLength(1);
+    expect(mergeComments[0]!.bodyMd).toContain(source.key);
+    expect(mergeComments[0]!.bodyMd).toContain('Save button does nothing');
+    expect(mergeComments[0]!.bodyMd).toContain('Actual nothing happens');
+    expect(await relatedLinksBetween(source.id, existing.id)).toHaveLength(1);
+    expect(hookEvents).toEqual([
+      { type: 'agent_comment', issueId: existing.id, commentId: mergeComments[0]!.id },
+    ]);
+    expect((await issueRow(existing.id)).status).toBe(existing.status);
+
+    const replayed = await runsSvc.createFollowup(owner, { runId: work.runId, requestId }, body);
+    expect(replayed).toEqual(merged);
+    expect(
+      await testDb
+        .select()
+        .from(comments)
+        .where(and(eq(comments.issueId, existing.id), eq(comments.authorKind, 'agent'))),
+    ).toHaveLength(1);
+    expect(await relatedLinksBetween(source.id, existing.id)).toHaveLength(1);
+    expect(hookEvents).toHaveLength(1);
+    expect(await testDb.select().from(followupCaptures)).toHaveLength(1);
+  });
+
+  it('creates a new issue when the same title has a clearly different description', async () => {
+    const { project, issue: source, owner, work } = await liveRun();
+    await insertUnqueuedIssue(testDb, {
+      projectId: project.id,
+      title: 'Save button does nothing',
+      descriptionMd: 'Click save on the issue page. Expected saved. Actual nothing happens.',
+    });
+    const created = await createRunsService(testDb, { now }).createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      {
+        title: 'Save button does nothing',
+        descriptionMd: 'Open the reports page and export CSV. Expected a download. Actual an empty file.',
+      },
+    );
+    expect(created.outcome).toBe('created');
+    expect(created.key).not.toBe(source.key);
+    expect(
+      await testDb.select().from(issuesTable).where(eq(issuesTable.title, 'Save button does nothing')),
+    ).toHaveLength(2);
+  });
+
+  it('matches a recently closed issue and ignores one closed more than 30 days ago', async () => {
+    const { project, owner, work } = await liveRun();
+    const recent = await insertUnqueuedIssue(testDb, {
+      projectId: project.id,
+      title: 'Login form rejects valid passwords',
+      descriptionMd: 'Sign in with a known account. Expected the issue list. Actual an error.',
+    });
+    const old = await insertUnqueuedIssue(testDb, {
+      projectId: project.id,
+      title: 'Board card drag fails',
+      descriptionMd: 'Drag a card to Done. Expected the card to move. Actual it snaps back.',
+    });
+    await testDb.update(issuesTable).set({ status: 'done' }).where(eq(issuesTable.id, recent.id));
+    await testDb.update(issuesTable).set({ status: 'cancelled' }).where(eq(issuesTable.id, old.id));
+    await testDb.insert(activities).values([
+      {
+        issueId: recent.id,
+        kind: 'status_changed',
+        payload: { from: 'todo', to: 'done' },
+        createdAt: new Date(BASE_MS - 10 * 24 * 60 * 60 * 1000),
+      },
+      {
+        issueId: old.id,
+        kind: 'status_changed',
+        payload: { from: 'todo', to: 'cancelled' },
+        createdAt: new Date(BASE_MS - 31 * 24 * 60 * 60 * 1000),
+      },
+    ]);
     const runsSvc = createRunsService(testDb, { now });
-    const body = { title: 'Same sounding defect', descriptionMd: 'First report' };
+    const merged = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      {
+        title: 'Login form rejects valid passwords',
+        descriptionMd: 'Sign in with a known account. Expected the issue list. Actual an error.',
+      },
+    );
+    expect(merged).toMatchObject({ outcome: 'merged', issueId: recent.id });
+    expect((await issueRow(recent.id)).status).toBe('done');
 
-    const first = await runsSvc.createFollowup(owner, { runId: work.runId, requestId: randomUUID() }, body);
-    const second = await runsSvc.createFollowup(owner, { runId: work.runId, requestId: randomUUID() }, body);
+    const created = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      {
+        title: 'Board card drag fails',
+        descriptionMd: 'Drag a card to Done. Expected the card to move. Actual it snaps back.',
+      },
+    );
+    expect(created.outcome).toBe('created');
+    expect(created.issueId).not.toBe(old.id);
+  });
+
+  it('does not match the source issue, a parent issue, or a review step', async () => {
+    const { project, issue: source, owner, work } = await liveRun();
+    const parent = await insertUnqueuedIssue(testDb, {
+      projectId: project.id,
+      title: 'Parent container defect',
+      descriptionMd: 'Parent description of the container.',
+    });
+    await insertUnqueuedIssue(testDb, {
+      projectId: project.id,
+      title: 'Child of container',
+      parentId: parent.id,
+    });
+    await testDb.insert(issuesTable).values({
+      projectId: project.id,
+      key: `${source.key}-R1`,
+      kind: 'review_step',
+      sourceIssueId: source.id,
+      title: 'Step lookalike defect',
+      descriptionMd: 'Found on the review step.',
+    });
+    const runsSvc = createRunsService(testDb, { now });
+
+    const againstSource = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      { title: source.title, descriptionMd: source.descriptionMd },
+    );
+    expect(againstSource.outcome).toBe('created');
+    expect(againstSource.issueId).not.toBe(source.id);
+
+    const againstParent = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      { title: parent.title, descriptionMd: parent.descriptionMd },
+    );
+    expect(againstParent.outcome).toBe('created');
+    expect(againstParent.issueId).not.toBe(parent.id);
+
+    const againstStep = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      { title: 'Step lookalike defect', descriptionMd: 'Found on the review step.' },
+    );
+    expect(againstStep.outcome).toBe('created');
+  });
+
+  it('two equivalent creates from one run produce one issue', async () => {
+    const { owner, work } = await liveRun();
+    const runsSvc = createRunsService(testDb, { now });
+    const body = {
+      title: 'Sidebar collapse loses the filter',
+      descriptionMd: 'Collapse the sidebar. Expected the filter to stay. Actual the filter resets.',
+    };
+    const first = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      body,
+    );
+    const second = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      body,
+    );
+    expect(first.outcome).toBe('created');
+    expect(second).toMatchObject({ outcome: 'merged', issueId: first.issueId });
+    expect(
+      await testDb.select().from(issuesTable).where(eq(issuesTable.title, body.title)),
+    ).toHaveLength(1);
+    expect(await testDb.select().from(followupCaptures)).toHaveLength(1);
+  });
+
+  it('two equivalent follow-ups from one run produce one issue and one comment', async () => {
+    const { project, owner, work } = await liveRun();
+    const existing = await insertUnqueuedIssue(testDb, {
+      projectId: project.id,
+      title: 'Filter chips stay selected',
+      descriptionMd: 'Clear the status filter. Expected all issues. Actual the chip stays selected.',
+    });
+    const runsSvc = createRunsService(testDb, { now });
+    const body = {
+      title: 'Filter chips stay selected',
+      descriptionMd: 'Clear the status filter. Expected all issues. Actual the chip stays selected.',
+    };
+    const first = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      body,
+    );
+    const second = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      body,
+    );
+    expect(first).toMatchObject({ outcome: 'merged', issueId: existing.id });
+    expect(second).toMatchObject({ outcome: 'merged', issueId: existing.id });
+    expect(
+      await testDb
+        .select()
+        .from(comments)
+        .where(and(eq(comments.issueId, existing.id), eq(comments.authorKind, 'agent'))),
+    ).toHaveLength(1);
+    expect(
+      await testDb.select().from(issuesTable).where(eq(issuesTable.title, body.title)),
+    ).toHaveLength(1);
+  });
+
+  it('keeps a later same-title report that is a different defect after merging into an empty issue', async () => {
+    const { project, issue: source, owner, work } = await liveRun();
+    const existing = await insertUnqueuedIssue(testDb, {
+      projectId: project.id,
+      title: 'Export fails',
+      descriptionMd: '',
+    });
+    const runsSvc = createRunsService(testDb, { now });
+    const first = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      {
+        title: 'Export fails',
+        descriptionMd: 'CSV download from reports page is an empty file.',
+      },
+    );
+    const second = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      {
+        title: 'Export fails',
+        descriptionMd: 'PDF invoice button throws 500 for archived customers.',
+      },
+    );
+    expect(first).toMatchObject({ outcome: 'merged', issueId: existing.id });
+    expect(second).toMatchObject({ outcome: 'merged', issueId: existing.id });
+    const mergeComments = await testDb
+      .select()
+      .from(comments)
+      .where(and(eq(comments.issueId, existing.id), eq(comments.authorKind, 'agent')));
+    expect(mergeComments).toHaveLength(2);
+    expect(mergeComments.some((row) => row.bodyMd.includes('CSV download from reports page'))).toBe(
+      true,
+    );
+    expect(mergeComments.some((row) => row.bodyMd.includes('PDF invoice button throws 500'))).toBe(
+      true,
+    );
+    expect(mergeComments.every((row) => row.bodyMd.includes(source.key))).toBe(true);
+    expect(await testDb.select().from(followupCaptures)).toHaveLength(2);
+    expect(
+      await testDb.select().from(issuesTable).where(eq(issuesTable.title, 'Export fails')),
+    ).toHaveLength(1);
+  });
+
+  it('keeps a later same-run report that differs only inside a fenced block', async () => {
+    const { owner, work } = await liveRun();
+    const runsSvc = createRunsService(testDb, { now });
+    const firstBody = {
+      title: 'Export crashes',
+      descriptionMd: [
+        'Run the command and read the error:',
+        '```',
+        'export --csv',
+        'TypeError: rows undefined',
+        '```',
+      ].join('\n'),
+    };
+    const secondBody = {
+      title: 'Export crashes',
+      descriptionMd: [
+        'Run the command and read the error:',
+        '```',
+        'export --pdf',
+        'ECONNREFUSED renderer 9000',
+        '```',
+      ].join('\n'),
+    };
+    const first = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      firstBody,
+    );
+    const second = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      secondBody,
+    );
+    expect(first.outcome).toBe('created');
     expect(second.issueId).not.toBe(first.issueId);
-    expect(second.key).not.toBe(first.key);
-    expect(await relatedLinksBetween(source.id, first.issueId)).toHaveLength(1);
-    expect(await relatedLinksBetween(source.id, second.issueId)).toHaveLength(1);
+    expect(second.outcome).toBe('created');
+    expect(
+      await testDb.select().from(issuesTable).where(eq(issuesTable.title, 'Export crashes')),
+    ).toHaveLength(2);
+    expect(await testDb.select().from(followupCaptures)).toHaveLength(2);
+  });
 
-    // Review-only surfacing: no automatic duplicate_of (or blocks, or
-    // parent) link was fabricated between the look-alikes.
-    const allLinks = await testDb.select().from(issueLinks);
-    expect(allLinks.filter((l) => l.kind === 'duplicate_of')).toEqual([]);
-    expect(allLinks.filter((l) => l.kind === 'blocks')).toEqual([]);
-    expect(allLinks.length).toBe(2);
-    expect((await issueRow(first.issueId)).parentId).toBeNull();
-    expect((await issueRow(second.issueId)).parentId).toBeNull();
+  it('keeps a later same-run report that shares prose but names a different failure', async () => {
+    const { owner, work } = await liveRun();
+    const runsSvc = createRunsService(testDb, { now });
+    const shared =
+      'Open the reports page, choose the current filter, click export, wait for the download, then inspect the response.';
+    const first = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      { title: 'Export crashes', descriptionMd: `${shared} HTTP 500 for CSV.` },
+    );
+    const second = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      { title: 'Export crashes', descriptionMd: `${shared} HTTP 404 for PDF.` },
+    );
+    expect(first.outcome).toBe('created');
+    expect(second).toMatchObject({ outcome: 'merged', issueId: first.issueId });
+    const mergeComments = await testDb
+      .select()
+      .from(comments)
+      .where(and(eq(comments.issueId, first.issueId), eq(comments.authorKind, 'agent')));
+    expect(mergeComments).toHaveLength(1);
+    expect(mergeComments[0]!.bodyMd).toContain('HTTP 404 for PDF');
+    expect(await testDb.select().from(followupCaptures)).toHaveLength(2);
+    expect(
+      await testDb.select().from(issuesTable).where(eq(issuesTable.title, 'Export crashes')),
+    ).toHaveLength(1);
+  });
+
+  it('keeps a later same-run report that differs only by a one-character exit code', async () => {
+    const { owner, work } = await liveRun();
+    const runsSvc = createRunsService(testDb, { now });
+    const first = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      { title: 'Export crashes', descriptionMd: '```\nexit 1\n```' },
+    );
+    const second = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      { title: 'Export crashes', descriptionMd: '```\nexit 2\n```' },
+    );
+    expect(first.outcome).toBe('created');
+    expect(second.issueId).not.toBe(first.issueId);
+    expect(
+      await testDb.select().from(issuesTable).where(eq(issuesTable.title, 'Export crashes')),
+    ).toHaveLength(2);
+    expect(await testDb.select().from(followupCaptures)).toHaveLength(2);
+  });
+
+  it('two identical fence-only follow-ups from one run produce one issue', async () => {
+    const { owner, work } = await liveRun();
+    const runsSvc = createRunsService(testDb, { now });
+    const body = {
+      title: 'Export crashes',
+      descriptionMd: ['```', 'TypeError: rows undefined', '    at exportCsv (export.ts:12)', '```'].join(
+        '\n',
+      ),
+    };
+    const first = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      body,
+    );
+    const second = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      body,
+    );
+    expect(first.outcome).toBe('created');
+    expect(second).toMatchObject({ outcome: 'merged', issueId: first.issueId });
+    expect(
+      await testDb.select().from(issuesTable).where(eq(issuesTable.title, body.title)),
+    ).toHaveLength(1);
+    expect(await testDb.select().from(followupCaptures)).toHaveLength(1);
+  });
+
+  it('merges an identical fence-only follow-up into an open issue', async () => {
+    const { project, owner, work } = await liveRun();
+    const descriptionMd = ['```', 'TypeError: rows undefined', '    at exportCsv (export.ts:12)', '```'].join(
+      '\n',
+    );
+    const existing = await insertUnqueuedIssue(testDb, {
+      projectId: project.id,
+      title: 'Export crashes',
+      descriptionMd,
+    });
+    const merged = await createRunsService(testDb, { now }).createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      { title: 'Export crashes', descriptionMd },
+    );
+    expect(merged).toMatchObject({ outcome: 'merged', issueId: existing.id });
+    expect(
+      await testDb.select().from(issuesTable).where(eq(issuesTable.title, 'Export crashes')),
+    ).toHaveLength(1);
+    const mergeComments = await testDb
+      .select()
+      .from(comments)
+      .where(and(eq(comments.issueId, existing.id), eq(comments.authorKind, 'agent')));
+    expect(mergeComments).toHaveLength(1);
+  });
+
+  it('keeps a detailed later report when the same run first created an empty issue', async () => {
+    const { owner, work } = await liveRun();
+    const runsSvc = createRunsService(testDb, { now });
+    const first = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      { title: 'Export fails', descriptionMd: '' },
+    );
+    const second = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      {
+        title: 'Export fails',
+        descriptionMd: 'PDF invoice button throws 500 for archived customers.',
+      },
+    );
+    expect(first.outcome).toBe('created');
+    expect(second).toMatchObject({ outcome: 'merged', issueId: first.issueId });
+    expect(
+      await testDb.select().from(issuesTable).where(eq(issuesTable.title, 'Export fails')),
+    ).toHaveLength(1);
+    const mergeComments = await testDb
+      .select()
+      .from(comments)
+      .where(and(eq(comments.issueId, first.issueId), eq(comments.authorKind, 'agent')));
+    expect(mergeComments).toHaveLength(1);
+    expect(mergeComments[0]!.bodyMd).toContain('PDF invoice button throws 500');
+    expect(await testDb.select().from(followupCaptures)).toHaveLength(2);
+  });
+
+  it('records an implement follow-up on the source timeline', async () => {
+    const { project, issue: source, owner, work } = await liveRun();
+    const created = await createRunsService(testDb, { now }).createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      { title: 'Timeline defect', descriptionMd: 'Shown on the source timeline.' },
+    );
+    const existing = await insertUnqueuedIssue(testDb, {
+      projectId: project.id,
+      title: 'Merged timeline defect',
+      descriptionMd: 'Shown on the source timeline after a merge.',
+    });
+    const merged = await createRunsService(testDb, { now }).createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      {
+        title: 'Merged timeline defect',
+        descriptionMd: 'Shown on the source timeline after a merge.',
+      },
+    );
+    expect(merged).toMatchObject({ outcome: 'merged', issueId: existing.id });
+    const timeline = await testDb
+      .select()
+      .from(comments)
+      .where(and(eq(comments.issueId, source.id), eq(comments.authorKind, 'system')));
+    expect(timeline.some((row) => row.bodyMd.includes(`Created follow-up ${created.key}`))).toBe(true);
+    expect(timeline.some((row) => row.bodyMd.includes(`Merged follow-up into ${existing.key}`))).toBe(
+      true,
+    );
+  });
+
+  it('records a review follow-up even when the source already has sub-issues', async () => {
+    const { project, issue: source, agent, owner, token } = await liveRun();
+    const child = await insertUnqueuedIssue(testDb, {
+      projectId: project.id,
+      title: 'Child of source',
+    });
+    // The live source order refuses a normal attach; set the parent
+    // directly so the follow-up path sees a planning-container source.
+    await testDb.update(issuesTable).set({ parentId: source.id }).where(eq(issuesTable.id, child.id));
+    const [step] = await testDb
+      .insert(issuesTable)
+      .values({
+        projectId: project.id,
+        key: `${source.key}-R1`,
+        kind: 'review_step',
+        sourceIssueId: source.id,
+        title: `Review ${source.key}`,
+        descriptionMd: '',
+      })
+      .returning();
+    const [order] = await testDb
+      .insert(workOrders)
+      .values({
+        issueId: step.id,
+        state: 'running',
+        kind: 'review',
+        scopeVersion: (await issueRow(step.id)).scopeVersion,
+        snapshot: {
+          objective: 'Review',
+          description: '',
+          criteria: [{ id: 'c1', text: 'Reviewed' }],
+          allowedRepositoryIds: [],
+          requiredCapabilities: [],
+          requiredArtifactRoles: [{ role: 'verdict', kind: 'report' }],
+          requiresHumanReview: false,
+          maxAttempts: 3,
+          initialBaseCommits: [],
+        },
+      })
+      .returning();
+    const [run] = await testDb
+      .insert(agentRuns)
+      .values({
+        orderId: order.id,
+        issueId: step.id,
+        agentId: agent.id,
+        ownerTokenId: token.id,
+        attempt: 1,
+        state: 'running',
+        expiresAt: new Date(BASE_MS + 15 * 60_000),
+        agentDisplayName: 'Runner',
+      })
+      .returning();
+
+    const created = await createRunsService(testDb, { now }).createFollowup(
+      owner,
+      { runId: run.id, requestId: randomUUID() },
+      { title: 'Review defect on a parent source', descriptionMd: 'Found while reviewing.' },
+    );
+    expect(created.outcome).toBe('created');
+    expect(created.sourceIssueId).toBe(source.id);
+    expect(await relatedLinksBetween(source.id, created.issueId)).toHaveLength(1);
   });
 
   it('create_followup is exposed over MCP and replays to the same key', async () => {
@@ -368,6 +898,7 @@ describe.skipIf(!url)('follow-ups (5C)', () => {
     expect(first.sourceKey).toBe(source.key);
     expect(first.key).not.toBe(source.key);
     expect(first.status).toBe('backlog');
+    expect(first.outcome).toBe('created');
 
     const replayCall = await rpc('tools/call', { name: 'create_followup', arguments: args });
     const replayed = replayCall?.result?.structuredContent;

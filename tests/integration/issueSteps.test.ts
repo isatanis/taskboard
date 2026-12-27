@@ -537,7 +537,16 @@ describe.skipIf(!url)('review and QA steps', () => {
       { runId: acquired.work!.runId, requestId: randomUUID() },
       { title: 'Unrelated defect from review', descriptionMd: 'Found while reviewing.' },
     );
-    expect(followup).toMatchObject({ sourceIssueId: s.issue.id, sourceKey: 'IS-1' });
+    expect(followup).toMatchObject({ sourceIssueId: s.issue.id, sourceKey: 'IS-1', outcome: 'created' });
+    const view = await createReconcileDeliveryService(testDb).getIssueWork(s.issue.id);
+    expect(view.steps.find((row) => row.id === step!.id)?.followups).toEqual([
+      {
+        outcome: 'created',
+        issueId: followup.issueId,
+        key: followup.key,
+        title: 'Unrelated defect from review',
+      },
+    ]);
 
     const sourceLinks = await createIssueLinksService(testDb).listLinks(s.issue.id, ownerKey);
     expect(sourceLinks).toHaveLength(1);

@@ -1,6 +1,6 @@
 import { and, asc, desc, eq, gt, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
-import { agentRuns, apiTokens, issueLinks, issueQuestions, issueRepositories, issues, reviewRequests, workEvents, workOrders } from '../db/schema.js';
+import { agentRuns, apiTokens, comments, followupCaptures, issueLinks, issueQuestions, issueRepositories, issues, reviewRequests, workEvents, workOrders } from '../db/schema.js';
 import { ApiError, firstIssueMessage } from '../lib/errors.js';
 import type { AgentTokenActor } from '../lib/attribution.js';
 import { insertIssueQuestionRow, type IssueQuestionRow } from '../lib/questions.js';
@@ -16,6 +16,7 @@ import { insertIssueTx } from './issues.js';
 import { isStepKind } from '../lib/issueSteps.js';
 import { autoQueueIssueTx } from './autoQueue.js';
 import { assertNotContainer } from './issueLinks.js';
+import { findFollowupDuplicate, findSameRunEquivalentCapture } from './followupMatch.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
 import { insertWorkEvent, runUsageColumns } from './workEvents.js';
 import {
@@ -113,13 +114,16 @@ export interface RunsService {
   ask(owner: RunOwner, ref: RunRef, input: AskRunQuestionRequest): Promise<IssueQuestionRow>;
   /**
    * Capture a follow-up from a live attempt (5C): only the fenced run
-   * owner may propose one. Creates an unassigned backlog issue in the
-   * source project (normal counter, repositories defaulting to the
-   * approved scope and never extending it) linked `related_to` the
-   * source — never a sub-issue, `blocks` edge, approval, or closing
-   * reference. Receipt-replayed by request UUID; stale, cancelled,
-   * waiting, or otherwise non-running attempts are refused. The
-   * recorded `issue_created` automation hook fires once, after commit.
+   * owner may propose one. A likely duplicate of an open or recently
+   * closed issue in the same project is merged as one agent comment on
+   * that issue; otherwise this creates an unassigned backlog issue
+   * (normal counter, repositories defaulting to the approved scope and
+   * never extending it) linked `related_to` the source — never a
+   * sub-issue, `blocks` edge, approval, or closing reference.
+   * Receipt-replayed by request UUID; stale, cancelled, waiting, or
+   * otherwise non-running attempts are refused. The recorded
+   * `issue_created` hook fires once after a create; a merge fires the
+   * `agent_comment` hook instead.
    */
   createFollowup(
     owner: RunOwner,
@@ -158,6 +162,80 @@ async function loadFollowupAnchor(
     if (source) return source;
   }
   return { id: issue.id, key: issue.key };
+}
+
+async function loadIssueRepositoryIds(
+  executor: Pick<Db, 'select'>,
+  issueId: number,
+): Promise<number[]> {
+  const repoRows = await executor
+    .select({ repositoryId: issueRepositories.repositoryId })
+    .from(issueRepositories)
+    .where(eq(issueRepositories.issueId, issueId))
+    .orderBy(asc(issueRepositories.repositoryId));
+  return repoRows.map((row) => row.repositoryId);
+}
+
+async function ensureRelatedLink(
+  executor: Executor,
+  leftId: number,
+  rightId: number,
+): Promise<{ id: number }> {
+  const sourceId = Math.min(leftId, rightId);
+  const targetId = Math.max(leftId, rightId);
+  const [existing] = await executor
+    .select({ id: issueLinks.id })
+    .from(issueLinks)
+    .where(
+      and(
+        eq(issueLinks.kind, 'related_to'),
+        eq(issueLinks.sourceId, sourceId),
+        eq(issueLinks.targetId, targetId),
+      ),
+    )
+    .limit(1);
+  if (existing) return existing;
+  const [link] = await executor
+    .insert(issueLinks)
+    .values({ sourceId, targetId, kind: 'related_to' })
+    .returning({ id: issueLinks.id });
+  return link;
+}
+
+async function followupResponseForIssue(
+  executor: Pick<Db, 'select'>,
+  issue: Pick<IssueRow, 'id' | 'key' | 'title' | 'status' | 'projectId'>,
+  source: { id: number; key: string },
+  linkId: number,
+  outcome: FollowupResponse['outcome'],
+): Promise<FollowupResponse> {
+  return {
+    issueId: issue.id,
+    key: issue.key,
+    title: issue.title,
+    status: issue.status,
+    projectId: issue.projectId,
+    sourceIssueId: source.id,
+    sourceKey: source.key,
+    linkId,
+    repositoryIds: await loadIssueRepositoryIds(executor, issue.id),
+    outcome,
+  };
+}
+
+function mergeCommentBody(sourceKey: string, title: string, descriptionMd: string): string {
+  const description = descriptionMd.trim() === '' ? '_No description._' : descriptionMd;
+  return `Follow-up from ${sourceKey} matches this issue.\n\n**${title}**\n\n${description}`;
+}
+
+function implementTimelineBody(
+  outcome: FollowupResponse['outcome'],
+  key: string,
+  title: string,
+): string {
+  return outcome === 'merged'
+    ? `Merged follow-up into ${key}: ${title}`
+    : `Created follow-up ${key}: ${title}`;
 }
 
 /**
@@ -970,9 +1048,10 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
       : undefined;
 
     // Captured inside the winning transaction for the one post-commit
-    // `issue_created` hook (the standard creation hook); a replay
-    // never reaches it, so the hook fires exactly once per follow-up.
+    // hook; a replay never reaches it. Create fires `issue_created`;
+    // merge fires `agent_comment` for the evidence comment.
     let createdIssueId: number | undefined;
+    let mergedComment: { issueId: number; commentId: number } | undefined;
 
     type FollowupOutcome = FollowupResponse | { expired: true };
     const outcome = await withReceipt<FollowupOutcome>(
@@ -1022,7 +1101,101 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
         }
 
         // Review and QA findings attach to the issue they checked, not the step.
+        // The source may already be a planning container (full QA still
+        // runs on a parent); refusing here would drop the defect.
         const anchor = await loadFollowupAnchor(tx, ctx.issue);
+        const stepIssueId = isStepKind(ctx.issue.kind) ? ctx.issue.id : null;
+
+        const isPlanningContainer = async (issueId: number): Promise<boolean> => {
+          const [child] = await tx
+            .select({ id: issues.id })
+            .from(issues)
+            .where(eq(issues.parentId, issueId))
+            .limit(1);
+          return child !== undefined;
+        };
+
+        const recordCapture = async (
+          disposition: FollowupResponse['outcome'],
+          issueId: number,
+          commentId: number | null,
+        ): Promise<void> => {
+          await tx.insert(followupCaptures).values({
+            sourceIssueId: anchor.id,
+            stepIssueId,
+            runId: ctx.run.id,
+            disposition,
+            issueId,
+            commentId,
+            title: data.title,
+            descriptionMd: data.descriptionMd,
+          });
+          if (stepIssueId === null) {
+            const [target] = await tx
+              .select({ key: issues.key, title: issues.title })
+              .from(issues)
+              .where(eq(issues.id, issueId))
+              .limit(1);
+            if (target) {
+              await tx.insert(comments).values({
+                issueId: anchor.id,
+                authorKind: 'system',
+                bodyMd: implementTimelineBody(disposition, target.key, data.title),
+              });
+            }
+          }
+        };
+
+        const mergeInto = async (
+          matchedId: number,
+          writeComment: boolean,
+        ): Promise<FollowupResponse | null> => {
+          const matched = await lockIssueRow(tx, matchedId);
+          // A match that became a parent after the scan cannot take a
+          // `related_to` link. Create instead of dropping the defect.
+          if (await isPlanningContainer(matched.id)) return null;
+          const link = await ensureRelatedLink(tx, anchor.id, matched.id);
+          let commentId: number | null = null;
+          if (writeComment) {
+            const [comment] = await tx
+              .insert(comments)
+              .values({
+                issueId: matched.id,
+                authorKind: 'agent',
+                bodyMd: mergeCommentBody(anchor.key, data.title, data.descriptionMd),
+              })
+              .returning({ id: comments.id });
+            commentId = comment.id;
+            mergedComment = { issueId: matched.id, commentId: comment.id };
+            await bumpContext(tx, matched.id);
+            await recordCapture('merged', matched.id, commentId);
+          }
+          await bumpContext(tx, ctx.issue.id);
+          if (anchor.id !== ctx.issue.id) await bumpContext(tx, anchor.id);
+          return followupResponseForIssue(tx, matched, anchor, link.id, 'merged');
+        };
+
+        const prior = await findSameRunEquivalentCapture(tx, {
+          runId: ctx.run.id,
+          title: data.title,
+          descriptionMd: data.descriptionMd,
+        });
+        if (prior) {
+          const value = await mergeInto(prior.issueId, false);
+          if (value) return { resultRef: `merged:${prior.issueId}`, value };
+        }
+
+        const duplicate = await findFollowupDuplicate(tx, {
+          projectId: ctx.issue.projectId,
+          title: data.title,
+          descriptionMd: data.descriptionMd,
+          excludeIds: [ctx.issue.id, anchor.id],
+          at,
+        });
+        if (duplicate) {
+          const value = await mergeInto(duplicate.id, true);
+          if (value) return { resultRef: `merged:${duplicate.id}`, value };
+        }
 
         const followup = await insertIssueTx(
           tx,
@@ -1039,37 +1212,23 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
         );
         await autoQueueIssueTx(tx, followup.id);
         await assertNotContainer(tx, followup);
-        // `related_to` is stored with sorted ids (5A canonical form).
-        const [sourceId, targetId] =
-          anchor.id < followup.id ? [anchor.id, followup.id] : [followup.id, anchor.id];
-        const [link] = await tx
-          .insert(issueLinks)
-          .values({ sourceId, targetId, kind: 'related_to' })
-          .returning();
+        const link = await ensureRelatedLink(tx, anchor.id, followup.id);
         // The new related fact renders in the source run's context, so
         // its version advances once in this transaction; the follow-up
         // itself starts at version 1 with no live reader to notify.
         await bumpContext(tx, ctx.issue.id);
         if (anchor.id !== ctx.issue.id) await bumpContext(tx, anchor.id);
+        await recordCapture('created', followup.id, null);
         createdIssueId = followup.id;
-        const value: FollowupResponse = {
-          issueId: followup.id,
-          key: followup.key,
-          title: followup.title,
-          status: followup.status,
-          projectId: followup.projectId,
-          sourceIssueId: anchor.id,
-          sourceKey: anchor.key,
-          linkId: link.id,
-          repositoryIds: [...requested].sort((a, b) => a - b),
-        };
+        const value = await followupResponseForIssue(tx, followup, anchor, link.id, 'created');
         return { resultRef: `issue:${followup.id}`, value };
       },
       async (executor: ReceiptExecutor, resultRef: string): Promise<FollowupOutcome> => {
         if (resultRef.startsWith('run_expired:')) return { expired: true as const };
-        const match = /^issue:([1-9][0-9]*)$/.exec(resultRef);
+        const match = /^(issue|merged):([1-9][0-9]*)$/.exec(resultRef);
         if (!match) throw new ApiError(409, `Recorded result "${resultRef}" is not an issue reference`);
-        const followupId = Number(match[1]);
+        const followupId = Number(match[2]);
+        const recordedOutcome = match[1] === 'merged' ? 'merged' : 'created';
         const [followup] = await executor
           .select()
           .from(issues)
@@ -1106,22 +1265,7 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
           )
           .limit(1);
         if (!link) throw new ApiError(409, 'Recorded follow-up link no longer exists', 'STALE_RUN');
-        const repoRows = await executor
-          .select({ repositoryId: issueRepositories.repositoryId })
-          .from(issueRepositories)
-          .where(eq(issueRepositories.issueId, followupId))
-          .orderBy(asc(issueRepositories.repositoryId));
-        return {
-          issueId: followup.id,
-          key: followup.key,
-          title: followup.title,
-          status: followup.status,
-          projectId: followup.projectId,
-          sourceIssueId: source.id,
-          sourceKey: source.key,
-          linkId: link.id,
-          repositoryIds: repoRows.map((r) => r.repositoryId),
-        };
+        return followupResponseForIssue(executor, followup, source, link.id, recordedOutcome);
       },
     );
     if ('expired' in outcome.value) {
@@ -1135,6 +1279,20 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
       try {
         await automations.runForEvent(
           { type: 'issue_created', issueId: createdIssueId },
+          createAutomationRunContext(),
+        );
+      } catch (err) {
+        console.error('Automation evaluation failed', err);
+      }
+    }
+    if (!outcome.replayed && mergedComment !== undefined) {
+      try {
+        await automations.runForEvent(
+          {
+            type: 'agent_comment',
+            issueId: mergedComment.issueId,
+            commentId: mergedComment.commentId,
+          },
           createAutomationRunContext(),
         );
       } catch (err) {
