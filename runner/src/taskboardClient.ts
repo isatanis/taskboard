@@ -135,6 +135,8 @@ export interface ManagedQaTarget {
   healthUrl: string;
   appUrl: string;
   deployTimeoutMs: number;
+  /** Absent on orders written before TB-96; those behave as `full`. */
+  level?: 'deploy_check' | 'full';
 }
 
 export interface ManagedWorkPayload {
@@ -483,7 +485,10 @@ function validWorkPayload(value: unknown, tool: string): ManagedWorkPayload {
       !isHttpUrl(target.appUrl) ||
       typeof target.deployTimeoutMs !== 'number' ||
       !Number.isInteger(target.deployTimeoutMs) ||
-      target.deployTimeoutMs < 1
+      target.deployTimeoutMs < 1 ||
+      (target.level !== undefined &&
+        target.level !== 'deploy_check' &&
+        target.level !== 'full')
     ) {
       throw bad('qaTarget fields are malformed');
     }

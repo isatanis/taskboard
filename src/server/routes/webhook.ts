@@ -280,7 +280,7 @@ export function createWebhookRoutes(
     // explicit admin retry re-runs reconciliation idempotently.
     if (!staleAfterMerge && state === 'merged') {
       try {
-        await createReconcileDeliveryService(db).reconcileSubmittedForPullRequest(pr.id);
+        await createReconcileDeliveryService(db, { githubClient }).reconcileSubmittedForPullRequest(pr.id);
       } catch (err) {
         console.error('Delivery reconciliation failed for PR', pr.id, err);
       }

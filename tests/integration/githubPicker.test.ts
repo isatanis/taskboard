@@ -59,6 +59,9 @@ function makeFakeClient(): { client: GitHubAppClient; state: FakeState } {
         htmlUrl: 'https://github.com/acme/web/pull/1',
       };
     },
+    async listPullRequestFiles() {
+      throw new Error('not used in this test');
+    },
     async createPullRequestReview() {
       throw new Error('not used in this test');
     },

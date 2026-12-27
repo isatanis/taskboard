@@ -33,7 +33,7 @@ import {
   type ManagedTaskboardClient,
   type ManagedWorkPayload,
 } from './taskboardClient.js';
-import { waitForDeploy, type DeployWaitOptions } from './deployWait.js';
+import { healthUrlReturnsOk, waitForDeploy, type DeployWaitOptions } from './deployWait.js';
 import { createUsageWindow, usageFilePath, type UsageWindow } from './usageWindow.js';
 import {
   createLimitCooldown,
@@ -951,6 +951,67 @@ export function createManagedRunner(deps: ManagedRunnerDeps): ManagedRunner {
           return entry;
         }
         deployedCommit = waited.commit;
+        const qaLevel = target.level === 'deploy_check' ? 'deploy_check' : 'full';
+        if (qaLevel === 'deploy_check') {
+          const healthOk = await healthUrlReturnsOk(target.healthUrl, fetchFn);
+          if (control.leaseLost) {
+            entry.lostLease = 1;
+            logger.error(`run ${control.runId}: lease lost during the deploy check; submitting nothing`);
+            return entry;
+          }
+          if (!healthOk) {
+            logger.error(
+              `run ${control.runId}: health URL did not return OK after the deploy was observed; releasing as deploy_not_observed, no child spawned`,
+            );
+            await dispatchRelease('deploy_not_observed', false, () => {
+              entry.failed++;
+            });
+            return entry;
+          }
+          const submitFn: ManagedSubmitFn | undefined =
+            deps.submitWork ??
+            (typeof client.submitWork === 'function'
+              ? (input) =>
+                  client.submitWork(input.runId, input.requestId, input.submission, input.usage)
+              : undefined);
+          if (!submitFn) {
+            logger.error(
+              `run ${control.runId}: deploy check succeeded but the client has no submit capability; holding as invalid_result`,
+            );
+            await dispatchRelease('invalid_result', false, () => {
+              entry.invalidResult++;
+            });
+            return entry;
+          }
+          const report = [
+            `Deploy check of ${target.sourceIssueKey}.`,
+            `Observed commit: ${waited.commit}.`,
+            `Health URL ${target.healthUrl} returned OK.`,
+            'Product criteria were not tested.',
+          ].join(' ');
+          const result = await dispatchOnce('submit', (requestId) =>
+            submitFn({
+              runId: control.runId,
+              requestId,
+              submission: {
+                summary: report,
+                checks: [
+                  {
+                    criterionId: 'deploy',
+                    result: 'pass',
+                    evidence: `Health URL returned OK and reported commit ${waited.commit}.`,
+                  },
+                ],
+                artifacts: [{ role: 'qa_report', kind: 'report', value: report }],
+              },
+            }),
+          );
+          applyDispatch(result, () => {
+            entry.submitted++;
+            qaSubmitted = true;
+          });
+          return entry;
+        }
         logger.info(`run ${control.runId}: deployed app reports ${waited.commit}; starting QA`);
       }
 

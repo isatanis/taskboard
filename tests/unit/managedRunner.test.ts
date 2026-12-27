@@ -2921,6 +2921,110 @@ describe('managed runner: post-deploy QA', () => {
     const summary = await p;
     expect(summary.retainedWorkspacePaths).toContain('/w/IS-12/app');
   });
+
+  it('finishes a deploy_check itself with no spawn or workspace and still cleans the issue workspace', async () => {
+    const cleanupCalls: Array<Record<string, unknown>> = [];
+    const h = harness({
+      fetchImpl: async () => healthResponse(SHA),
+      cleanupIssueImpl: async (input) => {
+        cleanupCalls.push({ ...input });
+        return { removedPaths: ['/w/IS-12/app'], retainedPaths: [] };
+      },
+    });
+    h.client.claimQueue = [qaWork(42, h.clock, { qaTarget: qaTarget({ level: 'deploy_check' }) })];
+    const summary = await h.runner.pollOnce();
+
+    expect(summary.submitted).toBe(1);
+    expect(h.spawner.requests).toHaveLength(0);
+    expect(h.workspaceCalls).toHaveLength(0);
+    expect(h.skillCalls).toHaveLength(0);
+    expect(h.submitCalls).toHaveLength(1);
+    expect(h.submitCalls[0]!.submission.checks).toEqual([
+      expect.objectContaining({ criterionId: 'deploy', result: 'pass' }),
+    ]);
+    expect(h.submitCalls[0]!.submission.summary).toContain(SHA);
+    expect(h.submitCalls[0]!.submission.summary).toContain('Health URL');
+    expect(h.submitCalls[0]!.submission.summary).toContain('Product criteria were not tested');
+    expect(cleanupCalls).toEqual([
+      expect.objectContaining({ projectSlug: 'taskboard', issueKey: 'IS-12' }),
+    ]);
+  });
+
+  it('releases deploy_not_observed on a deploy_check timeout and never spawns', async () => {
+    const h = harness({ fetchImpl: async () => healthResponse('a'.repeat(40)) });
+    h.client.claimQueue = [qaWork(42, h.clock, { qaTarget: qaTarget({ level: 'deploy_check' }) })];
+    const p = h.runner.pollOnce();
+    for (let i = 0; i < 4; i++) {
+      await waitUntil('a deploy poll to sleep', () => h.clock.dueIn(15_000));
+      await h.clock.advance(15_000);
+    }
+    const summary = await p;
+    expect(h.client.releases).toEqual([
+      expect.objectContaining({ runId: 42, reason: 'deploy_not_observed', retryable: false }),
+    ]);
+    expect(summary.released).toBe(1);
+    expect(h.submitCalls).toHaveLength(0);
+    expect(h.spawner.requests).toHaveLength(0);
+    expect(h.workspaceCalls).toHaveLength(0);
+  });
+
+  it('submits nothing when the lease is lost during a deploy_check wait', async () => {
+    const h = harness({ fetchImpl: async () => healthResponse('a'.repeat(40)) });
+    h.client.claimQueue = [
+      qaWork(42, h.clock, { qaTarget: qaTarget({ level: 'deploy_check', deployTimeoutMs: 600_000 }) }),
+    ];
+    h.client.heartbeatImpl = async () => {
+      throw coded('STALE_RUN');
+    };
+    const p = h.runner.pollOnce();
+    await waitUntil('a deploy poll to sleep', () => h.clock.dueIn(15_000));
+    await h.clock.advance(180_000);
+    const summary = await p;
+    expect(summary.lostLease).toBe(1);
+    expect(h.submitCalls).toHaveLength(0);
+    expect(h.client.releases).toHaveLength(0);
+    expect(h.spawner.requests).toHaveLength(0);
+  });
+
+  it('renews the lease while a deploy_check waits for the deployed commit', async () => {
+    let calls = 0;
+    const h = harness({
+      fetchImpl: async () => {
+        calls++;
+        return healthResponse(calls < 14 ? 'a'.repeat(40) : SHA);
+      },
+    });
+    h.client.claimQueue = [
+      qaWork(42, h.clock, { qaTarget: qaTarget({ level: 'deploy_check', deployTimeoutMs: 600_000 }) }),
+    ];
+    const p = h.runner.pollOnce();
+    await waitUntil('a deploy poll to sleep', () => h.clock.dueIn(15_000));
+    await h.clock.advance(180_000);
+    await waitUntil('a lease renewal during the deploy wait', () =>
+      h.client.heartbeats.some((beat) => beat.runId === 42),
+    );
+    for (let i = 0; i < 4 && h.submitCalls.length === 0; i++) {
+      if (h.clock.dueIn(15_000)) await h.clock.advance(15_000);
+      await waitUntil('the deploy check to submit or sleep again', () =>
+        h.submitCalls.length > 0 || h.clock.dueIn(15_000),
+      );
+    }
+    const summary = await p;
+    expect(summary.submitted).toBe(1);
+    expect(h.client.heartbeats.filter((beat) => beat.runId === 42).length).toBeGreaterThan(0);
+    expect(h.spawner.requests).toHaveLength(0);
+  });
+
+  it('spawns the QA agent when the order carries no level', async () => {
+    const h = harness({ fetchImpl: async () => healthResponse(SHA) });
+    h.client.claimQueue = [qaWork(42, h.clock)];
+    h.spawner.onSpawn = (req) => writeOutcome(req, qaSubmissionDoc(42));
+    const p = h.runner.pollOnce();
+    await untilSpawnPending(h.spawner, 42);
+    h.spawner.resolveFor(42, { exitCode: 0 });
+    expect((await p).submitted).toBe(1);
+    expect(h.workspaceCalls).toHaveLength(1);
+  });
 });
 
 describe('usage cap', () => {

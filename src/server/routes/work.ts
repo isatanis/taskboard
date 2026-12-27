@@ -16,6 +16,7 @@ import { createRunsService } from '../services/runs.js';
 import { createFactoryMergeService, type FactoryMergeGitHubClient } from '../services/factoryMerge.js';
 import { createReviewPublishingService } from '../services/reviewPublishing.js';
 import type { GitHubAppClient } from '../github/client.js';
+import { createQaService } from '../services/qa.js';
 import {
   createReconcileDeliveryService,
   type WorkIssueView,
@@ -55,6 +56,7 @@ import {
   registerAgentRequestSchema,
   registerSkillPackRequestSchema,
   rejectWorkProposalRequestSchema,
+  requestFullQaRequestSchema,
   requestReviewRequestSchema,
   reviseDeliveryRequestSchema,
   setProjectExecutionModeRequestSchema,
@@ -256,6 +258,7 @@ function issueViewOut(view: WorkIssueView) {
     queueBlockedReason: view.queueBlockedReason,
     waiting: view.waiting,
     steps: view.steps,
+    canRequestFullQa: view.canRequestFullQa,
   };
 }
 
@@ -368,7 +371,9 @@ function projectOut(project: Project) {
  * action is reachable via GET; reconcile never launches work.
  */
 export function createWorkRoutes(
-  githubClient?: Pick<GitHubAppClient, 'createPullRequestReview'> & Partial<FactoryMergeGitHubClient>,
+  githubClient?: Pick<GitHubAppClient, 'createPullRequestReview'> &
+    Partial<FactoryMergeGitHubClient> &
+    Partial<Pick<GitHubAppClient, 'listPullRequestFiles'>>,
 ): Hono<AuthEnv> {
   const routes = new Hono<AuthEnv>();
 
@@ -563,7 +568,7 @@ export function createWorkRoutes(
       // scan is resumable (I7): `afterOrderId` continues after the
       // previous page's last scanned order; `nextCursor` resumes it.
       const expiredRuns = await createRunsService(db).expireDue(id, limit);
-      const result = await createReconcileDeliveryService(db).reconcileProject(
+      const result = await createReconcileDeliveryService(db, { githubClient }).reconcileProject(
         id,
         limit,
         parsed.data.afterOrderId ?? null,
@@ -681,7 +686,7 @@ export function createWorkRoutes(
     const db = c.get('db');
     if (!db) return error(c, 500, 'Internal server error');
     try {
-      const view = await createReconcileDeliveryService(db).getIssueWork(id);
+      const view = await createReconcileDeliveryService(db, { githubClient }).getIssueWork(id);
       return c.json(issueViewOut(view));
     } catch (err) {
       const response = apiErrorResponse(c, err);
@@ -868,7 +873,7 @@ export function createWorkRoutes(
     const db = c.get('db');
     if (!db) return error(c, 500, 'Internal server error');
     try {
-      const result = await createReconcileDeliveryService(db).acceptDelivery({
+      const result = await createReconcileDeliveryService(db, { githubClient }).acceptDelivery({
         orderId: id,
         ownerKey: ownerKeyOf(c),
         requestId: parsed.data.requestId,
@@ -1038,6 +1043,27 @@ export function createWorkRoutes(
         { modelPolicy: parsed.data.modelPolicy },
       );
       return c.json(reviewOut(record), 201);
+    } catch (err) {
+      const response = apiErrorResponse(c, err);
+      if (response) return response;
+      throw err;
+    }
+  });
+
+  routes.post('/issues/:id/full-qa', requireSession, async (c) => {
+    const id = parseId(c, c.req.param('id'));
+    if (id === null) return error(c, 404, 'Not found');
+    const parsed = requestFullQaRequestSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return error(c, 400, firstIssueMessage(parsed.error));
+    const db = c.get('db');
+    if (!db) return error(c, 500, 'Internal server error');
+    try {
+      const created = await createQaService(db, { githubClient }).requestFullQa(
+        id,
+        ownerKeyOf(c),
+        parsed.data.requestId,
+      );
+      return c.json(created, 201);
     } catch (err) {
       const response = apiErrorResponse(c, err);
       if (response) return response;

@@ -63,6 +63,21 @@ async function readCommit(
   }
 }
 
+export async function healthUrlReturnsOk(
+  healthUrl: string,
+  fetchFn: DeployWaitOptions['fetchFn'],
+  requestTimeoutMs: number = DEPLOY_REQUEST_TIMEOUT_MS,
+): Promise<boolean> {
+  try {
+    const response = await fetchFn(healthUrl, {
+      signal: AbortSignal.timeout(requestTimeoutMs),
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
 export async function waitForDeploy(options: DeployWaitOptions): Promise<DeployWaitResult> {
   const interval = options.pollIntervalMs ?? DEPLOY_POLL_INTERVAL_MS;
   const requestTimeoutMs = options.requestTimeoutMs ?? DEPLOY_REQUEST_TIMEOUT_MS;

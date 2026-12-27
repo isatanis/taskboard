@@ -22,9 +22,11 @@ import { createRunsService } from '../../src/server/services/runs.js';
 import { createWorkOrdersService } from '../../src/server/services/workOrders.js';
 import { createWorkOverviewService } from '../../src/server/services/workOverview.js';
 import { createWorkQueueService } from '../../src/server/services/workQueue.js';
+import { collectPushCandidates } from '../../src/server/services/pushEvents.js';
 import { hashToken } from '../../src/server/auth/tokens.js';
 import { insertUnqueuedIssue } from '../setup/unqueuedIssue.js';
 import type { FactoryRole, WorkOrderSnapshot } from '../../src/shared/contracts.js';
+import type { GitHubAppClient } from '../../src/server/github/client.js';
 
 const url = process.env.TEST_DATABASE_URL;
 const SECRET = 'test-webhook-secret';
@@ -39,6 +41,35 @@ const QA_PROFILE = {
 };
 
 let app: ReturnType<typeof createApp>;
+let session: { cookie: string; csrf: string };
+
+function cookieMap(res: Response): Map<string, string> {
+  const combined = res.headers.get('set-cookie') ?? '';
+  const map = new Map<string, string>();
+  for (const line of combined.split(/,(?=[^;]+?=)/)) {
+    const [pair] = line.split(';');
+    const idx = pair.indexOf('=');
+    if (idx > 0) map.set(pair.slice(0, idx).trim(), pair.slice(idx + 1).trim());
+  }
+  return map;
+}
+
+function filesClient(
+  files: Array<{ filename: string; previousFilename?: string | null }>,
+  truncated = false,
+): GitHubAppClient {
+  return {
+    async listPullRequestFiles() {
+      return {
+        files: files.map((file) => ({
+          filename: file.filename,
+          previousFilename: file.previousFilename ?? null,
+        })),
+        truncated,
+      };
+    },
+  } as unknown as GitHubAppClient;
+}
 
 function sign(raw: string): string {
   return 'sha256=' + createHmac('sha256', SECRET).update(Buffer.from(raw, 'utf8')).digest('hex');
@@ -185,6 +216,11 @@ describe.skipIf(!url)('post-deploy QA', () => {
       body: JSON.stringify({ email: EMAIL, password: PASSWORD }),
     });
     expect(res.status).toBe(201);
+    const cookies = cookieMap(res);
+    session = {
+      cookie: `tb_session=${cookies.get('tb_session')}; tb_csrf=${cookies.get('tb_csrf')}`,
+      csrf: cookies.get('tb_csrf')!,
+    };
   });
 
   it('stores the merged webhook merge_commit_sha and keeps head sha as the merge evidence', async () => {
@@ -510,5 +546,262 @@ describe.skipIf(!url)('post-deploy QA', () => {
       requestId: randomUUID(),
     });
     expect(acquired.work?.issueKey).toBe(qaIssue!.key);
+  });
+
+  it('chooses deploy_check for a low-risk change and full when paths are risky or unreadable', async () => {
+    app = createApp({
+      db: testDb,
+      githubWebhookSecret: SECRET,
+      githubClient: filesClient([{ filename: 'docs/runner.md' }, { filename: 'tests/unit/qaRisk.test.ts' }]),
+    });
+    const low = await setup();
+    await postMerged();
+    const [lowRow] = await qaRows();
+    expect(lowRow!.level).toBe('deploy_check');
+    const [lowOrder] = await testDb
+      .select()
+      .from(workOrdersTable)
+      .where(eq(workOrdersTable.id, lowRow!.qaOrderId!));
+    expect(lowOrder!.snapshot.qaTarget?.level).toBe('deploy_check');
+    expect(lowOrder!.snapshot.criteria).toEqual([
+      {
+        id: 'deploy',
+        text: 'The deployed app reports the merge commit or a descendant and the health URL returns OK',
+      },
+    ]);
+    expect(lowOrder!.snapshot.criteria.map((c) => c.id)).not.toContain('c1');
+
+    await truncateAll(testDb);
+    await app.request('/api/v1/auth/setup', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: EMAIL, password: PASSWORD }),
+    });
+    app = createApp({
+      db: testDb,
+      githubWebhookSecret: SECRET,
+      githubClient: filesClient([{ filename: 'src/server/auth/middleware.ts' }]),
+    });
+    await setup();
+    await postMerged();
+    const [risky] = await qaRows();
+    expect(risky!.level).toBe('full');
+
+    await truncateAll(testDb);
+    await app.request('/api/v1/auth/setup', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: EMAIL, password: PASSWORD }),
+    });
+    app = createApp({
+      db: testDb,
+      githubWebhookSecret: SECRET,
+      githubClient: filesClient([{ filename: 'docs/runner.md' }], true),
+    });
+    await setup();
+    await postMerged();
+    const [unread] = await qaRows();
+    expect(unread!.level).toBe('full');
+    expect(low.issue.key).toBe('IS-1');
+  });
+
+  it('does not create a second automatic QA on a repeated reconcile', async () => {
+    app = createApp({
+      db: testDb,
+      githubWebhookSecret: SECRET,
+      githubClient: filesClient([{ filename: 'docs/runner.md' }]),
+    });
+    const s = await setup();
+    await postMerged();
+    expect(await qaRows()).toHaveLength(1);
+    const [sourceOrder] = await testDb
+      .select()
+      .from(workOrdersTable)
+      .where(eq(workOrdersTable.issueId, s.issue.id));
+    await createReconcileDeliveryService(testDb, {
+      githubClient: filesClient([{ filename: 'docs/runner.md' }]),
+    }).reconcileDelivery(sourceOrder!.id);
+    expect(await qaRows()).toHaveLength(1);
+  });
+
+  it('auto-accepts a successful deploy check and never claims product criteria were tested', async () => {
+    app = createApp({
+      db: testDb,
+      githubWebhookSecret: SECRET,
+      githubClient: filesClient([{ filename: 'docs/runner.md' }]),
+    });
+    const s = await setup();
+    await postMerged();
+    const [row] = await qaRows();
+    const [qaIssue] = await testDb.select().from(issues).where(eq(issues.id, row!.qaIssueId));
+    const qa = await s.seedAgent('QA', 'qa');
+    const { work } = await createWorkQueueService(testDb).acquire(qa.owner, {
+      agentId: qa.agent.id,
+      issueKey: qaIssue!.key,
+      requestId: randomUUID(),
+    });
+    expect(work!.qaTarget?.level).toBe('deploy_check');
+    await createDeliveriesService(testDb).submit(
+      qa.owner,
+      { runId: work!.runId, requestId: randomUUID() },
+      {
+        summary: 'Deploy check: health URL returned OK. Product criteria were not tested.',
+        checks: [{ criterionId: 'deploy', result: 'pass', evidence: 'health OK' }],
+        artifacts: [{ role: 'qa_report', kind: 'report' as const, value: 'Deploy observed.' }],
+      },
+    );
+    const [qaOrderAfter] = await testDb
+      .select()
+      .from(workOrdersTable)
+      .where(eq(workOrdersTable.id, row!.qaOrderId!));
+    expect(qaOrderAfter!.state).toBe('accepted');
+  });
+
+  it('lets the owner request a second full QA, refuses a duplicate, and rejects an API token', async () => {
+    app = createApp({
+      db: testDb,
+      githubWebhookSecret: SECRET,
+      githubClient: filesClient([{ filename: 'docs/runner.md' }]),
+    });
+    const loginRes = await app.request('/api/v1/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: EMAIL, password: PASSWORD }),
+    });
+    expect(loginRes.status).toBe(200);
+    const cookies = cookieMap(loginRes);
+    session = {
+      cookie: `tb_session=${cookies.get('tb_session')}; tb_csrf=${cookies.get('tb_csrf')}`,
+      csrf: cookies.get('tb_csrf')!,
+    };
+    const s = await setup();
+    await postMerged();
+    expect(await qaRows()).toHaveLength(1);
+
+    const view = await app.request(`/api/v1/work/issues/${String(s.issue.id)}`, {
+      headers: { cookie: session.cookie },
+    });
+    expect(view.status).toBe(200);
+    const viewBody = (await view.json()) as { canRequestFullQa: boolean; steps: Array<{ qa: { level: string } | null }> };
+    expect(viewBody.canRequestFullQa).toBe(true);
+    expect(viewBody.steps[0]?.qa?.level).toBe('deploy_check');
+
+    const created = await app.request(`/api/v1/work/issues/${String(s.issue.id)}/full-qa`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        cookie: session.cookie,
+        'x-csrf-token': session.csrf,
+      },
+      body: JSON.stringify({ requestId: randomUUID() }),
+    });
+    expect(created.status).toBe(201);
+    const createdBody = (await created.json()) as { qaIssueKey: string };
+    expect(createdBody.qaIssueKey).toBe('IS-1-Q2');
+    const rows = await qaRows();
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toMatchObject({ origin: 'owner', level: 'full' });
+
+    const duplicate = await app.request(`/api/v1/work/issues/${String(s.issue.id)}/full-qa`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        cookie: session.cookie,
+        'x-csrf-token': session.csrf,
+      },
+      body: JSON.stringify({ requestId: randomUUID() }),
+    });
+    expect(duplicate.status).toBe(409);
+    expect(((await duplicate.json()) as { error: string }).error).toMatch(/already open/);
+
+    const token = `tb_${randomUUID()}`;
+    await testDb.insert(apiTokens).values({ name: 't', tokenHash: hashToken(token) });
+    const bearer = await app.request(`/api/v1/work/issues/${String(s.issue.id)}/full-qa`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ requestId: randomUUID() }),
+    });
+    expect([401, 403]).toContain(bearer.status);
+  });
+
+  it('refuses a full QA request when there is no qaProfile or no recorded merge commit', async () => {
+    const setupRes = await app.request('/api/v1/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: EMAIL, password: PASSWORD }),
+    });
+    expect(setupRes.status).toBe(200);
+    const cookies = cookieMap(setupRes);
+    session = {
+      cookie: `tb_session=${cookies.get('tb_session')}; tb_csrf=${cookies.get('tb_csrf')}`,
+      csrf: cookies.get('tb_csrf')!,
+    };
+    const noProfile = await setup({ qaProfile: null });
+    await postMerged();
+    const refusedProfile = await app.request(`/api/v1/work/issues/${String(noProfile.issue.id)}/full-qa`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        cookie: session.cookie,
+        'x-csrf-token': session.csrf,
+      },
+      body: JSON.stringify({ requestId: randomUUID() }),
+    });
+    expect(refusedProfile.status).toBe(409);
+    expect(((await refusedProfile.json()) as { error: string }).error).toMatch(/no QA profile/);
+
+    await truncateAll(testDb);
+    const again = await app.request('/api/v1/auth/setup', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: EMAIL, password: PASSWORD }),
+    });
+    const againCookies = cookieMap(again);
+    session = {
+      cookie: `tb_session=${againCookies.get('tb_session')}; tb_csrf=${againCookies.get('tb_csrf')}`,
+      csrf: againCookies.get('tb_csrf')!,
+    };
+    const noMerge = await setup();
+    await postMerged(null);
+    const refusedMerge = await app.request(`/api/v1/work/issues/${String(noMerge.issue.id)}/full-qa`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        cookie: session.cookie,
+        'x-csrf-token': session.csrf,
+      },
+      body: JSON.stringify({ requestId: randomUUID() }),
+    });
+    expect(refusedMerge.status).toBe(409);
+    expect(((await refusedMerge.json()) as { error: string }).error).toMatch(/merge commit/);
+  });
+
+  it('produces an owner push candidate when a deploy check is held', async () => {
+    app = createApp({
+      db: testDb,
+      githubWebhookSecret: SECRET,
+      githubClient: filesClient([{ filename: 'docs/runner.md' }]),
+    });
+    const s = await setup();
+    await postMerged();
+    const [row] = await qaRows();
+    const [qaIssue] = await testDb.select().from(issues).where(eq(issues.id, row!.qaIssueId));
+    const qa = await s.seedAgent('QA', 'qa');
+    const { work } = await createWorkQueueService(testDb).acquire(qa.owner, {
+      agentId: qa.agent.id,
+      issueKey: qaIssue!.key,
+      requestId: randomUUID(),
+    });
+    await createRunsService(testDb).release(
+      qa.owner,
+      { runId: work!.runId, requestId: randomUUID() },
+      'deploy_not_observed',
+      false,
+    );
+    const pushed = await collectPushCandidates(testDb, new Date());
+    expect(pushed.candidates.some((c) => c.message.path === `/issues/${s.issue.key}`)).toBe(true);
   });
 });

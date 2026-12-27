@@ -7,16 +7,19 @@ import {
   deliveryArtifacts,
   issueQuestions,
   issues,
+  qaRequests,
   reviewRequests,
   workOrders,
 } from '../db/schema.js';
 import { isStepKind, nextStepKey, type IssueStepKind } from '../lib/issueSteps.js';
 import {
   reviewVerdictDocumentSchema,
+  type QaLevel,
   type ReviewFinding,
   type ReviewVerdict,
   type WorkIssueStep,
 } from '../../shared/contracts.js';
+import { qaLevelOf } from '../lib/qaRisk.js';
 
 type Executor = Pick<Db, 'select'>;
 
@@ -49,7 +52,7 @@ export async function listIssueSteps(
   if (stepRows.length === 0) return [];
 
   const stepIds = stepRows.map((row) => row.id);
-  const [orderRows, questionRows, reviewRows] = await Promise.all([
+  const [orderRows, questionRows, reviewRows, qaRows] = await Promise.all([
     executor
       .select()
       .from(workOrders)
@@ -60,6 +63,7 @@ export async function listIssueSteps(
       .from(issueQuestions)
       .where(and(inArray(issueQuestions.issueId, stepIds), eq(issueQuestions.status, 'open'))),
     executor.select().from(reviewRequests).where(inArray(reviewRequests.reviewIssueId, stepIds)),
+    executor.select().from(qaRequests).where(inArray(qaRequests.qaIssueId, stepIds)),
   ]);
 
   const latestOrderByIssue = new Map<number, (typeof orderRows)[number]>();
@@ -128,6 +132,7 @@ export async function listIssueSteps(
   }
   const questionByIssue = new Map(questionRows.map((row) => [row.issueId, row]));
   const reviewByIssue = new Map(reviewRows.map((row) => [row.reviewIssueId, row]));
+  const qaByIssue = new Map(qaRows.map((row) => [row.qaIssueId, row]));
 
   return stepRows.flatMap((step) => {
     if (!isStepKind(step.kind)) return [];
@@ -194,6 +199,10 @@ export async function listIssueSteps(
             ? {
                 summary: delivery?.summary ?? null,
                 checks: delivery?.checks ?? [],
+                level: qaLevelOf(
+                  (qaByIssue.get(step.id)?.level as QaLevel | null | undefined) ??
+                    order?.snapshot.qaTarget?.level,
+                ),
               }
             : null,
       },
