@@ -436,6 +436,8 @@ describe('buildOutcomeInstructions', () => {
     expect(text).toContain('/private/outcomes/run-42/result.json');
     expect(text).toContain('"run_id":42');
     expect(text).toContain('followups');
+    expect(text).toContain('observed, reproducible defects');
+    expect(text).toContain('not ideas or improvements');
     expect(text).toContain('exactly one');
     expect(text).toContain('stop every background process you started');
     expect(text).toContain('your last step');

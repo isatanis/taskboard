@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { Link } from 'react-router-dom';
 import type { WorkIssueStep, WorkIssueViewResponse } from '../../shared/contracts.js';
 import { api, errorMessage, jsonInit } from '../api/client.js';
 import { dispatchInboxChanged } from '../lib/inboxEvents.js';
@@ -201,6 +202,18 @@ export default function IssueSteps({
                   </ul>
                 )}
               </>
+            )}
+            {(step.followups ?? []).length > 0 && (
+              <ul className="work-scope-list issue-step-followups">
+                {(step.followups ?? []).map((followup, index) => (
+                  <li key={`${String(step.id)}-${String(index)}-${followup.outcome}-${String(followup.issueId)}`}>
+                    {followup.outcome === 'merged' ? 'Merged into' : 'Created'}{' '}
+                    <Link to={`/issues/${followup.key}`}>{followup.key}</Link>
+                    {': '}
+                    {followup.title}
+                  </li>
+                ))}
+              </ul>
             )}
             {step.holdReason !== null && (
               <p className="work-hold-note">On hold: {step.holdReason}</p>

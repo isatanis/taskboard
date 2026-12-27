@@ -5,6 +5,7 @@ import {
   agents,
   deliveries,
   deliveryArtifacts,
+  followupCaptures,
   issueQuestions,
   issues,
   qaRequests,
@@ -133,6 +134,39 @@ export async function listIssueSteps(
   const questionByIssue = new Map(questionRows.map((row) => [row.issueId, row]));
   const reviewByIssue = new Map(reviewRows.map((row) => [row.reviewIssueId, row]));
   const qaByIssue = new Map(qaRows.map((row) => [row.qaIssueId, row]));
+  const captureRows = await executor
+    .select({
+      stepIssueId: followupCaptures.stepIssueId,
+      disposition: followupCaptures.disposition,
+      issueId: followupCaptures.issueId,
+      id: followupCaptures.id,
+    })
+    .from(followupCaptures)
+    .where(inArray(followupCaptures.stepIssueId, stepIds))
+    .orderBy(asc(followupCaptures.id));
+  const capturedIssueIds = [...new Set(captureRows.map((row) => row.issueId))];
+  const capturedIssues =
+    capturedIssueIds.length > 0
+      ? await executor
+          .select({ id: issues.id, key: issues.key, title: issues.title })
+          .from(issues)
+          .where(inArray(issues.id, capturedIssueIds))
+      : [];
+  const capturedIssueById = new Map(capturedIssues.map((row) => [row.id, row]));
+  const followupsByStep = new Map<number, WorkIssueStep['followups']>();
+  for (const capture of captureRows) {
+    if (capture.stepIssueId === null) continue;
+    const issue = capturedIssueById.get(capture.issueId);
+    if (!issue) continue;
+    const list = followupsByStep.get(capture.stepIssueId) ?? [];
+    list.push({
+      outcome: capture.disposition,
+      issueId: issue.id,
+      key: issue.key,
+      title: issue.title,
+    });
+    followupsByStep.set(capture.stepIssueId, list);
+  }
 
   return stepRows.flatMap((step) => {
     if (!isStepKind(step.kind)) return [];
@@ -205,6 +239,7 @@ export async function listIssueSteps(
                 ),
               }
             : null,
+        followups: followupsByStep.get(step.id) ?? [],
       },
     ];
   });

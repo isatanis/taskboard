@@ -1749,15 +1749,18 @@ export const mcpSubmitWorkInputSchema = z.object({
   usage: mcpObservedUsageSchema.optional(),
 });
 
-// Follow-ups (Phase 5, 5C). A live run owner may capture an unrelated
-// defect spotted while working as a new unassigned backlog issue in the
-// same project, linked `related_to` the source — never a sub-issue, a
-// `blocks` edge, an approval, or a closing reference, so capturing a
-// suggestion can never expand the approved scope or the queue.
-// `repositoryIds` omitted defaults to the approved scope's repositories;
-// explicit ids must stay inside that scope (enforced in the runs
-// service). The response is the compact follow-up receipt: the new
-// issue plus the source and link ids a replay returns unchanged.
+// Follow-ups (Phase 5, 5C). A live run owner may capture an observed
+// defect spotted while working. A likely duplicate of an open or
+// recently closed issue in the same project is merged as a comment on
+// that issue; otherwise a new unassigned backlog issue is created,
+// linked `related_to` the source — never a sub-issue, a `blocks` edge,
+// an approval, or a closing reference, so capturing a suggestion can
+// never expand the approved scope or the queue. `repositoryIds` omitted
+// defaults to the approved scope's repositories; explicit ids must stay
+// inside that scope (enforced in the runs service). The response is the
+// compact follow-up receipt: the created or matched issue plus the
+// source and link ids a replay returns unchanged. `outcome` is
+// `created` or `merged`; earlier fields stay valid for older runners.
 export const createFollowupRequestSchema = z.object({
   title: z.string().trim().min(1, 'Title is required'),
   descriptionMd: z.string(),
@@ -1776,6 +1779,8 @@ export const mcpCreateFollowupInputSchema = z.object({
     .optional(),
 });
 
+export const followupOutcomeSchema = z.enum(['created', 'merged']);
+
 export const followupResponseSchema = z.object({
   issueId: z.number().int().positive(),
   key: z.string(),
@@ -1786,6 +1791,7 @@ export const followupResponseSchema = z.object({
   sourceKey: z.string(),
   linkId: z.number().int().positive(),
   repositoryIds: z.array(z.number().int().positive()),
+  outcome: followupOutcomeSchema,
 });
 
 export type FollowupResponse = z.infer<typeof followupResponseSchema>;
@@ -2672,6 +2678,14 @@ export const workIssueStepSchema = z.object({
       level: qaLevelSchema.nullable(),
     })
     .nullable(),
+  followups: z.array(
+    z.object({
+      outcome: followupOutcomeSchema,
+      issueId: z.number().int().positive(),
+      key: z.string(),
+      title: z.string(),
+    }),
+  ),
 });
 export type WorkIssueStep = z.infer<typeof workIssueStepSchema>;
 

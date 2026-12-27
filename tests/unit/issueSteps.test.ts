@@ -19,6 +19,7 @@ function step(overrides: Partial<WorkIssueStep> = {}): WorkIssueStep {
     openQuestion: null,
     review: null,
     qa: { summary: null, checks: [], level: 'full' },
+    followups: [],
     ...overrides,
   };
 }

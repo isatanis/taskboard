@@ -396,6 +396,37 @@ export const comments = pgTable('comments', {
   ...timestamps,
 });
 
+export const followupDispositionEnum = pgEnum('followup_disposition', ['created', 'merged']);
+
+// One row per captured follow-up so the source step (or the implement
+// timeline) can show whether a new issue was opened or the report was
+// merged into an existing one. Replay is handled by work receipts; this
+// table is the owner-visible record.
+export const followupCaptures = pgTable(
+  'followup_captures',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    sourceIssueId: integer('source_issue_id')
+      .notNull()
+      .references(() => issues.id, { onDelete: 'cascade' }),
+    stepIssueId: integer('step_issue_id').references(() => issues.id, { onDelete: 'cascade' }),
+    runId: integer('run_id')
+      .notNull()
+      .references((): AnyPgColumn => agentRuns.id, { onDelete: 'cascade' }),
+    disposition: followupDispositionEnum('disposition').notNull(),
+    issueId: integer('issue_id')
+      .notNull()
+      .references(() => issues.id, { onDelete: 'cascade' }),
+    commentId: integer('comment_id').references(() => comments.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('followup_captures_source_issue_id_idx').on(table.sourceIssueId),
+    index('followup_captures_step_issue_id_idx').on(table.stepIssueId),
+    index('followup_captures_run_id_idx').on(table.runId),
+  ],
+);
+
 // Metadata only: issue, list, and context queries must never join the
 // bytes table. `issue_id` is null while the upload is an unused draft.
 export const issueAttachments = pgTable(

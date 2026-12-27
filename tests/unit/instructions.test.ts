@@ -50,6 +50,8 @@ describe('post-deploy QA instructions', () => {
       expect(text).toContain('(`deployed` or `local copy`)');
       expect(text).toContain('record its check as `unknown`');
       expect(text).toContain('file no follow-up for it');
+      expect(text).toContain('observed, reproducible defect');
+      expect(text).toContain('ideas, improvements');
     },
   );
 });
