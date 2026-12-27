@@ -45,6 +45,13 @@ services:
         max-size: 10m
         max-file: "3"
 
+networks:
+  default:
+    driver_opts:
+      # A fixed interface name lets host firewall rules match this instance.
+      # Empty means Docker generates one.
+      com.docker.network.bridge.name: ${TB_BRIDGE:-}
+
 volumes:
   data:
   home:

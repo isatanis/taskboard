@@ -27,7 +27,7 @@ export TB_ENV_FILE=$env_dir/runner.$name.env
 # Container limits may live in the env file. A non-blank process variable wins,
 # as it does for the runner's own keys.
 if [ -f "$TB_ENV_FILE" ] && [ -r "$TB_ENV_FILE" ]; then
-  for key in TB_MEMORY TB_CPUS TB_PIDS TB_TMP_SIZE TB_STOP_GRACE; do
+  for key in TB_MEMORY TB_CPUS TB_PIDS TB_TMP_SIZE TB_STOP_GRACE TB_BRIDGE; do
     [ -z "${!key:-}" ] || continue
     value=$(sh "$dir/env-value.sh" "$key" "$TB_ENV_FILE")
     [ -z "$value" ] || export "$key=$value"
