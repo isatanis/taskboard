@@ -19,7 +19,7 @@ describe('risky-path rule', () => {
     ['src/server/mcp/tools.ts', true],
     ['src/server/routes/webhook.ts', true],
     ['src/server/github/client.ts', true],
-    ['migrations/0034_deep_domino.sql', true],
+    ['migrations/0035_motionless_captain_flint.sql', true],
     ['src/server/db/schema.ts', true],
     ['runner/src/workspace.ts', true],
     ['runner/sandbox.sh', true],
