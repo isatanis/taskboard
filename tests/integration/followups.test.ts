@@ -582,6 +582,151 @@ describe.skipIf(!url)('follow-ups (5C)', () => {
     ).toHaveLength(1);
   });
 
+  it('keeps a later same-run report that differs only inside a fenced block', async () => {
+    const { owner, work } = await liveRun();
+    const runsSvc = createRunsService(testDb, { now });
+    const firstBody = {
+      title: 'Export crashes',
+      descriptionMd: [
+        'Run the command and read the error:',
+        '```',
+        'export --csv',
+        'TypeError: rows undefined',
+        '```',
+      ].join('\n'),
+    };
+    const secondBody = {
+      title: 'Export crashes',
+      descriptionMd: [
+        'Run the command and read the error:',
+        '```',
+        'export --pdf',
+        'ECONNREFUSED renderer 9000',
+        '```',
+      ].join('\n'),
+    };
+    const first = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      firstBody,
+    );
+    const second = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      secondBody,
+    );
+    expect(first.outcome).toBe('created');
+    expect(second.issueId).not.toBe(first.issueId);
+    expect(second.outcome).toBe('created');
+    expect(
+      await testDb.select().from(issuesTable).where(eq(issuesTable.title, 'Export crashes')),
+    ).toHaveLength(2);
+    expect(await testDb.select().from(followupCaptures)).toHaveLength(2);
+  });
+
+  it('keeps a later same-run report that shares prose but names a different failure', async () => {
+    const { owner, work } = await liveRun();
+    const runsSvc = createRunsService(testDb, { now });
+    const shared =
+      'Open the reports page, choose the current filter, click export, wait for the download, then inspect the response.';
+    const first = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      { title: 'Export crashes', descriptionMd: `${shared} HTTP 500 for CSV.` },
+    );
+    const second = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      { title: 'Export crashes', descriptionMd: `${shared} HTTP 404 for PDF.` },
+    );
+    expect(first.outcome).toBe('created');
+    expect(second).toMatchObject({ outcome: 'merged', issueId: first.issueId });
+    const mergeComments = await testDb
+      .select()
+      .from(comments)
+      .where(and(eq(comments.issueId, first.issueId), eq(comments.authorKind, 'agent')));
+    expect(mergeComments).toHaveLength(1);
+    expect(mergeComments[0]!.bodyMd).toContain('HTTP 404 for PDF');
+    expect(await testDb.select().from(followupCaptures)).toHaveLength(2);
+    expect(
+      await testDb.select().from(issuesTable).where(eq(issuesTable.title, 'Export crashes')),
+    ).toHaveLength(1);
+  });
+
+  it('keeps a later same-run report that differs only by a one-character exit code', async () => {
+    const { owner, work } = await liveRun();
+    const runsSvc = createRunsService(testDb, { now });
+    const first = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      { title: 'Export crashes', descriptionMd: '```\nexit 1\n```' },
+    );
+    const second = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      { title: 'Export crashes', descriptionMd: '```\nexit 2\n```' },
+    );
+    expect(first.outcome).toBe('created');
+    expect(second.issueId).not.toBe(first.issueId);
+    expect(
+      await testDb.select().from(issuesTable).where(eq(issuesTable.title, 'Export crashes')),
+    ).toHaveLength(2);
+    expect(await testDb.select().from(followupCaptures)).toHaveLength(2);
+  });
+
+  it('two identical fence-only follow-ups from one run produce one issue', async () => {
+    const { owner, work } = await liveRun();
+    const runsSvc = createRunsService(testDb, { now });
+    const body = {
+      title: 'Export crashes',
+      descriptionMd: ['```', 'TypeError: rows undefined', '    at exportCsv (export.ts:12)', '```'].join(
+        '\n',
+      ),
+    };
+    const first = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      body,
+    );
+    const second = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      body,
+    );
+    expect(first.outcome).toBe('created');
+    expect(second).toMatchObject({ outcome: 'merged', issueId: first.issueId });
+    expect(
+      await testDb.select().from(issuesTable).where(eq(issuesTable.title, body.title)),
+    ).toHaveLength(1);
+    expect(await testDb.select().from(followupCaptures)).toHaveLength(1);
+  });
+
+  it('merges an identical fence-only follow-up into an open issue', async () => {
+    const { project, owner, work } = await liveRun();
+    const descriptionMd = ['```', 'TypeError: rows undefined', '    at exportCsv (export.ts:12)', '```'].join(
+      '\n',
+    );
+    const existing = await insertUnqueuedIssue(testDb, {
+      projectId: project.id,
+      title: 'Export crashes',
+      descriptionMd,
+    });
+    const merged = await createRunsService(testDb, { now }).createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      { title: 'Export crashes', descriptionMd },
+    );
+    expect(merged).toMatchObject({ outcome: 'merged', issueId: existing.id });
+    expect(
+      await testDb.select().from(issuesTable).where(eq(issuesTable.title, 'Export crashes')),
+    ).toHaveLength(1);
+    const mergeComments = await testDb
+      .select()
+      .from(comments)
+      .where(and(eq(comments.issueId, existing.id), eq(comments.authorKind, 'agent')));
+    expect(mergeComments).toHaveLength(1);
+  });
+
   it('keeps a detailed later report when the same run first created an empty issue', async () => {
     const { owner, work } = await liveRun();
     const runsSvc = createRunsService(testDb, { now });

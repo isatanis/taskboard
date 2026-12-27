@@ -60,6 +60,68 @@ describe('followupsLikelyDuplicate', () => {
     ).toBe(false);
   });
 
+  it('matches identical descriptions that contain only a fenced block', () => {
+    const fence = ['```', 'TypeError: rows undefined', '    at exportCsv (export.ts:12)', '```'].join(
+      '\n',
+    );
+    expect(followupDescriptionSimilarity(fence, fence)).toBe(1);
+    expect(
+      followupsLikelyDuplicate(
+        { title: 'Export crashes', descriptionMd: fence },
+        { title: 'Export crashes', descriptionMd: fence },
+      ),
+    ).toBe(true);
+    expect(
+      followupsLikelyDuplicate(
+        { title: 'Export crashes', descriptionMd: `  ${fence}  ` },
+        { title: 'Export crashes', descriptionMd: fence },
+      ),
+    ).toBe(true);
+  });
+
+  it('matches identical descriptions that tokenize to nothing', () => {
+    expect(followupDescriptionSimilarity('!!!', '!!!')).toBe(1);
+    expect(
+      followupsLikelyDuplicate(
+        { title: 'Export crashes', descriptionMd: '!!!' },
+        { title: 'Export crashes', descriptionMd: '!!!' },
+      ),
+    ).toBe(true);
+  });
+
+  it('does not match the same title when only a one-character token differs', () => {
+    expect(
+      followupsLikelyDuplicate(
+        { title: 'Export crashes', descriptionMd: '```\nexit 1\n```' },
+        { title: 'Export crashes', descriptionMd: '```\nexit 2\n```' },
+      ),
+    ).toBe(false);
+  });
+
+  it('does not match the same title when only the fenced error differs', () => {
+    const left = [
+      'Run the command and read the error:',
+      '```',
+      'export --csv',
+      'TypeError: rows undefined',
+      '```',
+    ].join('\n');
+    const right = [
+      'Run the command and read the error:',
+      '```',
+      'export --pdf',
+      'ECONNREFUSED renderer 9000',
+      '```',
+    ].join('\n');
+    expect(followupDescriptionSimilarity(left, right)).toBeLessThan(0.7);
+    expect(
+      followupsLikelyDuplicate(
+        { title: 'Export crashes', descriptionMd: left },
+        { title: 'Export crashes', descriptionMd: right },
+      ),
+    ).toBe(false);
+  });
+
   it('does not treat shared repro/expected/actual headings as the same defect', () => {
     const left = [
       '## Repro',
@@ -116,6 +178,69 @@ describe('sameRunFollowupAlreadyCaptured', () => {
         },
       ),
     ).toBe(false);
+  });
+
+  it('does not treat a later report that differs only inside a fence as already captured', () => {
+    expect(
+      sameRunFollowupAlreadyCaptured(
+        {
+          title: 'Export crashes',
+          descriptionMd: [
+            'Run the command and read the error:',
+            '```',
+            'export --pdf',
+            'ECONNREFUSED renderer 9000',
+            '```',
+          ].join('\n'),
+        },
+        {
+          title: 'Export crashes',
+          descriptionMd: [
+            'Run the command and read the error:',
+            '```',
+            'export --csv',
+            'TypeError: rows undefined',
+            '```',
+          ].join('\n'),
+        },
+      ),
+    ).toBe(false);
+  });
+
+  it('does not treat a later report with a different ending as already captured', () => {
+    const shared =
+      'Open the reports page, choose the current filter, click export, wait for the download, then inspect the response.';
+    expect(
+      sameRunFollowupAlreadyCaptured(
+        {
+          title: 'Export crashes',
+          descriptionMd: `${shared} HTTP 404 for PDF.`,
+        },
+        {
+          title: 'Export crashes',
+          descriptionMd: `${shared} HTTP 500 for CSV.`,
+        },
+      ),
+    ).toBe(false);
+  });
+
+  it('does not treat a later report that differs only by an exit code as already captured', () => {
+    expect(
+      sameRunFollowupAlreadyCaptured(
+        { title: 'Export crashes', descriptionMd: '```\nexit 2\n```' },
+        { title: 'Export crashes', descriptionMd: '```\nexit 1\n```' },
+      ),
+    ).toBe(false);
+  });
+
+  it('treats identical fence-only descriptions as already captured', () => {
+    const fence = ['```', 'TypeError: rows undefined', '```'].join('\n');
+    expect(
+      sameRunFollowupAlreadyCaptured(
+        { title: 'Export crashes', descriptionMd: fence },
+        { title: 'Export crashes', descriptionMd: fence },
+      ),
+    ).toBe(true);
   });
 
   it('keeps a detailed later report when the captured description was empty', () => {
