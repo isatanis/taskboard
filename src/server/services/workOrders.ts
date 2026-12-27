@@ -1253,7 +1253,41 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
       db,
       { ownerKey, operation: 'cancel_work_order', requestId, input: { orderId } },
       async (tx) => {
-        const { issue, order } = await lockOrderContext(tx, orderId);
+        // A review order's cancel also writes the source issue (pending
+        // request + context). Lock source issue → source order → review
+        // issue → review order, matching review submission, so this
+        // path cannot invert against a concurrent verdict.
+        const [boundPeek] = await tx
+          .select({
+            id: reviewRequests.id,
+            sourceOrderId: reviewRequests.sourceOrderId,
+            reviewIssueId: reviewRequests.reviewIssueId,
+          })
+          .from(reviewRequests)
+          .where(eq(reviewRequests.reviewOrderId, orderId))
+          .limit(1);
+        let sourceIssue: typeof issues.$inferSelect | null = null;
+        let sourceOrder: WorkOrder | null = null;
+        let issue: typeof issues.$inferSelect;
+        let order: WorkOrder;
+        if (boundPeek) {
+          const sourceCtx = await lockWorkOrderContext(tx, boundPeek.sourceOrderId);
+          sourceIssue = sourceCtx.issue;
+          sourceOrder = sourceCtx.order;
+          issue = await lockIssueRow(tx, boundPeek.reviewIssueId);
+          const [lockedOrder] = await tx
+            .select()
+            .from(workOrders)
+            .where(eq(workOrders.id, orderId))
+            .for('update')
+            .limit(1);
+          if (!lockedOrder) throw new ApiError(404, `Work order ${orderId} not found`);
+          order = lockedOrder;
+        } else {
+          const ctx = await lockOrderContext(tx, orderId);
+          issue = ctx.issue;
+          order = ctx.order;
+        }
         if (ENDED_STATES.includes(order.state)) {
           throw new ApiError(409, `Work order ${orderId} is ${order.state} and cannot be cancelled`);
         }
@@ -1278,6 +1312,28 @@ export function createWorkOrdersService(db: Db, deps?: WorkOrdersServiceDeps): W
           actorKind: 'user',
           reason: 'source_cancelled',
         });
+        if (boundPeek && sourceIssue && sourceOrder) {
+          const [bound] = await tx
+            .select()
+            .from(reviewRequests)
+            .where(eq(reviewRequests.id, boundPeek.id))
+            .for('update')
+            .limit(1);
+          // Decided requests keep their verdict fact. Only a still-
+          // pending request bound to this order is cancelled here.
+          if (bound && bound.reviewOrderId === orderId && bound.state === 'pending') {
+            await tx
+              .update(reviewRequests)
+              .set({ state: 'cancelled' })
+              .where(eq(reviewRequests.id, bound.id));
+            await bumpContext(tx, sourceIssue.id);
+            await tx.insert(comments).values({
+              issueId: sourceIssue.id,
+              authorKind: 'user',
+              bodyMd: `Independent review request #${String(bound.id)} (${issue.key}) was cancelled by the owner. ${sourceOrder.snapshot.requiresIndependentReview === true ? 'The snapshotted independent-review requirement remains until a passing verdict on the current revision.' : 'Ordinary acceptance rules apply again.'}`,
+            });
+          }
+        }
         await insertWorkEvent(tx, {
           issueId: issue.id,
           orderId,
