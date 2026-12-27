@@ -7,8 +7,10 @@ import { createApp } from '../../src/server/app.js';
 import {
   agentRuns,
   apiTokens,
+  deliveries,
   issueLinks,
   issuePullRequests,
+  issueQuestions,
   issues,
   projects,
   qaRequests,
@@ -362,6 +364,12 @@ async function runSqlFile(name: string) {
 async function runBackfill() {
   await runSqlFile('0032_issue_steps_backfill.sql');
   await runSqlFile('0033_reanchor_step_followups.sql');
+  await runSqlFile('0034_root_nested_step_sources.sql');
+}
+
+async function insertRelatedTo(leftId: number, rightId: number) {
+  const [sourceId, targetId] = [leftId, rightId].sort((a, b) => a - b);
+  await testDb.insert(issueLinks).values({ sourceId, targetId, kind: 'related_to' });
 }
 
 describe.skipIf(!url)('review and QA steps', () => {
@@ -989,5 +997,264 @@ describe.skipIf(!url)('review and QA steps', () => {
     expect(detached?.kind).toBe('review_step');
     expect(detached?.sourceIssueId).toBe(later.id);
     expect(later.id).toBeGreaterThan(s.issue.id);
+  });
+
+  it('attaches legacy reviews of a QA delivery to the root task', async () => {
+    const s = await setup();
+    await submitImplement(s, HEAD_A);
+    const [sourceReview] = await testDb.select().from(reviewRequests);
+    const [sourceReviewIssue] = await testDb
+      .select()
+      .from(issues)
+      .where(eq(issues.id, sourceReview!.reviewIssueId));
+    await submitVerdict(s, sourceReviewIssue!.key, 'pass');
+    await postMerged(HEAD_A);
+
+    const [qa] = await testDb.select().from(qaRequests);
+    const [qaIssue] = await testDb.select().from(issues).where(eq(issues.id, qa!.qaIssueId));
+    const acquiredQa = await s.queue.acquire(s.qa.owner, {
+      agentId: s.qa.agent.id,
+      issueKey: qaIssue!.key,
+      requestId: randomUUID(),
+    });
+    await createDeliveriesService(testDb).submit(
+      s.qa.owner,
+      { runId: acquiredQa.work!.runId, requestId: randomUUID() },
+      {
+        summary: 'One criterion needs a signed-in session',
+        checks: [
+          { criterionId: 'c1', result: 'pass', evidence: 'local copy' },
+          { criterionId: 'c2', result: 'unknown', evidence: 'not observed' },
+        ],
+        artifacts: [{ role: 'qa_report', kind: 'report' as const, value: 'c2 not observed.' }],
+      },
+    );
+    const [qaDelivery] = await testDb
+      .select()
+      .from(deliveries)
+      .where(eq(deliveries.orderId, qa!.qaOrderId!));
+
+    const boundReview = await insertUnqueuedIssue(testDb, {
+      projectId: s.project.id,
+      title: `Independent review of ${qaIssue!.key} delivery`,
+    });
+    const detachedReview = await insertUnqueuedIssue(testDb, {
+      projectId: s.project.id,
+      title: `Detached review of ${qaIssue!.key} delivery`,
+      descriptionMd: `Read-only review of ${qaIssue!.key} (${qaIssue!.key}).`,
+    });
+    const boundFollowup = await insertUnqueuedIssue(testDb, {
+      projectId: s.project.id,
+      title: 'Follow-up from bound QA review',
+    });
+    const detachedFollowup = await insertUnqueuedIssue(testDb, {
+      projectId: s.project.id,
+      title: 'Follow-up from detached QA review',
+    });
+    const sourceFollowup = await insertUnqueuedIssue(testDb, {
+      projectId: s.project.id,
+      title: 'Follow-up from the original review',
+    });
+
+    const [boundOrder] = await testDb
+      .insert(workOrders)
+      .values({
+        issueId: boundReview.id,
+        state: 'held',
+        kind: 'review',
+        scopeVersion: boundReview.scopeVersion,
+        snapshot: s.order.snapshot,
+        holdReason: 'human_stop',
+      })
+      .returning();
+    const [detachedOrder] = await testDb
+      .insert(workOrders)
+      .values({
+        issueId: detachedReview.id,
+        state: 'waiting_answer',
+        kind: 'review',
+        scopeVersion: detachedReview.scopeVersion,
+        snapshot: s.order.snapshot,
+      })
+      .returning();
+    const [detachedRun] = await testDb
+      .insert(agentRuns)
+      .values({
+        orderId: detachedOrder!.id,
+        issueId: detachedReview.id,
+        agentId: s.reviewer.agent.id,
+        ownerTokenId: s.reviewer.owner.tokenId,
+        attempt: 1,
+        state: 'waiting_answer',
+        agentDisplayName: s.reviewer.agent.displayName,
+      })
+      .returning();
+    await testDb.insert(issueQuestions).values({
+      issueId: detachedReview.id,
+      authorKind: 'agent',
+      questionMd: 'Need a signed-in session to finish this review?',
+      runId: detachedRun!.id,
+    });
+    await testDb.insert(reviewRequests).values({
+      deliveryId: qaDelivery!.id,
+      revisionDigest: 'd'.repeat(64),
+      sourceIssueId: qaIssue!.id,
+      sourceOrderId: qa!.qaOrderId!,
+      reviewIssueId: boundReview.id,
+      reviewOrderId: boundOrder!.id,
+      implementerAgentId: s.qa.agent.id,
+      implementerTokenId: s.qa.owner.tokenId,
+      state: 'pending',
+      authorization: 'owner_at_review',
+    });
+
+    await insertRelatedTo(qaIssue!.id, boundReview.id);
+    await insertRelatedTo(qaIssue!.id, detachedReview.id);
+    await insertRelatedTo(boundReview.id, boundFollowup.id);
+    await insertRelatedTo(detachedReview.id, detachedFollowup.id);
+    await insertRelatedTo(s.issue.id, boundFollowup.id);
+    await insertRelatedTo(sourceReviewIssue!.id, sourceFollowup.id);
+
+    const preservedIds = new Set([
+      s.issue.id,
+      boundFollowup.id,
+      detachedFollowup.id,
+      sourceFollowup.id,
+    ]);
+    const stepRows = await testDb.select().from(issues);
+    let n = 30;
+    for (const row of stepRows) {
+      if (preservedIds.has(row.id)) continue;
+      await testDb
+        .update(issues)
+        .set({ key: `IS-${String(n++)}`, kind: 'task', sourceIssueId: null })
+        .where(eq(issues.id, row.id));
+    }
+    await testDb
+      .update(projects)
+      .set({ issueCounter: n - 1 })
+      .where(eq(projects.id, s.project.id));
+
+    await runSqlFile('0032_issue_steps_backfill.sql');
+    await runSqlFile('0033_reanchor_step_followups.sql');
+
+    const [nestedAfterBackfill] = await testDb
+      .select()
+      .from(issues)
+      .where(eq(issues.id, boundReview.id));
+    expect(nestedAfterBackfill?.sourceIssueId).toBe(qa!.qaIssueId);
+
+    const [sourceReviewAfterBackfill] = await testDb
+      .select()
+      .from(issues)
+      .where(eq(issues.id, sourceReviewIssue!.id));
+    const [qaAfterBackfill] = await testDb.select().from(issues).where(eq(issues.id, qa!.qaIssueId));
+    const sourceLinksBeforeRepair = await createIssueLinksService(testDb).listLinks(
+      s.issue.id,
+      ownerKey,
+    );
+
+    await runSqlFile('0034_root_nested_step_sources.sql');
+
+    const after = await testDb.select().from(issues);
+    const byId = new Map(after.map((row) => [row.id, row]));
+    expect(byId.get(boundReview.id)?.kind).toBe('review_step');
+    expect(byId.get(boundReview.id)?.sourceIssueId).toBe(s.issue.id);
+    expect(byId.get(detachedReview.id)?.kind).toBe('review_step');
+    expect(byId.get(detachedReview.id)?.sourceIssueId).toBe(s.issue.id);
+    expect(byId.get(sourceReviewIssue!.id)?.sourceIssueId).toBe(
+      sourceReviewAfterBackfill?.sourceIssueId,
+    );
+    expect(byId.get(qa!.qaIssueId)?.sourceIssueId).toBe(qaAfterBackfill?.sourceIssueId);
+    expect(byId.get(qa!.qaIssueId)?.kind).toBe('qa_step');
+
+    const [boundRequest] = await testDb
+      .select()
+      .from(reviewRequests)
+      .where(eq(reviewRequests.reviewIssueId, boundReview.id));
+    expect(boundRequest?.sourceIssueId).toBe(qaIssue!.id);
+    expect(boundRequest?.sourceOrderId).toBe(qa!.qaOrderId);
+
+    const view = await createReconcileDeliveryService(testDb).getIssueWork(s.issue.id);
+    expect(view.steps.map((step) => step.id).sort((a, b) => a - b)).toEqual(
+      [sourceReviewIssue!.id, qa!.qaIssueId, boundReview.id, detachedReview.id].sort(
+        (a, b) => a - b,
+      ),
+    );
+
+    const overview = await createWorkOverviewService(testDb).getOverview();
+    const heldOrWaiting = overview.sections.needsAttention.items.filter(
+      (item) =>
+        item.order?.holdReason === 'human_stop' || item.order?.state === 'waiting_answer',
+    );
+    expect(heldOrWaiting.length).toBeGreaterThanOrEqual(2);
+    expect(heldOrWaiting.every((item) => item.issueKey === 'IS-1')).toBe(true);
+    const listed = await createWorkOverviewService(testDb).listItems();
+    expect(
+      listed
+        .filter((item) => item.order?.kind === 'review' && item.order.state !== 'accepted')
+        .every((item) => item.issueKey === 'IS-1'),
+    ).toBe(true);
+
+    const sourceLinks = await createIssueLinksService(testDb).listLinks(s.issue.id, ownerKey);
+    const sourceLinkKeys = sourceLinks
+      .map((link) => (link.sourceId === s.issue.id ? link.targetKey : link.sourceKey))
+      .sort();
+    expect(sourceLinkKeys).toEqual(
+      [boundFollowup.key, detachedFollowup.key, sourceFollowup.key].sort(),
+    );
+    expect(sourceLinks).toHaveLength(3);
+
+    const boundFollowupLinks = await createIssueLinksService(testDb).listLinks(
+      boundFollowup.id,
+      ownerKey,
+    );
+    expect(boundFollowupLinks).toHaveLength(1);
+    expect(
+      boundFollowupLinks[0]!.sourceId === s.issue.id ||
+        boundFollowupLinks[0]!.targetId === s.issue.id,
+    ).toBe(true);
+
+    const boundReviewLinks = await testDb.select().from(issueLinks);
+    const boundRelated = boundReviewLinks.filter(
+      (link) =>
+        link.kind === 'related_to' &&
+        (link.sourceId === boundReview.id || link.targetId === boundReview.id),
+    );
+    expect(boundRelated).toHaveLength(1);
+    expect(
+      boundRelated[0]!.sourceId === s.issue.id || boundRelated[0]!.targetId === s.issue.id,
+    ).toBe(true);
+    const detachedRelated = boundReviewLinks.filter(
+      (link) =>
+        link.kind === 'related_to' &&
+        (link.sourceId === detachedReview.id || link.targetId === detachedReview.id),
+    );
+    expect(detachedRelated).toHaveLength(1);
+    expect(
+      detachedRelated[0]!.sourceId === s.issue.id ||
+        detachedRelated[0]!.targetId === s.issue.id,
+    ).toBe(true);
+
+    const sourceLinksAfterRepair = await createIssueLinksService(testDb).listLinks(
+      s.issue.id,
+      ownerKey,
+    );
+    expect(
+      sourceLinksBeforeRepair
+        .map((link) => (link.sourceId === s.issue.id ? link.targetKey : link.sourceKey))
+        .sort(),
+    ).toEqual([boundFollowup.key, sourceFollowup.key].sort());
+    expect(sourceLinksAfterRepair.map((link) => link.id).sort()).toEqual(
+      expect.arrayContaining(sourceLinksBeforeRepair.map((link) => link.id).sort()),
+    );
+
+    const snapshotIssues = await testDb.select().from(issues).orderBy(asc(issues.id));
+    const snapshotLinks = await testDb.select().from(issueLinks).orderBy(asc(issueLinks.id));
+    await runSqlFile('0034_root_nested_step_sources.sql');
+    expect(await testDb.select().from(issues).orderBy(asc(issues.id))).toEqual(snapshotIssues);
+    expect(await testDb.select().from(issueLinks).orderBy(asc(issueLinks.id))).toEqual(
+      snapshotLinks,
+    );
   });
 });
