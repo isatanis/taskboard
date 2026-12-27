@@ -2364,6 +2364,28 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     expect((await issueRow(reviewIssue.id)).status).toBe('backlog');
   });
 
+  // Older rows left a pending request after the review order ended.
+  // Seed that state directly: supersede now closes the bound request.
+  async function seedEndedReviewOrderLeavingRequestPending(row: {
+    reviewOrderId: number | null;
+    reviewIssueId: number;
+  }) {
+    const at = new Date();
+    await testDb
+      .update(workOrdersTable)
+      .set({ state: 'superseded', endedAt: at, retryAt: null, holdReason: null })
+      .where(eq(workOrdersTable.id, row.reviewOrderId!));
+    await testDb
+      .update(issuesTable)
+      .set({
+        status: 'backlog',
+        assigneeKind: 'unassigned',
+        claimedAt: null,
+        heartbeatAt: null,
+      })
+      .where(eq(issuesTable.id, row.reviewIssueId));
+  }
+
   // Fix I helper: repurpose the former review issue for unrelated
   // owner work — a real scope edit (title/description/criteria), so
   // `scopeVersion` advances exactly once and the issue stays a
@@ -2430,7 +2452,8 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     const [row] = await testDb.select().from(reviewRequestsTable);
     expect((await reviewRow(row!.id)).state).toBe('pending');
 
-    await createWorkOrdersService(testDb).supersede(row!.reviewOrderId!, ownerKey, randomUUID());
+    await seedEndedReviewOrderLeavingRequestPending(row!);
+    expect((await orderRow(row!.reviewOrderId!)).state).toBe('superseded');
     expect((await issueRow(row!.reviewIssueId)).status).toBe('backlog');
     expect((await reviewRow(row!.id)).state).toBe('pending');
 
@@ -2462,7 +2485,8 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     const [row] = await testDb.select().from(reviewRequestsTable);
     expect((await reviewRow(row!.id)).state).toBe('pending');
 
-    await createWorkOrdersService(testDb).supersede(row!.reviewOrderId!, ownerKey, randomUUID());
+    await seedEndedReviewOrderLeavingRequestPending(row!);
+    expect((await orderRow(row!.reviewOrderId!)).state).toBe('superseded');
     expect((await issueRow(row!.reviewIssueId)).status).toBe('backlog');
     expect((await reviewRow(row!.id)).state).toBe('pending');
 
@@ -2562,6 +2586,99 @@ describe.skipIf(!url)('independent reviews (7C)', () => {
     expect(after.verdict).toBe('pass');
     expect(after.summary).toBe(decided.summary);
     expect((await orderRow(row!.reviewOrderId!)).state).toBe('cancelled');
+    expect((await orderRow(s.order.id)).state).toBe('submitted');
+
+    const viewRes = await req('GET', `/api/v1/work/issues/${String(s.issue.id)}`);
+    expect(viewRes.status).toBe(200);
+    expect(viewRes.body.independentReview?.state).toBe('decided');
+    expect(viewRes.body.independentReview?.verdict).toBe('pass');
+  });
+
+  it('TB-105: superseding a pending review order cancels the request so review can be re-requested', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+    const runsSvc = createRunsService(testDb);
+    const acquired = await s.queue.acquire(s.reviewer.owner, {
+      agentId: s.reviewer.agent.id,
+      issueKey: reviewIssue.key,
+      requestId: randomUUID(),
+    });
+    expect(acquired.work).not.toBeNull();
+    const question = await runsSvc.ask(
+      s.reviewer.owner,
+      { runId: acquired.work!.runId, requestId: randomUUID() },
+      { questionMd: 'Which revision should I inspect?', handoffMd: 'Waiting on the owner.' },
+    );
+
+    const supersedeRes = await req('POST', `/api/v1/work/orders/${String(row!.reviewOrderId)}/supersede`, {
+      requestId: randomUUID(),
+    });
+    expect(supersedeRes.status).toBe(200);
+    expect(supersedeRes.body.state).toBe('superseded');
+
+    expect((await reviewRow(row!.id)).state).toBe('cancelled');
+    expect((await orderRow(row!.reviewOrderId!)).state).toBe('superseded');
+    expect((await issueRow(row!.reviewIssueId)).status).toBe('backlog');
+    expect((await orderRow(s.order.id)).state).toBe('submitted');
+    const [withdrawn] = await testDb
+      .select()
+      .from(issueQuestions)
+      .where(eq(issueQuestions.id, question.id));
+    expect(withdrawn!.status).toBe('withdrawn');
+
+    const viewRes = await req('GET', `/api/v1/work/issues/${String(s.issue.id)}`);
+    expect(viewRes.status).toBe(200);
+    expect(viewRes.body.independentReview?.state).toBe('cancelled');
+    expect(viewRes.body.availableActions).toContain('request_review');
+    expect(viewRes.body.availableActions).not.toContain('cancel_review');
+
+    const sourceComments = await testDb
+      .select()
+      .from(commentsTable)
+      .where(eq(commentsTable.issueId, s.issue.id))
+      .orderBy(asc(commentsTable.id));
+    expect(sourceComments.some((comment) => comment.bodyMd.includes('was cancelled by the owner'))).toBe(
+      true,
+    );
+
+    const submitted = await createReconcileDeliveryService(testDb).getIssueWork(s.issue.id);
+    const rerequest = await req(
+      'POST',
+      `/api/v1/work/deliveries/${String(submitted.delivery!.id)}/review-requests`,
+      { requestId: randomUUID() },
+    );
+    expect(rerequest.status).toBe(201);
+    expect(rerequest.body.state).toBe('pending');
+    expect(rerequest.body.reviewKey).toBe('IS-1-R2');
+  });
+
+  it('TB-105: superseding a decided review order leaves the verdict and decided state unchanged', async () => {
+    const s = await setup({ requiresIndependentReview: true });
+    await s.submitWork();
+    const [row] = await testDb.select().from(reviewRequestsTable);
+    const reviewIssue = await issueRow(row!.reviewIssueId);
+    await submitVerdict({
+      reviewerOwner: s.reviewer.owner,
+      reviewerAgentId: s.reviewer.agent.id,
+      reviewKey: reviewIssue.key,
+      verdict: 'pass',
+    });
+    const decided = await reviewRow(row!.id);
+    expect(decided.state).toBe('decided');
+    expect(decided.verdict).toBe('pass');
+
+    const supersedeRes = await req('POST', `/api/v1/work/orders/${String(row!.reviewOrderId)}/supersede`, {
+      requestId: randomUUID(),
+    });
+    expect(supersedeRes.status).toBe(200);
+
+    const after = await reviewRow(row!.id);
+    expect(after.state).toBe('decided');
+    expect(after.verdict).toBe('pass');
+    expect(after.summary).toBe(decided.summary);
+    expect((await orderRow(row!.reviewOrderId!)).state).toBe('superseded');
     expect((await orderRow(s.order.id)).state).toBe('submitted');
 
     const viewRes = await req('GET', `/api/v1/work/issues/${String(s.issue.id)}`);
