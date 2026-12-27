@@ -173,5 +173,8 @@ COPY --from=build /src/package.json /opt/runner/
 COPY --from=build /src/dist-runner /opt/runner/dist-runner
 
 USER runner
+# With TB_UID=1000 the base image's `node` user has the same uid and is found
+# first, so HOME would be /home/node, outside the home volume and read-only.
+ENV HOME=/home/runner
 WORKDIR /opt/runner
 ENTRYPOINT ["/usr/local/bin/tb-entrypoint"]
