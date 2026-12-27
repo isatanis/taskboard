@@ -260,6 +260,13 @@
       "when": 1798339769645,
       "tag": "0036_sloppy_sumo",
       "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1798341293621,
+      "tag": "0037_fair_nighthawk",
+      "breakpoints": true
     }
   ]
 }

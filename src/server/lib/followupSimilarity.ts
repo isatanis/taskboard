@@ -67,3 +67,20 @@ export function followupsLikelyDuplicate(
   }
   return followupDescriptionSimilarity(left.descriptionMd, right.descriptionMd) >= FOLLOWUP_DESCRIPTION_SIMILARITY;
 }
+
+/**
+ * Same-run skip: compare against what this run already stored, not the
+ * matched issue. An empty captured description matches any same-title
+ * report as a project duplicate, but a later report with details still
+ * has to be kept.
+ */
+export function sameRunFollowupAlreadyCaptured(
+  incoming: { title: string; descriptionMd: string },
+  captured: { title: string; descriptionMd: string },
+): boolean {
+  if (!followupsLikelyDuplicate(incoming, captured)) return false;
+  if (captured.descriptionMd.trim() === '' && incoming.descriptionMd.trim() !== '') {
+    return false;
+  }
+  return true;
+}

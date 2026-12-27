@@ -1127,6 +1127,8 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
             disposition,
             issueId,
             commentId,
+            title: data.title,
+            descriptionMd: data.descriptionMd,
           });
           if (stepIssueId === null) {
             const [target] = await tx

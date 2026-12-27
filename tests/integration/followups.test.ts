@@ -538,6 +538,80 @@ describe.skipIf(!url)('follow-ups (5C)', () => {
     ).toHaveLength(1);
   });
 
+  it('keeps a later same-title report that is a different defect after merging into an empty issue', async () => {
+    const { project, issue: source, owner, work } = await liveRun();
+    const existing = await insertUnqueuedIssue(testDb, {
+      projectId: project.id,
+      title: 'Export fails',
+      descriptionMd: '',
+    });
+    const runsSvc = createRunsService(testDb, { now });
+    const first = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      {
+        title: 'Export fails',
+        descriptionMd: 'CSV download from reports page is an empty file.',
+      },
+    );
+    const second = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      {
+        title: 'Export fails',
+        descriptionMd: 'PDF invoice button throws 500 for archived customers.',
+      },
+    );
+    expect(first).toMatchObject({ outcome: 'merged', issueId: existing.id });
+    expect(second).toMatchObject({ outcome: 'merged', issueId: existing.id });
+    const mergeComments = await testDb
+      .select()
+      .from(comments)
+      .where(and(eq(comments.issueId, existing.id), eq(comments.authorKind, 'agent')));
+    expect(mergeComments).toHaveLength(2);
+    expect(mergeComments.some((row) => row.bodyMd.includes('CSV download from reports page'))).toBe(
+      true,
+    );
+    expect(mergeComments.some((row) => row.bodyMd.includes('PDF invoice button throws 500'))).toBe(
+      true,
+    );
+    expect(mergeComments.every((row) => row.bodyMd.includes(source.key))).toBe(true);
+    expect(await testDb.select().from(followupCaptures)).toHaveLength(2);
+    expect(
+      await testDb.select().from(issuesTable).where(eq(issuesTable.title, 'Export fails')),
+    ).toHaveLength(1);
+  });
+
+  it('keeps a detailed later report when the same run first created an empty issue', async () => {
+    const { owner, work } = await liveRun();
+    const runsSvc = createRunsService(testDb, { now });
+    const first = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      { title: 'Export fails', descriptionMd: '' },
+    );
+    const second = await runsSvc.createFollowup(
+      owner,
+      { runId: work.runId, requestId: randomUUID() },
+      {
+        title: 'Export fails',
+        descriptionMd: 'PDF invoice button throws 500 for archived customers.',
+      },
+    );
+    expect(first.outcome).toBe('created');
+    expect(second).toMatchObject({ outcome: 'merged', issueId: first.issueId });
+    expect(
+      await testDb.select().from(issuesTable).where(eq(issuesTable.title, 'Export fails')),
+    ).toHaveLength(1);
+    const mergeComments = await testDb
+      .select()
+      .from(comments)
+      .where(and(eq(comments.issueId, first.issueId), eq(comments.authorKind, 'agent')));
+    expect(mergeComments).toHaveLength(1);
+    expect(mergeComments[0]!.bodyMd).toContain('PDF invoice button throws 500');
+    expect(await testDb.select().from(followupCaptures)).toHaveLength(2);
+  });
+
   it('records an implement follow-up on the source timeline', async () => {
     const { project, issue: source, owner, work } = await liveRun();
     const created = await createRunsService(testDb, { now }).createFollowup(

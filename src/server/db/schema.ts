@@ -418,6 +418,8 @@ export const followupCaptures = pgTable(
       .notNull()
       .references(() => issues.id, { onDelete: 'cascade' }),
     commentId: integer('comment_id').references(() => comments.id, { onDelete: 'set null' }),
+    title: text('title').notNull().default(''),
+    descriptionMd: text('description_md').notNull().default(''),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [

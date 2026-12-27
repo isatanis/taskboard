@@ -4,6 +4,7 @@ import { activities, followupCaptures, issues } from '../db/schema.js';
 import {
   followupDescriptionSimilarity,
   followupsLikelyDuplicate,
+  sameRunFollowupAlreadyCaptured,
 } from '../lib/followupSimilarity.js';
 
 type Executor = Pick<Db, 'select'>;
@@ -157,27 +158,16 @@ export async function findSameRunEquivalentCapture(
     .select({
       issueId: followupCaptures.issueId,
       disposition: followupCaptures.disposition,
+      title: followupCaptures.title,
+      descriptionMd: followupCaptures.descriptionMd,
     })
     .from(followupCaptures)
     .where(eq(followupCaptures.runId, input.runId));
-  if (captures.length === 0) return null;
-  const issueIds = [...new Set(captures.map((row) => row.issueId))];
-  const issueRows = await executor
-    .select({
-      id: issues.id,
-      title: issues.title,
-      descriptionMd: issues.descriptionMd,
-    })
-    .from(issues)
-    .where(inArray(issues.id, issueIds));
-  const byId = new Map(issueRows.map((row) => [row.id, row]));
   for (const capture of captures) {
-    const issue = byId.get(capture.issueId);
-    if (!issue) continue;
     if (
-      followupsLikelyDuplicate(
+      sameRunFollowupAlreadyCaptured(
         { title: input.title, descriptionMd: input.descriptionMd },
-        { title: issue.title, descriptionMd: issue.descriptionMd },
+        { title: capture.title, descriptionMd: capture.descriptionMd },
       )
     ) {
       return { issueId: capture.issueId, disposition: capture.disposition };

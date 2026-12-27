@@ -3,6 +3,7 @@ import {
   followupDescriptionSimilarity,
   followupsLikelyDuplicate,
   normalizeFollowupTitle,
+  sameRunFollowupAlreadyCaptured,
 } from '../../src/server/lib/followupSimilarity.js';
 
 describe('normalizeFollowupTitle', () => {
@@ -81,6 +82,50 @@ describe('followupsLikelyDuplicate', () => {
       followupsLikelyDuplicate(
         { title: 'Export is broken', descriptionMd: left },
         { title: 'Export is broken', descriptionMd: right },
+      ),
+    ).toBe(false);
+  });
+});
+
+describe('sameRunFollowupAlreadyCaptured', () => {
+  it('treats an identical later report as already captured', () => {
+    expect(
+      sameRunFollowupAlreadyCaptured(
+        {
+          title: 'Export fails',
+          descriptionMd: 'CSV download from reports page is an empty file.',
+        },
+        {
+          title: 'Export fails',
+          descriptionMd: 'CSV download from reports page is an empty file.',
+        },
+      ),
+    ).toBe(true);
+  });
+
+  it('does not treat a different same-title report as already captured', () => {
+    expect(
+      sameRunFollowupAlreadyCaptured(
+        {
+          title: 'Export fails',
+          descriptionMd: 'PDF invoice button throws 500 for archived customers.',
+        },
+        {
+          title: 'Export fails',
+          descriptionMd: 'CSV download from reports page is an empty file.',
+        },
+      ),
+    ).toBe(false);
+  });
+
+  it('keeps a detailed later report when the captured description was empty', () => {
+    expect(
+      sameRunFollowupAlreadyCaptured(
+        {
+          title: 'Export fails',
+          descriptionMd: 'PDF invoice button throws 500 for archived customers.',
+        },
+        { title: 'Export fails', descriptionMd: '' },
       ),
     ).toBe(false);
   });
