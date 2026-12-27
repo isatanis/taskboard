@@ -16,10 +16,12 @@ import {
   workOrders,
 } from '../db/schema.js';
 import { ApiError, firstIssueMessage, invalidResult } from '../lib/errors.js';
-import { listItem, quoteBlock } from '../lib/markdownBlocks.js';
 import { factoryRoleAllowsKind } from '../lib/factoryRole.js';
+import { isStepKind } from '../lib/issueSteps.js';
+import { listItem, quoteBlock } from '../lib/markdownBlocks.js';
 import { agentMatchesModelPolicy } from '../lib/modelPolicy.js';
 import { insertIssueTx } from './issues.js';
+import { allocateStepKeyTx } from './issueSteps.js';
 import { insertIssueLinkTx } from './issueLinks.js';
 import { bumpContext, lockIssueRow, transitionIssue } from './issueTransitions.js';
 import { insertWorkEvent } from './workEvents.js';
@@ -646,6 +648,12 @@ export function createReviewsService(
         'A refinement proposal is not implementation evidence and cannot be independently reviewed; preview, apply or reject the proposal instead',
       );
     }
+    if (order.kind === 'qa' || isStepKind(issue.kind)) {
+      throw new ApiError(
+        409,
+        `Issue ${issue.key} is a review or QA step; a step delivery cannot be independently reviewed`,
+      );
+    }
     if (order.state !== 'submitted') {
       throw new ApiError(
         409,
@@ -761,6 +769,12 @@ export function createReviewsService(
   ): Promise<ReviewRecord> {
     const { ctx, delivery, run, artifacts, digest, existing } = args;
     const { issue, order, project } = ctx;
+    if (issue.kind !== 'task') {
+      throw new ApiError(
+        409,
+        `Issue ${issue.key} is not a task; a review step can only be created for a task`,
+      );
+    }
     const snapshot = order.snapshot;
     const at = now();
 
@@ -772,6 +786,7 @@ export function createReviewsService(
       artifacts,
       digest,
     });
+    const reviewKey = await allocateStepKeyTx(tx, issue, 'review_step');
     const reviewIssue = await insertIssueTx(
       tx,
       {
@@ -786,6 +801,7 @@ export function createReviewsService(
         // Keep the review issue on the source approval's start mode so a
         // later factory-profile default cannot rewrite it.
         startMode: snapshot.startMode,
+        step: { kind: 'review_step', sourceIssueId: issue.id, key: reviewKey },
       },
       undefined,
       args.actorKind,

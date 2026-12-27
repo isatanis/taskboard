@@ -33,7 +33,7 @@ Handled actions are `opened`, `reopened`, `synchronize`, and `closed`. On `close
 `src/server/lib/prLink.ts` reads keys from the pull request branch, title, and body. Prefixes are the `keyPrefix` values of projects that exist at delivery time.
 
 - **Branch.** The branch name must start with `<prefix>-<number>`, optionally followed by a hyphen and more text. `IS-15-fix-auth` yields `IS-15` when `IS` is a project prefix. A branch that merely contains a key later in the name does not match this rule.
-- **Title and body.** A key matches as a whole word: prefix, hyphen, digits, bounded by word boundaries (`IS-15` inside a sentence counts). Matching is case-insensitive; stored keys are uppercase.
+- **Title and body.** A key matches as a whole word: prefix, hyphen, digits, bounded by word boundaries (`IS-15` inside a sentence counts). Matching is case-insensitive; stored keys are uppercase. A review or QA step key such as `IS-15-R1` or `IS-15-Q1` is not read as `IS-15`, so `Fixes IS-15-R1` neither links nor closes the source. An existing numeric step key is ignored because that issue is a step, not a task.
 
 Each candidate that matches an existing issue is linked to the pull request. Unknown keys are skipped.
 

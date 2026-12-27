@@ -43,6 +43,7 @@ import {
   buildRunnerWorkInstructions,
 } from '../lib/instructions.js';
 import { countSubIssues } from '../lib/subIssues.js';
+import { isStepKind } from '../lib/issueSteps.js';
 import { deriveWorkBranch, kindUsesWorkBranch } from '../lib/workBranch.js';
 import {
   requiredTupleForRun,
@@ -940,7 +941,13 @@ export async function buildWorkContext(
     .innerJoin(linkTarget, eq(linkTarget.id, issueLinks.targetId))
     .where(or(eq(issueLinks.sourceId, issue.id), eq(issueLinks.targetId, issue.id)))
     .orderBy(asc(issueLinks.createdAt), asc(issueLinks.id));
-  const dependencies: WorkContextDependency[] = linkRows.map(({ link, source, target }) => {
+  // Task context matches the owner's link list: hide every step
+  // endpoint. A step's own context keeps the related_to to its source.
+  const visibleLinkRows =
+    issue.kind === 'task'
+      ? linkRows.filter(({ source, target }) => !isStepKind(source.kind) && !isStepKind(target.kind))
+      : linkRows;
+  const dependencies: WorkContextDependency[] = visibleLinkRows.map(({ link, source, target }) => {
     const isSource = link.sourceId === issue.id;
     const other = isSource ? target : source;
     const relation =

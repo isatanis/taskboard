@@ -32,6 +32,7 @@ import {
   lockWorkOrderContext,
   type LockedOrderContext,
 } from './workOrders.js';
+import { listIssueSteps } from './issueSteps.js';
 import {
   hasEligibleReviewer,
   INDEPENDENT_REVIEW_STALE,
@@ -162,6 +163,7 @@ export interface WorkIssueView {
   markedShipped: boolean;
   queueBlockedReason: string | null;
   waiting: WaitingReason | null;
+  steps: import('../../shared/contracts.js').WorkIssueStep[];
 }
 
 export interface ReconcileDeliveryService {
@@ -1096,6 +1098,7 @@ export function createReconcileDeliveryService(
             liveOrder.state === 'submitted' &&
             liveOrder.kind !== 'refine' &&
             liveOrder.kind !== 'review' &&
+            issue.kind === 'task' &&
             reviewGate !== null &&
             !reviewGate.validPass
           ) {
@@ -1223,6 +1226,7 @@ export function createReconcileDeliveryService(
         markedShipped,
         queueBlockedReason,
         waiting,
+        steps: issue.kind === 'task' ? await listIssueSteps(tx, issue.id, now()) : [],
       };
     });
   }

@@ -115,6 +115,19 @@ describe('issue key links', () => {
     expect(html).toContain('href="/issues"');
   });
 
+  it('links a review or QA step key as one key', () => {
+    expect(splitIssueKeyText('See TB-55-R1 and TB-55-Q1.', new Set(['TB']))).toEqual([
+      { type: 'text', value: 'See ' },
+      { type: 'link', url: '/issues/TB-55-R1', children: [{ type: 'text', value: 'TB-55-R1' }] },
+      { type: 'text', value: ' and ' },
+      { type: 'link', url: '/issues/TB-55-Q1', children: [{ type: 'text', value: 'TB-55-Q1' }] },
+      { type: 'text', value: '.' },
+    ]);
+    const html = render('Review TB-55-R1 finished.', ['TB']);
+    expect(html).toContain('href="/issues/TB-55-R1"');
+    expect(html).not.toContain('href="/issues/TB-55"');
+  });
+
   it('splitIssueKeyText only rewrites known prefixes', () => {
     expect(splitIssueKeyText('See TB-20.', new Set(['TB']))).toEqual([
       { type: 'text', value: 'See ' },

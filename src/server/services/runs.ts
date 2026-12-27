@@ -13,7 +13,7 @@ import {
   type AutomationsService,
 } from './automations.js';
 import { insertIssueTx } from './issues.js';
-import { loadQaSourceIssue } from './qa.js';
+import { isStepKind } from '../lib/issueSteps.js';
 import { autoQueueIssueTx } from './autoQueue.js';
 import { assertNotContainer } from './issueLinks.js';
 import { withReceipt, type ReceiptExecutor } from './workReceipts.js';
@@ -142,6 +142,22 @@ function parseRef(ref: RunRef): RunRef {
   const parsed = runRefSchema.safeParse(ref);
   if (!parsed.success) throw new ApiError(400, firstIssueMessage(parsed.error), 'INVALID_RESULT');
   return parsed.data;
+}
+
+/** Follow-ups from a review or QA run attach to the source issue, not the step. */
+async function loadFollowupAnchor(
+  executor: Pick<Db, 'select'>,
+  issue: Pick<IssueRow, 'id' | 'key' | 'kind' | 'sourceIssueId'>,
+): Promise<{ id: number; key: string }> {
+  if (issue.sourceIssueId !== null && isStepKind(issue.kind)) {
+    const [source] = await executor
+      .select({ id: issues.id, key: issues.key })
+      .from(issues)
+      .where(eq(issues.id, issue.sourceIssueId))
+      .limit(1);
+    if (source) return source;
+  }
+  return { id: issue.id, key: issue.key };
 }
 
 /**
@@ -1005,11 +1021,8 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
           );
         }
 
-        // QA findings attach to the issue QA verified, not to the QA issue.
-        const anchor =
-          ctx.order.kind === 'qa'
-            ? ((await loadQaSourceIssue(tx, ctx.order.id)) ?? ctx.issue)
-            : ctx.issue;
+        // Review and QA findings attach to the issue they checked, not the step.
+        const anchor = await loadFollowupAnchor(tx, ctx.issue);
 
         const followup = await insertIssueTx(
           tx,
@@ -1064,27 +1077,31 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
           .limit(1);
         if (!followup) throw new ApiError(409, 'Recorded follow-up issue no longer exists', 'STALE_RUN');
         const [runRow] = await executor
-          .select({ issueId: agentRuns.issueId, orderId: agentRuns.orderId })
+          .select({ issueId: agentRuns.issueId })
           .from(agentRuns)
           .where(eq(agentRuns.id, parsedRef.runId))
           .limit(1);
         if (!runRow) throw new ApiError(409, 'Recorded run no longer exists', 'STALE_RUN');
-        const qaSource = await loadQaSourceIssue(executor, runRow.orderId);
-        const run = { issueId: qaSource?.id ?? runRow.issueId };
-        const [source] = await executor
-          .select({ key: issues.key })
+        const [runIssue] = await executor
+          .select({
+            id: issues.id,
+            key: issues.key,
+            kind: issues.kind,
+            sourceIssueId: issues.sourceIssueId,
+          })
           .from(issues)
-          .where(eq(issues.id, run.issueId))
+          .where(eq(issues.id, runRow.issueId))
           .limit(1);
-        if (!source) throw new ApiError(409, 'Recorded source issue no longer exists', 'STALE_RUN');
+        if (!runIssue) throw new ApiError(409, 'Recorded source issue no longer exists', 'STALE_RUN');
+        const source = await loadFollowupAnchor(executor, runIssue);
         const [link] = await executor
           .select({ id: issueLinks.id })
           .from(issueLinks)
           .where(
             and(
               eq(issueLinks.kind, 'related_to'),
-              eq(issueLinks.sourceId, Math.min(run.issueId, followupId)),
-              eq(issueLinks.targetId, Math.max(run.issueId, followupId)),
+              eq(issueLinks.sourceId, Math.min(source.id, followupId)),
+              eq(issueLinks.targetId, Math.max(source.id, followupId)),
             ),
           )
           .limit(1);
@@ -1100,7 +1117,7 @@ export function createRunsService(db: Db, deps?: RunsServiceDeps): RunsService {
           title: followup.title,
           status: followup.status,
           projectId: followup.projectId,
-          sourceIssueId: run.issueId,
+          sourceIssueId: source.id,
           sourceKey: source.key,
           linkId: link.id,
           repositoryIds: repoRows.map((r) => r.repositoryId),

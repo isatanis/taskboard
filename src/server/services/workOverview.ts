@@ -768,6 +768,7 @@ export function createWorkOverviewService(
 
     const records: {
       facts: WorkOverviewFacts;
+      step: boolean;
       buildItem: (classification: WorkOverviewClassification) => WorkOverviewItem;
     }[] = [];
     for (const issue of issueRows) {
@@ -790,12 +791,17 @@ export function createWorkOverviewService(
             )
           : [];
 
+      const source =
+        issue.sourceIssueId !== null ? (issueById.get(issue.sourceIssueId) ?? null) : null;
+      const displayKey = source?.key ?? issue.key;
+      const displayTitle = source?.title ?? issue.title;
+
       const facts: WorkOverviewFacts = {
         now: at,
         issue: {
           id: issue.id,
-          key: issue.key,
-          title: issue.title,
+          key: displayKey,
+          title: displayTitle,
           status: issue.status,
           priority: issue.priority,
           assigneeKind: issue.assigneeKind,
@@ -876,14 +882,15 @@ export function createWorkOverviewService(
 
       records.push({
         facts,
+        step: issue.kind !== 'task',
         buildItem: (classification) => {
           const checkByCriterion = new Map(
             (deliveryRow?.checks ?? []).map((check) => [check.criterionId, check.result]),
           );
           return {
         issueId: issue.id,
-        issueKey: issue.key,
-        title: issue.title,
+        issueKey: displayKey,
+        title: displayTitle,
         status: issue.status,
         priority: issue.priority,
         projectId: project.id,
@@ -1003,9 +1010,18 @@ export function createWorkOverviewService(
 
     const items = records.flatMap((record, index) => {
       const classification = classifications[index];
-      return classification !== null && classification !== undefined
-        ? [record.buildItem(classification)]
-        : [];
+      if (classification === null || classification === undefined) return [];
+      // Steps stay on Work only while they are waiting, running, or need
+      // the owner; completed review/QA rows are listed on the source page.
+      if (
+        record.step &&
+        classification.section !== 'needsAttention' &&
+        classification.section !== 'running' &&
+        classification.section !== 'ready'
+      ) {
+        return [];
+      }
+      return [record.buildItem(classification)];
     });
     const orderById = new Map(orderRows.map((order) => [order.id, order]));
     return { items, queuePosition, orderById, existingRepoIds };

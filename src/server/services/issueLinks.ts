@@ -137,15 +137,30 @@ export async function findLiveWorkOrderForIssue(
   return row;
 }
 
-/** True when either side of any dependency link names this issue. */
+/**
+ * True when this issue is an endpoint of a dependency the owner can
+ * see. A review or QA step's automatic `related_to` is hidden from
+ * the source's link list, so it must not block turning the source
+ * into a planning container.
+ */
 export async function hasDependencyLink(
   executor: Executor,
   issueId: number,
 ): Promise<boolean> {
+  const sourceIssues = alias(issues, 'dep_link_source');
+  const targetIssues = alias(issues, 'dep_link_target');
   const [row] = await executor
     .select({ id: issueLinks.id })
     .from(issueLinks)
-    .where(or(eq(issueLinks.sourceId, issueId), eq(issueLinks.targetId, issueId)))
+    .innerJoin(sourceIssues, eq(sourceIssues.id, issueLinks.sourceId))
+    .innerJoin(targetIssues, eq(targetIssues.id, issueLinks.targetId))
+    .where(
+      and(
+        or(eq(issueLinks.sourceId, issueId), eq(issueLinks.targetId, issueId)),
+        eq(sourceIssues.kind, 'task'),
+        eq(targetIssues.kind, 'task'),
+      ),
+    )
     .limit(1);
   return row !== undefined;
 }
@@ -393,7 +408,9 @@ export function createIssueLinksService(db: Db, deps?: IssueLinksServiceDeps): I
       .innerJoin(targetIssues, eq(targetIssues.id, issueLinks.targetId))
       .where(or(eq(issueLinks.sourceId, issueId), eq(issueLinks.targetId, issueId)))
       .orderBy(asc(issueLinks.createdAt), asc(issueLinks.id));
-    return rows.map((r) => viewFrom(r.link, r.source, r.target));
+    return rows
+      .filter((r) => r.source.kind === 'task' && r.target.kind === 'task')
+      .map((r) => viewFrom(r.link, r.source, r.target));
   }
 
   async function createLink(
@@ -460,6 +477,12 @@ export function createIssueLinksService(db: Db, deps?: IssueLinksServiceDeps): I
           throw new ApiError(
             400,
             `Issues ${source.key} and ${target.key} belong to different projects; dependency links must stay within one project`,
+          );
+        }
+        if (source.kind !== 'task' || target.kind !== 'task') {
+          throw new ApiError(
+            400,
+            'A review or QA step cannot be a dependency, parent, or related issue',
           );
         }
 

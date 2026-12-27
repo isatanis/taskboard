@@ -1,7 +1,9 @@
 export function extractIssueKeys(text: string, prefixes: string[]): string[] {
   const found: string[] = [];
   for (const prefix of prefixes) {
-    const re = new RegExp(`\\b${prefix}-\\d+\\b`, 'gi');
+    // Step keys are `TB-55-R1` / `TB-55-Q1`; without the lookahead the
+    // source key `TB-55` would match inside them.
+    const re = new RegExp(`\\b${prefix}-\\d+(?!-[RQrq]\\d)\\b`, 'gi');
     for (const m of text.matchAll(re)) {
       const key = m[0].toUpperCase();
       if (!found.includes(key)) found.push(key);
@@ -32,7 +34,7 @@ export function parseIssueKeyFromBranch(branch: string, prefixes: string[]): str
  */
 const CLOSING_KEYWORDS =
   '(?:close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved)';
-const ISSUE_KEY_PATTERN = '[A-Za-z]{2,5}-\\d+\\b';
+const ISSUE_KEY_PATTERN = '[A-Za-z]{2,5}-\\d+(?!-[RQrq]\\d)\\b';
 const LIST_SEPARATOR =
   '(?:[ \\t]*,[ \\t]*(?:and[ \\t]+)?|[ \\t]+and[ \\t]+)';
 const CLOSING_LIST = `${ISSUE_KEY_PATTERN}(?:${LIST_SEPARATOR}${ISSUE_KEY_PATTERN})*`;

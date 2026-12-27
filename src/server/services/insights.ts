@@ -503,6 +503,8 @@ async function loadManagedInsights(
   const managedProjectIds = managedProjectRows.map((r) => r.id);
   if (managedProjectIds.length === 0) return emptyManagedInsights();
 
+  // Issue-count Insights hide steps, but managed outcomes still read
+  // review and QA orders, runs, questions and events on those steps.
   const managedIssueRows = await db
     .select({ id: issues.id })
     .from(issues)
@@ -895,6 +897,7 @@ export function createInsightsService(db: Db): InsightsService {
           })
           .from(issues)
           .innerJoin(projects, eq(projects.id, issues.projectId))
+          .where(eq(issues.kind, 'task'))
           .orderBy(asc(issues.id)),
         db
           .select({
@@ -909,9 +912,11 @@ export function createInsightsService(db: Db): InsightsService {
         db
           .select({ value: sql<number>`count(*)::int` })
           .from(comments)
+          .innerJoin(issues, eq(issues.id, comments.issueId))
           .where(
             and(
               eq(comments.authorKind, 'agent'),
+              eq(issues.kind, 'task'),
               lte(comments.createdAt, now),
               ...(rangeStartMs === null
                 ? []

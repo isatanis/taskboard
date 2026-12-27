@@ -33,6 +33,7 @@ import Slip from '../components/Slip.js';
 import StatusPill, { ISSUE_STATUSES, statusLabel } from '../components/StatusPill.js';
 import Timeline from '../components/Timeline.js';
 import WorkControls from '../components/WorkControls.js';
+import IssueSteps from '../components/IssueSteps.js';
 import ProposalReview from '../components/ProposalReview.js';
 
 export default function IssueDetailPage() {
@@ -180,6 +181,7 @@ export default function IssueDetailPage() {
     setLoading(true);
     setLoadError(null);
     refetch()
+      .then(() => undefined)
       .catch((err: unknown) => {
         if (!cancelled) setLoadError(errorMessage(err));
       })
@@ -190,6 +192,13 @@ export default function IssueDetailPage() {
       cancelled = true;
     };
   }, [refetch]);
+
+  useEffect(() => {
+    if (issue === null) return;
+    if (issue.kind !== 'task' && issue.sourceKey !== null) {
+      navigate(`/issues/${encodeURIComponent(issue.sourceKey)}`, { replace: true });
+    }
+  }, [issue, navigate]);
 
   // Opening an issue marks its inbox items read (TB-2). This is an explicit
   // owner-UI action against the inbox endpoint — never folded into the
@@ -721,6 +730,16 @@ export default function IssueDetailPage() {
     );
   }
 
+  if (issue.kind !== 'task' && issue.sourceKey !== null) {
+    return (
+      <main className="page">
+        <p className="state-message" aria-busy="true">
+          Opening {issue.sourceKey}…
+        </p>
+      </main>
+    );
+  }
+
   const pendingQuestion = questions.find((q) => q.status === 'open') ?? null;
   // Mirrors the server reclaim predicate: only an accepted agent claim
   // (agent assignment + both lease stamps) can be stale. Legacy rows
@@ -1031,6 +1050,13 @@ export default function IssueDetailPage() {
         issueDescription={issue.descriptionMd}
         onChanged={() => void refetch().catch(() => undefined)}
         onWorkState={setWorkState}
+      />
+
+      <IssueSteps
+        issueId={issue.id}
+        issueStatus={issue.status}
+        workState={workState}
+        onChanged={() => void refetch().catch(() => undefined)}
       />
 
       <ProposalReview

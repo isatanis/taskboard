@@ -5,7 +5,7 @@ export interface MdNode {
   children?: MdNode[];
 }
 
-const ISSUE_KEY = /(^|[^A-Za-z0-9])([A-Z]{2,5}-[0-9]+)(?![A-Za-z0-9])/g;
+const ISSUE_KEY = /(^|[^A-Za-z0-9])([A-Z]{2,5}-[0-9]+(?:-[RQ][0-9]+)?)(?![A-Za-z0-9])/g;
 
 export function issueKeyPrefix(key: string): string {
   const dash = key.indexOf('-');

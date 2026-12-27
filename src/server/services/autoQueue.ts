@@ -103,7 +103,7 @@ export function autoQueueBlockedReasonText(block: AutoQueueBlock): string {
     case 'has_sub_issues':
       return 'Cannot queue: this issue has sub-issues.';
     case 'review_or_qa':
-      return 'Cannot queue: review and QA issues are not queued this way.';
+      return 'Cannot queue: review and QA steps are not queued this way.';
     case 'open_question':
       return 'Cannot queue while a question is waiting for your answer.';
     case 'unfinished_prerequisites':
@@ -139,7 +139,7 @@ export async function evaluateAutoQueueEligibilityTx(
   if (await hasChild(tx, issue.id)) {
     return { status: 'ineligible', block: { kind: 'has_sub_issues' } };
   }
-  if (await isReviewIssue(tx, issue.id)) {
+  if (issue.kind !== 'task' || (await isReviewIssue(tx, issue.id))) {
     return { status: 'ineligible', block: { kind: 'review_or_qa' } };
   }
 
@@ -546,7 +546,9 @@ export async function autoQueueProjectBacklogTx(tx: Executor, projectId: number)
   const rows = await tx
     .select({ id: issues.id })
     .from(issues)
-    .where(and(eq(issues.projectId, projectId), eq(issues.status, 'backlog')));
+    .where(
+      and(eq(issues.projectId, projectId), eq(issues.status, 'backlog'), eq(issues.kind, 'task')),
+    );
   for (const row of rows) {
     const [anyOrder] = await tx
       .select({ id: workOrders.id })

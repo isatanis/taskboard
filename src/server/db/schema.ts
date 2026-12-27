@@ -40,6 +40,15 @@ export const issueStatusEnum = pgEnum('issue_status', [
   'cancelled',
 ]);
 
+// Review and QA runs are steps of their source issue, not tasks. `task`
+// is every ordinary issue; the two step kinds stay backed by their own
+// work orders but never appear as separate work items.
+export const issueKindEnum = pgEnum('issue_kind', [
+  'task',
+  'review_step',
+  'qa_step',
+]);
+
 export const priorityEnum = pgEnum('priority', [
   'urgent',
   'high',
@@ -275,6 +284,12 @@ export const issues = pgTable(
       .notNull()
       .references(() => projects.id, { onDelete: 'cascade' }),
     key: text('key').notNull(),
+    kind: issueKindEnum('kind').notNull().default('task'),
+    // Set on review/QA steps so the source page can list every attempt,
+    // including ones a re-request detached from `review_requests`.
+    sourceIssueId: integer('source_issue_id').references((): AnyPgColumn => issues.id, {
+      onDelete: 'cascade',
+    }),
     title: text('title').notNull(),
     descriptionMd: text('description_md').notNull().default(''),
     acceptanceCriteriaMd: text('acceptance_criteria_md'),
@@ -306,8 +321,13 @@ export const issues = pgTable(
   (table) => [
     unique('issues_project_id_key_unique').on(table.projectId, table.key),
     index('issues_parent_id_idx').on(table.parentId),
+    index('issues_source_issue_id_idx').on(table.sourceIssueId),
     check('issues_scope_version_positive', sql`${table.scopeVersion} >= 1`),
     check('issues_context_version_positive', sql`${table.contextVersion} >= 1`),
+    check(
+      'issues_kind_source_shape',
+      sql`(${table.kind}::text = 'task' AND ${table.sourceIssueId} IS NULL) OR (${table.kind}::text <> 'task' AND ${table.sourceIssueId} IS NOT NULL)`,
+    ),
   ],
 );
 

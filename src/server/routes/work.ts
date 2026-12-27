@@ -255,6 +255,7 @@ function issueViewOut(view: WorkIssueView) {
     markedShipped: view.markedShipped,
     queueBlockedReason: view.queueBlockedReason,
     waiting: view.waiting,
+    steps: view.steps,
   };
 }
 

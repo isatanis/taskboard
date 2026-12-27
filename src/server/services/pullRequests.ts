@@ -432,6 +432,9 @@ export function createPullRequestsService(
 
     const { pr, githubFullName } = await db.transaction(async (tx) => {
       const issue = await findIssueByKey(tx, issueKey);
+      if (issue.kind !== 'task') {
+        throw new ApiError(409, `Issue ${issue.key} is a review or QA step and cannot be linked to a pull request`);
+      }
       // Project lock first (5B): the link and its context bump commit
       // atomically against `get_work_context` snapshots.
       await lockProjectRow(tx, issue.projectId);
@@ -464,6 +467,9 @@ export function createPullRequestsService(
 
     return db.transaction(async (tx) => {
       const issue = await findIssueByKey(tx, issueKey);
+      if (issue.kind !== 'task') {
+        throw new ApiError(409, `Issue ${issue.key} is a review or QA step and cannot be linked to a pull request`);
+      }
       await lockProjectRow(tx, issue.projectId);
       await assertRepositoryExists(tx, data.repositoryId);
       const pr = await insertPrForLink(tx, {
@@ -695,6 +701,7 @@ export function createPullRequestsService(
             // Re-read under lock: the joined row above predates the
             // issue lock, and the merge rule must apply to current state.
             const issue = await lockIssueRow(tx, linkedRow.issue.id);
+            if (issue.kind !== 'task') continue;
             const [projectRow] = await tx
               .select({
                 onPrMerged: projects.onPrMerged,

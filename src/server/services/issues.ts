@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, or, sql, type SQL } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import {
   activities,
@@ -151,6 +151,7 @@ export interface IssueRelations {
   repositories: Repository[];
   pullRequests: PullRequest[];
   parentKey: string | null;
+  sourceKey: string | null;
   subIssueCounts: SubIssueCounts;
   // The owning project's execution mode (4C), so REST/MCP list
   // consumers can skip managed-family work explicitly.
@@ -278,10 +279,20 @@ async function loadRelations(executor: Executor, row: IssueRow): Promise<IssueRe
       .limit(1);
     parentKey = parent?.key ?? null;
   }
+  let sourceKey: string | null = null;
+  if (row.sourceIssueId !== null) {
+    const [source] = await executor
+      .select({ key: issues.key })
+      .from(issues)
+      .where(eq(issues.id, row.sourceIssueId))
+      .limit(1);
+    sourceKey = source?.key ?? null;
+  }
   return {
     repositories: repoRows.map((r) => r.repository),
     pullRequests: prRows.map((r) => r.pullRequest),
     parentKey,
+    sourceKey,
     subIssueCounts: countSubIssues(childRows.map((c) => c.status)),
     executionMode: await loadExecutionMode(executor, row.projectId),
   };
@@ -311,6 +322,9 @@ export async function assertValidParent(
     .where(eq(issues.id, parentId))
     .limit(1);
   if (!parent) throw new ApiError(404, `Issue ${parentId} not found`);
+  if (parent.kind !== 'task') {
+    throw new ApiError(400, `Issue ${parent.key} is a review or QA step and cannot be a parent`);
+  }
   if (parent.parentId !== null) {
     throw new ApiError(
       400,
@@ -579,6 +593,15 @@ export interface InsertIssueTxInput {
   parent: IssueRow | null;
   /** Born refined: children created by applying a refine proposal. */
   refinedAt?: Date;
+  /**
+   * Review/QA step: skip the project counter and store the derived key
+   * plus the source pointer. Ordinary creates leave this unset.
+   */
+  step?: {
+    kind: 'review_step' | 'qa_step';
+    sourceIssueId: number;
+    key: string;
+  };
 }
 
 export async function insertIssueTx(
@@ -590,13 +613,24 @@ export async function insertIssueTx(
   const repositoryIds = dedupe(input.repositoryIds);
   await assertRepositoriesExist(tx, repositoryIds);
 
-  const [project] = await tx
-    .update(projects)
-    .set({ issueCounter: sql`${projects.issueCounter} + 1` })
-    .where(eq(projects.id, input.projectId))
-    .returning();
-  if (!project) throw new ApiError(404, `Project ${input.projectId} not found`);
-  const key = `${project.keyPrefix}-${project.issueCounter}`;
+  let key: string;
+  if (input.step) {
+    const [project] = await tx
+      .select({ id: projects.id })
+      .from(projects)
+      .where(eq(projects.id, input.projectId))
+      .limit(1);
+    if (!project) throw new ApiError(404, `Project ${input.projectId} not found`);
+    key = input.step.key;
+  } else {
+    const [project] = await tx
+      .update(projects)
+      .set({ issueCounter: sql`${projects.issueCounter} + 1` })
+      .where(eq(projects.id, input.projectId))
+      .returning();
+    if (!project) throw new ApiError(404, `Project ${input.projectId} not found`);
+    key = `${project.keyPrefix}-${project.issueCounter}`;
+  }
 
   const parent = input.parent;
   const startMode = await resolveCreateStartMode(tx, input.projectId, input.startMode);
@@ -605,6 +639,8 @@ export async function insertIssueTx(
     .values({
       projectId: input.projectId,
       key,
+      kind: input.step?.kind ?? 'task',
+      sourceIssueId: input.step?.sourceIssueId ?? null,
       title: input.title,
       descriptionMd: input.descriptionMd ?? '',
       acceptanceCriteriaMd: input.acceptanceCriteriaMd ?? null,
@@ -754,7 +790,7 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
   }
 
   async function listIssues(filters: ListIssuesFilters): Promise<IssueListItem[]> {
-    const conditions = [];
+    const conditions: SQL[] = [eq(issues.kind, 'task')];
     if (filters.projectId !== undefined) {
       conditions.push(eq(issues.projectId, filters.projectId));
     }
@@ -774,13 +810,12 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       const pattern = `%${escapeLike(search)}%`;
       // Partial key matches too (e.g. "TB-1" finds TB-12), not only exact
       // keys — the palette searches as the user types a key prefix.
-      conditions.push(
-        or(
-          ilike(issues.title, pattern),
-          ilike(issues.descriptionMd, pattern),
-          ilike(issues.key, pattern),
-        ),
+      const textMatch = or(
+        ilike(issues.title, pattern),
+        ilike(issues.descriptionMd, pattern),
+        ilike(issues.key, pattern),
       );
+      if (textMatch) conditions.push(textMatch);
     }
 
     const rows = await db
@@ -956,6 +991,12 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       if (data.priority !== undefined) updates.priority = data.priority;
       if (data.labels !== undefined) updates.labels = data.labels;
       if (data.parentId !== undefined) {
+        if (existing.kind !== 'task') {
+          throw new ApiError(
+            400,
+            `Issue ${existing.key} is a review or QA step and cannot be a sub-issue`,
+          );
+        }
         if (data.parentId !== null) {
           await assertValidParent(tx, data.parentId, existing.projectId, id);
         }
@@ -1666,6 +1707,12 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
       const peek = await findIssueById(tx, id);
       await lockProjectRow(tx, peek.projectId);
       const existing = await findIssueByIdLocked(tx, id);
+      if (existing.kind !== 'task') {
+        throw new ApiError(
+          409,
+          `Issue ${existing.key} is a review or QA step and is deleted with its source issue`,
+        );
+      }
       // Deleting a predecessor (or canonical duplicate target) would
       // cascade its scheduling links away and silently erase
       // requirements that dependents still carry (5A). Refuse while
@@ -1680,6 +1727,14 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         .from(issues)
         .where(eq(issues.parentId, id));
       const affectedIds = [id, ...subRows.map((s) => s.id)];
+      // Steps cascade with their source. A live review or QA order is
+      // current work on that step, including a queued order after the
+      // source itself is already done.
+      const stepRows = await tx
+        .select({ id: issues.id })
+        .from(issues)
+        .where(inArray(issues.sourceIssueId, affectedIds));
+      const stepIds = stepRows.map((row) => row.id);
       const dependentRows = await tx
         .select({ key: issues.key, status: issues.status })
         .from(issueLinks)
@@ -1717,6 +1772,24 @@ export function createIssuesService(db: Db, deps?: IssuesServiceDeps): IssuesSer
         );
       }
       if ((await loadExecutionMode(tx, existing.projectId)) !== 'legacy') {
+        if (stepIds.length > 0) {
+          const liveStep = await tx
+            .select({ id: workOrders.id })
+            .from(workOrders)
+            .where(
+              and(
+                inArray(workOrders.issueId, stepIds),
+                sql`${workOrders.state} NOT IN ('accepted', 'superseded', 'cancelled')`,
+              ),
+            )
+            .limit(1);
+          if (liveStep.length > 0) {
+            throw managedDenied(
+              existing.key,
+              `work order ${liveStep[0]!.id} is current on a review or QA step, so deletion is refused; cancel or supersede all current work first`,
+            );
+          }
+        }
         const liveRows = await tx
           .select({
             id: workOrders.id,
