@@ -86,17 +86,39 @@ export default function IssueSteps({
   onChanged?: () => void;
 }) {
   const [steps, setSteps] = useState<WorkIssueStep[] | null>(null);
+  const [canRequestFullQa, setCanRequestFullQa] = useState(false);
+  const [requestBusy, setRequestBusy] = useState(false);
+  const [requestError, setRequestError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
       const view = await api<WorkIssueViewResponse>(`/api/v1/work/issues/${String(issueId)}`);
       setSteps(view.steps);
+      setCanRequestFullQa(view.canRequestFullQa);
       setError(null);
     } catch (err) {
       setError(errorMessage(err));
     }
   }, [issueId]);
+
+  async function requestFullQa() {
+    if (requestBusy) return;
+    setRequestBusy(true);
+    setRequestError(null);
+    try {
+      await api(
+        `/api/v1/work/issues/${String(issueId)}/full-qa`,
+        jsonInit('POST', { requestId: crypto.randomUUID() }),
+      );
+      await load();
+      onChanged?.();
+    } catch (err) {
+      setRequestError(errorMessage(err));
+    } finally {
+      setRequestBusy(false);
+    }
+  }
 
   useEffect(() => {
     void load();
@@ -112,18 +134,34 @@ export default function IssueSteps({
       </section>
     );
   }
-  if (steps === null || steps.length === 0) return null;
+  if (steps === null || (steps.length === 0 && !canRequestFullQa)) return null;
 
   return (
     <section className="detail-section" aria-labelledby="issue-steps-title">
       <h2 id="issue-steps-title">Review and QA</h2>
+      {canRequestFullQa && (
+        <p className="state-message">
+          <button type="button" onClick={() => void requestFullQa()} disabled={requestBusy}>
+            Run full QA
+          </button>
+        </p>
+      )}
+      {requestError !== null && (
+        <p className="inline-error" role="alert">
+          {requestError}
+        </p>
+      )}
       <ol className="issue-step-list">
-        {steps.map((step) => (
+        {(steps ?? []).map((step) => (
           <li key={step.id} className="issue-step">
             <p className="state-message">
               <span className="issue-key">{step.key}</span>
               {' · '}
-              {step.kind === 'review_step' ? 'Independent review' : 'Post-deploy QA'}
+              {step.kind === 'review_step'
+                ? 'Independent review'
+                : step.qa?.level === 'deploy_check'
+                  ? 'Deploy check'
+                  : 'Full QA'}
               {step.orderState !== null ? ` · ${WORK_STATE_LABELS[step.orderState]}` : ''}
               {step.runExpired ? ' · run expired' : ''}
               {step.agentDisplayName !== null ? ` · ${step.agentDisplayName}` : ''}

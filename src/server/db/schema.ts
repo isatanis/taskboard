@@ -131,6 +131,10 @@ export const workOrderKindEnum = pgEnum('work_order_kind', [
   'qa',
 ]);
 
+export const qaLevelEnum = pgEnum('qa_level', ['deploy_check', 'full']);
+
+export const qaOriginEnum = pgEnum('qa_origin', ['automatic', 'owner']);
+
 export const agentKindEnum = pgEnum('agent_kind', ['runner', 'interactive']);
 
 export const agentRunStateEnum = pgEnum('agent_run_state', [
@@ -1141,24 +1145,36 @@ export const skillPacks = pgTable('skill_packs', {
   ...timestamps,
 });
 
-// One QA issue per accepted implement order. The unique source order is the
-// exactly-once guard for QA creation.
-export const qaRequests = pgTable('qa_requests', {
-  id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
-  sourceOrderId: integer('source_order_id')
-    .notNull()
-    .unique()
-    .references(() => workOrders.id, { onDelete: 'cascade' }),
-  sourceIssueId: integer('source_issue_id')
-    .notNull()
-    .references(() => issues.id, { onDelete: 'cascade' }),
-  qaIssueId: integer('qa_issue_id')
-    .notNull()
-    .unique()
-    .references(() => issues.id, { onDelete: 'cascade' }),
-  qaOrderId: integer('qa_order_id').references(() => workOrders.id, { onDelete: 'set null' }),
-  ...timestamps,
-});
+// Automatic QA is created at most once per accepted implement order
+// (partial unique index). The owner may add a later `full` request for
+// the same delivery. `level` is null on rows written before TB-96; those
+// orders behave as `full`.
+export const qaRequests = pgTable(
+  'qa_requests',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    sourceOrderId: integer('source_order_id')
+      .notNull()
+      .references(() => workOrders.id, { onDelete: 'cascade' }),
+    sourceIssueId: integer('source_issue_id')
+      .notNull()
+      .references(() => issues.id, { onDelete: 'cascade' }),
+    qaIssueId: integer('qa_issue_id')
+      .notNull()
+      .unique()
+      .references(() => issues.id, { onDelete: 'cascade' }),
+    qaOrderId: integer('qa_order_id').references(() => workOrders.id, { onDelete: 'set null' }),
+    origin: qaOriginEnum('origin').notNull().default('automatic'),
+    level: qaLevelEnum('level'),
+    ...timestamps,
+  },
+  (table) => [
+    uniqueIndex('qa_requests_automatic_source_order_unique')
+      .on(table.sourceOrderId)
+      .where(sql`${table.origin} = 'automatic'`),
+    index('qa_requests_source_order_id_idx').on(table.sourceOrderId),
+  ],
+);
 
 export const projectFactoryProfiles = pgTable('project_factory_profiles', {
   projectId: integer('project_id')

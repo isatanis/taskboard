@@ -53,7 +53,7 @@ import {
   evaluateAutoQueueEligibilityTx,
 } from './autoQueue.js';
 import { bumpContext } from './workContext.js';
-import { createQaService } from './qa.js';
+import { createQaService, type QaGitHubClient } from './qa.js';
 import {
   ownerKeySchema,
   type ExecutionMode,
@@ -65,6 +65,7 @@ import {
 export interface ReconcileDeliveryDeps {
   now?: () => Date;
   automations?: AutomationsService;
+  githubClient?: Partial<QaGitHubClient> | null;
 }
 
 /**
@@ -164,6 +165,7 @@ export interface WorkIssueView {
   queueBlockedReason: string | null;
   waiting: WaitingReason | null;
   steps: import('../../shared/contracts.js').WorkIssueStep[];
+  canRequestFullQa: boolean;
 }
 
 export interface ReconcileDeliveryService {
@@ -252,7 +254,7 @@ export function createReconcileDeliveryService(
 ): ReconcileDeliveryService {
   const now = deps?.now ?? (() => new Date());
   const automations = deps?.automations ?? createAutomationsService(db);
-  const qa = createQaService(db, { now });
+  const qa = createQaService(db, { now, githubClient: deps?.githubClient ?? null });
 
   // Idempotent and best-effort: QA setup must never undo an acceptance, and
   // the next reconcile pass or redelivery retries it.
@@ -1227,6 +1229,7 @@ export function createReconcileDeliveryService(
         queueBlockedReason,
         waiting,
         steps: issue.kind === 'task' ? await listIssueSteps(tx, issue.id, now()) : [],
+        canRequestFullQa: issue.kind === 'task' ? await qa.canRequestFullQa(issue.id, tx) : false,
       };
     });
   }

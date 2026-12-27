@@ -93,11 +93,30 @@ export interface GitHubReviewResult {
   htmlUrl: string;
 }
 
+export interface GitHubPullRequestFile {
+  filename: string;
+  previousFilename: string | null;
+}
+
+export interface GitHubPullRequestFileList {
+  files: GitHubPullRequestFile[];
+  /** True when GitHub's 3000-file cap or an incomplete page hid paths. */
+  truncated: boolean;
+}
+
+/** GitHub returns at most this many files for one pull request. */
+export const GITHUB_PR_FILES_CAP = 3000;
+
 export interface GitHubAppClient {
   listInstallationRepositories(
     installationId: number,
   ): Promise<GitHubInstallationRepository[]>;
   getPullRequest(fullName: string, number: number): Promise<GitHubPullRequestInfo>;
+  /**
+   * Changed paths of a pull request, including the previous name of a
+   * rename. `truncated` is true when the list is incomplete.
+   */
+  listPullRequestFiles(fullName: string, number: number): Promise<GitHubPullRequestFileList>;
   /**
    * Publishes a pull request review as the App. When GitHub rejects the
    * inline comments (422: a line is not part of the diff) the review is
@@ -170,6 +189,9 @@ export function createGitHubAppClient(
         throw new ApiError(503, 'GitHub App not configured');
       },
       async getPullRequest() {
+        throw new ApiError(503, 'GitHub App not configured');
+      },
+      async listPullRequestFiles() {
         throw new ApiError(503, 'GitHub App not configured');
       },
       async createPullRequestReview() {
@@ -332,6 +354,70 @@ export function createGitHubAppClient(
         defaultBranch: repo.default_branch,
         description: repo.description ?? null,
       }));
+    },
+
+    async listPullRequestFiles(fullName, number) {
+      const { owner, repo, token } = await resolveRepoAccess(fullName);
+      const files: GitHubPullRequestFile[] = [];
+      let page = 1;
+      let nextUrl: string | null = null;
+      const visited = new Set<string>();
+      while (true) {
+        if (nextUrl !== null) {
+          if (visited.has(nextUrl)) {
+            return { files, truncated: true };
+          }
+          visited.add(nextUrl);
+        }
+        const response = (
+          nextUrl !== null
+            ? await octokit.request(nextUrl, { headers: bearer(token) })
+            : await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}/files', {
+                owner,
+                repo,
+                pull_number: number,
+                per_page: PER_PAGE,
+                page,
+                headers: bearer(token),
+              })
+        ) as unknown as {
+          data: Array<{ filename?: unknown; previous_filename?: unknown }>;
+          headers: Record<string, string | undefined>;
+        };
+        if (!Array.isArray(response.data)) {
+          return { files, truncated: true };
+        }
+        const pageFiles = response.data;
+        for (const entry of pageFiles) {
+          if (typeof entry.filename !== 'string' || entry.filename.trim() === '') {
+            return { files, truncated: true };
+          }
+          files.push({
+            filename: entry.filename,
+            previousFilename:
+              typeof entry.previous_filename === 'string' && entry.previous_filename.trim() !== ''
+                ? entry.previous_filename
+                : null,
+          });
+        }
+        if (files.length >= GITHUB_PR_FILES_CAP) {
+          return { files, truncated: true };
+        }
+        const linkNext = nextLinkUrl(response.headers);
+        if (linkNext !== null) {
+          nextUrl = /^https?:\/\//i.test(linkNext) ? linkNext : null;
+          if (nextUrl === null) return { files, truncated: true };
+          page += 1;
+          continue;
+        }
+        if (pageFiles.length === PER_PAGE) {
+          nextUrl = null;
+          page += 1;
+          continue;
+        }
+        break;
+      }
+      return { files, truncated: false };
     },
 
     async getPullRequest(fullName, number) {

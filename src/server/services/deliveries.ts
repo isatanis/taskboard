@@ -89,7 +89,9 @@ export interface DeliveriesServiceDeps {
   automations?: AutomationsService;
   /** Optional: a decided review is posted to GitHub after commit. */
   githubClient?:
-    | (Pick<GitHubAppClient, 'createPullRequestReview'> & Partial<FactoryMergeGitHubClient>)
+    | (Pick<GitHubAppClient, 'createPullRequestReview'> &
+        Partial<FactoryMergeGitHubClient> &
+        Partial<Pick<GitHubAppClient, 'listPullRequestFiles'>>)
     | null;
 }
 
@@ -327,7 +329,11 @@ export function createDeliveriesService(
 ): DeliveriesService {
   const now = deps?.now ?? (() => new Date());
   const automations = deps?.automations ?? createAutomationsService(db);
-  const reconcileDeliveryService = createReconcileDeliveryService(db, { now, automations });
+  const reconcileDeliveryService = createReconcileDeliveryService(db, {
+    now,
+    automations,
+    githubClient: deps?.githubClient ?? null,
+  });
   const reviewPublishing = createReviewPublishingService(db, {
     githubClient: deps?.githubClient ?? null,
     now,

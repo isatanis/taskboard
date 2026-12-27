@@ -571,8 +571,17 @@ export const qaProfileSchema = z.object({
 });
 export type QaProfile = z.infer<typeof qaProfileSchema>;
 
+export const qaLevelSchema = z.enum(['deploy_check', 'full']);
+export type QaLevel = z.infer<typeof qaLevelSchema>;
+
+/** Criterion a `deploy_check` order carries instead of the source issue's. */
+export const DEPLOY_CHECK_CRITERION_ID = 'deploy';
+export const DEPLOY_CHECK_CRITERION_TEXT =
+  'The deployed app reports the merge commit or a descendant and the health URL returns OK';
+
 // Snapshotted on a `qa` order: the merged commit(s) to wait for and where
-// to look. Secrets never appear here.
+// to look. Secrets never appear here. `level` is optional so orders
+// written before TB-96 still parse; a missing level behaves as `full`.
 export const qaTargetSchema = z.object({
   sourceIssueKey: z.string().min(1),
   mergeCommitShas: z
@@ -586,6 +595,7 @@ export const qaTargetSchema = z.object({
   healthUrl: z.url(),
   appUrl: z.url(),
   deployTimeoutMs: z.number().int().min(MIN_DEPLOY_TIMEOUT_MS).max(MAX_DEPLOY_TIMEOUT_MS),
+  level: qaLevelSchema.optional(),
 });
 export type QaTarget = z.infer<typeof qaTargetSchema>;
 
@@ -2585,6 +2595,11 @@ export const requestReviewRequestSchema = z.object({
   modelPolicy: modelPolicySchema.optional(),
 });
 
+export const requestFullQaRequestSchema = z.object({
+  requestId: z.uuid(),
+});
+export type RequestFullQaRequest = z.infer<typeof requestFullQaRequestSchema>;
+
 export const cancelReviewRequestSchema = z.object({
   requestId: z.uuid(),
 });
@@ -2654,6 +2669,7 @@ export const workIssueStepSchema = z.object({
     .object({
       summary: z.string().nullable(),
       checks: z.array(deliveryCheckSchema),
+      level: qaLevelSchema.nullable(),
     })
     .nullable(),
 });
@@ -2717,6 +2733,8 @@ export const workIssueViewResponseSchema = z.object({
   // Review and QA steps of this source issue, oldest first, including
   // superseded and cancelled attempts.
   steps: z.array(workIssueStepSchema),
+  // True when the owner may queue a full QA of the latest merged delivery.
+  canRequestFullQa: z.boolean(),
 });
 
 export type WorkAction = z.infer<typeof workActionSchema>;

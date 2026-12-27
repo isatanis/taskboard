@@ -121,6 +121,9 @@ function fakeGithub(over: Partial<FakeState> = {}) {
       }
       return state.pr;
     },
+    async listPullRequestFiles() {
+      throw new Error('not used in this test');
+    },
     async createPullRequestReview() {
       reviewCount += 1;
       return { id: 5_000 + reviewCount, htmlUrl: 'https://github.com/owner/repo-a/pull/11#r1' };

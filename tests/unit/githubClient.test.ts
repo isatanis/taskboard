@@ -242,6 +242,7 @@ describe('GitHubAppClient unconfigured', () => {
     });
     await expect(client.listInstallationRepositories(42)).rejects.toBeInstanceOf(ApiError);
     await expect(client.getPullRequest('octo/hello', 5)).rejects.toMatchObject({ status: 503 });
+    await expect(client.listPullRequestFiles('octo/hello', 5)).rejects.toMatchObject({ status: 503 });
     expect(fetchFn).not.toHaveBeenCalled();
   });
 
@@ -364,6 +365,87 @@ describe('GitHubAppClient.getPullRequest', () => {
     expect(tokenCallCount()).toBe(1);
     const prCall = calls.find((c) => c.url.endsWith('/repos/octo/hello/pulls/5'));
     expect(prCall?.authorization).toBe('Bearer installation-token-42');
+  });
+});
+
+describe('GitHubAppClient.listPullRequestFiles', () => {
+  it('returns filenames and previous names, and marks a 3000-file list truncated', async () => {
+    const fetchFn = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'POST' && url.endsWith('/app/installations/42/access_tokens')) {
+        return jsonResponse({
+          token: 'installation-token-42',
+          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        });
+      }
+      if (url.endsWith('/repos/octo/hello/installation')) {
+        return jsonResponse({ id: 42 });
+      }
+      if (pathOf(url).endsWith('/repos/octo/hello/pulls/5/files')) {
+        return jsonResponse([
+          { filename: 'docs/runner.md' },
+          { filename: 'src/server/lib/qaRisk.ts', previous_filename: 'src/server/auth/middleware.ts' },
+        ]);
+      }
+      return jsonResponse({ message: 'Not Found' }, 404);
+    });
+    const client = createGitHubAppClient(config, fetchFn);
+    await expect(client.listPullRequestFiles('octo/hello', 5)).resolves.toEqual({
+      files: [
+        { filename: 'docs/runner.md', previousFilename: null },
+        {
+          filename: 'src/server/lib/qaRisk.ts',
+          previousFilename: 'src/server/auth/middleware.ts',
+        },
+      ],
+      truncated: false,
+    });
+
+    const capped = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'POST' && url.endsWith('/app/installations/42/access_tokens')) {
+        return jsonResponse({
+          token: 'installation-token-42',
+          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        });
+      }
+      if (url.endsWith('/repos/octo/hello/installation')) {
+        return jsonResponse({ id: 42 });
+      }
+      if (pathOf(url).endsWith('/repos/octo/hello/pulls/5/files')) {
+        return jsonResponse(
+          Array.from({ length: 100 }, (_, index) => ({ filename: `src/file-${String(index)}.ts` })),
+        );
+      }
+      return jsonResponse({ message: 'Not Found' }, 404);
+    });
+    const cappedClient = createGitHubAppClient(config, capped);
+    const listed = await cappedClient.listPullRequestFiles('octo/hello', 5);
+    expect(listed.files).toHaveLength(3000);
+    expect(listed.truncated).toBe(true);
+
+    const unreadable = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'POST' && url.endsWith('/app/installations/42/access_tokens')) {
+        return jsonResponse({
+          token: 'installation-token-42',
+          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        });
+      }
+      if (url.endsWith('/repos/octo/hello/installation')) {
+        return jsonResponse({ id: 42 });
+      }
+      if (pathOf(url).endsWith('/repos/octo/hello/pulls/5/files')) {
+        return jsonResponse({ message: 'unexpected' });
+      }
+      return jsonResponse({ message: 'Not Found' }, 404);
+    });
+    await expect(
+      createGitHubAppClient(config, unreadable).listPullRequestFiles('octo/hello', 5),
+    ).resolves.toEqual({ files: [], truncated: true });
   });
 });
 

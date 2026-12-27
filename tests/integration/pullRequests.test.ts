@@ -155,6 +155,9 @@ function makeFakeGithubClient(
         htmlUrl: `https://github.com/${fullName}/pull/${number}`,
       };
     },
+    async listPullRequestFiles() {
+      throw new Error('not used in this test');
+    },
     async createPullRequestReview() {
       throw new Error('not used in this test');
     },
