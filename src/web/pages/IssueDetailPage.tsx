@@ -136,6 +136,10 @@ export default function IssueDetailPage() {
   const subFormIssueRef = useRef<number | null>(null);
   const statusMenuRef = useRef<HTMLDetailsElement>(null);
   const [workState, setWorkState] = useState('');
+  // Step actions can change the source work view without changing issue
+  // status, sub-issues, links, or assignee. Bumping this reloads WorkControls
+  // while keeping it mounted, so an open Revise form is not discarded.
+  const [stepActionRevision, setStepActionRevision] = useState(0);
 
   const refetch = useCallback(async () => {
     if (keyParam === undefined) return;
@@ -372,7 +376,7 @@ export default function IssueDetailPage() {
     };
   }, [issue?.id, issue?.parentId, issue?.projectId, issue?.subIssues.length]);
 
-  const workPageRevision = `${issue?.subIssues.map((sub) => sub.id).join(',') ?? ''}|${links.map((link) => link.id).join(',')}|${issue?.assigneeKind ?? ''}`;
+  const workPageRevision = `${issue?.subIssues.map((sub) => sub.id).join(',') ?? ''}|${links.map((link) => link.id).join(',')}|${issue?.assigneeKind ?? ''}|${String(stepActionRevision)}`;
   const linkedIdsKey = issue?.repositories.map((repository) => repository.id).join(',') ?? '';
   useEffect(() => {
     if (repoSelectionDirty) return;
@@ -1056,7 +1060,10 @@ export default function IssueDetailPage() {
         issueId={issue.id}
         issueStatus={issue.status}
         workState={workState}
-        onChanged={() => void refetch().catch(() => undefined)}
+        onChanged={() => {
+          setStepActionRevision((revision) => revision + 1);
+          void refetch().catch(() => undefined);
+        }}
       />
 
       <ProposalReview
